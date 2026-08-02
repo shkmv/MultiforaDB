@@ -426,12 +426,15 @@ pub const Engine = struct {
                     const ttl = ix.ttl orelse continue;
                     const cutoff: i128 = @as(i128, now_ms) - @as(i128, ttl) * 1000;
                     for (ix.entries.items) |e| {
-                        // The type test cannot be a range lookup: bson
-                        // compare order ranks datetime above null, numbers
-                        // and strings, so a datetime upper bound would also
-                        // select every value of a lesser type.
-                        if (e.key[0] != .datetime) continue;
-                        if (@as(i128, e.key[0].datetime) > cutoff) continue;
+                        // Still a linear walk: the type test cannot be a
+                        // one-sided range lookup, because bson compare order
+                        // ranks datetime above null, numbers and strings, so
+                        // a datetime upper bound would also select every
+                        // value of a lesser type. (Datetimes are contiguous
+                        // in that order, so a two-sided band lookup would
+                        // work — that comes with the tree.)
+                        const ms = bson.encoded_leading_datetime(e.key) orelse continue;
+                        if (@as(i128, ms) > cutoff) continue;
                         try ids.append(self.gpa, try self.gpa.dupe(u8, e.id));
                     }
                 }

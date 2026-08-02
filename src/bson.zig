@@ -617,8 +617,9 @@ pub fn encode_key(v: Value, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged
         // Flip the sign bit so the two's-complement order becomes unsigned
         // byte order.
         .datetime => |ms| {
+            std.debug.assert(rank(v) + 1 == encoded_datetime_tag);
             var buf: [8]u8 = undefined;
-            std.mem.writeInt(u64, &buf, @as(u64, @bitCast(ms)) ^ (1 << 63), .big);
+            std.mem.writeInt(u64, &buf, @as(u64, @bitCast(ms)) ^ (@as(u64, 1) << 63), .big);
             try out.appendSlice(gpa, &buf);
         },
         .timestamp => |ts| {
@@ -636,6 +637,18 @@ pub fn encode_key(v: Value, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged
         // this escapes rather than length-prefixes.
         .opaque_val => |o| try encode_escaped(o.data, gpa, out),
     }
+}
+
+/// The tag `encode_key` writes for a datetime.
+pub const encoded_datetime_tag: u8 = 9 + 1;
+
+/// The datetime in an encoded key's first column, or null when that column
+/// holds anything else. Lets a TTL sweep read entry keys without decoding
+/// them back into Values.
+pub fn encoded_leading_datetime(key: []const u8) ?i64 {
+    if (key.len < 1 + 8 or key[0] != encoded_datetime_tag) return null;
+    const biased = std.mem.readInt(u64, key[1..9], .big);
+    return @bitCast(biased ^ (@as(u64, 1) << 63));
 }
 
 /// Byte string, terminated so it stays self-delimiting, with the terminator
