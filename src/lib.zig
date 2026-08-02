@@ -1,0 +1,21 @@
+// mongo-light core library. Public entry point for tests and the server.
+
+pub const bson = @import("bson.zig");
+pub const wire = @import("wire.zig");
+pub const commands = @import("commands.zig");
+pub const server = @import("server.zig");
+pub const storage = @import("storage.zig");
+pub const db = @import("db.zig");
+pub const query = @import("query.zig");
+pub const update = @import("update.zig");
+
+test {
+    _ = @import("bson.zig");
+    _ = @import("wire.zig");
+    _ = @import("commands.zig");
+    _ = @import("server.zig");
+    _ = @import("storage.zig");
+    _ = @import("db.zig");
+    _ = @import("query.zig");
+    _ = @import("update.zig");
+}
