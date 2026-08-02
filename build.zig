@@ -2,7 +2,10 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // ReleaseFast by default: a Debug server is 10-200x slower (measured in
+    // tests/e2e/compare-run.sh). Devs can still opt into Debug or
+    // ReleaseSafe with -Doptimize=Debug / -Doptimize=ReleaseSafe.
+    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size") orelse .ReleaseFast;
 
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),

@@ -1,7 +1,8 @@
 # End-to-end tests with the official MongoDB Node.js driver
 
 These exercise mongo-lite from a real driver over TCP: full CRUD, query
-operators, aggregation, error codes, concurrent clients, and crash recovery.
+operators, aggregation, error codes, concurrent clients, crash recovery, and
+the whole lifecycle including server restarts.
 
 ## Setup
 
@@ -13,7 +14,7 @@ npm install mongodb
 
 ## Run
 
-Start the server, then run the suites against it (defaults to port 27020):
+Most suites expect a server running on port 27020:
 
 ```sh
 zig build
@@ -28,8 +29,17 @@ node tests/e2e/e2e4.js         # TTL indexes: expiry + rejected specs (15 checks
 ```
 
 `e2e4.js` needs the server started with `--ttl-sweep-secs 1` (the default is
-60 seconds, which is longer than the suite waits); the other suites do not
-care about the flag.
+60 seconds); the other suites do not care about the flag.
+
+`e2e6.js` is the full-lifecycle suite and is self-contained: it spawns its
+own server on port 27220 with a fresh log, runs the whole feature surface,
+restarts the server twice (graceful SIGTERM, then kill -9 mid-write) and
+verifies everything survived:
+
+```sh
+node tests/e2e/e2e6.js              # 73 checks, ~15 s, needs no running server
+E2E6_PORT=27300 node tests/e2e/e2e6.js   # different port if 27220 is taken
+```
 
 Rebuild with `zig build` after any change under `src/` before restarting the
 server: `zig build test` compiles the test binary only and leaves
@@ -38,3 +48,52 @@ rules and report failures that the source no longer explains.
 
 `e2e2.js concurrent` is safe to repeat against a running server (it drops its
 collection first); `crash-a`/`crash-b` are two halves of one scenario.
+
+## Multi-GB collections: `big.js`
+
+`big.js` is a load harness, not a pass/fail suite: it spawns a server, bulk
+loads up to ~5 GB, and reports insert throughput, the compaction behavior,
+server RSS, per-operation latencies, reopen (replay) time, and kill -9
+durability.
+
+```sh
+node tests/e2e/big.js --quick                      # 268 MB smoke run
+node tests/e2e/big.js --size 5g --doc-size 128k --oid --batch 200 \
+                       --compact-threshold 2g      # ~5 GB, 40k docs
+```
+
+Options: `--size`/`--doc-size`/`--batch` (k/m/g suffixes), `--oid`
+(ObjectId `_id`s — see below), `--index <field>` (secondary index before
+loading), `--compact-threshold <bytes>` (passed to the server),
+`--port`, `--keep` (keep the db file).
+
+Measured behavior (all documented in the top-level README):
+
+- **Build in ReleaseFast** — `zig build` defaults to it; a Debug server is
+  10-200x slower on every path.
+- **Insert throughput collapses under the default 16 MiB compaction
+  threshold**: every ~16 MB of writes rewrites the whole log with one fsync
+  per record (O(n²) total). With `--compact-threshold 2g` the rate stays
+  flat (hundreds of MB/s at 128 KB docs in ReleaseFast). Raise the
+  threshold for bulk loads.
+- **`findOne({_id})` is O(1) only for ObjectId `_id`s.** Integer `_id`s are
+  serialization-ambiguous (int32/int64/double compare equal but hash
+  differently), so the docs-map fast path is skipped and every lookup is a
+  full scan. Use the driver's default ObjectId ids on big collections.
+- **The engine holds everything in RAM**: ~1-1.2x the data size at 128 KB
+  docs (more at 16 KB docs, where per-document arena overhead dominates).
+  A 5 GB collection needs roughly 6-7 GB of RAM.
+- Reopen of a 5 GB log replays in ~10 s (ReleaseFast); every committed
+  write survives kill -9.
+
+## Comparing against real MongoDB: `compare.js` + `compare-run.sh`
+
+```sh
+bash tests/e2e/compare-run.sh [size] [doc-size]   # e.g. 1g 16k
+```
+
+Starts mongod (`brew install mongodb-community`) on :27018 and mongo-lite
+on :27019, runs the same driver workload against each (durable writes:
+mongo-lite fsyncs per command, mongod runs with `j: true`), measures kill -9
+reopen for both, and prints a side-by-side table. `compare.js` alone runs
+one side (see its `--help`-style header comment).

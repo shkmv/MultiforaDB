@@ -515,6 +515,12 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer write_errors.deinit(reply.arena_alloc());
 
+    // Group commit: one fsync for the whole batch instead of one per
+    // document. end_batch runs on every return path, so even a failed doc
+    // (writeErrors) or a hard error still syncs what was appended.
+    ctx.engine.begin_batch();
+    defer ctx.engine.end_batch() catch {};
+
     for (docs, 0..) |*doc, i| {
         if (ctx.engine.insert(db_name, coll_name, doc, ctx.oid_gen)) |_| {
             inserted += 1;
@@ -594,12 +600,14 @@ fn scan_matching(
     // _id_ fast path: the docs map is the _id index. Skipped when the
     // queried value's compare-equivalence class is serialization-ambiguous
     // (see index.plan_id).
-    if (index.plan_id(filter)) |id_plan| {
+    if (try index.plan_id(ctx.gpa, filter)) |id_plan| {
+        var plan = id_plan;
+        defer plan.deinit(ctx.gpa);
         // One scratch key, rebuilt per value: a key is never needed past its
         // own lookup.
         var key: std.ArrayListUnmanaged(u8) = .empty;
         defer key.deinit(ctx.gpa);
-        for (id_plan.values) |v| {
+        for (plan.values) |v| {
             key.clearRetainingCapacity();
             try bson.write_serialized_value(v, ctx.gpa, &key);
             const doc = coll.docs.get(key.items) orelse continue;
@@ -670,6 +678,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     defer upserted.deinit(reply.arena_alloc());
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer write_errors.deinit(reply.arena_alloc());
+
+    // Group commit for multi-document updates: one fsync per command.
+    ctx.engine.begin_batch();
+    defer ctx.engine.end_batch() catch {};
 
     for (specs, 0..) |*spec, si| {
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
@@ -744,6 +756,10 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const specs = try batch_arg(msg, reply, "delete", "deletes") orelse return;
 
     var n_deleted: i64 = 0;
+    // Group commit for multi-document deletes: one fsync per command.
+    ctx.engine.begin_batch();
+    defer ctx.engine.end_batch() catch {};
+
     for (specs) |*spec| {
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
         const limit = int_value(spec.get("limit")) orelse 1;
