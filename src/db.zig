@@ -12,10 +12,23 @@ const index = @import("index.zig");
 
 pub const Collection = struct {
     docs: std.StringHashMapUnmanaged(*bson.Document),
+    /// Secondary indexes (persisted through the log).
     indexes: std.ArrayListUnmanaged(index.Index),
+    /// The implicit _id_ index: every document has an _id and it is not
+    /// sparse, so entry count equals document count and a full scan of it
+    /// cannot miss a document — which is what the sort planner's full-scan
+    /// plan relies on. Kept out of `indexes` so the listing/drop commands
+    /// and the log format are unchanged (it is rebuilt on open like
+    /// everything else). `bson.encode_key` keys are canonical, so it also
+    /// replaces the old serialization-guarded docs-map fast path for
+    /// integer/string/etc. _id lookups.
+    id_index: index.Index,
 
-    fn init() Collection {
-        return .{ .docs = .empty, .indexes = .empty };
+    fn init(gpa: std.mem.Allocator) !Collection {
+        var self: Collection = .{ .docs = .empty, .indexes = .empty, .id_index = undefined };
+        const keys = [_]index.IndexKey{.{ .path = "_id", .descending = false }};
+        self.id_index = try index.Index.init(gpa, "_id_", &keys, false, false, null);
+        return self;
     }
 
     /// The secondary index with this name, or null. The single by-name
@@ -108,6 +121,7 @@ pub const Engine = struct {
         // Dropping a collection turns all of its records into garbage.
         self.live_docs -= coll.docs.count();
         self.dead_docs += coll.docs.count();
+        coll.id_index.deinit(self.gpa);
         for (coll.indexes.items) |*ix| ix.deinit(self.gpa);
         coll.indexes.deinit(self.gpa);
         var doc_it = coll.docs.iterator();
@@ -139,6 +153,7 @@ pub const Engine = struct {
     /// regenerating them from it, which is far cheaper than scanning.
     fn evict_doc(self: *Engine, coll: *Collection, id_key: []const u8) void {
         const old = coll.docs.fetchRemove(id_key) orelse return;
+        coll.id_index.remove_doc(self.gpa, old.value, old.key);
         for (coll.indexes.items) |*ix| ix.remove_doc(self.gpa, old.value, old.key);
         old.value.*.deinit();
         self.gpa.destroy(old.value);
@@ -237,6 +252,15 @@ pub const Engine = struct {
         for (coll.indexes.items) |*ix| {
             var built = try ix.build_entries(self.gpa, owned, id_key);
             built_list.append(self.gpa, .{ .built = built, .ix = ix }) catch |err| {
+                built.deinit(self.gpa);
+                return err;
+            };
+        }
+        {
+            // The implicit _id_ index, through the same protocol: reserved
+            // before the log append, inserted infallibly after it.
+            var built = try coll.id_index.build_entries(self.gpa, owned, id_key);
+            built_list.append(self.gpa, .{ .built = built, .ix = &coll.id_index }) catch |err| {
                 built.deinit(self.gpa);
                 return err;
             };
@@ -494,7 +518,9 @@ pub const Engine = struct {
         if (db.collections.getPtr(coll_name)) |coll| return coll;
         const coll_key = try self.gpa.dupe(u8, coll_name);
         errdefer self.gpa.free(coll_key);
-        try db.collections.put(self.gpa, coll_key, Collection.init());
+        var new_coll = try Collection.init(self.gpa);
+        errdefer new_coll.id_index.deinit(self.gpa);
+        try db.collections.put(self.gpa, coll_key, new_coll);
         return db.collections.getPtr(coll_name) orelse unreachable;
     }
 
@@ -624,23 +650,34 @@ pub const Engine = struct {
             var coll_it = db_entry.value_ptr.collections.iterator();
             while (coll_it.next()) |coll_entry| {
                 for (coll_entry.value_ptr.indexes.items) |*ix| {
-                    if (ix.count() > 0) continue; // defensive
-                    var doc_it = coll_entry.value_ptr.docs.iterator();
-                    while (doc_it.next()) |doc_entry| {
-                        ix.append_doc_entries(self.gpa, doc_entry.value_ptr.*, doc_entry.key_ptr.*) catch |err| switch (err) {
-                            error.ParallelArrays => {
-                                std.debug.print("mongo-lite: WARNING: index '{s}' cannot index an existing document; entry skipped\n", .{ix.name});
-                                continue;
-                            },
-                            else => return err,
-                        };
-                    }
-                    // Tolerated, not enforced: the database must always open.
-                    if (try ix.finish_bulk(self.gpa, false)) {
-                        std.debug.print("mongo-lite: WARNING: unique index '{s}' has duplicate keys in existing data; duplicates not enforced for existing documents\n", .{ix.name});
-                    }
+                    try self.rebuild_index(coll_entry.value_ptr, ix);
                 }
+                try self.rebuild_index(coll_entry.value_ptr, &coll_entry.value_ptr.id_index);
             }
+        }
+    }
+
+    /// Rebuild one index from the live documents. Runs after replay, so it
+    /// is order-independent; indexes already holding entries (maintained
+    /// live) are skipped defensively. A duplicate under a unique index logs
+    /// a loud warning and keeps the index (still correct as a candidate
+    /// generator; future writes are still enforced) — the database always
+    /// opens, leaving dropIndexes as an in-band recovery path.
+    fn rebuild_index(self: *Engine, coll: *Collection, ix: *index.Index) !void {
+        if (ix.count() > 0) return; // defensive
+        var doc_it = coll.docs.iterator();
+        while (doc_it.next()) |doc_entry| {
+            ix.append_doc_entries(self.gpa, doc_entry.value_ptr.*, doc_entry.key_ptr.*) catch |err| switch (err) {
+                error.ParallelArrays => {
+                    std.debug.print("mongo-lite: WARNING: index '{s}' cannot index an existing document; entry skipped\n", .{ix.name});
+                    continue;
+                },
+                else => return err,
+            };
+        }
+        // Tolerated, not enforced: the database must always open.
+        if (try ix.finish_bulk(self.gpa, false)) {
+            std.debug.print("mongo-lite: WARNING: unique index '{s}' has duplicate keys in existing data; duplicates not enforced for existing documents\n", .{ix.name});
         }
     }
 
@@ -721,6 +758,8 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             self.live_docs += 1;
             key_owned = true;
             stored = true;
+            // The _id_ entry is added after replay, in build_all_indexes,
+            // together with the secondary indexes.
         },
         storage.record_type_delete => self.evict_doc(coll, id_key),
         else => {},

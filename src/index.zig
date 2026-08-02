@@ -1523,13 +1523,32 @@ pub const Plan = struct {
 /// documents: the one covering the longest leading run of equality/$in
 /// predicates, optionally with a range on the next key. Returns null when
 /// nothing usable remains — the caller scans.
-pub fn plan(gpa: std.mem.Allocator, indexes: []const Index, filter: []const bson.Pair, sort: []const query.SortKey) !?Plan {
-    if (indexes.len == 0) return null;
+///
+/// `id_ix` is the collection's implicit `_id_` index (kept separate from
+/// the secondary `indexes` list so the listing/drop commands stay
+/// unchanged). Every document has an `_id` and the index is not sparse, so
+/// a full scan of it cannot miss a document — which is what the sort
+/// planner's full-scan plan relies on. The encoded keys are canonical, so
+/// `_id` equality on compare-equal values (int32 1, int64 1, double 1.0)
+/// finds the same entries.
+pub fn plan(
+    gpa: std.mem.Allocator,
+    id_ix: ?*const Index,
+    indexes: []const Index,
+    filter: []const bson.Pair,
+    sort: []const query.SortKey,
+) !?Plan {
+    if (id_ix == null and indexes.len == 0) return null;
     var clauses: std.ArrayListUnmanaged(Clause) = .empty;
     defer clauses.deinit(gpa);
     try flatten_clauses(gpa, filter, &clauses);
 
     var best: ?Plan = null;
+    if (id_ix) |idx| {
+        if (try evaluate_index(gpa, idx, clauses.items, sort)) |cand| {
+            best = cand;
+        }
+    }
     for (indexes) |*ix| {
         var cand = (try evaluate_index(gpa, ix, clauses.items, sort)) orelse continue;
         if (best) |b| {
@@ -1680,112 +1699,6 @@ fn evaluate_index(gpa: std.mem.Allocator, ix: *const Index, clauses: []const Cla
         }
     }
     return pl;
-}
-
-// ---------------------------------------------------------------------------
-// _id fast path
-// ---------------------------------------------------------------------------
-
-pub const IdPlan = struct {
-    /// Values to look up in the docs map. A single $eq value is a heap copy
-    /// owned by this plan; a $in list aliases the filter's array. Freed by
-    /// deinit.
-    values: []const bson.Value,
-    owned: bool,
-
-    pub fn deinit(self: *IdPlan, gpa: std.mem.Allocator) void {
-        if (self.owned) gpa.free(self.values);
-    }
-};
-
-/// Plan for the implicit _id_ index (the docs map). Only applies to a
-/// top-level _id equality/$eq/$in clause, and only when the queried value's
-/// compare-equivalence class is serialization-canonical. bson.compare calls
-/// int32 1, int64 1 and double 1.0 equal (and string/symbol/code "x" equal,
-/// and nested variants), but serialize_value produces different map keys —
-/// a hash lookup would then miss documents a scan would match.
-///
-/// The returned plan must be deinit'd: the single-value case is heap-copied
-/// so the slice never points into a temporary (ReleaseFast reuses the stack,
-/// which turned a dangling anonymous-list pointer into garbage).
-pub fn plan_id(gpa: std.mem.Allocator, filter: []const bson.Pair) error{OutOfMemory}!?IdPlan {
-    // The first usable _id clause wins; no flattening buffer is needed
-    // because nothing is compared across clauses. $and members are searched
-    // like top-level pairs, every other operator skipped — same rule as
-    // flatten_clauses, and safe for the same reason (the full filter is
-    // re-applied to every candidate).
-    for (filter) |p| {
-        if (p.key.len > 0 and p.key[0] == '$') {
-            if (!std.mem.eql(u8, p.key, "$and")) continue;
-            const members = switch (p.value) {
-                .array => |a| a,
-                else => continue,
-            };
-            for (members) |m| {
-                const mp = switch (m) {
-                    .doc => |d| d,
-                    else => continue,
-                };
-                if (try plan_id(gpa, mp)) |found| return found;
-            }
-            continue;
-        }
-        if (!std.mem.eql(u8, p.key, "_id")) continue;
-        if (try id_lookup_values(gpa, p.value)) |lookup| return .{ .values = lookup.values, .owned = lookup.owned };
-    }
-    return null;
-}
-
-const IdLookup = struct {
-    values: []const bson.Value,
-    owned: bool,
-};
-
-/// The map-lookup values for one _id clause, or null when it is not a pure
-/// equality/$in of fast-path-safe values. A range is unusable here: the docs
-/// map is a hash, not an ordered structure.
-fn id_lookup_values(gpa: std.mem.Allocator, v: bson.Value) error{OutOfMemory}!?IdLookup {
-    var info = CompInfo{};
-    analyze_clause(v, &info);
-    if (info.lo != null or info.hi != null) return null;
-    if (info.eq) |e| {
-        if (!value_fast_path_safe(e)) return null;
-        // Heap-copy the single value: a pointer to a stack or anonymous
-        // temporary would dangle once this frame returns.
-        const buf = try gpa.alloc(bson.Value, 1);
-        buf[0] = e;
-        return .{ .values = buf[0..1], .owned = true };
-    }
-    if (info.in_values) |list| {
-        for (list) |m| {
-            if (!value_fast_path_safe(m)) return null;
-        }
-        return .{ .values = list, .owned = false };
-    }
-    return null;
-}
-
-/// Whether serialize_value is injective on the value's compare-equivalence
-/// class. False for numbers (int32 1 / int64 1 / double 1.0), string/symbol/
-/// code (compared equal, serialized with different type tags), opaque
-/// values (compared by payload only), and anything containing those.
-fn value_fast_path_safe(v: bson.Value) bool {
-    return switch (v) {
-        .double, .int32, .int64, .string, .symbol, .code, .opaque_val => false,
-        .doc => |pairs| blk: {
-            for (pairs) |p| {
-                if (!value_fast_path_safe(p.value)) break :blk false;
-            }
-            break :blk true;
-        },
-        .array => |items| blk: {
-            for (items) |it| {
-                if (!value_fast_path_safe(it)) break :blk false;
-            }
-            break :blk true;
-        },
-        else => true,
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -2301,63 +2214,6 @@ test "lookup_range matches a brute-force filter over random data" {
     }
 }
 
-test "id fast path guards and $in" {
-    // plan_id may heap-copy the single value; run it through the allocator
-    // and free. The helper asserts on whether a plan was produced.
-    const gpa = testing.allocator;
-    const plans = struct {
-        fn has(pairs: []const bson.Pair) !bool {
-            var p = try plan_id(gpa, pairs);
-            defer if (p) |*pl| pl.deinit(gpa);
-            return p != null;
-        }
-    };
-    // Numbers never use the fast path (compare-equal but serialize-different).
-    try testing.expect(!try plans.has(&.{.{ .key = "_id", .value = .{ .int32 = 1 } }}));
-    // Strings are skipped too: a stored symbol/code _id compare-equals a
-    // string query but serializes differently.
-    try testing.expect(!try plans.has(&.{.{ .key = "_id", .value = .{ .string = "x" } }}));
-    // Truly canonical values (bool, ObjectId) do use it.
-    try testing.expect(try plans.has(&.{.{ .key = "_id", .value = .{ .bool = true } }}));
-    const oid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    try testing.expect(try plans.has(&.{.{ .key = "_id", .value = .{ .object_id = oid } }}));
-    // $in with a number member is skipped.
-    const mixed = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{
-        .{ .key = "$in", .value = .{ .array = &.{ .{ .bool = true }, .{ .int32 = 1 } } } },
-    } } }};
-    try testing.expect(!try plans.has(&mixed));
-    const safe_in = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{
-        .{ .key = "$in", .value = .{ .array = &.{ .{ .bool = true }, .{ .bool = false } } } },
-    } } }};
-    try testing.expect(try plans.has(&safe_in));
-    // $and members count as top-level.
-    const and_f = [_]bson.Pair{.{ .key = "$and", .value = .{ .array = &.{
-        .{ .doc = &.{.{ .key = "_id", .value = .{ .bool = true } }} },
-    } } }};
-    try testing.expect(try plans.has(&and_f));
-    // $or is not usable for the fast path.
-    const or_f = [_]bson.Pair{.{ .key = "$or", .value = .{ .array = &.{
-        .{ .doc = &.{.{ .key = "_id", .value = .{ .bool = true } }} },
-    } } }};
-    try testing.expect(!try plans.has(&or_f));
-    // A doc containing a number is not fast-path safe.
-    const doc_id = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{.{ .key = "n", .value = .{ .int32 = 1 } }} } }};
-    try testing.expect(!try plans.has(&doc_id));
-    // A doc containing a string is unsafe too (string/symbol/code class).
-    const doc_str = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{.{ .key = "n", .value = .{ .string = "x" } }} } }};
-    try testing.expect(!try plans.has(&doc_str));
-    // A doc of canonical values is safe.
-    const doc_safe = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{.{ .key = "n", .value = .{ .bool = true } }} } }};
-    try testing.expect(try plans.has(&doc_safe));
-    // The single-value plan owns a usable copy: the ObjectId must read back
-    // exactly (this is the ReleaseFast regression the fix guards — a dangling
-    // pointer read back as garbage).
-    var p = try plan_id(gpa, &.{.{ .key = "_id", .value = .{ .object_id = oid } }});
-    defer if (p) |*pl| pl.deinit(gpa);
-    try testing.expect(p != null);
-    try testing.expectEqualSlices(u8, &oid, &p.?.values[0].object_id);
-}
-
 test "TTL spec round-trips through write_spec and compares in spec_equal" {
     const gpa = testing.allocator;
     const spec = doc_of(&.{
@@ -2471,6 +2327,93 @@ test "TTL spec rejects compound keys and bad expireAfterSeconds" {
     try testing.expectEqualStrings("expireAt_1", ix.name);
 }
 
+test "the _id index plan covers equality, ranges and _id sort order" {
+    // The implicit _id_ index is a normal Index (keys = [_id: 1]) passed to
+    // plan separately from the secondaries. Its encoded keys are canonical,
+    // so compare-equal numbers (int32/int64/double) find the same entries,
+    // and a full scan of it is the sort planner's order supply for
+    // sort({_id: ...}).
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"_id"}, false, false);
+    defer ix.deinit(gpa);
+    for (0..5) |i| {
+        const d = doc_of(&.{
+            .{ .key = "_id", .value = .{ .int32 = @intCast(i + 1) } },
+            .{ .key = "v", .value = .{ .int32 = @intCast(i) } },
+        });
+        const id = try std.fmt.allocPrint(gpa, "d{d}", .{i + 1});
+        defer gpa.free(id);
+        _ = try ix.add_doc(gpa, &d, id, false);
+    }
+
+    // {_id: 3} → an equality plan whose candidates are just that doc.
+    {
+        const f = [_]bson.Pair{.{ .key = "_id", .value = .{ .int32 = 3 } }};
+        var p = (try plan(gpa, &ix, &.{}, &f, &.{})).?;
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), p.key_len());
+        var ids: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer ids.deinit(gpa);
+        try p.search(gpa, &ids);
+        try testing.expectEqual(@as(usize, 1), ids.items.len);
+        try testing.expectEqualStrings("d3", ids.items[0]);
+    }
+    // The same query as an int64 and a double finds the int32 entry.
+    {
+        const f = [_]bson.Pair{.{ .key = "_id", .value = .{ .int64 = 3 } }};
+        var p = (try plan(gpa, &ix, &.{}, &f, &.{})).?;
+        defer p.deinit(gpa);
+        var ids: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer ids.deinit(gpa);
+        try p.search(gpa, &ids);
+        try testing.expectEqual(@as(usize, 1), ids.items.len);
+        try testing.expectEqualStrings("d3", ids.items[0]);
+    }
+    // A range on _id yields the band in index order.
+    {
+        const f = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{.{ .key = "$gte", .value = .{ .int32 = 3 } }} } }};
+        var p = (try plan(gpa, &ix, &.{}, &f, &.{})).?;
+        defer p.deinit(gpa);
+        var ids: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer ids.deinit(gpa);
+        try p.search(gpa, &ids);
+        try testing.expectEqual(@as(usize, 3), ids.items.len);
+        try testing.expectEqualStrings("d3", ids.items[0]);
+        try testing.expectEqualStrings("d5", ids.items[2]);
+    }
+    // sort({_id: 1}) with no filter: a full index scan that supplies the
+    // order — the plan the sort planner needs to stop materializing.
+    {
+        const sort = [_]query.SortKey{.{ .path = "_id", .descending = false }};
+        var p = (try plan(gpa, &ix, &.{}, &.{}, &sort)).?;
+        defer p.deinit(gpa);
+        try testing.expect(p.provides_sort and !p.backward);
+        var ids: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer ids.deinit(gpa);
+        try p.search(gpa, &ids);
+        try testing.expectEqual(@as(usize, 5), ids.items.len);
+        try testing.expectEqualStrings("d1", ids.items[0]);
+        try testing.expectEqualStrings("d5", ids.items[4]);
+    }
+    // sort({_id: -1}): backward.
+    {
+        const sort = [_]query.SortKey{.{ .path = "_id", .descending = true }};
+        var p = (try plan(gpa, &ix, &.{}, &.{}, &sort)).?;
+        defer p.deinit(gpa);
+        try testing.expect(p.provides_sort and p.backward);
+        var ids: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer ids.deinit(gpa);
+        try p.search(gpa, &ids);
+        try testing.expectEqualStrings("d5", ids.items[0]);
+        try testing.expectEqualStrings("d1", ids.items[4]);
+    }
+    // A filter naming no _id field leaves the _id index unusable.
+    {
+        const f = [_]bson.Pair{.{ .key = "v", .value = .{ .int32 = 1 } }};
+        try testing.expect((try plan(gpa, &ix, &.{}, &f, &.{})) == null);
+    }
+}
+
 test "planner picks eq run, ranges, and bails on sparse null" {
     const gpa = testing.allocator;
     var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
@@ -2484,7 +2427,7 @@ test "planner picks eq run, ranges, and bails on sparse null" {
             .{ .key = "a", .value = .{ .int32 = 1 } },
             .{ .key = "b", .value = .{ .int32 = 2 } },
         };
-        var p = (try plan(gpa, &.{ix}, &f, &.{})).?;
+        var p = (try plan(gpa, null, &.{ix}, &f, &.{})).?;
         defer p.deinit(gpa);
         try testing.expectEqual(@as(usize, 2), p.key_len());
         try testing.expect(p.lo == null and p.hi == null);
@@ -2495,7 +2438,7 @@ test "planner picks eq run, ranges, and bails on sparse null" {
             .{ .key = "a", .value = .{ .int32 = 1 } },
             .{ .key = "b", .value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 2 } }} } },
         };
-        var p = (try plan(gpa, &.{ix}, &f, &.{})).?;
+        var p = (try plan(gpa, null, &.{ix}, &f, &.{})).?;
         defer p.deinit(gpa);
         try testing.expectEqual(@as(usize, 1), p.key_len());
         try testing.expect(p.hi == null and p.lo != null and !p.lo_incl);
@@ -2503,14 +2446,14 @@ test "planner picks eq run, ranges, and bails on sparse null" {
     // {a: 1} only → prefix run of 1.
     {
         const f = [_]bson.Pair{.{ .key = "a", .value = .{ .int32 = 1 } }};
-        var p = (try plan(gpa, &.{ix}, &f, &.{})).?;
+        var p = (try plan(gpa, null, &.{ix}, &f, &.{})).?;
         defer p.deinit(gpa);
         try testing.expectEqual(@as(usize, 1), p.key_len());
     }
     // Pure range on the first key → key_len 0 with a bound.
     {
         const f = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .{ .int32 = 1 } }} } }};
-        var p = (try plan(gpa, &.{ix}, &f, &.{})).?;
+        var p = (try plan(gpa, null, &.{ix}, &f, &.{})).?;
         defer p.deinit(gpa);
         try testing.expectEqual(@as(usize, 0), p.key_len());
         try testing.expect(p.lo != null and p.lo_incl);
@@ -2518,23 +2461,23 @@ test "planner picks eq run, ranges, and bails on sparse null" {
     // Unusable filter → no plan.
     {
         const f = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "^x" } }} } }};
-        try testing.expect((try plan(gpa, &.{ix}, &f, &.{})) == null);
+        try testing.expect((try plan(gpa, null, &.{ix}, &f, &.{})) == null);
         const or_f = [_]bson.Pair{.{ .key = "$or", .value = .{ .array = &.{
             .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} },
         } } }};
-        try testing.expect((try plan(gpa, &.{ix}, &or_f, &.{})) == null);
+        try testing.expect((try plan(gpa, null, &.{ix}, &or_f, &.{})) == null);
     }
     // Sparse index bails on a null component.
     {
         const f = [_]bson.Pair{.{ .key = "a", .value = .null }};
-        try testing.expect((try plan(gpa, &.{sp}, &f, &.{})) == null);
+        try testing.expect((try plan(gpa, null, &.{sp}, &f, &.{})) == null);
         // Non-sparse is fine with null.
-        var p = (try plan(gpa, &.{ix}, &f, &.{})).?;
+        var p = (try plan(gpa, null, &.{ix}, &f, &.{})).?;
         defer p.deinit(gpa);
         try testing.expect(p.key_len() == 1);
         // A null inside $in bails too.
         const fin = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .array = &.{ .{ .int32 = 1 }, .null } } }} } }};
-        try testing.expect((try plan(gpa, &.{sp}, &fin, &.{})) == null);
+        try testing.expect((try plan(gpa, null, &.{sp}, &fin, &.{})) == null);
     }
     // $in cartesian product is capped.
     {
@@ -2545,6 +2488,6 @@ test "planner picks eq run, ranges, and bails on sparse null" {
             .{ .key = "b", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .array = &members } }} } },
         };
         // 20 * 20 = 400 > 100 → fall back to a scan.
-        try testing.expect((try plan(gpa, &.{ix}, &f, &.{})) == null);
+        try testing.expect((try plan(gpa, null, &.{ix}, &f, &.{})) == null);
     }
 }

@@ -644,31 +644,10 @@ fn scan_sorted(
     const filter_doc = bson.Document{ .arena = undefined, .pairs = filter };
     var n: usize = 0;
 
-    // _id_ fast path: the docs map is the _id index. Skipped when the
-    // queried value's compare-equivalence class is serialization-ambiguous
-    // (see index.plan_id).
-    if (try index.plan_id(ctx.gpa, filter)) |id_plan| {
-        var plan = id_plan;
-        defer plan.deinit(ctx.gpa);
-        // One scratch key, rebuilt per value: a key is never needed past its
-        // own lookup.
-        var key: std.ArrayListUnmanaged(u8) = .empty;
-        defer key.deinit(ctx.gpa);
-        for (plan.values) |v| {
-            key.clearRetainingCapacity();
-            try bson.write_serialized_value(v, ctx.gpa, &key);
-            const doc = coll.docs.get(key.items) orelse continue;
-            if (!try query.matches(ctx.gpa, &filter_doc, doc)) continue;
-            if (out) |list| try list.append(ctx.gpa, doc);
-            n += 1;
-            if (lim != 0 and n >= lim) break;
-        }
-        return n;
-    }
-
-    // Secondary-index plan: candidates in index order, re-filtered. The
-    // returned ids alias the docs map keys, valid under the read lock.
-    if (try index.plan(ctx.gpa, coll.indexes.items, filter, sort)) |p| {
+    // Index plan (the implicit _id_ index first, then the secondaries):
+    // candidates in index order, re-filtered. The returned ids alias the
+    // docs map keys, valid under the read lock.
+    if (try index.plan(ctx.gpa, &coll.id_index, coll.indexes.items, filter, sort)) |p| {
         var plan = p;
         defer plan.deinit(ctx.gpa);
         var ids: std.ArrayListUnmanaged([]const u8) = .empty;
