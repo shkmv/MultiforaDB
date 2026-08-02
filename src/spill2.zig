@@ -6,8 +6,11 @@ const std = @import("std");
 const index = @import("index.zig");
 const bson = @import("bson.zig");
 
-fn doc_of(pairs: []const bson.Pair) bson.Document {
-    return .{ .arena = undefined, .pairs = pairs };
+fn doc_of(gpa: std.mem.Allocator, pairs: []const bson.Pair) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    try bson.write_doc(pairs, gpa, &out);
+    return out.toOwnedSlice(gpa);
 }
 
 pub fn main() !void {
@@ -42,8 +45,8 @@ pub fn main() !void {
         try ids.append(gpa, id);
         pairs[0] = .{ .key = "_id", .value = .{ .int32 = @intCast(i) } };
         pairs[1] = .{ .key = "tag", .value = .{ .string = key } };
-        const d = doc_of(&pairs);
-        _ = try ix.add_doc(gpa, &d, id, false);
+        const d = try doc_of(gpa, &pairs);
+        _ = try ix.add_doc(gpa, d, id, false);
     }
     std.debug.print("count={d} leaves={d} depth={d} overflow={d}\n", .{ ix.count(), ix.leaf_count, ix.depth, ix.overflow.items.len });
     if (ix.count() != N) return error.Bad;
@@ -70,8 +73,8 @@ pub fn main() !void {
     for (order.items) |i| {
         pairs[0] = .{ .key = "_id", .value = .{ .int32 = @intCast(i) } };
         pairs[1] = .{ .key = "tag", .value = .{ .string = facts.items[i].key } };
-        const d = doc_of(&pairs);
-        ix.remove_doc(gpa, &d, ids.items[i]);
+        const d = try doc_of(gpa, &pairs);
+        ix.remove_doc(gpa, d, ids.items[i]);
         removed += 1;
         if (ix.count() != N - removed) {
             std.debug.print("count mismatch at {d}: {d} != {d}\n", .{ i, ix.count(), N - removed });

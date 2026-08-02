@@ -102,6 +102,10 @@ pub const Log = struct {
     path: []const u8,
     end_pos: u64,
     log_bytes: u64, // bytes written since the log was last rewritten
+    /// Uncompressed record bytes appended since the log was last rewritten —
+    /// the data volume, which the compaction threshold is really about (the
+    /// on-disk size shrinks with compression and would under-trigger).
+    data_bytes: u64 = 0,
     codec: u8,
     // Reused record-framing buffer. Appends are single-writer (the engine's
     // exclusive lock), so one buffer avoids a realloc cycle per record.
@@ -224,7 +228,6 @@ pub const Log = struct {
                 // runs on input already proven intact.
                 const file_len = self.file.length(self.io) catch return error.InvalidLog;
                 if (pos + total >= file_len) return;
-                std.debug.print("mongo-lite: corrupt block hash at {d}\n", .{pos});
                 return error.InvalidLog;
             }
 
@@ -331,6 +334,7 @@ pub const Log = struct {
         std.mem.writeInt(u32, buf.items[0..4], total, .little);
         std.mem.writeInt(u64, buf.items[4..12], record_hash(buf.items[12..]), .little);
 
+        self.data_bytes += buf.items.len;
         // Seal the current block when the next record would push it past the
         // target; a single oversized record keeps its own block.
         if (self.block.items.len > 0 and self.block.items.len + buf.items.len > block_target) {

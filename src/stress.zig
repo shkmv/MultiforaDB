@@ -7,8 +7,11 @@ const std = @import("std");
 const index = @import("index.zig");
 const bson = @import("bson.zig");
 
-fn doc_of(pairs: []const bson.Pair) bson.Document {
-    return .{ .arena = undefined, .pairs = pairs };
+fn doc_of(gpa: std.mem.Allocator, pairs: []const bson.Pair) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    try bson.write_doc(pairs, gpa, &out);
+    return out.toOwnedSlice(gpa);
 }
 
 const Fact = struct { a: i32, b: i32 };
@@ -54,8 +57,8 @@ pub fn main() !void {
         try alive.append(gpa, true);
         pairs[0] = .{ .key = "a", .value = .{ .int32 = a } };
         pairs[1] = .{ .key = "b", .value = .{ .int32 = b } };
-        const d = doc_of(&pairs);
-        try ix.append_doc_entries(gpa, &d, id);
+        const d = try doc_of(gpa, &pairs);
+        try ix.append_doc_entries(gpa, d, id);
     }
     _ = try ix.finish_bulk(gpa, false);
     std.debug.print("bulk: count={d} leaves={d} depth={d} nodes={d}\n", .{ ix.count(), ix.leaf_count, ix.depth, ix.nodes.items.len });
@@ -82,8 +85,8 @@ pub fn main() !void {
         try alive.append(gpa, true);
         pairs[0] = .{ .key = "a", .value = .{ .int32 = a } };
         pairs[1] = .{ .key = "b", .value = .{ .int32 = b } };
-        const d = doc_of(&pairs);
-        _ = try ix.add_doc(gpa, &d, id, false);
+        const d = try doc_of(gpa, &pairs);
+        _ = try ix.add_doc(gpa, d, id, false);
     }
     std.debug.print("after inserts: count={d} leaves={d} depth={d} nodes={d}\n", .{ ix.count(), ix.leaf_count, ix.depth, ix.nodes.items.len });
     if (ix.count() != N + M) return error.BadCount;
@@ -106,8 +109,8 @@ pub fn main() !void {
         const b = facts.items[i].b;
         pairs[0] = .{ .key = "a", .value = .{ .int32 = a } };
         pairs[1] = .{ .key = "b", .value = .{ .int32 = b } };
-        const d = doc_of(&pairs);
-        ix.remove_doc(gpa, &d, ids.items[i]);
+        const d = try doc_of(gpa, &pairs);
+        ix.remove_doc(gpa, d, ids.items[i]);
         alive.items[i] = false;
     }
     std.debug.print("after deletes: count={d} leaves={d} depth={d} nodes={d}\n", .{ ix.count(), ix.leaf_count, ix.depth, ix.nodes.items.len });
@@ -147,8 +150,8 @@ pub fn main() !void {
         const b = facts.items[i].b;
         pairs[0] = .{ .key = "a", .value = .{ .int32 = a } };
         pairs[1] = .{ .key = "b", .value = .{ .int32 = b } };
-        const d = doc_of(&pairs);
-        ix.remove_doc(gpa, &d, ids.items[i]);
+        const d = try doc_of(gpa, &pairs);
+        ix.remove_doc(gpa, d, ids.items[i]);
         remaining -= 1;
         if (ix.count() != remaining) {
             std.debug.print("COUNT MISMATCH during drain: {d} != {d}\n", .{ ix.count(), remaining });
@@ -160,8 +163,9 @@ pub fn main() !void {
     // The drained tree still accepts and finds entries.
     pairs[0] = .{ .key = "a", .value = .{ .int32 = 7 } };
     pairs[1] = .{ .key = "b", .value = .{ .int32 = 42 } };
-    const d2 = doc_of(&pairs);
-    _ = try ix.add_doc(gpa, &d2, "final", false);
+    const d2 = try doc_of(gpa, &pairs);
+    defer gpa.free(d2);
+    _ = try ix.add_doc(gpa, d2, "final", false);
     var out: std.ArrayListUnmanaged([]const u8) = .empty;
     defer out.deinit(gpa);
     try ix.lookup_eq(gpa, &.{.{ .int32 = 7 }}, &out);

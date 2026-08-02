@@ -6,8 +6,11 @@ const std = @import("std");
 const index = @import("index.zig");
 const bson = @import("bson.zig");
 
-fn doc_of(pairs: []const bson.Pair) bson.Document {
-    return .{ .arena = undefined, .pairs = pairs };
+fn doc_of(gpa: std.mem.Allocator, pairs: []const bson.Pair) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    try bson.write_doc(pairs, gpa, &out);
+    return out.toOwnedSlice(gpa);
 }
 
 pub fn main() !void {
@@ -22,7 +25,7 @@ pub fn main() !void {
     // just over, and one very long. Each id is a short static string.
     const lens = [_]usize{ 10, 1023, 1024, 1025, 2000, 100_000 };
     var strings: [lens.len][]u8 = undefined;
-    var docs: [lens.len]bson.Document = undefined;
+    var docs: [lens.len][]u8 = undefined;
     var pairs: [2]bson.Pair = undefined;
     for (lens, 0..) |len, i| {
         strings[i] = try gpa.alloc(u8, len);
@@ -31,8 +34,8 @@ pub fn main() !void {
         std.mem.copyForwards(u8, strings[i][len - 4 ..], &[_]u8{ @intCast(i), 0xff, 0x00, 0x00 });
         pairs[0] = .{ .key = "_id", .value = .{ .int32 = @intCast(i) } };
         pairs[1] = .{ .key = "tag", .value = .{ .string = strings[i] } };
-        docs[i] = doc_of(&pairs);
-        _ = try ix.add_doc(gpa, &docs[i], &[_]u8{ 'i', 'd', @intCast(i + 1) }, true);
+        docs[i] = try doc_of(gpa, &pairs);
+        _ = try ix.add_doc(gpa, docs[i], &[_]u8{ 'i', 'd', @intCast(i + 1) }, true);
     }
     std.debug.print("count={d} leaves={d} depth={d} overflow={d}\n", .{ ix.count(), ix.leaf_count, ix.depth, ix.overflow.items.len });
     if (ix.overflow.items.len < 100_000) return error.NoSpill;
@@ -52,7 +55,7 @@ pub fn main() !void {
     // Delete the spilled ones and the inline ones alternately.
     for (lens, 0..) |_, i| {
         if (i % 2 == 0) continue;
-        ix.remove_doc(gpa, &docs[i], &[_]u8{ 'i', 'd', @intCast(i + 1) });
+        ix.remove_doc(gpa, docs[i], &[_]u8{ 'i', 'd', @intCast(i + 1) });
     }
     if (ix.count() != 3) return error.Bad;
     for (lens, 0..) |_, i| {
