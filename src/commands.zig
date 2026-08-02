@@ -38,80 +38,72 @@ pub const ErrorCode = enum(i32) {
 /// `.none` commands must not touch the engine at all.
 const CommandKind = enum { none, read, write };
 
-fn command_kind(name: []const u8) CommandKind {
+const Command = struct {
+    name: []const u8,
+    kind: CommandKind,
+    handler: *const fn (*Context, *wire.Message, *wire.Reply) anyerror!void,
+};
+
+/// The one place a command exists: name, lock class, and handler declared
+/// together so a new command cannot be given a handler but no lock.
+const command_table = [_]Command{
+    // Handshake, admin info, no-ops: never touch the engine.
+    .{ .name = "hello", .kind = .none, .handler = cmd_hello },
+    .{ .name = "isMaster", .kind = .none, .handler = cmd_is_master },
+    .{ .name = "ismaster", .kind = .none, .handler = cmd_is_master },
+    .{ .name = "ping", .kind = .none, .handler = cmd_ping },
+    .{ .name = "buildInfo", .kind = .none, .handler = cmd_build_info },
+    .{ .name = "getParameter", .kind = .none, .handler = cmd_get_parameter },
+    .{ .name = "whatsmyuri", .kind = .none, .handler = cmd_whatsmyuri },
+    .{ .name = "hostInfo", .kind = .none, .handler = cmd_host_info },
+    .{ .name = "getCmdLineOpts", .kind = .none, .handler = cmd_get_cmd_line_opts },
+    .{ .name = "serverStatus", .kind = .none, .handler = cmd_server_status },
+    .{ .name = "endSessions", .kind = .none, .handler = cmd_end_sessions },
+    .{ .name = "connectionStatus", .kind = .none, .handler = cmd_connection_status },
+    .{ .name = "getMore", .kind = .none, .handler = cmd_get_more },
+    .{ .name = "killCursors", .kind = .none, .handler = cmd_kill_cursors },
     // Read-only: scan the engine without mutating it.
-    if (std.mem.eql(u8, name, "find") or
-        std.mem.eql(u8, name, "count") or
-        std.mem.eql(u8, name, "aggregate") or
-        std.mem.eql(u8, name, "listDatabases") or
-        std.mem.eql(u8, name, "listCollections")) return .read;
+    .{ .name = "find", .kind = .read, .handler = cmd_find },
+    .{ .name = "count", .kind = .read, .handler = cmd_count },
+    .{ .name = "aggregate", .kind = .read, .handler = cmd_aggregate },
+    .{ .name = "listDatabases", .kind = .read, .handler = cmd_list_databases },
+    .{ .name = "listCollections", .kind = .read, .handler = cmd_list_collections },
     // Writes: exclusive, totally ordered.
-    if (std.mem.eql(u8, name, "create") or
-        std.mem.eql(u8, name, "drop") or
-        std.mem.eql(u8, name, "dropDatabase") or
-        std.mem.eql(u8, name, "insert") or
-        std.mem.eql(u8, name, "update") or
-        std.mem.eql(u8, name, "delete") or
-        std.mem.eql(u8, name, "findAndModify")) return .write;
-    // Everything else (handshake, admin info, no-ops) needs no lock.
-    return .none;
-}
+    .{ .name = "create", .kind = .write, .handler = cmd_create },
+    .{ .name = "drop", .kind = .write, .handler = cmd_drop },
+    .{ .name = "dropDatabase", .kind = .write, .handler = cmd_drop_database },
+    .{ .name = "insert", .kind = .write, .handler = cmd_insert },
+    .{ .name = "update", .kind = .write, .handler = cmd_update },
+    .{ .name = "delete", .kind = .write, .handler = cmd_delete },
+    .{ .name = "findAndModify", .kind = .write, .handler = cmd_find_and_modify },
+};
 
 pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    switch (command_kind(msg.command_name())) {
-        .none => return dispatch_impl(ctx, msg, reply),
+    const name = msg.command_name();
+    const cmd = for (&command_table) |*c| {
+        if (std.mem.eql(u8, c.name, name)) break c;
+    } else {
+        var buf: [256]u8 = undefined;
+        const errmsg = try std.fmt.bufPrint(&buf, "no such command: '{s}'", .{name});
+        return reply.put_error(@intFromEnum(ErrorCode.command_not_found), "CommandNotFound", errmsg);
+    };
+
+    switch (cmd.kind) {
+        .none => return cmd.handler(ctx, msg, reply),
         .read => {
             try ctx.engine.lock_read();
             // Defers are block-scoped: this one is registered in the prong
-            // block, so it runs when the prong exits — after dispatch_impl
+            // block, so it runs when the prong exits — after the handler
             // returns. The shared lock is thus held for the whole command.
             defer ctx.engine.unlock_read();
-            return dispatch_impl(ctx, msg, reply);
+            return cmd.handler(ctx, msg, reply);
         },
         .write => {
             try ctx.engine.lock();
             defer ctx.engine.unlock();
-            return dispatch_impl(ctx, msg, reply);
+            return cmd.handler(ctx, msg, reply);
         },
     }
-}
-
-/// Runs the command with the engine lock held (or lock-free for `.none`).
-fn dispatch_impl(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    const name = msg.command_name();
-    if (std.mem.eql(u8, name, "hello")) return cmd_hello(ctx, reply);
-    if (std.mem.eql(u8, name, "isMaster") or std.mem.eql(u8, name, "ismaster")) return cmd_is_master(ctx, reply);
-    if (std.mem.eql(u8, name, "ping")) return cmd_ping(reply);
-    if (std.mem.eql(u8, name, "buildInfo")) return cmd_build_info(reply);
-    if (std.mem.eql(u8, name, "getParameter")) return cmd_get_parameter(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "whatsmyuri")) return cmd_whatsmyuri(ctx, reply);
-    if (std.mem.eql(u8, name, "hostInfo")) return cmd_host_info(ctx, reply);
-    if (std.mem.eql(u8, name, "getCmdLineOpts")) return cmd_get_cmd_line_opts(reply);
-    if (std.mem.eql(u8, name, "serverStatus")) return cmd_server_status(ctx, reply);
-    if (std.mem.eql(u8, name, "endSessions")) return cmd_end_sessions(reply);
-    if (std.mem.eql(u8, name, "connectionStatus")) return cmd_connection_status(reply);
-    if (std.mem.eql(u8, name, "listDatabases")) return cmd_list_databases(ctx, reply);
-    if (std.mem.eql(u8, name, "listCollections")) return cmd_list_collections(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "create")) return cmd_create(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "drop")) return cmd_drop(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "dropDatabase")) return cmd_drop_database(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "insert")) return cmd_insert(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "find")) return cmd_find(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "update")) return cmd_update(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "delete")) return cmd_delete(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "findAndModify")) return cmd_find_and_modify(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "count")) return cmd_count(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "aggregate")) return cmd_aggregate(ctx, msg, reply);
-    if (std.mem.eql(u8, name, "getMore")) return cmd_get_more(reply);
-    if (std.mem.eql(u8, name, "killCursors")) return cmd_kill_cursors(reply);
-
-    var buf: [256]u8 = undefined;
-    const errmsg = try std.fmt.bufPrint(&buf, "no such command: '{s}'", .{name});
-    return reply.put_error(@intFromEnum(ErrorCode.command_not_found), "CommandNotFound", errmsg);
-}
-
-pub fn reply_error(reply: *wire.Reply, code: i32, code_name: []const u8, message: []const u8) !void {
-    try reply.put_error(code, code_name, message);
 }
 
 // ---------------------------------------------------------------------------
@@ -133,28 +125,28 @@ fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
 
     const oid = ctx.oid_gen.new(ctx.io);
     const tv = try reply.arena_alloc().alloc(bson.Pair, 2);
-    tv[0] = .{ .key = try reply.arena_alloc().dupe(u8, "processId"), .value = .{ .object_id = oid } };
-    tv[1] = .{ .key = try reply.arena_alloc().dupe(u8, "counter"), .value = .{ .int64 = 0 } };
+    tv[0] = .{ .key = "processId", .value = .{ .object_id = oid } };
+    tv[1] = .{ .key = "counter", .value = .{ .int64 = 0 } };
     try reply.put("topologyVersion", .{ .doc = tv });
 }
 
-fn cmd_hello(ctx: *Context, reply: *wire.Reply) !void {
+fn cmd_hello(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try add_server_info(ctx, reply);
     try reply.put_ok();
 }
 
-fn cmd_is_master(ctx: *Context, reply: *wire.Reply) !void {
+fn cmd_is_master(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try add_server_info(ctx, reply);
     try reply.put("ismaster", .{ .bool = true });
     try reply.put("helloOk", .{ .bool = true });
     try reply.put_ok();
 }
 
-fn cmd_ping(reply: *wire.Reply) !void {
+fn cmd_ping(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-fn cmd_build_info(reply: *wire.Reply) !void {
+fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("version", .{ .string = "4.4.0" });
     try reply.put("gitVersion", .{ .string = "mongo-light" });
     try reply.put("versionArray", .{ .array = try int_array(reply, &.{ 4, 4, 0, 0 }) });
@@ -170,79 +162,57 @@ fn cmd_build_info(reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-fn cmd_get_parameter(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    _ = ctx;
+fn cmd_get_parameter(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // mongosh probes featureCompatibilityVersion; respond per requested key.
-    const params_value = msg.body.get("getParameter") orelse return reply.put_error(
-        @intFromEnum(ErrorCode.invalid_argument),
-        "InvalidArgument",
-        "getParameter requires a document",
-    );
-    const params = switch (params_value) {
-        .doc => |d| d,
-        else => return reply.put_error(
-            @intFromEnum(ErrorCode.invalid_argument),
-            "InvalidArgument",
-            "getParameter requires a document",
-        ),
-    };
-    var found: bool = false;
-    for (params) |p| {
-        if (std.mem.eql(u8, p.key, "featureCompatibilityVersion")) {
-            const fcv = try reply.arena_alloc().alloc(bson.Pair, 1);
-            fcv[0] = .{ .key = try reply.arena_alloc().dupe(u8, "version"), .value = .{ .string = "4.4" } };
-            try reply.put("featureCompatibilityVersion", .{ .doc = fcv });
-            found = true;
-        }
+    const params = doc_arg(msg.body.get("getParameter")) orelse
+        return invalid_arg(reply, "getParameter requires a document");
+    if (bson.get_pair(params, "featureCompatibilityVersion") == null) {
+        return invalid_arg(reply, "no option found to get");
     }
-    if (!found) {
-        return reply.put_error(
-            @intFromEnum(ErrorCode.invalid_argument),
-            "InvalidArgument",
-            "no option found to get",
-        );
-    }
+    const fcv = try reply.arena_alloc().alloc(bson.Pair, 1);
+    fcv[0] = .{ .key = "version", .value = .{ .string = "4.4" } };
+    try reply.put("featureCompatibilityVersion", .{ .doc = fcv });
     try reply.put_ok();
 }
 
-fn cmd_whatsmyuri(ctx: *Context, reply: *wire.Reply) !void {
+fn cmd_whatsmyuri(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("you", .{ .string = ctx.client_desc });
     try reply.put_ok();
 }
 
-fn cmd_host_info(ctx: *Context, reply: *wire.Reply) !void {
+fn cmd_host_info(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     const now = std.Io.Timestamp.now(ctx.io, .real);
     const cpu_count: usize = std.Thread.getCpuCount() catch 1;
 
     const system = try reply.arena_alloc().alloc(bson.Pair, 6);
-    system[0] = .{ .key = try reply.arena_alloc().dupe(u8, "currentTime"), .value = .{ .datetime = now.toMilliseconds() } };
-    system[1] = .{ .key = try reply.arena_alloc().dupe(u8, "hostname"), .value = .{ .string = "localhost" } };
-    system[2] = .{ .key = try reply.arena_alloc().dupe(u8, "cpuAddrSize"), .value = .{ .int32 = 64 } };
-    system[3] = .{ .key = try reply.arena_alloc().dupe(u8, "memSizeMB"), .value = .{ .int32 = 0 } };
-    system[4] = .{ .key = try reply.arena_alloc().dupe(u8, "numCores"), .value = .{ .int32 = @intCast(cpu_count) } };
-    system[5] = .{ .key = try reply.arena_alloc().dupe(u8, "cpuArch"), .value = .{ .string = @tagName(builtin.cpu.arch) } };
+    system[0] = .{ .key = "currentTime", .value = .{ .datetime = now.toMilliseconds() } };
+    system[1] = .{ .key = "hostname", .value = .{ .string = "localhost" } };
+    system[2] = .{ .key = "cpuAddrSize", .value = .{ .int32 = 64 } };
+    system[3] = .{ .key = "memSizeMB", .value = .{ .int32 = 0 } };
+    system[4] = .{ .key = "numCores", .value = .{ .int32 = @intCast(cpu_count) } };
+    system[5] = .{ .key = "cpuArch", .value = .{ .string = @tagName(builtin.cpu.arch) } };
     try reply.put("system", .{ .doc = system });
 
     const os = try reply.arena_alloc().alloc(bson.Pair, 3);
-    os[0] = .{ .key = try reply.arena_alloc().dupe(u8, "type"), .value = .{ .string = @tagName(builtin.os.tag) } };
-    os[1] = .{ .key = try reply.arena_alloc().dupe(u8, "name"), .value = .{ .string = @tagName(builtin.os.tag) } };
-    os[2] = .{ .key = try reply.arena_alloc().dupe(u8, "version"), .value = .{ .string = "unknown" } };
+    os[0] = .{ .key = "type", .value = .{ .string = @tagName(builtin.os.tag) } };
+    os[1] = .{ .key = "name", .value = .{ .string = @tagName(builtin.os.tag) } };
+    os[2] = .{ .key = "version", .value = .{ .string = "unknown" } };
     try reply.put("os", .{ .doc = os });
 
     try reply.put("extra", .{ .doc = &.{} });
     try reply.put_ok();
 }
 
-fn cmd_get_cmd_line_opts(reply: *wire.Reply) !void {
+fn cmd_get_cmd_line_opts(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     const argv = try reply.arena_alloc().alloc(bson.Pair, 2);
-    argv[0] = .{ .key = try reply.arena_alloc().dupe(u8, "dbpath"), .value = .{ .string = "mongo-light.log" } };
-    argv[1] = .{ .key = try reply.arena_alloc().dupe(u8, "port"), .value = .{ .int32 = 27017 } };
+    argv[0] = .{ .key = "dbpath", .value = .{ .string = "mongo-light.log" } };
+    argv[1] = .{ .key = "port", .value = .{ .int32 = 27017 } };
     try reply.put("argv", .{ .array = &.{} });
     try reply.put("parsed", .{ .doc = argv });
     try reply.put_ok();
 }
 
-fn cmd_server_status(ctx: *Context, reply: *wire.Reply) !void {
+fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     const now = std.Io.Timestamp.now(ctx.io, .real);
     const uptime: i64 = std.Io.Timestamp.durationTo(ctx.server_start, now).toSeconds();
 
@@ -252,24 +222,24 @@ fn cmd_server_status(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("uptime", .{ .double = @floatFromInt(uptime) });
     try reply.put("localTime", .{ .datetime = now.toMilliseconds() });
     const connections = try reply.arena_alloc().alloc(bson.Pair, 1);
-    connections[0] = .{ .key = try reply.arena_alloc().dupe(u8, "current"), .value = .{ .int32 = @intCast(ctx.connection_id) } };
+    connections[0] = .{ .key = "current", .value = .{ .int32 = @intCast(ctx.connection_id) } };
     try reply.put("connections", .{ .doc = connections });
     try reply.put_ok();
 }
 
-fn cmd_end_sessions(reply: *wire.Reply) !void {
+fn cmd_end_sessions(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-fn cmd_connection_status(reply: *wire.Reply) !void {
+fn cmd_connection_status(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     const auth_info = try reply.arena_alloc().alloc(bson.Pair, 2);
-    auth_info[0] = .{ .key = try reply.arena_alloc().dupe(u8, "authenticatedUsers"), .value = .{ .array = &.{} } };
-    auth_info[1] = .{ .key = try reply.arena_alloc().dupe(u8, "authenticatedUserRoles"), .value = .{ .array = &.{} } };
+    auth_info[0] = .{ .key = "authenticatedUsers", .value = .{ .array = &.{} } };
+    auth_info[1] = .{ .key = "authenticatedUserRoles", .value = .{ .array = &.{} } };
     try reply.put("authInfo", .{ .doc = auth_info });
     try reply.put_ok();
 }
 
-fn cmd_list_databases(ctx: *Context, reply: *wire.Reply) !void {
+fn cmd_list_databases(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer names.deinit(ctx.gpa);
     try ctx.engine.database_names(&names);
@@ -277,9 +247,9 @@ fn cmd_list_databases(ctx: *Context, reply: *wire.Reply) !void {
     const values = try reply.arena_alloc().alloc(bson.Value, names.items.len);
     for (names.items, 0..) |n, i| {
         const entry = try reply.arena_alloc().alloc(bson.Pair, 3);
-        entry[0] = .{ .key = try reply.arena_alloc().dupe(u8, "name"), .value = .{ .string = try reply.arena_alloc().dupe(u8, n) } };
-        entry[1] = .{ .key = try reply.arena_alloc().dupe(u8, "sizeOnDisk"), .value = .{ .double = 0 } };
-        entry[2] = .{ .key = try reply.arena_alloc().dupe(u8, "empty"), .value = .{ .bool = true } };
+        entry[0] = .{ .key = "name", .value = .{ .string = try reply.arena_alloc().dupe(u8, n) } };
+        entry[1] = .{ .key = "sizeOnDisk", .value = .{ .double = 0 } };
+        entry[2] = .{ .key = "empty", .value = .{ .bool = true } };
         values[i] = .{ .doc = entry };
     }
     try reply.put("databases", .{ .array = values });
@@ -289,11 +259,7 @@ fn cmd_list_databases(ctx: *Context, reply: *wire.Reply) !void {
 }
 
 fn cmd_list_collections(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    const db_name = msg.db_name() orelse return reply.put_error(
-        @intFromEnum(ErrorCode.invalid_argument),
-        "InvalidArgument",
-        "listCollections requires $db",
-    );
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "listCollections requires $db");
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer names.deinit(ctx.gpa);
     try ctx.engine.collection_names(db_name, &names);
@@ -301,64 +267,33 @@ fn cmd_list_collections(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !
     const values = try reply.arena_alloc().alloc(bson.Value, names.items.len);
     for (names.items, 0..) |n, i| {
         const entry = try reply.arena_alloc().alloc(bson.Pair, 3);
-        entry[0] = .{ .key = try reply.arena_alloc().dupe(u8, "name"), .value = .{ .string = try reply.arena_alloc().dupe(u8, n) } };
-        entry[1] = .{ .key = try reply.arena_alloc().dupe(u8, "type"), .value = .{ .string = "collection" } };
-        entry[2] = .{ .key = try reply.arena_alloc().dupe(u8, "options"), .value = .{ .doc = &.{} } };
+        entry[0] = .{ .key = "name", .value = .{ .string = try reply.arena_alloc().dupe(u8, n) } };
+        entry[1] = .{ .key = "type", .value = .{ .string = "collection" } };
+        entry[2] = .{ .key = "options", .value = .{ .doc = &.{} } };
         values[i] = .{ .doc = entry };
     }
-    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, ""), values) });
+    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, ""), "firstBatch", values) });
     try reply.put_ok();
 }
 
 fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    const db_name = msg.db_name() orelse return reply.put_error(
-        @intFromEnum(ErrorCode.invalid_argument),
-        "InvalidArgument",
-        "create requires $db",
-    );
-    const coll_name = msg.body.get("create") orelse return reply.put_error(
-        @intFromEnum(ErrorCode.bad_value),
-        "BadValue",
-        "create requires a collection name",
-    );
-    switch (coll_name) {
-        .string => |s| {
-            _ = try ctx.engine.get_or_create_collection(db_name, s);
-            try reply.put_ok();
-        },
-        else => return reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", "collection name must be a string"),
-    }
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "create requires $db");
+    const coll_name = str_arg(msg.body.get("create")) orelse return bad_value(reply, "create requires a collection name");
+    _ = try ctx.engine.get_or_create_collection(db_name, coll_name);
+    try reply.put_ok();
 }
 
 fn cmd_drop(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    const db_name = msg.db_name() orelse return reply.put_error(
-        @intFromEnum(ErrorCode.invalid_argument),
-        "InvalidArgument",
-        "drop requires $db",
-    );
-    const coll_name = msg.body.get("drop") orelse return reply.put_error(
-        @intFromEnum(ErrorCode.bad_value),
-        "BadValue",
-        "drop requires a collection name",
-    );
-    switch (coll_name) {
-        .string => |s| {
-            const dropped = try ctx.engine.drop_collection(db_name, s);
-            if (!dropped) {
-                return reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
-            }
-            try reply.put_ok();
-        },
-        else => return reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", "collection name must be a string"),
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "drop requires $db");
+    const coll_name = str_arg(msg.body.get("drop")) orelse return bad_value(reply, "drop requires a collection name");
+    if (!try ctx.engine.drop_collection(db_name, coll_name)) {
+        return reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
     }
+    try reply.put_ok();
 }
 
 fn cmd_drop_database(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    const db_name = msg.db_name() orelse return reply.put_error(
-        @intFromEnum(ErrorCode.invalid_argument),
-        "InvalidArgument",
-        "dropDatabase requires $db",
-    );
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "dropDatabase requires $db");
     _ = try ctx.engine.drop_database(db_name);
     try reply.put("dropped", .{ .string = try reply.arena_alloc().dupe(u8, db_name) });
     try reply.put_ok();
@@ -372,26 +307,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "insert requires $db");
     const coll_name = str_arg(msg.body.get("insert")) orelse return bad_value(reply, "insert requires a collection name");
 
-    var docs: []const bson.Document = &.{};
-    for (msg.seqs) |seq| {
-        if (std.mem.eql(u8, seq.name, "documents")) docs = seq.docs;
-    }
-    if (docs.len == 0) {
-        const d = msg.body.get("documents") orelse return bad_value(reply, "insert requires documents");
-        switch (d) {
-            .array => |arr| {
-                const parsed = try reply.arena_alloc().alloc(bson.Document, arr.len);
-                for (arr, 0..) |item, i| {
-                    parsed[i] = switch (item) {
-                        .doc => |pairs| bson.Document{ .arena = undefined, .pairs = pairs },
-                        else => return bad_value(reply, "documents must be documents"),
-                    };
-                }
-                docs = parsed;
-            },
-            else => return bad_value(reply, "documents must be an array"),
-        }
-    }
+    const docs = try batch_arg(msg, reply, "insert", "documents") orelse return;
 
     var inserted: i64 = 0;
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
@@ -404,12 +320,9 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             switch (err) {
                 error.DuplicateKey => {
                     const e = try reply.arena_alloc().alloc(bson.Pair, 3);
-                    e[0] = .{ .key = try reply.arena_alloc().dupe(u8, "index"), .value = .{ .int32 = @intCast(i) } };
-                    e[1] = .{ .key = try reply.arena_alloc().dupe(u8, "code"), .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
-                    const id = doc.get("_id") orelse bson.Value.null;
-                    const key = try serialize_value_compact(reply, id);
-                    const msg_text = try std.fmt.allocPrint(reply.arena_alloc(), "E11000 duplicate key error collection: {s}.{s} index: _id_ dup key: {s}", .{ db_name, coll_name, key });
-                    e[2] = .{ .key = try reply.arena_alloc().dupe(u8, "errmsg"), .value = .{ .string = msg_text } };
+                    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
+                    e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
+                    e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(reply, db_name, coll_name, doc) } };
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
                 },
                 else => return err,
@@ -433,41 +346,50 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const coll_name = str_arg(msg.body.get("find")) orelse return bad_value(reply, "find requires a collection name");
 
     const filter = doc_arg(msg.body.get("filter")) orelse return bad_value(reply, "filter must be a document");
-    const filter_doc = bson.Document{ .arena = undefined, .pairs = filter };
 
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const proj_pairs = doc_arg(msg.body.get("projection"));
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
-    const limit_raw: i64 = switch (msg.body.get("limit") orelse bson.Value{ .int32 = 0 }) {
-        .int32 => |i| i,
-        .int64 => |i| i,
-        else => 0,
-    };
-    const limit: usize = if (limit_raw < 0) @intCast(-limit_raw) else @intCast(limit_raw);
+    // A negative limit means "return this many in a single batch"; we always
+    // reply with one batch, so only the magnitude matters.
+    const limit: usize = @abs(int_value(msg.body.get("limit")) orelse 0);
 
     var matched: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     defer matched.deinit(ctx.gpa);
-
-    if (ctx.engine.get_collection(db_name, coll_name)) |coll| {
-        var it = coll.docs.iterator();
-        while (it.next()) |entry| {
-            if (try query.matches(ctx.gpa, &filter_doc, entry.value_ptr.*)) {
-                try matched.append(ctx.gpa, entry.value_ptr.*);
-            }
-        }
-    }
+    _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &matched);
 
     if (sort_keys.len > 0) {
-        try query.sort_docs(ctx.gpa, reply.arena_alloc(), matched.items, sort_keys);
+        try query.sort_docs(reply.arena_alloc(), matched.items, sort_keys);
     }
-    if (skip < matched.items.len) {
-        const start = matched.items[skip..];
-        const end = if (limit > 0 and limit < start.len) start[0..limit] else start;
-        try emit_docs(reply, db_name, coll_name, proj_pairs, end);
-    } else {
-        try emit_docs(reply, db_name, coll_name, proj_pairs, &.{});
-    }
+    const rest = if (skip < matched.items.len) matched.items[skip..] else &.{};
+    const page = if (limit > 0 and limit < rest.len) rest[0..limit] else rest;
+    try emit_docs(reply, db_name, coll_name, proj_pairs, page);
     try reply.put_ok();
+}
+
+/// Collect the documents in `db_name.coll_name` matching `filter`, stopping
+/// after `limit` matches (0 = unlimited). Returns the number matched; `out`
+/// may be null when only the count is wanted. Every command that scans a
+/// collection goes through here, so an index would only need one call site.
+fn scan_matching(
+    ctx: *Context,
+    db_name: []const u8,
+    coll_name: []const u8,
+    filter: []const bson.Pair,
+    limit: usize,
+    out: ?*std.ArrayListUnmanaged(*const bson.Document),
+) !usize {
+    const coll = ctx.engine.get_collection(db_name, coll_name) orelse return 0;
+    const filter_doc = bson.Document{ .arena = undefined, .pairs = filter };
+    var n: usize = 0;
+    var it = coll.docs.iterator();
+    while (it.next()) |entry| {
+        if (!try query.matches(ctx.gpa, &filter_doc, entry.value_ptr.*)) continue;
+        if (out) |list| try list.append(ctx.gpa, entry.value_ptr.*);
+        n += 1;
+        if (limit != 0 and n >= limit) break;
+    }
+    return n;
 }
 
 fn emit_docs(reply: *wire.Reply, db_name: []const u8, coll_name: []const u8, proj_pairs: ?[]const bson.Pair, docs: []const *const bson.Document) !void {
@@ -475,7 +397,7 @@ fn emit_docs(reply: *wire.Reply, db_name: []const u8, coll_name: []const u8, pro
     for (docs, 0..) |d, i| {
         values[i] = try project_doc(reply, d, proj_pairs);
     }
-    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, coll_name), values) });
+    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, coll_name), "firstBatch", values) });
 }
 
 /// Project a stored doc (or deep-copy it) into the reply arena.
@@ -493,25 +415,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "update requires $db");
     const coll_name = str_arg(msg.body.get("update")) orelse return bad_value(reply, "update requires a collection name");
 
-    var specs: []const bson.Document = &.{};
-    for (msg.seqs) |seq| {
-        if (std.mem.eql(u8, seq.name, "updates")) specs = seq.docs;
-    }
-    if (specs.len == 0) {
-        const d = msg.body.get("updates") orelse return bad_value(reply, "update requires updates");
-        const arr = switch (d) {
-            .array => |a| a,
-            else => return bad_value(reply, "updates must be an array"),
-        };
-        const parsed = try reply.arena_alloc().alloc(bson.Document, arr.len);
-        for (arr, 0..) |item, i| {
-            parsed[i] = switch (item) {
-                .doc => |pairs| bson.Document{ .arena = undefined, .pairs = pairs },
-                else => return bad_value(reply, "updates must be documents"),
-            };
-        }
-        specs = parsed;
-    }
+    const specs = try batch_arg(msg, reply, "update", "updates") orelse return;
 
     var n_matched: i64 = 0;
     var n_modified: i64 = 0;
@@ -524,29 +428,21 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         const multi = bool_arg(spec.get("multi")) orelse false;
         const upsert = bool_arg(spec.get("upsert")) orelse false;
 
-        var matched: std.ArrayListUnmanaged(*bson.Document) = .empty;
+        var matched: std.ArrayListUnmanaged(*const bson.Document) = .empty;
         defer matched.deinit(ctx.gpa);
-        if (ctx.engine.get_collection(db_name, coll_name)) |coll| {
-            var it = coll.docs.iterator();
-            while (it.next()) |entry| {
-                if (try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = q }, entry.value_ptr.*)) {
-                    try matched.append(ctx.gpa, entry.value_ptr.*);
-                    if (!multi) break;
-                }
-            }
-        }
+        _ = try scan_matching(ctx, db_name, coll_name, q, if (multi) 0 else 1, &matched);
 
         if (matched.items.len == 0) {
             if (upsert) {
-                const new_doc = try build_upsert_doc(ctx, reply, q, u_doc);
+                const new_doc = try build_upsert_doc(reply, q, u_doc);
                 ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
                     error.DuplicateKey => return duplicate_key_error(reply, db_name, coll_name, new_doc),
                     else => return err,
                 };
                 const id = new_doc.get("_id") orelse bson.Value.null;
                 const u = try reply.arena_alloc().alloc(bson.Pair, 2);
-                u[0] = .{ .key = try reply.arena_alloc().dupe(u8, "index"), .value = .{ .int32 = @intCast(si) } };
-                u[1] = .{ .key = try reply.arena_alloc().dupe(u8, "_id"), .value = try bson.copy_value(reply.arena_alloc(), id) };
+                u[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
+                u[1] = .{ .key = "_id", .value = try bson.copy_value(reply.arena_alloc(), id) };
                 try upserted.append(reply.arena_alloc(), .{ .key = "u", .value = .{ .doc = u } });
                 n_matched += 1;
             }
@@ -557,7 +453,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         for (matched.items) |doc| {
             // Work on a copy: the log write must precede any visible change,
             // and a rejected update must not corrupt the stored document.
-            const copy = try clone_doc(ctx, reply, doc);
+            const copy = try clone_doc(reply, doc);
             update.apply(copy, &.{ .arena = undefined, .pairs = u_doc }) catch |err| switch (err) {
                 error.ImmutableId, error.InvalidUpdate => return bad_value(reply, "bad update"),
                 else => return err,
@@ -581,50 +477,19 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "delete requires $db");
     const coll_name = str_arg(msg.body.get("delete")) orelse return bad_value(reply, "delete requires a collection name");
 
-    var specs: []const bson.Document = &.{};
-    for (msg.seqs) |seq| {
-        if (std.mem.eql(u8, seq.name, "deletes")) specs = seq.docs;
-    }
-    if (specs.len == 0) {
-        const d = msg.body.get("deletes") orelse return bad_value(reply, "delete requires deletes");
-        const arr = switch (d) {
-            .array => |a| a,
-            else => return bad_value(reply, "deletes must be an array"),
-        };
-        const parsed = try reply.arena_alloc().alloc(bson.Document, arr.len);
-        for (arr, 0..) |item, i| {
-            parsed[i] = switch (item) {
-                .doc => |pairs| bson.Document{ .arena = undefined, .pairs = pairs },
-                else => return bad_value(reply, "deletes must be documents"),
-            };
-        }
-        specs = parsed;
-    }
+    const specs = try batch_arg(msg, reply, "delete", "deletes") orelse return;
 
     var n_deleted: i64 = 0;
     for (specs) |*spec| {
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
-        const limit: i64 = switch (spec.get("limit") orelse bson.Value{ .int32 = 1 }) {
-            .int32 => |i| i,
-            .int64 => |i| i,
-            else => 1,
-        };
-        if (ctx.engine.get_collection(db_name, coll_name)) |coll| {
-            var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer {
-                for (to_remove.items) |k| ctx.gpa.free(k);
-                to_remove.deinit(ctx.gpa);
-            }
-            var it = coll.docs.iterator();
-            while (it.next()) |entry| {
-                if (try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = q }, entry.value_ptr.*)) {
-                    try to_remove.append(ctx.gpa, try ctx.gpa.dupe(u8, entry.key_ptr.*));
-                    if (limit == 1) break;
-                }
-            }
-            for (to_remove.items) |key| {
-                if (try ctx.engine.remove(db_name, coll_name, key)) n_deleted += 1;
-            }
+        const limit = int_value(spec.get("limit")) orelse 1;
+
+        var matched: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+        defer matched.deinit(ctx.gpa);
+        _ = try scan_matching(ctx, db_name, coll_name, q, if (limit == 1) 1 else 0, &matched);
+        for (matched.items) |doc| {
+            const id = doc.get("_id") orelse continue;
+            if (try ctx.engine.remove_by_id(db_name, coll_name, id)) n_deleted += 1;
         }
     }
 
@@ -649,80 +514,57 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
 
     var matched: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     defer matched.deinit(ctx.gpa);
-    if (ctx.engine.get_collection(db_name, coll_name)) |coll| {
-        var it = coll.docs.iterator();
-        while (it.next()) |entry| {
-            if (try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = q }, entry.value_ptr.*)) {
-                try matched.append(ctx.gpa, entry.value_ptr.*);
-            }
-        }
-    }
+    // Without a sort, only the first match is ever used.
+    _ = try scan_matching(ctx, db_name, coll_name, q, if (sort_keys.len > 0) 0 else 1, &matched);
     if (sort_keys.len > 0) {
-        try query.sort_docs(ctx.gpa, reply.arena_alloc(), matched.items, sort_keys);
+        try query.sort_docs(reply.arena_alloc(), matched.items, sort_keys);
     }
 
-    var leo: std.ArrayListUnmanaged(bson.Pair) = .empty;
-    defer leo.deinit(reply.arena_alloc());
+    const arena = reply.arena_alloc();
+    const target = if (matched.items.len > 0) matched.items[0] else null;
 
-    if (matched.items.len == 0 and do_update and upsert) {
+    // Each branch decides what the reply says; the tail below emits it once.
+    var n: i32 = 0;
+    var updated_existing = false;
+    var upserted_id: ?bson.Value = null;
+    var value: bson.Value = .null;
+
+    if (target == null and do_update and upsert) {
         const u_doc = doc_arg(msg.body.get("update")) orelse return bad_value(reply, "update must be a document");
-        const new_doc = try build_upsert_doc(ctx, reply, q, u_doc);
+        const new_doc = try build_upsert_doc(reply, q, u_doc);
         ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
             error.DuplicateKey => return duplicate_key_error(reply, db_name, coll_name, new_doc),
             else => return err,
         };
-        try leo.append(reply.arena_alloc(), .{ .key = "n", .value = .{ .int32 = 1 } });
-        try leo.append(reply.arena_alloc(), .{ .key = "updatedExisting", .value = .{ .bool = false } });
-        try leo.append(reply.arena_alloc(), .{ .key = "upserted", .value = try bson.copy_value(reply.arena_alloc(), new_doc.get("_id") orelse bson.Value.null) });
-        if (ret_new) {
-            try reply.put("value", try project_doc(reply, new_doc, proj_pairs));
-        } else {
-            try reply.put("value", .null);
-        }
-        try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(reply.arena_alloc()) });
-        try reply.put_ok();
-        return;
-    }
-
-    const target = if (matched.items.len > 0) matched.items[0] else null;
-    if (target != null and remove) {
-        const id_key = try bson.serialize_value(ctx.gpa, target.?.get("_id") orelse unreachable);
-        defer ctx.gpa.free(id_key);
-        try leo.append(reply.arena_alloc(), .{ .key = "n", .value = .{ .int32 = 1 } });
-        try leo.append(reply.arena_alloc(), .{ .key = "updatedExisting", .value = .{ .bool = false } });
-        try reply.put("value", try project_doc(reply, target.?, proj_pairs));
-        _ = try ctx.engine.remove(db_name, coll_name, id_key);
-        try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(reply.arena_alloc()) });
-        try reply.put_ok();
-        return;
-    }
-
-    if (target != null and do_update) {
+        n = 1;
+        upserted_id = try bson.copy_value(arena, new_doc.get("_id") orelse bson.Value.null);
+        if (ret_new) value = try project_doc(reply, new_doc, proj_pairs);
+    } else if (target != null and remove) {
+        n = 1;
+        // Project before removing: this reads the stored document.
+        value = try project_doc(reply, target.?, proj_pairs);
+        _ = try ctx.engine.remove_by_id(db_name, coll_name, target.?.get("_id") orelse unreachable);
+    } else if (target != null and do_update) {
         const u_doc = doc_arg(msg.body.get("update")) orelse return bad_value(reply, "update must be a document");
-        const before = try bson.copy_pairs(reply.arena_alloc(), target.?.pairs);
-        const copy = try clone_doc(ctx, reply, target.?);
+        const before = try bson.copy_pairs(arena, target.?.pairs);
+        const copy = try clone_doc(reply, target.?);
         update.apply(copy, &.{ .arena = undefined, .pairs = u_doc }) catch |err| switch (err) {
             error.ImmutableId, error.InvalidUpdate => return bad_value(reply, "bad update"),
             else => return err,
         };
         try ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen);
-        try leo.append(reply.arena_alloc(), .{ .key = "n", .value = .{ .int32 = 1 } });
-        try leo.append(reply.arena_alloc(), .{ .key = "updatedExisting", .value = .{ .bool = true } });
-        if (ret_new) {
-            try reply.put("value", try project_doc(reply, copy, proj_pairs));
-        } else {
-            try reply.put("value", .{ .doc = before });
-        }
-        try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(reply.arena_alloc()) });
-        try reply.put_ok();
-        return;
-    }
+        n = 1;
+        updated_existing = true;
+        value = if (ret_new) try project_doc(reply, copy, proj_pairs) else .{ .doc = before };
+    } // else: no match and no upsert — an empty result
 
-    // No match and no upsert
-    try leo.append(reply.arena_alloc(), .{ .key = "n", .value = .{ .int32 = 0 } });
-    try leo.append(reply.arena_alloc(), .{ .key = "updatedExisting", .value = .{ .bool = false } });
-    try reply.put("value", .null);
-    try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(reply.arena_alloc()) });
+    var leo: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    defer leo.deinit(arena);
+    try leo.append(arena, .{ .key = "n", .value = .{ .int32 = n } });
+    try leo.append(arena, .{ .key = "updatedExisting", .value = .{ .bool = updated_existing } });
+    if (upserted_id) |id| try leo.append(arena, .{ .key = "upserted", .value = id });
+    try reply.put("value", value);
+    try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(arena) });
     try reply.put_ok();
 }
 
@@ -731,13 +573,7 @@ fn cmd_count(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const coll_name = str_arg(msg.body.get("count")) orelse return bad_value(reply, "count requires a collection name");
     const q = doc_arg(msg.body.get("query")) orelse &.{};
 
-    var n: i64 = 0;
-    if (ctx.engine.get_collection(db_name, coll_name)) |coll| {
-        var it = coll.docs.iterator();
-        while (it.next()) |entry| {
-            if (try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = q }, entry.value_ptr.*)) n += 1;
-        }
-    }
+    const n = try scan_matching(ctx, db_name, coll_name, q, 0, null);
     try reply.put("n", .{ .int32 = @intCast(n) });
     try reply.put_ok();
 }
@@ -791,21 +627,13 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         } else if (std.mem.eql(u8, stage_name, "$sort")) {
             const keys = try parse_sort_keys(reply, stage[0].value);
             if (keys.len > 0) {
-                try query.sort_docs(ctx.gpa, reply.arena_alloc(), stream.items[start..end], keys);
+                try query.sort_docs(reply.arena_alloc(), stream.items[start..end], keys);
             }
         } else if (std.mem.eql(u8, stage_name, "$skip")) {
-            const n: usize = switch (stage[0].value) {
-                .int32 => |i| @intCast(@max(0, i)),
-                .int64 => |i| @intCast(@max(0, i)),
-                else => return bad_value(reply, "$skip requires a number"),
-            };
+            const n = try stage_count(reply, stage[0].value, "$skip") orelse return;
             start = @min(start + n, end);
         } else if (std.mem.eql(u8, stage_name, "$limit")) {
-            const n: usize = switch (stage[0].value) {
-                .int32 => |i| @intCast(@max(0, i)),
-                .int64 => |i| @intCast(@max(0, i)),
-                else => return bad_value(reply, "$limit requires a number"),
-            };
+            const n = try stage_count(reply, stage[0].value, "$limit") orelse return;
             end = @min(end, start + n);
         } else if (std.mem.eql(u8, stage_name, "$project")) {
             proj_pairs = doc_arg(stage[0].value);
@@ -836,7 +664,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         c[0] = .{ .key = try reply.arena_alloc().dupe(u8, name), .value = .{ .int32 = @intCast(slice.len) } };
         const values = try reply.arena_alloc().alloc(bson.Value, 1);
         values[0] = .{ .doc = c };
-        try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, coll_name), values) });
+        try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, coll_name), "firstBatch", values) });
     } else {
         try emit_docs(reply, db_name, coll_name, proj_pairs, slice);
     }
@@ -852,11 +680,11 @@ fn run_group(ctx: *Context, reply: *wire.Reply, group_pairs: []const bson.Pair, 
         return null;
     };
 
-    var accs: std.ArrayListUnmanaged([]const bson.Pair) = .empty;
+    var accs: std.ArrayListUnmanaged(bson.Pair) = .empty;
     defer accs.deinit(arena);
     for (group_pairs) |p| {
         if (std.mem.eql(u8, p.key, "_id")) continue;
-        try accs.append(arena, &.{.{ .key = p.key, .value = p.value }});
+        try accs.append(arena, p);
     }
 
     const Group = struct {
@@ -872,28 +700,29 @@ fn run_group(ctx: *Context, reply: *wire.Reply, group_pairs: []const bson.Pair, 
         keys_owned.deinit(ctx.gpa);
     }
 
+    var id_key_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer id_key_buf.deinit(ctx.gpa);
     for (docs) |doc| {
         const id_value: bson.Value = switch (id_expr) {
-            .null => .null,
-            else => switch (id_expr) {
-                .string => |s| if (s.len > 0 and s[0] == '$') query_path_value(doc, s[1..]) orelse .null else id_expr,
-                else => id_expr,
-            },
+            .string => |s| if (s.len > 0 and s[0] == '$') query_path_value(doc, s[1..]) orelse .null else id_expr,
+            else => id_expr,
         };
-        var id_key_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer id_key_buf.deinit(ctx.gpa);
+        id_key_buf.clearRetainingCapacity();
         try bson.write_value(id_value, ctx.gpa, &id_key_buf);
-        const key = try ctx.gpa.dupe(u8, id_key_buf.items);
-        try keys_owned.append(ctx.gpa, key);
 
-        const gop = try groups.getOrPut(ctx.gpa, key);
+        const gop = try groups.getOrPut(ctx.gpa, id_key_buf.items);
         if (!gop.found_existing) {
+            // Only a new group needs an owned copy of the key; the map
+            // borrows it, so keys_owned keeps it alive until we are done.
+            const key = try ctx.gpa.dupe(u8, id_key_buf.items);
+            try keys_owned.append(ctx.gpa, key);
+            gop.key_ptr.* = key;
             const sums = try ctx.gpa.alloc(f64, accs.items.len);
             @memset(sums, 0);
             gop.value_ptr.* = .{ .id_value = id_value, .sums = sums };
         }
         for (accs.items, 0..) |acc, i| {
-            var expr = acc[0].value;
+            var expr = acc.value;
             // Unwrap {$sum: <expr>} accumulator documents.
             if (expr == .doc) {
                 if (bson.get_pair(expr.doc, "$sum")) |inner| {
@@ -930,14 +759,14 @@ fn run_group(ctx: *Context, reply: *wire.Reply, group_pairs: []const bson.Pair, 
     while (it.next()) |entry| {
         const npairs = 1 + accs.items.len;
         const pairs = try arena.alloc(bson.Pair, npairs);
-        pairs[0] = .{ .key = try arena.dupe(u8, "_id"), .value = try bson.copy_value(arena, entry.value_ptr.id_value) };
+        pairs[0] = .{ .key = "_id", .value = try bson.copy_value(arena, entry.value_ptr.id_value) };
         for (accs.items, 0..) |acc, i| {
             const sum: f64 = entry.value_ptr.sums[i];
             const sum_value: bson.Value = if (sum == @floor(sum) and sum <= 2_147_483_647 and sum >= -2_147_483_648)
                 .{ .int32 = @intFromFloat(sum) }
             else
                 .{ .double = sum };
-            pairs[1 + i] = .{ .key = try arena.dupe(u8, acc[0].key), .value = sum_value };
+            pairs[1 + i] = .{ .key = acc.key, .value = sum_value };
         }
         const doc = try arena.create(bson.Document);
         doc.* = bson.Document{ .arena = undefined, .pairs = pairs };
@@ -961,16 +790,13 @@ fn query_path_value(doc: *const bson.Document, path: []const u8) ?bson.Value {
     return cur;
 }
 
-fn cmd_get_more(reply: *wire.Reply) !void {
-    try reply.put("cursor", .{ .doc = &.{
-        .{ .key = "id", .value = .{ .int64 = 0 } },
-        .{ .key = "ns", .value = .{ .string = "test.$cmd" } },
-        .{ .key = "nextBatch", .value = .{ .array = &.{} } },
-    } });
+fn cmd_get_more(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    // Cursors are never left open, so getMore always yields an empty batch.
+    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, "test.$cmd", "nextBatch", &.{}) });
     try reply.put_ok();
 }
 
-fn cmd_kill_cursors(reply: *wire.Reply) !void {
+fn cmd_kill_cursors(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("cursorsKilled", .{ .array = &.{} });
     try reply.put("cursorsNotFound", .{ .array = &.{} });
     try reply.put("cursorsAlive", .{ .array = &.{} });
@@ -983,25 +809,25 @@ fn cmd_kill_cursors(reply: *wire.Reply) !void {
 
 /// Deep-copy a stored document into the reply arena so updates can be
 /// applied off the live doc.
-fn clone_doc(ctx: *Context, reply: *wire.Reply, doc: *const bson.Document) !*bson.Document {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(ctx.gpa);
-    try doc.to_bytes(ctx.gpa, &buf);
-    const owned = try reply.arena_alloc().create(bson.Document);
-    owned.* = try bson.Document.parse(reply.arena_alloc(), buf.items);
+fn clone_doc(reply: *wire.Reply, doc: *const bson.Document) !*bson.Document {
+    const arena = reply.arena_alloc();
+    const owned = try arena.create(bson.Document);
+    owned.* = .{
+        .arena = std.heap.ArenaAllocator.init(arena),
+        .pairs = try bson.copy_pairs(arena, doc.pairs),
+    };
     return owned;
 }
 
 /// Build the document for an upsert: equality fields from the filter, then
 /// the update operators applied. Owned by the reply arena.
-fn build_upsert_doc(ctx: *Context, reply: *wire.Reply, q: []const bson.Pair, u_doc: []const bson.Pair) !*bson.Document {
-    _ = ctx;
+fn build_upsert_doc(reply: *wire.Reply, q: []const bson.Pair, u_doc: []const bson.Pair) !*bson.Document {
     const arena = reply.arena_alloc();
     var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
     defer pairs.deinit(arena);
     for (q) |p| {
         const is_operator = p.key.len > 0 and p.key[0] == '$';
-        const is_embedded_operator = p.value == .doc and doc_all_operators(p.value.doc);
+        const is_embedded_operator = p.value == .doc and query.all_operator_keys(p.value.doc);
         if (!is_operator and !is_embedded_operator) {
             try pairs.append(arena, .{ .key = try arena.dupe(u8, p.key), .value = try bson.copy_value(arena, p.value) });
         }
@@ -1013,16 +839,7 @@ fn build_upsert_doc(ctx: *Context, reply: *wire.Reply, q: []const bson.Pair, u_d
         error.ImmutableId, error.InvalidUpdate => return error.InvalidUpdate,
         else => return err,
     };
-    _ = ctx;
     return owned;
-}
-
-fn doc_all_operators(pairs: []const bson.Pair) bool {
-    if (pairs.len == 0) return false;
-    for (pairs) |p| {
-        if (p.key.len == 0 or p.key[0] != '$') return false;
-    }
-    return true;
 }
 
 fn parse_sort_keys(reply: *wire.Reply, value: ?bson.Value) ![]const query.SortKey {
@@ -1067,11 +884,46 @@ fn bool_arg(v: ?bson.Value) ?bool {
 }
 
 fn int_arg(v: ?bson.Value) ?u64 {
+    const i = int_value(v) orelse return null;
+    return if (i < 0) null else @intCast(i);
+}
+
+/// Numeric argument as a signed integer, with no clamping — callers that care
+/// about the sign (find's limit, delete's limit, $skip) apply their own rule.
+fn int_value(v: ?bson.Value) ?i64 {
     return switch (v orelse return null) {
-        .int32 => |i| if (i < 0) null else @intCast(i),
-        .int64 => |i| if (i < 0) null else @intCast(i),
-        .double => |d| if (d < 0) null else @intFromFloat(d),
+        .int32 => |i| i,
+        .int64 => |i| i,
+        // lossyCast saturates instead of trapping on out-of-range doubles.
+        .double => |d| std.math.lossyCast(i64, d),
         else => null,
+    };
+}
+
+/// A `$skip`/`$limit` stage operand: a non-negative document count. Writes
+/// the error reply and returns null when the operand is not a number.
+fn stage_count(reply: *wire.Reply, v: bson.Value, stage: []const u8) !?usize {
+    const n = int_value(v) orelse {
+        const text = try std.fmt.allocPrint(reply.arena_alloc(), "{s} requires a number", .{stage});
+        try bad_value(reply, text);
+        return null;
+    };
+    return @intCast(@max(0, n));
+}
+
+/// Fetch a batch argument, writing the standard error reply and returning
+/// null when it is missing or malformed.
+fn batch_arg(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8, name: []const u8) !?[]const bson.Document {
+    return msg.batch(name) catch |err| {
+        const arena = reply.arena_alloc();
+        const text = switch (err) {
+            error.MissingBatch => try std.fmt.allocPrint(arena, "{s} requires {s}", .{ cmd, name }),
+            error.BatchNotArray => try std.fmt.allocPrint(arena, "{s} must be an array", .{name}),
+            error.BatchElementNotDoc => try std.fmt.allocPrint(arena, "{s} must be documents", .{name}),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        try bad_value(reply, text);
+        return null;
     };
 }
 
@@ -1083,10 +935,19 @@ fn bad_value(reply: *wire.Reply, msg: []const u8) !void {
     return reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", msg);
 }
 
+/// The E11000 text, shared by the top-level error reply and the per-document
+/// `writeErrors` entries of a batch insert.
+fn duplicate_key_message(reply: *wire.Reply, db_name: []const u8, coll_name: []const u8, doc: *const bson.Document) ![]const u8 {
+    const key = try serialize_value_compact(reply, doc.get("_id") orelse bson.Value.null);
+    return std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "E11000 duplicate key error collection: {s}.{s} index: _id_ dup key: {s}",
+        .{ db_name, coll_name, key },
+    );
+}
+
 fn duplicate_key_error(reply: *wire.Reply, db_name: []const u8, coll_name: []const u8, doc: *const bson.Document) !void {
-    const id = doc.get("_id") orelse bson.Value.null;
-    const key = try serialize_value_compact(reply, id);
-    const msg_text = try std.fmt.allocPrint(reply.arena_alloc(), "E11000 duplicate key error collection: {s}.{s} index: _id_ dup key: {s}", .{ db_name, coll_name, key });
+    const msg_text = try duplicate_key_message(reply, db_name, coll_name, doc);
     return reply.put_error(@intFromEnum(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
 }
 
@@ -1107,12 +968,12 @@ fn serialize_value_compact(reply: *wire.Reply, v: bson.Value) ![]const u8 {
     };
 }
 
-/// Build a { id: 0, ns: "...", firstBatch: [...] } cursor document.
-pub fn cursor_doc(reply: *wire.Reply, cursor_id: i64, ns: []const u8, docs: []const bson.Value) ![]const bson.Pair {
+/// Build a { id: <n>, ns: "...", <batch_key>: [...] } cursor document.
+pub fn cursor_doc(reply: *wire.Reply, cursor_id: i64, ns: []const u8, batch_key: []const u8, docs: []const bson.Value) ![]const bson.Pair {
     const c = try reply.arena_alloc().alloc(bson.Pair, 3);
-    c[0] = .{ .key = try reply.arena_alloc().dupe(u8, "id"), .value = .{ .int64 = cursor_id } };
-    c[1] = .{ .key = try reply.arena_alloc().dupe(u8, "ns"), .value = .{ .string = try reply.arena_alloc().dupe(u8, ns) } };
-    c[2] = .{ .key = try reply.arena_alloc().dupe(u8, "firstBatch"), .value = .{ .array = docs } };
+    c[0] = .{ .key = "id", .value = .{ .int64 = cursor_id } };
+    c[1] = .{ .key = "ns", .value = .{ .string = ns } };
+    c[2] = .{ .key = batch_key, .value = .{ .array = docs } };
     return c;
 }
 
@@ -1138,26 +999,54 @@ fn str_array(reply: *wire.Reply, values: []const []const u8) ![]const bson.Value
 
 const testing = std.testing;
 
+/// Temp-log-backed engine plus the Context a command test dispatches with.
+const TestDb = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+    engine: db.Engine,
+    gen: bson.ObjectIdGen,
+
+    fn init(io: std.Io) !TestDb {
+        const tmp = std.testing.tmpDir(.{});
+        const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cmd.log", .{tmp.sub_path});
+        return .{
+            .tmp = tmp,
+            .path = path,
+            .engine = try db.Engine.open(testing.allocator, io, path),
+            .gen = bson.ObjectIdGen.init(io),
+        };
+    }
+
+    fn deinit(self: *TestDb) void {
+        self.engine.deinit();
+        self.tmp.cleanup();
+        testing.allocator.free(self.path);
+    }
+
+    fn ctx(self: *TestDb, io: std.Io) Context {
+        return test_ctx(io, &self.engine, &self.gen, 1);
+    }
+};
+
+fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_id: u32) Context {
+    return .{
+        .gpa = testing.allocator,
+        .io = io,
+        .oid_gen = gen,
+        .connection_id = connection_id,
+        .client_desc = "127.0.0.1:0",
+        .engine = engine,
+        .server_start = std.Io.Timestamp.now(io, .real),
+    };
+}
+
 test "ping and hello replies parse" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
-    var gen = bson.ObjectIdGen.init(io);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cmd.log", .{tmp.sub_path});
-    defer testing.allocator.free(path);
-    var engine = try db.Engine.open(testing.allocator, io, path);
-    defer engine.deinit();
-    var ctx = Context{
-        .gpa = testing.allocator,
-        .io = io,
-        .oid_gen = &gen,
-        .connection_id = 1,
-        .client_desc = "127.0.0.1:0",
-        .engine = &engine,
-        .server_start = std.Io.Timestamp.now(io, .real),
-    };
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
 
     var reply = wire.Reply.init(testing.allocator);
     defer reply.deinit();
@@ -1182,22 +1071,9 @@ test "unknown command gives CommandNotFound" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
-    var gen = bson.ObjectIdGen.init(io);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cmd.log", .{tmp.sub_path});
-    defer testing.allocator.free(path);
-    var engine = try db.Engine.open(testing.allocator, io, path);
-    defer engine.deinit();
-    var ctx = Context{
-        .gpa = testing.allocator,
-        .io = io,
-        .oid_gen = &gen,
-        .connection_id = 1,
-        .client_desc = "127.0.0.1:0",
-        .engine = &engine,
-        .server_start = std.Io.Timestamp.now(io, .real),
-    };
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
     var reply = wire.Reply.init(testing.allocator);
     defer reply.deinit();
     var msg = try parse_fake_msg("nonsenseCmd", .null, &.{});
@@ -1212,22 +1088,9 @@ test "getParameter responds for featureCompatibilityVersion" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
-    var gen = bson.ObjectIdGen.init(io);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cmd.log", .{tmp.sub_path});
-    defer testing.allocator.free(path);
-    var engine = try db.Engine.open(testing.allocator, io, path);
-    defer engine.deinit();
-    var ctx = Context{
-        .gpa = testing.allocator,
-        .io = io,
-        .oid_gen = &gen,
-        .connection_id = 1,
-        .client_desc = "127.0.0.1:0",
-        .engine = &engine,
-        .server_start = std.Io.Timestamp.now(io, .real),
-    };
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
     var reply = wire.Reply.init(testing.allocator);
     defer reply.deinit();
     var fcv_doc = try testing.allocator.alloc(bson.Pair, 1);
@@ -1244,22 +1107,9 @@ test "insert counts only successful inserts" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
-    var gen = bson.ObjectIdGen.init(io);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cmd.log", .{tmp.sub_path});
-    defer testing.allocator.free(path);
-    var engine = try db.Engine.open(testing.allocator, io, path);
-    defer engine.deinit();
-    var ctx = Context{
-        .gpa = testing.allocator,
-        .io = io,
-        .oid_gen = &gen,
-        .connection_id = 1,
-        .client_desc = "127.0.0.1:0",
-        .engine = &engine,
-        .server_start = std.Io.Timestamp.now(io, .real),
-    };
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
 
     // documents: [{_id:1}, {_id:1} (dup), {_id:2}] → n: 2 + one writeError.
     const docs = [_]bson.Value{
@@ -1317,7 +1167,6 @@ test "concurrent insert/find commands on a threaded Io" {
     defer testing.allocator.free(path);
     var engine = try db.Engine.open(testing.allocator, io, path);
     defer engine.deinit();
-    const boot_ts = std.Io.Timestamp.now(io, .real);
 
     const writers = 4;
     const readers = 4;
@@ -1327,17 +1176,9 @@ test "concurrent insert/find commands on a threaded Io" {
     var remaining = std.atomic.Value(usize).init(@intCast(total));
 
     const Worker = struct {
-        fn writer(iow: std.Io, eng: *db.Engine, id_counter: *std.atomic.Value(i32), pending: *std.atomic.Value(usize), fiber_id: u32, total_writes: i32, start_ts: std.Io.Timestamp) error{Canceled}!void {
+        fn writer(iow: std.Io, eng: *db.Engine, id_counter: *std.atomic.Value(i32), pending: *std.atomic.Value(usize), fiber_id: u32, total_writes: i32) error{Canceled}!void {
             var wgen = bson.ObjectIdGen.init(iow);
-            var ctx = Context{
-                .gpa = testing.allocator,
-                .io = iow,
-                .oid_gen = &wgen,
-                .connection_id = fiber_id,
-                .client_desc = "test",
-                .engine = eng,
-                .server_start = start_ts,
-            };
+            var ctx = test_ctx(iow, eng, &wgen, fiber_id);
             while (true) {
                 const id = id_counter.fetchAdd(1, .monotonic);
                 if (id > total_writes) return;
@@ -1353,17 +1194,9 @@ test "concurrent insert/find commands on a threaded Io" {
             }
         }
 
-        fn reader(iow: std.Io, eng: *db.Engine, pending: *std.atomic.Value(usize), fiber_id: u32, total_writes: i32, start_ts: std.Io.Timestamp) error{Canceled}!void {
+        fn reader(iow: std.Io, eng: *db.Engine, pending: *std.atomic.Value(usize), fiber_id: u32, total_writes: i32) error{Canceled}!void {
             var rgen = bson.ObjectIdGen.init(iow);
-            var ctx = Context{
-                .gpa = testing.allocator,
-                .io = iow,
-                .oid_gen = &rgen,
-                .connection_id = fiber_id,
-                .client_desc = "test",
-                .engine = eng,
-                .server_start = start_ts,
-            };
+            var ctx = test_ctx(iow, eng, &rgen, fiber_id);
             while (pending.load(.acquire) > 0) {
                 var msg = parse_fake_msg("count", .{ .string = "users" }, &.{}) catch return error.Canceled;
                 defer msg.deinit();
@@ -1378,19 +1211,11 @@ test "concurrent insert/find commands on a threaded Io" {
 
     var group: std.Io.Group = .init;
     defer group.cancel(io);
-    for (0..readers) |i| group.async(io, Worker.reader, .{ io, &engine, &remaining, @intCast(i + 1), total, boot_ts });
-    for (0..writers) |i| group.async(io, Worker.writer, .{ io, &engine, &next_id, &remaining, @intCast(i + 1), total, boot_ts });
+    for (0..readers) |i| group.async(io, Worker.reader, .{ io, &engine, &remaining, @intCast(i + 1), total });
+    for (0..writers) |i| group.async(io, Worker.writer, .{ io, &engine, &next_id, &remaining, @intCast(i + 1), total });
     try group.await(io);
 
-    var ctx = Context{
-        .gpa = testing.allocator,
-        .io = io,
-        .oid_gen = &gen,
-        .connection_id = 0,
-        .client_desc = "test",
-        .engine = &engine,
-        .server_start = boot_ts,
-    };
+    var ctx = test_ctx(io, &engine, &gen, 0);
     var msg = try parse_fake_msg("count", .{ .string = "users" }, &.{});
     defer msg.deinit();
     var reply = wire.Reply.init(testing.allocator);

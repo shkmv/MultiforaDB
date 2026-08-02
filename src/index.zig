@@ -1,0 +1,1190 @@
+//! Secondary indexes: per-collection, single-field and compound, with
+//! `unique` and `sparse` options, persisted through the log and used by the
+//! query planner as candidate-id generators.
+//!
+//! The governing invariant: an index is only ever used to produce a
+//! candidate id set; the full filter is re-applied to every candidate. An
+//! index that over-approximates is merely slow, never wrong. The entire
+//! correctness risk collapses onto one question — can the index ever
+//! under-approximate? Every design decision here answers that with *no*:
+//!
+//! - Entry generation mirrors field_matches (src/query.zig) exactly,
+//!   indexing the value at the path plus the elements of any array there,
+//!   so whole-array equality can never be missed.
+//! - A sparse index is never used for a null-valued component ({a: null}
+//!   would otherwise miss docs whose field the sparse index skipped).
+//! - The _id_ fast path (the docs map) is only used when the queried value's
+//!   compare-equivalence class is serialization-canonical: bson.compare
+//!   treats int32 1, int64 1 and double 1.0 as equal, but serialize_value
+//!   produces different map keys, so a hash lookup would miss.
+//! - Entry insertion is infallible after the log append (capacity is
+//!   reserved first), so a document can never be live but unindexed.
+//!
+//! Entries alias: `Entry.key` values point into the stored document's arena
+//! and `Entry.id` aliases the docs map key; only the `[]bson.Value` slice
+//! itself is owned (freed on entry removal). Index removal happens at the
+//! top of evict_doc (src/db.zig) — the single chokepoint where a document
+//! dies — so the aliasing is safe by construction.
+
+const std = @import("std");
+const bson = @import("bson.zig");
+const query = @import("query.zig");
+
+/// MongoDB's compound index field limit.
+pub const max_index_keys: usize = 32;
+
+/// Cap on the $in cartesian product a plan will generate; beyond it the
+/// planner falls back to a scan.
+const max_combos: u64 = 100;
+
+pub const ParallelArraysError = error{ ParallelArrays };
+
+/// One key in an index spec. `path` is owned by the Index.
+pub const IndexKey = struct {
+    path: []const u8,
+    descending: bool,
+};
+
+/// One index entry. `key` is a gpa-owned slice of Values aliasing the
+/// stored document's arena; `id` aliases the docs map key.
+pub const Entry = struct {
+    key: []const bson.Value,
+    id: []const u8,
+};
+
+/// Entries built for one document, before they are committed to the index.
+pub const BuiltEntries = struct {
+    entries: std.ArrayListUnmanaged(Entry),
+    multikey: bool,
+
+    pub fn deinit(self: *BuiltEntries, gpa: std.mem.Allocator) void {
+        for (self.entries.items) |e| gpa.free(e.key);
+        self.entries.deinit(gpa);
+    }
+};
+
+pub const Index = struct {
+    name: []const u8,
+    keys: []const IndexKey,
+    unique: bool,
+    sparse: bool,
+    multikey: bool,
+    entries: std.ArrayListUnmanaged(Entry),
+
+    pub fn init(gpa: std.mem.Allocator, name: []const u8, keys: []const IndexKey, unique: bool, sparse: bool) !Index {
+        var self: Index = .{
+            .name = undefined,
+            .keys = undefined,
+            .unique = unique,
+            .sparse = sparse,
+            .multikey = false,
+            .entries = .empty,
+        };
+        self.name = try gpa.dupe(u8, name);
+        const owned_keys = try gpa.alloc(IndexKey, keys.len);
+        var n: usize = 0;
+        errdefer {
+            for (owned_keys[0..n]) |k| gpa.free(k.path);
+            gpa.free(owned_keys);
+            gpa.free(self.name);
+        }
+        while (n < keys.len) : (n += 1) {
+            owned_keys[n] = .{ .path = try gpa.dupe(u8, keys[n].path), .descending = keys[n].descending };
+        }
+        self.keys = owned_keys;
+        return self;
+    }
+
+    pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
+        for (self.entries.items) |e| gpa.free(e.key);
+        self.entries.deinit(gpa);
+        for (self.keys) |k| gpa.free(k.path);
+        gpa.free(self.keys);
+        gpa.free(self.name);
+    }
+
+    // -- entry generation ---------------------------------------------------
+
+    /// Build the entries one document contributes. Mirrors field_matches
+    /// (src/query.zig): the value at each path plus the elements of any
+    /// array there, so both `{tags: "a"}` element queries and whole-array
+    /// equality on `{tags: ["a","b"]}` are covered. Returns an empty list
+    /// for a sparse index when a path yields no values (the document is
+    /// skipped); a non-sparse index indexes missing fields as null.
+    pub fn build_entries(self: *const Index, gpa: std.mem.Allocator, doc: *const bson.Document, id: []const u8) !BuiltEntries {
+        var per_path: std.ArrayListUnmanaged(std.ArrayListUnmanaged(bson.Value)) = .empty;
+        defer {
+            for (per_path.items) |*list| list.deinit(gpa);
+            per_path.deinit(gpa);
+        }
+        var multikey = false;
+        var multi_paths: usize = 0;
+
+        for (self.keys) |k| {
+            var values: std.ArrayListUnmanaged(bson.Value) = .empty;
+            errdefer values.deinit(gpa);
+            try query.collect_values(gpa, doc.pairs, k.path, &values, 0);
+            // Index the array itself and each element, like field_matches.
+            const direct = values.items.len;
+            var i: usize = 0;
+            while (i < direct) : (i += 1) {
+                if (values.items[i] == .array) {
+                    for (values.items[i].array) |elem| try values.append(gpa, elem);
+                }
+            }
+            if (direct > 1) multikey = true;
+            for (values.items[0..direct]) |v| {
+                if (v == .array) {
+                    multikey = true;
+                    break;
+                }
+            }
+            if (values.items.len > 1) multi_paths += 1;
+            if (values.items.len == 0) {
+                if (self.sparse) return .{ .entries = .empty, .multikey = false };
+                try values.append(gpa, .null);
+            }
+            try per_path.append(gpa, values);
+        }
+        if (multi_paths > 1) return error.ParallelArrays;
+
+        // Cartesian product across paths, then dedupe identical entries.
+        var out: std.ArrayListUnmanaged(Entry) = .empty;
+        errdefer {
+            for (out.items) |e| gpa.free(e.key);
+            out.deinit(gpa);
+        }
+        const nkeys = self.keys.len;
+        var choice: [max_index_keys]usize = undefined;
+        @memset(choice[0..nkeys], 0);
+        while (true) {
+            const key = try gpa.alloc(bson.Value, nkeys);
+            errdefer gpa.free(key);
+            for (0..nkeys) |ci| key[ci] = per_path.items[ci].items[choice[ci]];
+            try out.append(gpa, .{ .key = key, .id = id });
+            var ci: usize = nkeys;
+            var carry = true;
+            while (carry and ci > 0) {
+                ci -= 1;
+                choice[ci] += 1;
+                if (choice[ci] < per_path.items[ci].items.len) carry = false else choice[ci] = 0;
+            }
+            if (carry) break;
+        }
+        if (out.items.len > 1) {
+            std.mem.sort(Entry, out.items, {}, entry_less);
+            var w: usize = 1;
+            for (out.items[1..]) |e| {
+                if (compare_entries(out.items[w - 1], e) != .eq) {
+                    out.items[w] = e;
+                    w += 1;
+                } else {
+                    gpa.free(e.key);
+                }
+            }
+            out.items.len = w;
+        }
+        return .{ .entries = out, .multikey = multikey };
+    }
+
+    // -- mutation -----------------------------------------------------------
+
+    /// Ensure the entry array has room for `n` more entries. Called before
+    /// the log append, so the subsequent insert_entries is infallible.
+    pub fn reserve_for(self: *Index, gpa: std.mem.Allocator, n: usize) !void {
+        try self.entries.ensureUnusedCapacity(gpa, n);
+    }
+
+    /// Insert pre-built entries (maintaining sort order) and drain the
+    /// batch: ownership of each entry's key slice moves into the index, so
+    /// the batch's deinit must not free them. Infallible: capacity must
+    /// already be reserved.
+    pub fn insert_entries(self: *Index, gpa: std.mem.Allocator, built: *BuiltEntries) void {
+        _ = gpa;
+        for (built.entries.items) |e| {
+            const pos = self.insert_pos(e);
+            self.entries.insertAssumeCapacity(pos, e);
+        }
+        // Key slices now belong to the index; forget them in the batch so
+        // its deinit only frees the (now empty) ArrayList buffer.
+        built.entries.items.len = 0;
+    }
+
+    /// Build, check, and insert entries for one document; the one-shot form
+    /// used when rebuilding an index on open.
+    pub fn add_doc(self: *Index, gpa: std.mem.Allocator, doc: *const bson.Document, id: []const u8) !void {
+        var built = try self.build_entries(gpa, doc, id);
+        defer built.deinit(gpa);
+        if (self.unique) try self.check_unique(built.entries.items, id);
+        if (built.multikey) self.multikey = true;
+        try self.entries.ensureUnusedCapacity(gpa, built.entries.items.len);
+        self.insert_entries(gpa, &built);
+    }
+
+    /// Remove every entry for `id` and free its key slices. Infallible.
+    pub fn remove_id(self: *Index, gpa: std.mem.Allocator, id: []const u8) void {
+        var i: usize = 0;
+        while (i < self.entries.items.len) {
+            if (std.mem.eql(u8, self.entries.items[i].id, id)) {
+                gpa.free(self.entries.items[i].key);
+                _ = self.entries.orderedRemove(i);
+            } else i += 1;
+        }
+    }
+
+    /// Reject when any of `new_entries` has a key already present under a
+    /// different id. Entries with `exclude_id` (the replacing document's
+    /// own old entries) are allowed.
+    pub fn check_unique(self: *const Index, new_entries: []const Entry, exclude_id: []const u8) error{DuplicateKeyIndex}!void {
+        for (new_entries) |e| {
+            const start = self.lower_bound_prefix(e.key);
+            const end = self.upper_bound_prefix(e.key);
+            for (self.entries.items[start..end]) |existing| {
+                if (!std.mem.eql(u8, existing.id, exclude_id)) return error.DuplicateKeyIndex;
+            }
+        }
+    }
+
+    fn insert_pos(self: *const Index, e: Entry) usize {
+        var lo: usize = 0;
+        var hi: usize = self.entries.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (compare_entries(self.entries.items[mid], e) == .lt) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    // -- search -------------------------------------------------------------
+
+    /// All ids whose key equals `key` (component-wise). For a partial key
+    /// (fewer components than the index has) this is a prefix search.
+    pub fn lookup_eq(self: *const Index, gpa: std.mem.Allocator, key: []const bson.Value, out: *std.ArrayListUnmanaged([]const u8)) !void {
+        const start = self.lower_bound_prefix(key);
+        const end = self.upper_bound_prefix(key);
+        var i = start;
+        while (i < end) : (i += 1) try out.append(gpa, self.entries.items[i].id);
+    }
+
+    /// All ids whose key starts with `prefix` and whose component at
+    /// `prefix.len` falls within [lo, hi]. Range bounds apply to the next
+    /// component after the equality prefix.
+    pub fn lookup_range(
+        self: *const Index,
+        gpa: std.mem.Allocator,
+        prefix: []const bson.Value,
+        lo: ?bson.Value,
+        lo_incl: bool,
+        hi: ?bson.Value,
+        hi_incl: bool,
+        out: *std.ArrayListUnmanaged([]const u8),
+    ) !void {
+        const start = self.lower_bound_prefix(prefix);
+        const end = self.upper_bound_prefix(prefix);
+        var i = start;
+        while (i < end) : (i += 1) {
+            const v = self.entries.items[i].key[prefix.len];
+            if (lo) |l| {
+                const o = bson.compare(v, l);
+                if (o == .lt or (o == .eq and !lo_incl)) continue;
+            }
+            if (hi) |h| {
+                const o = bson.compare(v, h);
+                if (o == .gt or (o == .eq and !hi_incl)) continue;
+            }
+            try out.append(gpa, self.entries.items[i].id);
+        }
+    }
+
+    /// First entry whose first `prefix.len` components are not less than
+    /// `prefix`.
+    fn lower_bound_prefix(self: *const Index, prefix: []const bson.Value) usize {
+        var lo: usize = 0;
+        var hi: usize = self.entries.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (prefix_lt(self.entries.items[mid].key, prefix)) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// First entry whose first `prefix.len` components are greater than
+    /// `prefix`.
+    fn upper_bound_prefix(self: *const Index, prefix: []const bson.Value) usize {
+        var lo: usize = 0;
+        var hi: usize = self.entries.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (prefix_le(self.entries.items[mid].key, prefix)) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    // -- serialization ------------------------------------------------------
+
+    /// The canonical spec document bytes ({v, key, name, unique?, sparse?})
+    /// stored in the log and used to rebuild the index on replay.
+    pub fn write_spec(self: *const Index, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
+        var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+        defer pairs.deinit(gpa);
+        var key_pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+        defer key_pairs.deinit(gpa);
+        try pairs.append(gpa, .{ .key = "v", .value = .{ .int32 = 2 } });
+        for (self.keys) |k| {
+            try key_pairs.append(gpa, .{ .key = k.path, .value = if (k.descending) .{ .int32 = -1 } else .{ .int32 = 1 } });
+        }
+        try pairs.append(gpa, .{ .key = "key", .value = .{ .doc = key_pairs.items } });
+        try pairs.append(gpa, .{ .key = "name", .value = .{ .string = self.name } });
+        if (self.unique) try pairs.append(gpa, .{ .key = "unique", .value = .{ .bool = true } });
+        if (self.sparse) try pairs.append(gpa, .{ .key = "sparse", .value = .{ .bool = true } });
+        try bson.write_doc(pairs.items, gpa, out);
+    }
+
+    /// The spec as pairs in `arena` (values alias this index's own storage,
+    /// which outlives any reply). Used by listIndexes.
+    pub fn spec_pairs(self: *const Index, arena: std.mem.Allocator, out: *std.ArrayListUnmanaged(bson.Pair)) !void {
+        try out.append(arena, .{ .key = "v", .value = .{ .int32 = 2 } });
+        const key_pairs = try arena.alloc(bson.Pair, self.keys.len);
+        for (self.keys, 0..) |k, i| {
+            key_pairs[i] = .{ .key = k.path, .value = if (k.descending) .{ .int32 = -1 } else .{ .int32 = 1 } };
+        }
+        try out.append(arena, .{ .key = "key", .value = .{ .doc = key_pairs } });
+        try out.append(arena, .{ .key = "name", .value = .{ .string = self.name } });
+        if (self.unique) try out.append(arena, .{ .key = "unique", .value = .{ .bool = true } });
+        if (self.sparse) try out.append(arena, .{ .key = "sparse", .value = .{ .bool = true } });
+    }
+
+    pub fn spec_equal(a: *const Index, b: *const Index) bool {
+        if (!std.mem.eql(u8, a.name, b.name)) return false;
+        if (a.unique != b.unique or a.sparse != b.sparse) return false;
+        if (a.keys.len != b.keys.len) return false;
+        for (a.keys, b.keys) |ka, kb| {
+            if (!std.mem.eql(u8, ka.path, kb.path)) return false;
+            if (ka.descending != kb.descending) return false;
+        }
+        return true;
+    }
+};
+
+pub const SpecError = error{ InvalidIndexSpec, OutOfMemory };
+
+/// Parse {key: {...}, name?, unique?, sparse?} from a spec document — the
+/// form drivers send and the form the log stores.
+pub fn parse_spec(gpa: std.mem.Allocator, spec: *const bson.Document) SpecError!Index {
+    const key_value = bson.get_pair(spec.pairs, "key") orelse return error.InvalidIndexSpec;
+    const key_pairs = switch (key_value) {
+        .doc => |p| p,
+        else => return error.InvalidIndexSpec,
+    };
+    if (key_pairs.len == 0 or key_pairs.len > max_index_keys) return error.InvalidIndexSpec;
+    var keys: [max_index_keys]IndexKey = undefined;
+    for (key_pairs, 0..) |p, i| {
+        const ok_mag = switch (p.value) {
+            .int32 => |n| n == 1 or n == -1,
+            .int64 => |n| n == 1 or n == -1,
+            .double => |n| n == 1.0 or n == -1.0,
+            else => false,
+        };
+        if (!ok_mag) return error.InvalidIndexSpec;
+        keys[i] = .{ .path = p.key, .descending = descending(p.value) };
+    }
+    var unique = false;
+    var sparse = false;
+    if (bson.get_pair(spec.pairs, "unique")) |v| unique = truthy(v);
+    if (bson.get_pair(spec.pairs, "sparse")) |v| sparse = truthy(v);
+    const name_value = bson.get_pair(spec.pairs, "name") orelse {
+        const nm = try default_name(gpa, key_pairs);
+        defer gpa.free(nm);
+        return Index.init(gpa, nm, keys[0..key_pairs.len], unique, sparse);
+    };
+    const name = switch (name_value) {
+        .string => |s| s,
+        else => return error.InvalidIndexSpec,
+    };
+    return Index.init(gpa, name, keys[0..key_pairs.len], unique, sparse);
+}
+
+fn descending(v: bson.Value) bool {
+    return switch (v) {
+        .int32 => |n| n < 0,
+        .int64 => |n| n < 0,
+        .double => |n| n < 0,
+        else => false,
+    };
+}
+
+fn truthy(v: bson.Value) bool {
+    return switch (v) {
+        .bool => |b| b,
+        .int32 => |i| i != 0,
+        .int64 => |i| i != 0,
+        .double => |d| d != 0,
+        else => false,
+    };
+}
+
+/// MongoDB's default index name: a_1_b_-1.
+fn default_name(gpa: std.mem.Allocator, key_pairs: []const bson.Pair) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (key_pairs, 0..) |p, i| {
+        if (i > 0) try out.append(gpa, '_');
+        try out.appendSlice(gpa, p.key);
+        try out.append(gpa, '_');
+        if (descending(p.value)) {
+            try out.append(gpa, '-');
+        }
+        try out.append(gpa, '1');
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+// ---------------------------------------------------------------------------
+// Comparison
+// ---------------------------------------------------------------------------
+
+/// Component-wise bson.compare, tie-broken by the id bytes. This is the
+/// total order the entry array is kept in.
+pub fn compare_entries(a: Entry, b: Entry) std.math.Order {
+    const n = @min(a.key.len, b.key.len);
+    for (a.key[0..n], b.key[0..n]) |av, bv| {
+        const o = bson.compare(av, bv);
+        if (o != .eq) return o;
+    }
+    const l = std.math.order(a.key.len, b.key.len);
+    if (l != .eq) return l;
+    return std.mem.order(u8, a.id, b.id);
+}
+
+fn entry_less(_: void, a: Entry, b: Entry) bool {
+    return compare_entries(a, b) == .lt;
+}
+
+/// Whether entry key's first `prefix.len` components are less than `prefix`.
+fn prefix_lt(key: []const bson.Value, prefix: []const bson.Value) bool {
+    for (key[0..prefix.len], prefix) |a, b| {
+        const o = bson.compare(a, b);
+        if (o != .eq) return o == .lt;
+    }
+    return false;
+}
+
+/// Whether entry key's first `prefix.len` components are <= `prefix`.
+fn prefix_le(key: []const bson.Value, prefix: []const bson.Value) bool {
+    for (key[0..prefix.len], prefix) |a, b| {
+        const o = bson.compare(a, b);
+        if (o != .eq) return o == .lt;
+    }
+    return true;
+}
+
+fn less_ids(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+// ---------------------------------------------------------------------------
+// Query planning
+// ---------------------------------------------------------------------------
+
+const Clause = struct {
+    path: []const u8,
+    value: bson.Value,
+};
+
+/// Flatten top-level pairs and $and members into AND-ed predicates. Every
+/// other top-level operator ($or, $nor, ...) is skipped: the full filter is
+/// re-applied later, so a usable sibling still yields a valid superset.
+fn flatten_clauses(gpa: std.mem.Allocator, pairs: []const bson.Pair, out: *std.ArrayListUnmanaged(Clause)) !void {
+    for (pairs) |p| {
+        if (p.key.len > 0 and p.key[0] == '$') {
+            if (std.mem.eql(u8, p.key, "$and")) {
+                const members = switch (p.value) {
+                    .array => |a| a,
+                    else => continue,
+                };
+                for (members) |m| {
+                    const mp = switch (m) {
+                        .doc => |d| d,
+                        else => continue,
+                    };
+                    try flatten_clauses(gpa, mp, out);
+                }
+            }
+            continue;
+        }
+        try out.append(gpa, .{ .path = p.key, .value = p.value });
+    }
+}
+
+/// Per-index-component info extracted from the filter clauses.
+const CompInfo = struct {
+    eq: ?bson.Value = null,
+    in_values: ?[]const bson.Value = null,
+    lo: ?bson.Value = null,
+    lo_incl: bool = false,
+    hi: ?bson.Value = null,
+    hi_incl: bool = false,
+};
+
+/// Extract the usable constraint from one clause value: a bare non-regex
+/// equality, or an operator doc whose operators are all in
+/// {$eq, $in, $gt, $gte, $lt, $lte}. Anything else leaves the info
+/// untouched (unusable — the full filter is re-applied anyway).
+fn analyze_clause(value: bson.Value, info: *CompInfo) void {
+    if (value == .doc) {
+        const pairs = value.doc;
+        if (pairs.len > 0 and !query.all_operator_keys(pairs)) {
+            // Bare document equality: {a: {n: 1}} compares the whole doc.
+            info.eq = value;
+            return;
+        }
+        for (pairs) |p| {
+            if (std.mem.eql(u8, p.key, "$eq")) {
+                info.eq = p.value;
+            } else if (std.mem.eql(u8, p.key, "$in")) {
+                info.in_values = switch (p.value) {
+                    .array => |a| a,
+                    else => return,
+                };
+            } else if (std.mem.eql(u8, p.key, "$gt")) {
+                info.lo = p.value;
+                info.lo_incl = false;
+            } else if (std.mem.eql(u8, p.key, "$gte")) {
+                info.lo = p.value;
+                info.lo_incl = true;
+            } else if (std.mem.eql(u8, p.key, "$lt")) {
+                info.hi = p.value;
+                info.hi_incl = false;
+            } else if (std.mem.eql(u8, p.key, "$lte")) {
+                info.hi = p.value;
+                info.hi_incl = true;
+            } else {
+                info.eq = null;
+                info.in_values = null;
+                info.lo = null;
+                info.hi = null;
+                return;
+            }
+        }
+        return;
+    }
+    if (value == .regex) return;
+    info.eq = value;
+}
+
+/// A candidate-generation plan for one index: `lookup_keys` is the
+/// cartesian product of the leading equality/$in components (each key has
+/// `key_len` Values aliasing the filter), plus an optional range on the
+/// next component.
+pub const Plan = struct {
+    index: *const Index,
+    lookup_keys: std.ArrayListUnmanaged([]const bson.Value),
+    key_len: usize,
+    lo: ?bson.Value,
+    lo_incl: bool,
+    hi: ?bson.Value,
+    hi_incl: bool,
+
+    pub fn deinit(self: *Plan, gpa: std.mem.Allocator) void {
+        for (self.lookup_keys.items) |k| gpa.free(k);
+        self.lookup_keys.deinit(gpa);
+    }
+
+    /// Collect the candidate ids, sorted and deduplicated. Range scans can
+    /// return the same id non-adjacently (a doc with {tags: ["a","b"]}
+    /// contributes two entries inside one range), so adjacent-dup skipping
+    /// would be wrong.
+    pub fn search(self: *const Plan, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged([]const u8)) !void {
+        for (self.lookup_keys.items) |key| {
+            if (self.lo == null and self.hi == null) {
+                try self.index.lookup_eq(gpa, key, out);
+            } else {
+                try self.index.lookup_range(gpa, key, self.lo, self.lo_incl, self.hi, self.hi_incl, out);
+            }
+        }
+        if (out.items.len > 1) {
+            std.mem.sort([]const u8, out.items, {}, less_ids);
+            var w: usize = 1;
+            for (out.items[1..]) |id| {
+                if (!std.mem.eql(u8, id, out.items[w - 1])) {
+                    out.items[w] = id;
+                    w += 1;
+                }
+            }
+            out.items.len = w;
+        }
+    }
+};
+
+/// Pick the index (if any) that can generate a superset of the matching
+/// documents: the one covering the longest leading run of equality/$in
+/// predicates, optionally with a range on the next key. Returns null when
+/// nothing usable remains — the caller scans.
+pub fn plan(gpa: std.mem.Allocator, indexes: []const Index, filter: []const bson.Pair) !?Plan {
+    if (indexes.len == 0) return null;
+    var clauses: std.ArrayListUnmanaged(Clause) = .empty;
+    defer clauses.deinit(gpa);
+    try flatten_clauses(gpa, filter, &clauses);
+
+    var best: ?Plan = null;
+    for (indexes) |*ix| {
+        var cand = (try evaluate_index(gpa, ix, clauses.items)) orelse continue;
+        if (best) |b| {
+            if (plan_better(&cand, &b)) {
+                best.?.deinit(gpa);
+                best = cand;
+            } else {
+                cand.deinit(gpa);
+            }
+        } else {
+            best = cand;
+        }
+    }
+    return best;
+}
+
+fn plan_better(a: *const Plan, b: *const Plan) bool {
+    if (a.key_len != b.key_len) return a.key_len > b.key_len;
+    const a_range = a.lo != null or a.hi != null;
+    const b_range = b.lo != null or b.hi != null;
+    if (a_range != b_range) return a_range;
+    return a.lookup_keys.items.len < b.lookup_keys.items.len;
+}
+
+fn evaluate_index(gpa: std.mem.Allocator, ix: *const Index, clauses: []const Clause) !?Plan {
+    const n = ix.keys.len;
+    var infos: [max_index_keys]CompInfo = undefined;
+    for (0..n) |i| {
+        var info = CompInfo{};
+        for (clauses) |cl| {
+            if (std.mem.eql(u8, cl.path, ix.keys[i].path)) analyze_clause(cl.value, &info);
+        }
+        infos[i] = info;
+    }
+
+    // Longest leading run of equality/$in components.
+    var run: usize = 0;
+    while (run < n and (infos[run].eq != null or infos[run].in_values != null)) run += 1;
+    var lo: ?bson.Value = null;
+    var lo_incl = false;
+    var hi: ?bson.Value = null;
+    var hi_incl = false;
+    if (run < n) {
+        lo = infos[run].lo;
+        lo_incl = infos[run].lo_incl;
+        hi = infos[run].hi;
+        hi_incl = infos[run].hi_incl;
+    }
+    if (run == 0 and lo == null and hi == null) return null;
+
+    // A sparse index skips documents missing a field; {a: null} would
+    // otherwise miss them. Never use a sparse index for a null component.
+    if (ix.sparse) {
+        for (0..run) |i| {
+            if (infos[i].eq) |v| {
+                if (v == .null) return null;
+            }
+            if (infos[i].in_values) |list| {
+                for (list) |m| if (m == .null) return null;
+            }
+        }
+        if (lo) |v| if (v == .null) return null;
+        if (hi) |v| if (v == .null) return null;
+    }
+
+    var opts: [max_index_keys][]const bson.Value = undefined;
+    for (0..run) |i| {
+        if (infos[i].eq) |v| {
+            opts[i] = &.{v};
+        } else opts[i] = infos[i].in_values.?;
+    }
+    var combos: u64 = 1;
+    for (0..run) |i| {
+        combos *= opts[i].len;
+        if (combos > max_combos) return null;
+    }
+
+    var pl = Plan{
+        .index = ix,
+        .lookup_keys = .empty,
+        .key_len = run,
+        .lo = lo,
+        .lo_incl = lo_incl,
+        .hi = hi,
+        .hi_incl = hi_incl,
+    };
+    errdefer pl.deinit(gpa);
+    if (run == 0) {
+        const empty = try gpa.alloc(bson.Value, 0);
+        errdefer gpa.free(empty);
+        try pl.lookup_keys.append(gpa, empty);
+    } else {
+        var choice: [max_index_keys]usize = undefined;
+        @memset(choice[0..run], 0);
+        while (true) {
+            const key = try gpa.alloc(bson.Value, run);
+            errdefer gpa.free(key);
+            for (0..run) |i| key[i] = opts[i][choice[i]];
+            try pl.lookup_keys.append(gpa, key);
+            var i: usize = run;
+            var carry = true;
+            while (carry and i > 0) {
+                i -= 1;
+                choice[i] += 1;
+                if (choice[i] < opts[i].len) carry = false else choice[i] = 0;
+            }
+            if (carry) break;
+        }
+    }
+    return pl;
+}
+
+// ---------------------------------------------------------------------------
+// _id fast path
+// ---------------------------------------------------------------------------
+
+pub const IdPlan = struct {
+    values: []const bson.Value, // aliases the filter
+};
+
+/// Plan for the implicit _id_ index (the docs map). Only applies to a
+/// top-level _id equality/$eq/$in clause, and only when the queried value's
+/// compare-equivalence class is serialization-canonical. bson.compare calls
+/// int32 1, int64 1 and double 1.0 equal (and string/symbol/code "x" equal,
+/// and nested variants), but serialize_value produces different map keys —
+/// a hash lookup would then miss documents a scan would match.
+pub fn plan_id(filter: []const bson.Pair) ?IdPlan {
+    var clauses: [16]Clause = undefined;
+    var n: usize = 0;
+    if (!flatten_id(filter, &clauses, &n)) return null;
+    for (clauses[0..n]) |cl| {
+        if (!std.mem.eql(u8, cl.path, "_id")) continue;
+        if (id_lookup_values(cl.value)) |values| return .{ .values = values };
+    }
+    return null;
+}
+
+fn flatten_id(pairs: []const bson.Pair, out: *[16]Clause, n: *usize) bool {
+    for (pairs) |p| {
+        if (p.key.len > 0 and p.key[0] == '$') {
+            if (std.mem.eql(u8, p.key, "$and")) {
+                const members = switch (p.value) {
+                    .array => |a| a,
+                    else => continue,
+                };
+                for (members) |m| {
+                    const mp = switch (m) {
+                        .doc => |d| d,
+                        else => continue,
+                    };
+                    if (!flatten_id(mp, out, n)) return false;
+                }
+            }
+            continue;
+        }
+        if (n.* >= out.len) return false;
+        out[n.*] = .{ .path = p.key, .value = p.value };
+        n.* += 1;
+    }
+    return true;
+}
+
+fn id_lookup_values(v: bson.Value) ?[]const bson.Value {
+    if (v == .regex) return null;
+    if (v != .doc) {
+        return if (value_fast_path_safe(v)) &.{v} else null;
+    }
+    const pairs = v.doc;
+    if (pairs.len > 0 and !query.all_operator_keys(pairs)) {
+        // Bare document equality (compare the whole doc).
+        return if (value_fast_path_safe(v)) &.{v} else null;
+    }
+    var eq: ?bson.Value = null;
+    var in_list: ?[]const bson.Value = null;
+    for (pairs) |p| {
+        if (std.mem.eql(u8, p.key, "$eq")) {
+            eq = p.value;
+        } else if (std.mem.eql(u8, p.key, "$in")) {
+            in_list = switch (p.value) {
+                .array => |a| a,
+                else => return null,
+            };
+        } else return null;
+    }
+    if (eq) |e| {
+        return if (value_fast_path_safe(e)) &.{e} else null;
+    }
+    if (in_list) |list| {
+        for (list) |m| {
+            if (!value_fast_path_safe(m)) return null;
+        }
+        return list;
+    }
+    return null;
+}
+
+/// Whether serialize_value is injective on the value's compare-equivalence
+/// class. False for numbers (int32 1 / int64 1 / double 1.0), string/symbol/
+/// code (compared equal, serialized with different type tags), opaque
+/// values (compared by payload only), and anything containing those.
+fn value_fast_path_safe(v: bson.Value) bool {
+    return switch (v) {
+        .double, .int32, .int64, .string, .symbol, .code, .opaque_val => false,
+        .doc => |pairs| blk: {
+            for (pairs) |p| {
+                if (!value_fast_path_safe(p.value)) break :blk false;
+            }
+            break :blk true;
+        },
+        .array => |items| blk: {
+            for (items) |it| {
+                if (!value_fast_path_safe(it)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => true,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn doc_of(pairs: []const bson.Pair) bson.Document {
+    return .{ .arena = undefined, .pairs = pairs };
+}
+
+fn simple_index(gpa: std.mem.Allocator, paths: []const []const u8, unique: bool, sparse: bool) !Index {
+    var keys: [max_index_keys]IndexKey = undefined;
+    for (paths, 0..) |p, i| keys[i] = .{ .path = p, .descending = false };
+    return Index.init(gpa, "test", keys[0..paths.len], unique, sparse);
+}
+
+/// Look up ids and compare with the expected set. Entry ids alias the
+/// caller's storage, so tests pass stable static byte strings as ids.
+fn expect_ids(gpa: std.mem.Allocator, ix: *const Index, key: []const bson.Value, expected: []const []const u8) !void {
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer out.deinit(gpa);
+    try ix.lookup_eq(gpa, key, &out);
+    std.mem.sort([]const u8, out.items, {}, less_ids);
+    try testing.expectEqual(expected.len, out.items.len);
+    for (out.items, 0..) |id, i| try testing.expectEqualStrings(expected[i], id);
+}
+
+test "entries sort across numeric types and string/null/objectid" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    defer ix.deinit(gpa);
+
+    const d_int = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .int32 = 5 } } });
+    const d_dbl = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 2 } }, .{ .key = "a", .value = .{ .double = 5.0 } } });
+    const d_str = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "a", .value = .{ .string = "b" } } });
+    const d_nul = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 4 } }, .{ .key = "a", .value = .null } });
+    const d_oid = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 5 } }, .{ .key = "a", .value = .{ .object_id = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } } } });
+    try ix.add_doc(gpa, &d_int, "i1");
+    try ix.add_doc(gpa, &d_dbl, "i2");
+    try ix.add_doc(gpa, &d_str, "i3");
+    try ix.add_doc(gpa, &d_nul, "i4");
+    try ix.add_doc(gpa, &d_oid, "i5");
+
+    // An int64 query finds both the int32 and double entries: compare-equal.
+    try expect_ids(gpa, &ix, &.{.{ .int64 = 5 }}, &.{ "i1", "i2" });
+    try expect_ids(gpa, &ix, &.{.null}, &.{"i4"});
+    try expect_ids(gpa, &ix, &.{.{ .string = "b" }}, &.{"i3"});
+    try expect_ids(gpa, &ix, &.{.{ .object_id = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } }}, &.{"i5"});
+
+    // Full order: null, 5, "b", oid — sorted entries respect it.
+    try testing.expect(compare_entries(ix.entries.items[0], ix.entries.items[1]) == .lt);
+    try testing.expect(compare_entries(ix.entries.items[1], ix.entries.items[2]) == .lt);
+    try testing.expect(compare_entries(ix.entries.items[2], ix.entries.items[3]) == .lt);
+}
+
+test "missing field is indexed as null; sparse skips the document" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    defer ix.deinit(gpa);
+    const d = doc_of(&.{.{ .key = "_id", .value = .{ .int32 = 1 } }});
+    try ix.add_doc(gpa, &d, "m1");
+    try testing.expectEqual(@as(usize, 1), ix.entries.items.len);
+    try expect_ids(gpa, &ix, &.{.null}, &.{"m1"});
+
+    var sp = try simple_index(gpa, &.{"a"}, false, true);
+    defer sp.deinit(gpa);
+    try sp.add_doc(gpa, &d, "m2");
+    try testing.expectEqual(@as(usize, 0), sp.entries.items.len);
+}
+
+test "multikey expansion indexes the array and its elements" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"tags"}, false, false);
+    defer ix.deinit(gpa);
+
+    const d = doc_of(&.{.{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "tags", .value = .{ .array = &.{ .{ .string = "a" }, .{ .string = "b" } } } }});
+    try ix.add_doc(gpa, &d, "mk1");
+
+    // 3 entries: the array itself, "a", "b".
+    try testing.expectEqual(@as(usize, 3), ix.entries.items.len);
+    // Element query.
+    try expect_ids(gpa, &ix, &.{.{ .string = "a" }}, &.{"mk1"});
+    try expect_ids(gpa, &ix, &.{.{ .string = "b" }}, &.{"mk1"});
+    // Whole-array equality — the reason arrays are indexed twice.
+    try expect_ids(gpa, &ix, &.{.{ .array = &.{ .{ .string = "a" }, .{ .string = "b" } } }}, &.{"mk1"});
+    try expect_ids(gpa, &ix, &.{.{ .array = &.{ .{ .string = "b" }, .{ .string = "a" } } }}, &.{});
+}
+
+test "per-document dedup keeps {a: [1,1]} under a unique index" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"a"}, true, false);
+    defer ix.deinit(gpa);
+    const d = doc_of(&.{.{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 1 } } } }});
+    try ix.add_doc(gpa, &d, "d1");
+    // Entries after dedup: the array itself and one element.
+    try testing.expectEqual(@as(usize, 2), ix.entries.items.len);
+}
+
+test "parallel arrays are rejected" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    defer ix.deinit(gpa);
+    const d = doc_of(&.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
+        .{ .key = "b", .value = .{ .array = &.{ .{ .int32 = 3 }, .{ .int32 = 4 } } } },
+    });
+    try testing.expectError(error.ParallelArrays, ix.add_doc(gpa, &d, "p1"));
+
+    // One array path is fine.
+    const ok = doc_of(&.{
+        .{ .key = "_id", .value = .{ .int32 = 2 } },
+        .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
+        .{ .key = "b", .value = .{ .int32 = 3 } },
+    });
+    try ix.add_doc(gpa, &ok, "p2");
+    try testing.expectEqual(@as(usize, 3), ix.entries.items.len);
+}
+
+test "unique conflict across documents, replace of own entries allowed" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"a"}, true, false);
+    defer ix.deinit(gpa);
+
+    const d1 = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .int32 = 10 } } });
+    try ix.add_doc(gpa, &d1, "u1");
+
+    const d2 = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 2 } }, .{ .key = "a", .value = .{ .int32 = 10 } } });
+    try testing.expectError(error.DuplicateKeyIndex, ix.add_doc(gpa, &d2, "u2"));
+
+    // A replace keeps its own key: remove old entries first (the engine's
+    // evict_doc does this), then add the new ones.
+    const d1b = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .int32 = 20 } } });
+    ix.remove_id(gpa, "u1");
+    try ix.add_doc(gpa, &d1b, "u1");
+    try expect_ids(gpa, &ix, &.{.{ .int32 = 20 }}, &.{"u1"});
+    try expect_ids(gpa, &ix, &.{.{ .int32 = 10 }}, &.{});
+}
+
+test "range bounds inclusive and exclusive" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    defer ix.deinit(gpa);
+    const docs = [_]struct { id: []const u8, a: i32 }{
+        .{ .id = "r1", .a = 1 },
+        .{ .id = "r2", .a = 2 },
+        .{ .id = "r3", .a = 3 },
+        .{ .id = "r4", .a = 4 },
+        .{ .id = "r5", .a = 5 },
+    };
+    for (docs) |s| {
+        const d = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = s.a } }, .{ .key = "a", .value = .{ .int32 = s.a } } });
+        try ix.add_doc(gpa, &d, s.id);
+    }
+
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer out.deinit(gpa);
+    // 2 <= a < 4 → {2, 3}
+    try ix.lookup_range(gpa, &.{}, .{ .int32 = 2 }, true, .{ .int32 = 4 }, false, &out);
+    try testing.expectEqual(@as(usize, 2), out.items.len);
+    try testing.expect(std.mem.eql(u8, out.items[0], "r2") or std.mem.eql(u8, out.items[0], "r3"));
+    out.clearRetainingCapacity();
+    // 2 < a <= 3 → {3}
+    try ix.lookup_range(gpa, &.{}, .{ .int32 = 2 }, false, .{ .int32 = 3 }, true, &out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqualStrings("r3", out.items[0]);
+    out.clearRetainingCapacity();
+    // a > 4 → {5}
+    try ix.lookup_range(gpa, &.{}, .{ .int32 = 4 }, false, null, false, &out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqualStrings("r5", out.items[0]);
+}
+
+test "empty index and remove_id" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    defer ix.deinit(gpa);
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer out.deinit(gpa);
+    try ix.lookup_eq(gpa, &.{.{ .int32 = 1 }}, &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    const d = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .int32 = 1 } } });
+    try ix.add_doc(gpa, &d, "e1");
+    ix.remove_id(gpa, "e1");
+    try testing.expectEqual(@as(usize, 0), ix.entries.items.len);
+    try ix.lookup_eq(gpa, &.{.{ .int32 = 1 }}, &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
+test "compound index prefix search and range on the next key" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    defer ix.deinit(gpa);
+
+    const id1 = "c1";
+    const id2 = "c2";
+    const id3 = "c3";
+    const specs = [_]struct { id: []const u8, a: i32, b: i32 }{
+        .{ .id = id1, .a = 1, .b = 2 },
+        .{ .id = id2, .a = 1, .b = 3 },
+        .{ .id = id3, .a = 2, .b = 1 },
+    };
+    for (specs) |s| {
+        const d = doc_of(&.{
+            .{ .key = "_id", .value = .{ .int32 = s.a } },
+            .{ .key = "a", .value = .{ .int32 = s.a } },
+            .{ .key = "b", .value = .{ .int32 = s.b } },
+        });
+        try ix.add_doc(gpa, &d, s.id);
+    }
+
+    // Prefix on a only.
+    try expect_ids(gpa, &ix, &.{.{ .int32 = 1 }}, &.{ "c1", "c2" });
+    // Full key.
+    try expect_ids(gpa, &ix, &.{ .{ .int32 = 1 }, .{ .int32 = 3 } }, &.{"c2"});
+    try expect_ids(gpa, &ix, &.{ .{ .int32 = 2 }, .{ .int32 = 1 } }, &.{"c3"});
+    // Range on the next key: a == 1 and 2 <= b <= 3.
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer out.deinit(gpa);
+    try ix.lookup_range(gpa, &.{.{ .int32 = 1 }}, .{ .int32 = 2 }, true, .{ .int32 = 3 }, true, &out);
+    try testing.expectEqual(@as(usize, 2), out.items.len);
+    try testing.expect(std.mem.eql(u8, out.items[0], "c1") or std.mem.eql(u8, out.items[0], "c2"));
+}
+
+test "id fast path guards and $in" {
+    // Numbers never use the fast path (compare-equal but serialize-different).
+    try testing.expect(plan_id(&.{.{ .key = "_id", .value = .{ .int32 = 1 } }}) == null);
+    // Strings are skipped too: a stored symbol/code _id compare-equals a
+    // string query but serializes differently.
+    try testing.expect(plan_id(&.{.{ .key = "_id", .value = .{ .string = "x" } }}) == null);
+    // Truly canonical values (bool, ObjectId) do use it.
+    try testing.expect(plan_id(&.{.{ .key = "_id", .value = .{ .bool = true } }}) != null);
+    const oid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    try testing.expect(plan_id(&.{.{ .key = "_id", .value = .{ .object_id = oid } }}) != null);
+    // $in with a number member is skipped.
+    const mixed = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{
+        .{ .key = "$in", .value = .{ .array = &.{ .{ .bool = true }, .{ .int32 = 1 } } } },
+    } } }};
+    try testing.expect(plan_id(&mixed) == null);
+    const safe_in = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{
+        .{ .key = "$in", .value = .{ .array = &.{ .{ .bool = true }, .{ .bool = false } } } },
+    } } }};
+    try testing.expect(plan_id(&safe_in) != null);
+    // $and members count as top-level.
+    const and_f = [_]bson.Pair{.{ .key = "$and", .value = .{ .array = &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .bool = true } }} },
+    } } }};
+    try testing.expect(plan_id(&and_f) != null);
+    // $or is not usable for the fast path.
+    const or_f = [_]bson.Pair{.{ .key = "$or", .value = .{ .array = &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .bool = true } }} },
+    } } }};
+    try testing.expect(plan_id(&or_f) == null);
+    // A doc containing a number is not fast-path safe.
+    const doc_id = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{.{ .key = "n", .value = .{ .int32 = 1 } }} } }};
+    try testing.expect(plan_id(&doc_id) == null);
+    // A doc containing a string is unsafe too (string/symbol/code class).
+    const doc_str = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{.{ .key = "n", .value = .{ .string = "x" } }} } }};
+    try testing.expect(plan_id(&doc_str) == null);
+    // A doc of canonical values is safe.
+    const doc_safe = [_]bson.Pair{.{ .key = "_id", .value = .{ .doc = &.{.{ .key = "n", .value = .{ .bool = true } }} } }};
+    try testing.expect(plan_id(&doc_safe) != null);
+}
+
+test "planner picks eq run, ranges, and bails on sparse null" {
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    defer ix.deinit(gpa);
+    var sp = try simple_index(gpa, &.{ "a", "b" }, false, true);
+    defer sp.deinit(gpa);
+
+    // {a: 1, b: 2} → full-key equality.
+    {
+        const f = [_]bson.Pair{
+            .{ .key = "a", .value = .{ .int32 = 1 } },
+            .{ .key = "b", .value = .{ .int32 = 2 } },
+        };
+        var p = (try plan(gpa, &.{ix}, &f)).?;
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(usize, 2), p.key_len);
+        try testing.expect(p.lo == null and p.hi == null);
+    }
+    // {a: 1, b: {$gt: 2}} → equality run of 1 + range on the next key.
+    {
+        const f = [_]bson.Pair{
+            .{ .key = "a", .value = .{ .int32 = 1 } },
+            .{ .key = "b", .value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 2 } }} } },
+        };
+        var p = (try plan(gpa, &.{ix}, &f)).?;
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), p.key_len);
+        try testing.expect(p.hi == null and p.lo != null and !p.lo_incl);
+    }
+    // {a: 1} only → prefix run of 1.
+    {
+        const f = [_]bson.Pair{.{ .key = "a", .value = .{ .int32 = 1 } }};
+        var p = (try plan(gpa, &.{ix}, &f)).?;
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), p.key_len);
+    }
+    // Pure range on the first key → key_len 0 with a bound.
+    {
+        const f = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .{ .int32 = 1 } }} } }};
+        var p = (try plan(gpa, &.{ix}, &f)).?;
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), p.key_len);
+        try testing.expect(p.lo != null and p.lo_incl);
+    }
+    // Unusable filter → no plan.
+    {
+        const f = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "^x" } }} } }};
+        try testing.expect((try plan(gpa, &.{ix}, &f)) == null);
+        const or_f = [_]bson.Pair{.{ .key = "$or", .value = .{ .array = &.{
+            .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} },
+        } } }};
+        try testing.expect((try plan(gpa, &.{ix}, &or_f)) == null);
+    }
+    // Sparse index bails on a null component.
+    {
+        const f = [_]bson.Pair{.{ .key = "a", .value = .null }};
+        try testing.expect((try plan(gpa, &.{sp}, &f)) == null);
+        // Non-sparse is fine with null.
+        var p = (try plan(gpa, &.{ix}, &f)).?;
+        defer p.deinit(gpa);
+        try testing.expect(p.key_len == 1);
+        // A null inside $in bails too.
+        const fin = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .array = &.{ .{ .int32 = 1 }, .null } } }} } }};
+        try testing.expect((try plan(gpa, &.{sp}, &fin)) == null);
+    }
+    // $in cartesian product is capped.
+    {
+        var members: [20]bson.Value = undefined;
+        for (0..20) |j| members[j] = .{ .int32 = @intCast(j) };
+        const f = [_]bson.Pair{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .array = &members } }} } },
+            .{ .key = "b", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .array = &members } }} } },
+        };
+        // 20 * 20 = 400 > 100 → fall back to a scan.
+        try testing.expect((try plan(gpa, &.{ix}, &f)) == null);
+    }
+}

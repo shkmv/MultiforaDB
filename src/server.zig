@@ -120,17 +120,14 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
         };
 
         out_buf.clearRetainingCapacity();
-        if (msg.op_code == wire.op_code_query) {
-            wire.write_reply_query(server.gpa, reply_request_id, msg.request_id, reply.pairs.items, &out_buf) catch |err| {
-                std.debug.print("mongo-light: reply build error on conn {d}: {s}\n", .{ connection_id, @errorName(err) });
-                return;
-            };
-        } else {
-            reply.build(server.gpa, reply_request_id, msg.request_id, &out_buf) catch |err| {
-                std.debug.print("mongo-light: reply build error on conn {d}: {s}\n", .{ connection_id, @errorName(err) });
-                return;
-            };
-        }
+        const built = if (msg.op_code == wire.op_code_query)
+            wire.write_reply_query(server.gpa, reply_request_id, msg.request_id, reply.pairs.items, &out_buf)
+        else
+            reply.build(server.gpa, reply_request_id, msg.request_id, &out_buf);
+        built catch |err| {
+            std.debug.print("mongo-light: reply build error on conn {d}: {s}\n", .{ connection_id, @errorName(err) });
+            return;
+        };
         reply_request_id +%= 1;
         writer.interface.writeAll(out_buf.items) catch |err| {
             std.debug.print("mongo-light: write error on conn {d}: {s}\n", .{ connection_id, @errorName(err) });

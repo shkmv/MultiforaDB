@@ -8,6 +8,7 @@ pub const storage = @import("storage.zig");
 pub const db = @import("db.zig");
 pub const query = @import("query.zig");
 pub const update = @import("update.zig");
+pub const index = @import("index.zig");
 
 test {
     _ = @import("bson.zig");
@@ -18,4 +19,5 @@ test {
     _ = @import("db.zig");
     _ = @import("query.zig");
     _ = @import("update.zig");
+    _ = @import("index.zig");
 }
