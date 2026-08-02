@@ -98,6 +98,10 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
     defer out_buf.deinit(server.gpa);
 
     var reply_request_id: u32 = 1;
+    // One reply for the whole connection, reset per request: its arena
+    // keeps its pages instead of being rebuilt for every command.
+    var reply = wire.Reply.init(server.gpa);
+    defer reply.deinit();
     var ctx = commands.Context{
         .gpa = server.gpa,
         .io = io,
@@ -134,8 +138,7 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
         };
         defer msg.deinit();
 
-        var reply = wire.Reply.init(server.gpa);
-        defer reply.deinit();
+        reply.reset();
 
         commands.dispatch(&ctx, &msg, &reply) catch {
             // Discard any partial reply (the client would read the first

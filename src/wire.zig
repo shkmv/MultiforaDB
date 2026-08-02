@@ -223,6 +223,18 @@ pub const Reply = struct {
         self.arena.deinit();
     }
 
+    /// Ready this reply for the next request on the same connection. The
+    /// arena keeps its pages instead of handing them back and asking the
+    /// allocator for fresh ones on every single command.
+    pub fn reset(self: *Reply) void {
+        _ = self.arena.reset(.retain_capacity);
+        // Resetting the arena invalidated every allocation made from it,
+        // including the pairs buffer — so drop it rather than reusing the
+        // (now dangling) capacity. Regrowing it just bumps the arena
+        // pointer through memory we already hold.
+        self.pairs = .empty;
+    }
+
     pub fn arena_alloc(self: *Reply) std.mem.Allocator {
         return self.arena.allocator();
     }
