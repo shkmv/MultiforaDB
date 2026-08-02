@@ -1,4 +1,4 @@
-// mongo-light core library. Public entry point for tests and the server.
+// mongo-lite core library. Public entry point for tests and the server.
 
 pub const bson = @import("bson.zig");
 pub const wire = @import("wire.zig");

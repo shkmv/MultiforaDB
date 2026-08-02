@@ -549,13 +549,13 @@ pub const Engine = struct {
                     while (doc_it.next()) |doc_entry| {
                         const duplicate = ix.add_doc(self.gpa, doc_entry.value_ptr.*, doc_entry.key_ptr.*, false) catch |err| switch (err) {
                             error.ParallelArrays => {
-                                std.debug.print("mongo-light: WARNING: index '{s}' cannot index an existing document; entry skipped\n", .{ix.name});
+                                std.debug.print("mongo-lite: WARNING: index '{s}' cannot index an existing document; entry skipped\n", .{ix.name});
                                 continue;
                             },
                             else => return err,
                         };
                         if (duplicate) {
-                            std.debug.print("mongo-light: WARNING: unique index '{s}' has duplicate keys in existing data; duplicates not enforced for existing documents\n", .{ix.name});
+                            std.debug.print("mongo-lite: WARNING: unique index '{s}' has duplicate keys in existing data; duplicates not enforced for existing documents\n", .{ix.name});
                         }
                     }
                 }
@@ -608,7 +608,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     switch (record.type) {
         storage.record_type_index_create => {
             self.register_index_from_spec(coll, doc) catch |err| {
-                std.debug.print("mongo-light: index create record failed to apply: {s}\n", .{@errorName(err)});
+                std.debug.print("mongo-lite: index create record failed to apply: {s}\n", .{@errorName(err)});
                 return;
             };
             return;
@@ -626,7 +626,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     }
 
     const id_value = doc.get("_id") orelse {
-        std.debug.print("mongo-light: log record without _id, skipping\n", .{});
+        std.debug.print("mongo-lite: log record without _id, skipping\n", .{});
         return;
     };
     const id_key = try bson.serialize_value(self.gpa, id_value);

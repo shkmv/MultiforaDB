@@ -1,4 +1,4 @@
-# mongo-light
+# mongo-lite
 
 A lightweight, embedded MongoDB-compatible document database written in
 Zig 0.16. Like SQLite, it stores everything in a single file; unlike SQLite,
@@ -11,7 +11,7 @@ driver, PyMongo — connect over TCP and just work.
 zig build                # build the server
 zig build test           # run the unit test suite
 
-zig-out/bin/mongo-light --port 27017 --db data.log
+zig-out/bin/mongo-lite --port 27017 --db data.log
 
 # in another terminal:
 mongosh --port 27017

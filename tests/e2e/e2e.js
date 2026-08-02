@@ -1,4 +1,4 @@
-// End-to-end test: official MongoDB Node.js driver against mongo-light.
+// End-to-end test: official MongoDB Node.js driver against mongo-lite.
 const { MongoClient, ObjectId } = require('mongodb');
 
 const URL = 'mongodb://127.0.0.1:27020';

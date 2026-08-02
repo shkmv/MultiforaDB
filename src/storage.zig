@@ -91,21 +91,21 @@ pub const Log = struct {
 
         while (true) {
             const len_read = self.file.readPositionalAll(self.io, chunk[0..4], pos) catch |err| {
-                std.debug.print("mongo-light: log read error at {d}: {s}\n", .{ pos, @errorName(err) });
+                std.debug.print("mongo-lite: log read error at {d}: {s}\n", .{ pos, @errorName(err) });
                 return error.InvalidLog;
             };
             if (len_read == 0) return; // clean end
             if (len_read < 4) return; // torn tail
             const total: u32 = std.mem.readInt(u32, chunk[0..4], .little);
             if (total < header_len) {
-                std.debug.print("mongo-light: corrupt record length {d} at {d}\n", .{ total, pos });
+                std.debug.print("mongo-lite: corrupt record length {d} at {d}\n", .{ total, pos });
                 return error.InvalidLog;
             }
             const payload_len: usize = total - 4;
             // Documents up to maxBsonObjectSize are legal; anything larger is
             // corruption. Covers a hostile length prefix from a truncated file.
             if (payload_len > max_record_payload) {
-                std.debug.print("mongo-light: record too large at {d}\n", .{pos});
+                std.debug.print("mongo-lite: record too large at {d}\n", .{pos});
                 return error.InvalidLog;
             }
             const payload = if (payload_len <= chunk.len) chunk[0..payload_len] else blk: {
@@ -132,7 +132,7 @@ pub const Log = struct {
             const doc = try self.gpa.create(bson.Document);
             doc.* = bson.Document.parse(self.gpa, doc_bytes) catch {
                 self.gpa.destroy(doc);
-                std.debug.print("mongo-light: unparseable doc in log at {d}\n", .{pos});
+                std.debug.print("mongo-lite: unparseable doc in log at {d}\n", .{pos});
                 return error.InvalidLog;
             };
             try callback(ctx, .{

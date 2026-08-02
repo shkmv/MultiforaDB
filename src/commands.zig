@@ -131,11 +131,17 @@ fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("maxWireVersion", .{ .int32 = 8 });
     try reply.put("readOnly", .{ .bool = false });
 
-    const oid = ctx.oid_gen.new(ctx.io);
-    const tv = try reply.arena_alloc().alloc(bson.Pair, 2);
-    tv[0] = .{ .key = "processId", .value = .{ .object_id = oid } };
-    tv[1] = .{ .key = "counter", .value = .{ .int64 = 0 } };
-    try reply.put("topologyVersion", .{ .doc = tv });
+    // Deliberately no `topologyVersion`. A driver treats its presence as
+    // "this server supports the streaming (awaitable) hello protocol" and
+    // switches monitoring to an exhaust hello: it sends one hello with
+    // maxAwaitTimeMS and the OP_MSG exhaustAllowed flag, then expects a
+    // stream of unsolicited replies each carrying moreToCome. We answer
+    // once with moreToCome clear and go back to reading, so the driver
+    // fails the heartbeat ("Server ended moreToCome unexpectedly"), drops
+    // the connection and resets its pool — a connect/disconnect loop once
+    // per heartbeat, which is what MongoDB Compass showed. Omitting the
+    // field keeps monitoring on the polling path, which we do implement,
+    // and matches maxWireVersion 8: streaming hello arrived in wire 9.
 }
 
 fn cmd_hello(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
@@ -156,7 +162,7 @@ fn cmd_ping(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
 
 fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("version", .{ .string = "4.4.0" });
-    try reply.put("gitVersion", .{ .string = "mongo-light" });
+    try reply.put("gitVersion", .{ .string = "mongo-lite" });
     try reply.put("versionArray", .{ .array = try int_array(reply, &.{ 4, 4, 0, 0 }) });
     try reply.put("openssl", .{ .doc = &.{} });
     try reply.put("loaderFlags", .{ .string = "" });
@@ -213,7 +219,7 @@ fn cmd_host_info(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
 
 fn cmd_get_cmd_line_opts(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     const argv = try reply.arena_alloc().alloc(bson.Pair, 2);
-    argv[0] = .{ .key = "dbpath", .value = .{ .string = "mongo-light.log" } };
+    argv[0] = .{ .key = "dbpath", .value = .{ .string = "mongo-lite.log" } };
     argv[1] = .{ .key = "port", .value = .{ .int32 = 27017 } };
     try reply.put("argv", .{ .array = &.{} });
     try reply.put("parsed", .{ .doc = argv });
@@ -1361,6 +1367,28 @@ test "ping and hello replies parse" {
     const primary = bson.get_pair(reply2.pairs.items, "isWritablePrimary").?;
     try testing.expect(primary.bool);
     try testing.expectEqual(@as(i32, 8), bson.get_pair(reply2.pairs.items, "maxWireVersion").?.int32);
+}
+
+test "handshake does not advertise the streaming hello protocol" {
+    // `topologyVersion` in a hello/isMaster reply tells the driver it may
+    // monitor with an exhaust hello and expect moreToCome replies we never
+    // send; the driver then kills the connection every heartbeat.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    for ([_][]const u8{ "hello", "isMaster", "ismaster" }) |cmd| {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg(cmd, .null, &.{});
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
+        try testing.expect(bson.get_pair(reply.pairs.items, "topologyVersion") == null);
+    }
 }
 
 test "unknown command gives CommandNotFound" {
