@@ -216,6 +216,9 @@ above is recorded in `tests/e2e/results/phase1.txt`.
 
 ### What is left (highest impact first)
 
+Each is written up with its design decisions, ordering constraints and
+traps in [ROADMAP.md](ROADMAP.md).
+
 1. **Compress the log** — the largest remaining gap (×11). Payloads are
    stored raw. A block-framed format with an LZ4 block codec would shrink
    highly compressible workloads massively; note Zig 0.16 ships zstd
