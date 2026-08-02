@@ -360,6 +360,76 @@ pub const Engine = struct {
         return true;
     }
 
+    /// Delete every document expired as of `now_ms` (Unix milliseconds)
+    /// under some TTL index, and return how many were deleted. Callers must
+    /// hold the write lock; the server's monitor coroutine (src/server.zig)
+    /// is the only caller in production, tests call it with a fixed clock.
+    ///
+    /// Each expiry goes through `remove`, so it is logged and fsynced like
+    /// any other delete and survives a restart. Expiry is therefore coarse
+    /// by design (as in MongoDB): an expired document stays visible until
+    /// the next sweep.
+    pub fn ttl_sweep(self: *Engine, now_ms: i64) !usize {
+        var deleted: usize = 0;
+        // Ids are duped rather than aliased: `remove` frees the docs-map key
+        // that `Entry.id` points at, which would leave the rest of the batch
+        // pointing into freed memory.
+        var ids: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (ids.items) |id| self.gpa.free(id);
+            ids.deinit(self.gpa);
+        }
+
+        var db_it = self.dbs.iterator();
+        while (db_it.next()) |db_entry| {
+            var coll_it = db_entry.value_ptr.collections.iterator();
+            while (coll_it.next()) |coll_entry| {
+                for (ids.items) |id| self.gpa.free(id);
+                ids.clearRetainingCapacity();
+
+                for (coll_entry.value_ptr.indexes.items) |*ix| {
+                    const ttl = ix.ttl orelse continue;
+                    const cutoff: i128 = @as(i128, now_ms) - @as(i128, ttl) * 1000;
+                    for (ix.entries.items) |e| {
+                        // The type test cannot be a range lookup: bson
+                        // compare order ranks datetime above null, numbers
+                        // and strings, so a datetime upper bound would also
+                        // select every value of a lesser type.
+                        if (e.key[0] != .datetime) continue;
+                        if (@as(i128, e.key[0].datetime) > cutoff) continue;
+                        try ids.append(self.gpa, try self.gpa.dupe(u8, e.id));
+                    }
+                }
+                if (ids.items.len == 0) continue;
+
+                // One document can be expired by several entries (an array
+                // of dates) or by several TTL indexes.
+                std.mem.sort([]u8, ids.items, {}, less_id_bytes);
+                var w: usize = 1;
+                for (ids.items[1..]) |id| {
+                    if (std.mem.eql(u8, id, ids.items[w - 1])) {
+                        self.gpa.free(id);
+                    } else {
+                        ids.items[w] = id;
+                        w += 1;
+                    }
+                }
+                ids.items.len = w;
+
+                // `remove` only mutates the collection's docs map and index
+                // entries, never the dbs/collections maps, so both iterators
+                // above stay valid.
+                for (ids.items) |id| {
+                    if (try self.remove(db_entry.key_ptr.*, coll_entry.key_ptr.*, id)) deleted += 1;
+                }
+            }
+        }
+        // A TTL-only workload never reaches the threshold check in `upsert`,
+        // so the log would otherwise grow without bound.
+        if (deleted > 0) try self.maybe_compact();
+        return deleted;
+    }
+
     pub fn database_names(self: *Engine, out: *std.ArrayListUnmanaged([]const u8)) !void {
         var it = self.dbs.iterator();
         while (it.next()) |entry| try out.append(self.gpa, entry.key_ptr.*);
@@ -504,6 +574,10 @@ pub const Engine = struct {
         committed = true;
     }
 };
+
+fn less_id_bytes(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
 
 fn parent_dir(path: []const u8) []const u8 {
     const last = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
@@ -826,16 +900,19 @@ test "concurrent readers and writers on a threaded Io" {
 
 /// A spec document for a single-path index, built by serializing and
 /// re-parsing so the pairs are arena-owned.
-fn index_spec(gpa: std.mem.Allocator, path: []const u8, name: []const u8, unique: bool, sparse: bool) !bson.Document {
+fn index_spec(gpa: std.mem.Allocator, path: []const u8, name: []const u8, unique: bool, sparse: bool, ttl: ?i64) !bson.Document {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(gpa);
-    const pairs = [_]bson.Pair{
+    var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    defer pairs.deinit(gpa);
+    try pairs.appendSlice(gpa, &.{
         .{ .key = "key", .value = .{ .doc = &.{.{ .key = path, .value = .{ .int32 = 1 } }} } },
         .{ .key = "name", .value = .{ .string = name } },
         .{ .key = "unique", .value = .{ .bool = unique } },
         .{ .key = "sparse", .value = .{ .bool = sparse } },
-    };
-    try bson.write_doc(&pairs, gpa, &out);
+    });
+    if (ttl) |secs| try pairs.append(gpa, .{ .key = "expireAfterSeconds", .value = .{ .int64 = secs } });
+    try bson.write_doc(pairs.items, gpa, &out);
     return bson.Document.parse(gpa, out.items);
 }
 
@@ -874,7 +951,7 @@ test "unique index enforced on insert, replace, and upsert-conflict" {
     var engine = try Engine.open(gpa, io, tmp.path);
     defer engine.deinit();
 
-    var spec = try index_spec(gpa, "email", "email_1", true, false);
+    var spec = try index_spec(gpa, "email", "email_1", true, false, null);
     defer spec.deinit();
     try engine.lock();
     _ = try engine.create_index("app", "users", &spec);
@@ -919,7 +996,7 @@ test "index maintained across update and delete" {
     var engine = try Engine.open(gpa, io, tmp.path);
     defer engine.deinit();
 
-    var spec = try index_spec(gpa, "a", "a_1", false, false);
+    var spec = try index_spec(gpa, "a", "a_1", false, false, null);
     defer spec.deinit();
     try engine.lock();
     _ = try engine.create_index("app", "items", &spec);
@@ -969,7 +1046,7 @@ test "index survives reopen and compaction" {
         var engine = try Engine.open(gpa, io, tmp.path);
         defer engine.deinit();
         engine.compact_threshold = 1; // every write compacts
-        var spec = try index_spec(gpa, "email", "email_1", false, false);
+        var spec = try index_spec(gpa, "email", "email_1", false, false, null);
         defer spec.deinit();
         try engine.lock();
         _ = try engine.create_index("app", "users", &spec);
@@ -1002,7 +1079,7 @@ test "index drop survives reopen" {
     {
         var engine = try Engine.open(gpa, io, tmp.path);
         defer engine.deinit();
-        var spec = try index_spec(gpa, "email", "email_1", false, false);
+        var spec = try index_spec(gpa, "email", "email_1", false, false, null);
         defer spec.deinit();
         try engine.lock();
         _ = try engine.create_index("app", "users", &spec);
@@ -1032,7 +1109,7 @@ test "drop_collection frees indexes; log without index records replays" {
     {
         var engine = try Engine.open(gpa, io, tmp.path);
         defer engine.deinit();
-        var spec = try index_spec(gpa, "email", "email_1", false, false);
+        var spec = try index_spec(gpa, "email", "email_1", false, false, null);
         defer spec.deinit();
         try engine.lock();
         _ = try engine.create_index("app", "users", &spec);
@@ -1062,4 +1139,151 @@ test "drop_collection frees indexes; log without index records replays" {
     try testing.expectEqual(@as(usize, 1), users.indexes.items.len);
     try testing.expectEqual(@as(usize, 1), try index_count(gpa, &engine2, "app", "users", "email_1", .{ .string = "a@x.io" }));
     engine2.unlock();
+}
+
+/// A document with an `expireAt` field of any type (omitted when null).
+fn doc_with_expire(gpa: std.mem.Allocator, id: i32, expire: ?bson.Value) !bson.Document {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const n: usize = if (expire == null) 1 else 2;
+    const pairs = try arena.allocator().alloc(bson.Pair, n);
+    pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
+    if (expire) |v| {
+        const value = switch (v) {
+            .string => |s| bson.Value{ .string = try arena.allocator().dupe(u8, s) },
+            else => v,
+        };
+        pairs[1] = .{ .key = try arena.allocator().dupe(u8, "expireAt"), .value = value };
+    }
+    return .{ .arena = arena, .pairs = pairs };
+}
+
+test "ttl_sweep deletes expired documents and the deletion survives reopen" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    // A fixed clock: the sweep takes `now` as a parameter precisely so the
+    // test does not depend on the wall clock.
+    const now_ms: i64 = 1_700_000_000_000;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        var spec = try index_spec(gpa, "expireAt", "expireAt_1", false, false, 60);
+        defer spec.deinit();
+        try engine.lock();
+        defer engine.unlock();
+        _ = try engine.create_index("app", "sessions", &spec);
+
+        const docs = [_]struct { id: i32, expire: ?bson.Value }{
+            .{ .id = 1, .expire = .{ .datetime = now_ms - 120_000 } }, // long expired
+            .{ .id = 2, .expire = .{ .datetime = now_ms - 60_000 } }, // exactly at the cutoff
+            .{ .id = 3, .expire = .{ .datetime = now_ms - 30_000 } }, // not yet
+            .{ .id = 4, .expire = .{ .datetime = now_ms + 3_600_000 } }, // future
+            .{ .id = 5, .expire = .{ .string = "tomorrow" } }, // not a date: never expires
+            .{ .id = 6, .expire = null }, // no field: indexed as null
+        };
+        for (docs) |d| {
+            var doc = try doc_with_expire(gpa, d.id, d.expire);
+            defer doc.deinit();
+            try engine.insert("app", "sessions", &doc, &env.gen);
+        }
+        const coll = engine.get_collection("app", "sessions").?;
+        try testing.expectEqual(@as(usize, 6), coll.docs.count());
+        try testing.expectEqual(@as(usize, 6), coll.indexes.items[0].entries.items.len);
+
+        // The cutoff is inclusive: doc 2 goes with doc 1.
+        try testing.expectEqual(@as(usize, 2), try engine.ttl_sweep(now_ms));
+        try testing.expectEqual(@as(usize, 4), coll.docs.count());
+        try testing.expectEqual(@as(usize, 4), coll.indexes.items[0].entries.items.len);
+        try testing.expectEqual(@as(usize, 0), try index_count(gpa, &engine, "app", "sessions", "expireAt_1", .{ .datetime = now_ms - 120_000 }));
+        // The string and the missing field are untouched by any sweep.
+        try testing.expectEqual(@as(usize, 1), try index_count(gpa, &engine, "app", "sessions", "expireAt_1", .{ .string = "tomorrow" }));
+        try testing.expectEqual(@as(usize, 1), try index_count(gpa, &engine, "app", "sessions", "expireAt_1", .null));
+
+        // Idempotent: nothing else is expired at the same instant.
+        try testing.expectEqual(@as(usize, 0), try engine.ttl_sweep(now_ms));
+        // An hour later doc 3 has expired too; doc 4 still has not.
+        try testing.expectEqual(@as(usize, 1), try engine.ttl_sweep(now_ms + 3_000_000));
+        try testing.expectEqual(@as(usize, 3), coll.docs.count());
+    }
+
+    // Sweeps go through `remove`, so they are logged: the deletions hold
+    // across a restart, and the TTL index comes back with its expiry.
+    var engine2 = try Engine.open(gpa, io, tmp.path);
+    defer engine2.deinit();
+    try engine2.lock();
+    defer engine2.unlock();
+    const coll = engine2.get_collection("app", "sessions").?;
+    try testing.expectEqual(@as(usize, 3), coll.docs.count());
+    try testing.expectEqual(@as(usize, 1), coll.indexes.items.len);
+    try testing.expectEqual(@as(?i64, 60), coll.indexes.items[0].ttl);
+    try testing.expectEqual(@as(usize, 3), coll.indexes.items[0].entries.items.len);
+    for ([_]i32{ 1, 2, 3 }) |id| {
+        const id_key = try bson.serialize_value(gpa, bson.Value{ .int32 = id });
+        defer gpa.free(id_key);
+        try testing.expect(engine2.get_doc("app", "sessions", id_key) == null);
+    }
+    const alive = try bson.serialize_value(gpa, bson.Value{ .int32 = 4 });
+    defer gpa.free(alive);
+    try testing.expect(engine2.get_doc("app", "sessions", alive) != null);
+}
+
+test "ttl_sweep spans collections and several TTL indexes on one collection" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+    const now_ms: i64 = 1_700_000_000_000;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+    try engine.lock();
+    defer engine.unlock();
+
+    // Two TTL indexes over the same collection (MongoDB allows this): one
+    // document is expired by both, and must only be deleted once.
+    var spec_a = try index_spec(gpa, "expireAt", "expireAt_1", false, false, 60);
+    defer spec_a.deinit();
+    var spec_b = try index_spec(gpa, "seenAt", "seenAt_1", false, false, 10);
+    defer spec_b.deinit();
+    _ = try engine.create_index("app", "sessions", &spec_a);
+    _ = try engine.create_index("app", "sessions", &spec_b);
+
+    var both = try bson.Document.alloc(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "expireAt", .value = .{ .datetime = now_ms - 120_000 } },
+        .{ .key = "seenAt", .value = .{ .datetime = now_ms - 120_000 } },
+    });
+    defer both.deinit();
+    try engine.insert("app", "sessions", &both, &env.gen);
+
+    // A second collection with its own TTL index, and a plain collection
+    // that no sweep may touch.
+    var spec_c = try index_spec(gpa, "at", "at_1", false, false, 0);
+    defer spec_c.deinit();
+    _ = try engine.create_index("app", "events", &spec_c);
+    var ev = try bson.Document.alloc(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 2 } },
+        // expireAfterSeconds 0: expires at exactly the stored instant.
+        .{ .key = "at", .value = .{ .datetime = now_ms } },
+    });
+    defer ev.deinit();
+    try engine.insert("app", "events", &ev, &env.gen);
+    var plain = try make_doc(gpa, 3, "keep");
+    defer plain.deinit();
+    try engine.insert("other", "plain", &plain, &env.gen);
+
+    try testing.expectEqual(@as(usize, 2), try engine.ttl_sweep(now_ms));
+    try testing.expectEqual(@as(usize, 0), engine.get_collection("app", "sessions").?.docs.count());
+    try testing.expectEqual(@as(usize, 0), engine.get_collection("app", "events").?.docs.count());
+    try testing.expectEqual(@as(usize, 1), engine.get_collection("other", "plain").?.docs.count());
 }

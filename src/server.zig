@@ -16,6 +16,10 @@ pub const Server = struct {
     connection_counter: std.atomic.Value(u32),
     engine: *db.Engine,
     start_time: std.Io.Timestamp,
+    /// Seconds between TTL sweeps; 0 leaves the monitor unspawned. Signed
+    /// because that is what std.Io.Duration.fromSeconds takes — the CLI
+    /// rejects negatives.
+    ttl_sweep_secs: i64,
 
     pub fn run(self: *Server) !void {
         // Unbounded async limit: connection handlers otherwise fall back to
@@ -36,6 +40,10 @@ pub const Server = struct {
         var group: std.Io.Group = .init;
         defer group.cancel(io);
 
+        // The TTL monitor is just another member of the connection group, so
+        // the `group.cancel` above stops it with everything else.
+        if (self.ttl_sweep_secs > 0) group.async(io, ttl_monitor, .{ io, self });
+
         while (true) {
             const stream = listener.accept(io) catch |err| switch (err) {
                 error.Canceled => return,
@@ -48,6 +56,27 @@ pub const Server = struct {
         }
     }
 };
+
+/// Expire documents under TTL indexes every `ttl_sweep_secs` seconds, until
+/// the group is canceled. Sweeping takes the engine's write lock, so it is
+/// serialized with commands exactly like any other write; a sweep failure is
+/// logged rather than fatal, since the next one will retry.
+fn ttl_monitor(io: std.Io, server: *Server) error{Canceled}!void {
+    const interval: std.Io.Duration = .fromSeconds(server.ttl_sweep_secs);
+    while (true) {
+        // Sleep first: at startup the engine has just replayed the log, and
+        // an immediate sweep would race the listener's first connections for
+        // the write lock.
+        try std.Io.sleep(io, interval, .awake);
+        try server.engine.lock();
+        defer server.engine.unlock();
+        const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        _ = server.engine.ttl_sweep(now_ms) catch |err| {
+            std.debug.print("mongo-light: TTL sweep failed: {s}\n", .{@errorName(err)});
+            continue;
+        };
+    }
+}
 
 /// Entry point required by `Group.async`: must return only `error.Canceled`.
 fn handle_connection(io: std.Io, stream: std.Io.net.Stream, server: *Server) error{Canceled}!void {

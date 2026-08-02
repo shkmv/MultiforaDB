@@ -32,6 +32,8 @@ pub const ErrorCode = enum(i32) {
     internal_error = 1,
     invalid_pipeline_operator = 40324,
     index_options_conflict = 85,
+    cannot_create_index = 67,
+    invalid_index_specification_option = 197,
 };
 
 /// Which lock (if any) a command needs on the engine. Contract: only
@@ -344,7 +346,19 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
             const is_id_index = key_pairs.len == 1 and ((only == .int32 and only.int32 == 1) or
                 (only == .int64 and only.int64 == 1) or
                 (only == .double and only.double == 1.0));
-            if (is_id_index) continue;
+            if (is_id_index) {
+                // The no-op must not swallow options that would change what
+                // the index does — MongoDB rejects a TTL _id index rather
+                // than quietly ignoring the expiry.
+                if (bson.get_pair(spec, "expireAfterSeconds") != null) {
+                    return reply.put_error(
+                        @intFromEnum(ErrorCode.invalid_index_specification_option),
+                        "InvalidIndexSpecificationOption",
+                        "the field 'expireAfterSeconds' is not valid for an _id index specification",
+                    );
+                }
+                continue;
+            }
             return bad_value(reply, "cannot create a secondary index on the _id field");
         }
         const name = bson.get_pair(spec, "name") orelse bson.Value.null;
@@ -355,6 +369,16 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         const spec_doc = bson.Document{ .arena = undefined, .pairs = spec };
         _ = ctx.engine.create_index(db_name, coll_name, &spec_doc) catch |err| switch (err) {
             error.InvalidIndexSpec => return bad_value(reply, "invalid index spec"),
+            error.TtlOnCompoundIndex => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                "TTL indexes are single-field indexes, compound indexes do not support TTL",
+            ),
+            error.InvalidExpireAfterSeconds => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                "TTL index 'expireAfterSeconds' option must be a whole number between 0 and 2147483647",
+            ),
             error.IndexOptionsConflict => return reply.put_error(@intFromEnum(ErrorCode.index_options_conflict), "IndexOptionsConflict", "index already exists with a different specification"),
             error.DuplicateKeyIndex => {
                 const ix_name = if (name == .string) name.string else "index";
@@ -1640,6 +1664,90 @@ test "createIndexes, listIndexes, dropIndexes, and idempotent re-create" {
         try dispatch(&ctx, &msg, &reply);
         try testing.expectEqual(@as(i32, 72), bson.get_pair(reply.pairs.items, "code").?.int32);
     }
+}
+
+test "TTL index round-trips through createIndexes/listIndexes; bad specs give 67" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+
+    // A driver sends expireAfterSeconds as a double.
+    try dispatch_create_index(&tdb, io, "sessions", .{ .doc = &.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "expireAt", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "name", .value = .{ .string = "expireAt_1" } },
+        .{ .key = "expireAfterSeconds", .value = .{ .double = 60.0 } },
+    } });
+    try testing.expectEqual(@as(?i64, 60), tdb.engine.get_collection("test", "sessions").?.indexes.items[0].ttl);
+
+    // listIndexes reports it back.
+    {
+        var ctx = tdb.ctx(io);
+        var msg = try parse_fake_msg("listIndexes", .{ .string = "sessions" }, &.{});
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const cursor = bson.get_pair(reply.pairs.items, "cursor").?;
+        const batch = bson.get_pair(cursor.doc, "firstBatch").?.array;
+        try testing.expectEqual(@as(usize, 2), batch.len);
+        try testing.expectEqual(@as(i32, 60), bson.get_pair(batch[1].doc, "expireAfterSeconds").?.int32);
+        // The _id_ entry never carries one.
+        try testing.expect(bson.get_pair(batch[0].doc, "expireAfterSeconds") == null);
+    }
+
+    // Same name and key, different expiry: IndexOptionsConflict, as in
+    // MongoDB (changing it is a collMod, which this server does not have).
+    const bad = [_]struct { spec: bson.Value, code: i32 }{
+        .{ .code = 85, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "expireAt", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "name", .value = .{ .string = "expireAt_1" } },
+            .{ .key = "expireAfterSeconds", .value = .{ .int32 = 90 } },
+        } } },
+        // TTL on a compound key.
+        .{ .code = 67, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{
+                .{ .key = "a", .value = .{ .int32 = 1 } },
+                .{ .key = "b", .value = .{ .int32 = 1 } },
+            } } },
+            .{ .key = "expireAfterSeconds", .value = .{ .int32 = 60 } },
+        } } },
+        // Negative and non-numeric expiries.
+        .{ .code = 67, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "expireAfterSeconds", .value = .{ .int32 = -1 } },
+        } } },
+        .{ .code = 67, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "expireAfterSeconds", .value = .{ .string = "60" } },
+        } } },
+        // Past MongoDB's 2147483647 bound.
+        .{ .code = 67, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "expireAfterSeconds", .value = .{ .int64 = index.max_expire_after_seconds + 1 } },
+        } } },
+        // {_id: 1} is otherwise an idempotent no-op, but an expiry on it
+        // would be silently dropped, so it is rejected instead.
+        .{ .code = 197, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "expireAfterSeconds", .value = .{ .int32 = 60 } },
+        } } },
+    };
+    for (bad) |case| {
+        var ctx = tdb.ctx(io);
+        const specs = [_]bson.Value{case.spec};
+        var msg = try parse_fake_msg("createIndexes", .{ .string = "sessions" }, &.{
+            .{ .key = "indexes", .value = .{ .array = &specs } },
+        });
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqual(case.code, bson.get_pair(reply.pairs.items, "code").?.int32);
+    }
+    // Nothing partial was registered by the rejected specs.
+    try testing.expectEqual(@as(usize, 1), tdb.engine.get_collection("test", "sessions").?.indexes.items.len);
 }
 
 test "unique index constraint returns 11000 through insert and update" {

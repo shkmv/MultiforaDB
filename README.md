@@ -39,8 +39,9 @@ mongosh --port 27017
   classes, groups, alternation, `i`/`s` options) `$not` `$and` `$or` `$nor`
   `$size` `$all` `$elemMatch`, with dot paths and array multikey semantics.
 - **Secondary indexes**: `createIndex`/`listIndexes`/`dropIndex` via the
-  three driver commands, single-field and compound, with `unique` and
-  `sparse` options, persisted in the log and rebuilt on open (compaction
+  three driver commands, single-field and compound, with `unique`,
+  `sparse` and `expireAfterSeconds` (TTL) options, persisted in the log
+  and rebuilt on open (compaction
   re-emits them). The query planner turns equality / `$in` / range
   predicates into index lookups across `find`, `count`, `update`,
   `delete`, `findAndModify`, and a leading `$match` in `aggregate`; every
@@ -68,13 +69,13 @@ src/
   bson.zig     BSON parse/serialize, ObjectId, canonical comparison order
   wire.zig     OP_MSG/OP_QUERY framing, message + reply builders
   commands.zig command dispatch (hello, CRUD, aggregate, admin, indexes)
-  server.zig   TCP accept loop, per-connection handlers
+  server.zig   TCP accept loop, per-connection handlers, TTL sweep monitor
   db.zig       in-memory engine: db → collection → _id → document maps
   storage.zig  append-only log: records, replay, CRC validation
   query.zig    filter matcher, regex engine, sort, projection
   index.zig    secondary indexes: entries, search, query planner
   update.zig   update operators with dot-path navigation
-  main.zig     CLI: --port, --bind, --db
+  main.zig     CLI: --port, --bind, --db, --ttl-sweep-secs
 ```
 
 ## Indexes
@@ -91,6 +92,18 @@ the query planner to narrow scans.
 - **Options**: `unique` (a conflicting write fails with E11000 naming the
   index; per-document entries are deduped first, so `{a: [1,1]}` is legal)
   and `sparse` (documents missing an indexed field are skipped).
+- **TTL**: `createIndex({expireAt: 1}, {expireAfterSeconds: 60})` deletes a
+  document once its indexed date is that many seconds old. A background
+  sweeper runs every `--ttl-sweep-secs` seconds (default 60, `0` disables
+  it) and deletes through the ordinary write path, so each expiry is logged
+  and fsynced and holds across a restart. As in MongoDB the option is
+  single-field only (a compound key is `CannotCreateIndex`, code 67),
+  `expireAfterSeconds` must be a whole number in `[0, 2147483647]` (`0`
+  means "expire at the stored instant"), a non-date value at the path never
+  expires, an array of dates expires on its earliest member, and expiry is
+  coarse: a document stays visible until the next sweep. Changing the
+  expiry of an existing index is `IndexOptionsConflict` — `collMod` is not
+  implemented.
 - **Multikey**: an array at an indexed path is indexed as a whole *and*
   element-wise, mirroring the query matcher exactly, so both
   `{tags: "a"}` and `{tags: ["a","b"]}` hit the index. A compound index
@@ -106,9 +119,9 @@ the query planner to narrow scans.
   serialization-ambiguous (int32 1, int64 1, double 1.0 compare equal but
   hash differently — those fall back to a scan, as do string/symbol/code).
 
-v1 limits: no index-accelerated sort, no hashed/text/geo/TTL/partial
-indexes, and entry insert/removal is O(n) (a sorted array) — fine for a
-light database, with a B-tree or id→entry map as the follow-up.
+v1 limits: no index-accelerated sort, no hashed/text/geo/partial indexes,
+and entry insert/removal is O(n) (a sorted array) — fine for a light
+database, with a B-tree or id→entry map as the follow-up.
 
 ## Not (yet) implemented
 
