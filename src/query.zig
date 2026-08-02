@@ -604,7 +604,7 @@ pub fn project(arena: std.mem.Allocator, doc: *const bson.Document, proj: *const
     for (proj.pairs) |p| {
         if (std.mem.eql(u8, p.key, "_id")) continue;
         non_id_count += 1;
-        const flag = projection_flag(p.value);
+        const flag = truthy(p.value);
         inclusion = if (inclusion == null) flag else inclusion;
     }
 
@@ -614,7 +614,7 @@ pub fn project(arena: std.mem.Allocator, doc: *const bson.Document, proj: *const
         // Inclusion list: _id unless excluded, plus listed paths.
         var include_id = true;
         if (bson.get_pair(proj.pairs, "_id")) |idv| {
-            include_id = projection_flag(idv);
+            include_id = truthy(idv);
         }
         if (include_id) {
             if (bson.get_pair(doc.pairs, "_id")) |idv| {
@@ -623,7 +623,7 @@ pub fn project(arena: std.mem.Allocator, doc: *const bson.Document, proj: *const
         }
         for (proj.pairs) |p| {
             if (std.mem.eql(u8, p.key, "_id")) continue;
-            if (!projection_flag(p.value)) continue;
+            if (!truthy(p.value)) continue;
             try project_path(arena, doc.pairs, p.key, out);
         }
     } else {
@@ -631,7 +631,7 @@ pub fn project(arena: std.mem.Allocator, doc: *const bson.Document, proj: *const
         for (doc.pairs) |p| {
             if (std.mem.eql(u8, p.key, "_id")) {
                 var excluded = false;
-                if (bson.get_pair(proj.pairs, "_id")) |idv| excluded = !projection_flag(idv);
+                if (bson.get_pair(proj.pairs, "_id")) |idv| excluded = !truthy(idv);
                 if (excluded) continue;
             }
             if (is_excluded(proj, p.key)) continue;
@@ -673,7 +673,9 @@ fn has_deeper_exclusion(proj: *const bson.Document, key: []const u8) bool {
     return false;
 }
 
-fn projection_flag(v: bson.Value) bool {
+/// MongoDB's truthiness for an option/flag value (projection flags, index
+/// spec options).
+pub fn truthy(v: bson.Value) bool {
     return switch (v) {
         .bool => |b| b,
         .int32 => |i| i != 0,

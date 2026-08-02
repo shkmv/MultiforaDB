@@ -458,9 +458,16 @@ fn write_array(items: []const Value, gpa: std.mem.Allocator, out: *std.ArrayList
 pub fn serialize_value(gpa: std.mem.Allocator, v: Value) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.append(gpa, v.type_tag());
-    try write_value(v, gpa, &out);
+    try write_serialized_value(v, gpa, &out);
     return out.toOwnedSlice(gpa);
+}
+
+/// Append the serialized-key bytes of `v` (type tag + payload) to `out`. The
+/// appending form of serialize_value, for callers reusing one scratch buffer
+/// across many keys.
+pub fn write_serialized_value(v: Value, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
+    try out.append(gpa, v.type_tag());
+    try write_value(v, gpa, out);
 }
 
 /// Deep-copy a value into `arena`, so the copy is self-contained.
