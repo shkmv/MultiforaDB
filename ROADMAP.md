@@ -1,6 +1,10 @@
 # Remaining performance work
 
-Five items, in dependency order. Each is sized to be landed and verified on
+Status: **item 1 (B+tree over the encoded keys) is done** — landed and
+verified in `tests/e2e/results/phase2.txt` (updateMany 17.3 → 1.8 ms,
+createIndex 62 → 51 ms). Its dependents (items 2 and 4) now stand on a
+tree instead of a sorted array. Five items below, in dependency order.
+Each is sized to be landed and verified on
 its own; the ordering constraints between them are the load-bearing part, so
 read those before picking one up.
 
@@ -43,7 +47,28 @@ touching indexes needs `e2e3.js` and `e2e4.js`.
 
 ---
 
-## 1. B-tree over the encoded keys
+---
+
+## 1. B-tree over the encoded keys — DONE
+
+Landed as a B+tree in `src/index.zig`: fixed 4 KiB slotted pages in a flat
+u32-addressed `ArrayListUnmanaged(Node)`, an append-only overflow slab for
+records longer than a quarter page (BSON strings reach 16 MB), leaves
+linked for ordered iteration, bulk bottom-up packing for
+`append_doc_entries` + `finish_bulk`, `remove_doc` regenerating entries
+and removing them with a descent plus a leaf-local edit, and no
+rebalancing on delete (empty leaves are unlinked and dropped; internal
+nodes may carry one child). The flat node array stays the contiguous byte
+range that item 4 can write into a checkpoint. Deletes abandon dead pages
+rather than reusing them, so node memory peaks at the tree's peak size,
+exactly what the old entry array's capacity did.
+
+Recorded deltas vs `tests/e2e/results/phase1.txt`: `updateMany` 17.3 →
+1.8 ms (2.8x slower than MongoDB → 3.7x faster), `createIndex` 62.4 →
+50.8 ms. Verified with `zig build test` (ReleaseFast and ReleaseSafe), the
+crash pair, `e2e3.js`/`e2e4.js`/`e2e6.js`, plus a 50k-entry stress (bulk
+build, random inserts, random deletes, full drain) and a spill stress
+(2 KiB keys through splits and internal nodes).
 
 **Why.** Index entries live in one sorted array, so inserting an entry
 memmoves the tail. Building an index is fine (entries are appended and sorted
