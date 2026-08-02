@@ -98,6 +98,13 @@ fn field_matches(gpa: std.mem.Allocator, path: []const u8, expected: bson.Value,
         }
         return true;
     }
+    // Bare BSON regex value: {field: /re/} behaves like {$regex: "re"}.
+    if (expected == .regex) {
+        for (candidates.items) |a| {
+            if (a == .string and regex_match(expected.regex.pattern, expected.regex.options, a.string)) return true;
+        }
+        return false;
+    }
     // Bare equality — matches if any candidate equals the expected value.
     for (candidates.items) |actual| {
         if (bson.compare(actual, expected) == .eq) return true;
@@ -274,6 +281,21 @@ fn collect_from_value(gpa: std.mem.Allocator, v: bson.Value, path: []const u8, o
     switch (v) {
         .doc => |pairs| try collect_values(gpa, pairs, path, out, depth),
         .array => |items| {
+            // Numeric first segment: address an element by index ("tags.0").
+            var pit = std.mem.splitScalar(u8, path, '.');
+            const seg = pit.next() orelse return;
+            if (std.fmt.parseInt(usize, seg, 10)) |idx| {
+                if (idx < items.len) {
+                    const rest = pit.rest();
+                    if (rest.len == 0) {
+                        if (depth < 8) try out.append(gpa, items[idx]);
+                    } else {
+                        try collect_from_value(gpa, items[idx], rest, out, depth + 1);
+                    }
+                }
+                return;
+            } else |_| {}
+            // Multikey semantics: descend into embedded documents of the array.
             for (items) |item| {
                 switch (item) {
                     .doc => try collect_values(gpa, item.doc, path, out, depth),
@@ -826,6 +848,23 @@ test "dot path filters" {
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "user.profile.age", .value = .{ .int32 = 25 } }}), &d));
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "user.profile.age", .value = .{ .int32 = 26 } }}), &d));
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "items.sku", .value = .{ .string = "y" } }}), &d));
+}
+
+test "array index dot path and bare regex value" {
+    const d = doc_of(&.{
+        .{ .key = "tags", .value = .{ .array = &.{
+            .{ .string = "c" },
+            .{ .string = "a" },
+        } } },
+        .{ .key = "name", .value = .{ .string = "carol" } },
+    });
+    // tags.0 addresses the first element.
+    try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "tags.0", .value = .{ .string = "c" } }}), &d));
+    try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "tags.1", .value = .{ .string = "c" } }}), &d));
+    try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "tags.5", .value = .{ .string = "c" } }}), &d));
+    // Bare BSON regex value behaves like {$regex: "re"}.
+    try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .regex = .{ .pattern = "^c", .options = "" } } }}), &d));
+    try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .regex = .{ .pattern = "^z", .options = "" } } }}), &d));
 }
 
 test "sort compares by BSON order" {

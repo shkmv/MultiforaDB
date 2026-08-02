@@ -18,7 +18,12 @@ pub const Server = struct {
     start_time: std.Io.Timestamp,
 
     pub fn run(self: *Server) !void {
-        var threaded: std.Io.Threaded = std.Io.Threaded.init(self.gpa, .{});
+        // Unbounded async limit: connection handlers otherwise fall back to
+        // running inline on the accept-loop fiber once busy_count hits the
+        // default cpu_count-1, which blocks accept() for the handler's
+        // lifetime and stalls new connections (handshake timeouts). With an
+        // unlimited limit the pool spawns a thread per live connection.
+        var threaded: std.Io.Threaded = std.Io.Threaded.init(self.gpa, .{ .async_limit = .unlimited });
         defer threaded.deinit();
         const io = threaded.io();
 
@@ -76,13 +81,7 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
 
     while (true) {
         var len_bytes: [4]u8 = undefined;
-        reader.interface.readSliceAll(&len_bytes) catch |err| switch (err) {
-            error.EndOfStream => return, // clean client disconnect
-            else => {
-                std.debug.print("mongo-light: read error on conn {d}: {s}\n", .{ connection_id, @errorName(err) });
-                return;
-            },
-        };
+        reader.interface.readSliceAll(&len_bytes) catch return; // clean client disconnect (EOF or RST)
         const total: u32 = std.mem.readInt(u32, &len_bytes, .little);
         if (total < 16 or total > wire.max_message_size) {
             std.debug.print("mongo-light: bad message length {d} on conn {d}\n", .{ total, connection_id });
@@ -94,7 +93,7 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
         msg_buf.items.len = total;
         std.mem.writeInt(u32, msg_buf.items[0..4], total, .little);
         reader.interface.readSliceAll(msg_buf.items[4..]) catch |err| {
-            std.debug.print("mongo-light: read error on conn {d}: {s}\n", .{ connection_id, @errorName(err) });
+            std.debug.print("mongo-light: read error on conn {d}: {s} (body, len {d})\n", .{ connection_id, @errorName(err), total });
             return;
         };
 
