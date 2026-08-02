@@ -137,8 +137,11 @@ pub const Engine = struct {
     /// Serializes commit decisions; the group-commit leader holds it while
     /// sealing and syncing.
     commit_lock: std.Io.Mutex = .init,
-    /// Log end position covered by the last completed commit.
-    committed_end: u64 = 0,
+    /// Sequence number covered by the last completed commit. A seq rather
+    /// than a file position: an append leaves its bytes in the log's open
+    /// block without moving end_pos, so a position comparison would call
+    /// buffered-but-unwritten records durable.
+    committed_seq: u64 = 0,
     /// Writers increment before appending and decrement after; the commit
     /// leader waits for this to reach zero so its seal covers every append
     /// in flight, coalescing many writers' fsyncs into one.
@@ -327,13 +330,16 @@ pub const Engine = struct {
     pub fn commit(self: *Engine) !void {
         try self.commit_lock.lock(self.io);
         defer self.commit_lock.unlock(self.io);
+        // Everything this command appended is at or below the current seq.
+        // Read it before waiting, so a leader that sealed before this
+        // command's appends cannot be mistaken for one that covered them.
+        try self.log_lock.lock(self.io);
+        const want = self.seq;
+        self.log_lock.unlock(self.io);
         // A commit is in flight; wait for it, then check whether the
         // leader's seal covered this writer's append.
         while (self.committing) self.commit_done.wait(self.io, &self.commit_lock) catch return;
-        try self.log_lock.lock(self.io);
-        const covered = self.log.end_pos == self.committed_end;
-        self.log_lock.unlock(self.io);
-        if (covered) {
+        if (self.committed_seq >= want) {
             return; // a concurrent commit already synced this writer's records
         }
         // Become the leader: the flag is set before the wait below, so any
@@ -351,7 +357,9 @@ pub const Engine = struct {
         try self.log_lock.lock(self.io);
         defer self.log_lock.unlock(self.io);
         try self.log.sync();
-        self.committed_end = self.log.end_pos;
+        // Appends drained above, so the seal covered every record written so
+        // far -- including any that arrived while this leader waited.
+        self.committed_seq = self.seq;
         done = true;
         self.committing = false;
         self.commit_done.signal(self.io);
@@ -837,9 +845,13 @@ pub const Engine = struct {
                 continue; // a writer appended during the snapshot; retry
             }
             errdefer self.log_lock.unlock(self.io);
-            const new_end_pos = new_log.end_pos;
             // Durable before the rename makes it the database.
             try new_log.sync();
+            // After the sync, not before: sync seals the open block, and
+            // that seal is what moves end_pos past it. Reading the position
+            // first leaves appends writing over the compacted file's last
+            // block, which then vanishes on the next replay.
+            const new_end_pos = new_log.end_pos;
 
             try std.Io.Dir.renameAbsolute(tmp_path, self.log.path, self.io);
             // Persist the rename: fsync the parent directory so the new
@@ -855,7 +867,9 @@ pub const Engine = struct {
             // Log.open starts at end_pos 0 and does not replay; continue
             // appending where the compacted file actually ends.
             self.log.end_pos = new_end_pos;
-            self.committed_end = new_end_pos;
+            // The rewritten file was synced before the rename, so everything
+            // applied so far is durable.
+            self.committed_seq = self.seq;
             // The rewritten log holds only live documents.
             self.dead_docs = 0;
             self.gpa.free(old_path);

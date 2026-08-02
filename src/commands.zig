@@ -624,7 +624,14 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     // Sorting and emitting need the documents as trees; materialize the
     // matched page into the reply arena (the slab itself is never copied).
-    const coll = ctx.engine.get_collection(db_name, coll_name) orelse return;
+    const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
+        // A find on a namespace that does not exist is an empty cursor, not
+        // an error -- and above all not a reply with no `ok` at all, which
+        // is what returning here without one sends.
+        const none: []const *const bson.Document = &.{};
+        try emit_docs_tree(reply, db_name, coll_name, proj_pairs, none);
+        return reply.put_ok();
+    };
     // Lives in the reply arena; freed with it.
     var tree_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     const arena = reply.arena_alloc();
