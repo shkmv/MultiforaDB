@@ -131,12 +131,15 @@ pub const Engine = struct {
 
     /// Drop the document stored under `id_key`, freeing it and its key.
     /// No-op when the id is absent. This is the single chokepoint where a
-    /// document dies, so index entries are removed here — before
-    /// old.value.deinit() and gpa.free(old.key) — keeping the entry aliasing
-    /// (values into the document arena, id into the docs map key) safe.
+    /// document dies, so index entries are removed here — while the
+    /// document and the docs map key are both still alive, which is what
+    /// keeps `Entry.id`'s aliasing of that key safe.
+    ///
+    /// The document itself is handed to the index: entries are located by
+    /// regenerating them from it, which is far cheaper than scanning.
     fn evict_doc(self: *Engine, coll: *Collection, id_key: []const u8) void {
-        for (coll.indexes.items) |*ix| ix.remove_id(self.gpa, id_key);
         const old = coll.docs.fetchRemove(id_key) orelse return;
+        for (coll.indexes.items) |*ix| ix.remove_doc(self.gpa, old.value, old.key);
         old.value.*.deinit();
         self.gpa.destroy(old.value);
         self.gpa.free(old.key);
