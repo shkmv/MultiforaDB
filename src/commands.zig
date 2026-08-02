@@ -564,7 +564,15 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     var matched: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     defer matched.deinit(ctx.gpa);
-    _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &matched);
+    // Stop scanning once the page is filled. Only sound without a sort,
+    // which has to see every match before it can tell which ones the page
+    // contains, and the bound has to cover the skipped prefix too because
+    // scan_matching counts matches rather than returned documents.
+    const need: usize = if (sort_keys.len > 0 or limit == 0) 0 else blk: {
+        const skip_usize = std.math.cast(usize, skip) orelse break :blk 0;
+        break :blk skip_usize +| limit;
+    };
+    _ = try scan_matching(ctx, db_name, coll_name, filter, need, &matched);
 
     if (sort_keys.len > 0) {
         try query.sort_docs(reply.arena_alloc(), matched.items, sort_keys);

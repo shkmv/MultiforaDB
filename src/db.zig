@@ -352,15 +352,17 @@ pub const Engine = struct {
             return error.IndexOptionsConflict;
         }
 
-        // Build entries over the existing documents, checking uniqueness as
-        // we go (the index is not exposed until the end, so mutating it is
-        // safe). Each document's batch is inserted immediately, so on any
-        // later failure the deferred ix.deinit frees every inserted entry
-        // key. Nothing is persisted on failure.
+        // Build entries over the existing documents (the index is not
+        // exposed until the end, so mutating it is safe). Entries are
+        // appended unsorted and ordered once at the end — inserting each
+        // document into a sorted array memmoves the tail every time, which
+        // is what made this quadratic. On any failure the deferred
+        // ix.deinit frees every appended key. Nothing is persisted.
         var doc_it = coll.docs.iterator();
         while (doc_it.next()) |entry| {
-            _ = try ix.add_doc(self.gpa, entry.value_ptr.*, entry.key_ptr.*, true);
+            try ix.append_doc_entries(self.gpa, entry.value_ptr.*, entry.key_ptr.*);
         }
+        _ = try ix.finish_bulk(true);
 
         // Reserve the collection slot, then persist and publish.
         try coll.indexes.ensureUnusedCapacity(self.gpa, 1);
@@ -619,16 +621,17 @@ pub const Engine = struct {
                     if (ix.entries.items.len > 0) continue; // defensive
                     var doc_it = coll_entry.value_ptr.docs.iterator();
                     while (doc_it.next()) |doc_entry| {
-                        const duplicate = ix.add_doc(self.gpa, doc_entry.value_ptr.*, doc_entry.key_ptr.*, false) catch |err| switch (err) {
+                        ix.append_doc_entries(self.gpa, doc_entry.value_ptr.*, doc_entry.key_ptr.*) catch |err| switch (err) {
                             error.ParallelArrays => {
                                 std.debug.print("mongo-lite: WARNING: index '{s}' cannot index an existing document; entry skipped\n", .{ix.name});
                                 continue;
                             },
                             else => return err,
                         };
-                        if (duplicate) {
-                            std.debug.print("mongo-lite: WARNING: unique index '{s}' has duplicate keys in existing data; duplicates not enforced for existing documents\n", .{ix.name});
-                        }
+                    }
+                    // Tolerated, not enforced: the database must always open.
+                    if (try ix.finish_bulk(false)) {
+                        std.debug.print("mongo-lite: WARNING: unique index '{s}' has duplicate keys in existing data; duplicates not enforced for existing documents\n", .{ix.name});
                     }
                 }
             }
