@@ -14,6 +14,8 @@ const index = @import("index.zig");
 /// would hold up to 2x its contents after doubling).
 const slab_segment_size = 8 * 1024 * 1024;
 
+const LogKind = enum { upsert, delete, index_create, index_drop };
+
 pub const Collection = struct {
     /// Documents live as canonical BSON bytes in a per-collection slab of
     /// fixed segments; the map holds each document's flat slab offset.
@@ -29,6 +31,14 @@ pub const Collection = struct {
     seg_starts: std.ArrayListUnmanaged(u64),
     /// Secondary indexes (persisted through the log).
     indexes: std.ArrayListUnmanaged(index.Index),
+    /// Guards this collection's docs/slab/indexes. Writers take it
+    /// exclusive, readers shared; never held while taking the catalog lock,
+    /// and never more than one collection lock at a time.
+    lock: std.Io.RwLock = .init,
+    /// The secondary index that rejected the most recent unique write
+    /// (duplicate-key error path); per-collection so concurrent writers on
+    /// other collections cannot clobber it mid-command.
+    dup_index: ?[]const u8 = null,
     /// The implicit _id_ index: every document has an _id and it is not
     /// sparse, so entry count equals document count and a full scan of it
     /// cannot miss a document — which is what the sort planner's full-scan
@@ -104,16 +114,40 @@ pub const Collection = struct {
 };
 
 pub const Db = struct {
-    collections: std.StringHashMapUnmanaged(Collection),
+    /// Collections are heap-allocated so their addresses are stable while a
+    /// command holds a collection lock — the map may reallocate under the
+    /// catalog lock, but the pointers it holds do not move.
+    collections: std.StringHashMapUnmanaged(*Collection),
 };
 
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    // One writer at a time (log append + fsync, map mutation); many
-    // concurrent readers (find/count/aggregate scans). Writer-preferring:
-    // a queued writer blocks new readers rather than starving.
+    // Legacy whole-engine lock, used by the unit tests' explicit
+    // lock()/lock_read() calls. The server uses the finer-grained locks
+    // below: catalog (maps), per-collection (docs/slab/indexes), and
+    // log_lock (append + commit).
     rwlock: std.Io.RwLock,
+    /// Guards the dbs/collections maps. Commands hold it shared for their
+    /// whole duration so a concurrent DDL cannot mutate the maps under
+    /// them; DDL takes it exclusive.
+    catalog_lock: std.Io.RwLock = .init,
+    /// Serializes log appends, seals and the commit sync.
+    log_lock: std.Io.Mutex = .init,
+    /// Serializes commit decisions; the group-commit leader holds it while
+    /// sealing and syncing.
+    commit_lock: std.Io.Mutex = .init,
+    /// Log end position covered by the last completed commit.
+    committed_end: u64 = 0,
+    /// Writers increment before appending and decrement after; the commit
+    /// leader waits for this to reach zero so its seal covers every append
+    /// in flight, coalescing many writers' fsyncs into one.
+    pending_appends: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    committing: bool = false,
+    commit_done: std.Io.Condition = std.Io.Condition.init,
+    /// Set when the garbage ratio crosses the compaction threshold; the
+    /// write command's epilogue runs compact after releasing its locks.
+    compact_pending: bool = false,
     log: storage.Log,
     dbs: std.StringHashMapUnmanaged(Db),
     seq: u64,
@@ -181,13 +215,14 @@ pub const Engine = struct {
         for (coll.slab.items) |*seg| seg.deinit(self.gpa);
         coll.slab.deinit(self.gpa);
         coll.seg_starts.deinit(self.gpa);
+        self.gpa.destroy(coll);
     }
 
     /// Free every collection in a database along with its owned name keys.
     fn free_db(self: *Engine, db: *Db) void {
         var coll_it = db.collections.iterator();
         while (coll_it.next()) |coll_entry| {
-            self.free_collection(coll_entry.value_ptr);
+            self.free_collection(coll_entry.value_ptr.*);
             self.gpa.free(coll_entry.key_ptr.*);
         }
         db.collections.deinit(self.gpa);
@@ -235,19 +270,121 @@ pub const Engine = struct {
         self.rwlock.unlockShared(self.io);
     }
 
-    /// Group commit: defer per-record fsyncs until end_batch. Callers must
-    /// hold the write lock and pair every begin with an end (the command's
-    /// defer). Every document published before end_batch is fsynced by it,
-    /// so an acknowledged multi-write command is durable as a unit — the
-    /// same crash guarantee as the old fsync-per-record, with one sync per
-    /// command instead of one per document.
-    pub fn begin_batch(self: *Engine) void {
-        self.log.defer_sync = true;
+    // -- per-collection locking (the server's command dispatch) ------------
+
+    /// Lock the catalog for a command's duration.
+    pub fn lock_catalog(self: *Engine, exclusive: bool) !void {
+        if (exclusive) {
+            try self.catalog_lock.lock(self.io);
+        } else {
+            try self.catalog_lock.lockShared(self.io);
+        }
     }
 
-    pub fn end_batch(self: *Engine) !void {
-        self.log.defer_sync = false;
+    pub fn unlock_catalog(self: *Engine, exclusive: bool) void {
+        if (exclusive) self.catalog_lock.unlock(self.io) else self.catalog_lock.unlockShared(self.io);
+    }
+
+    /// With the catalog lock held, resolve the target collection and take
+    /// its lock. When the collection is missing and `create` is set, the
+    /// catalog lock is upgraded to exclusive to create it (then restored to
+    /// shared); the collection lock is acquired before the exclusive catalog
+    /// lock is dropped, so a concurrent drop can never free it underneath.
+    /// Returns null when the collection does not exist (and create is off).
+    pub fn lock_collection(self: *Engine, db_name: []const u8, coll_name: []const u8, write: bool, create: bool) !?*Collection {
+        var coll = self.get_collection(db_name, coll_name);
+        if (coll == null and create) {
+            self.catalog_lock.unlockShared(self.io);
+            try self.catalog_lock.lock(self.io);
+            coll = try self.get_or_create_collection(db_name, coll_name);
+            try self.lock_one(coll.?, write);
+            self.catalog_lock.unlock(self.io);
+            try self.catalog_lock.lockShared(self.io);
+            return coll;
+        }
+        if (coll) |c| try self.lock_one(c, write);
+        return coll;
+    }
+
+    fn lock_one(self: *Engine, coll: *Collection, write: bool) !void {
+        if (write) {
+            try coll.lock.lock(self.io);
+        } else {
+            try coll.lock.lockShared(self.io);
+        }
+    }
+
+    pub fn unlock_collection(self: *Engine, coll: *Collection, write: bool) void {
+        if (write) coll.lock.unlock(self.io) else coll.lock.unlockShared(self.io);
+    }
+
+    /// Ensure this command's appends are durable. The commit leader waits
+    /// for writers mid-append to finish, then seals and syncs once, covering
+    /// every append in flight — followers that arrived during the leader's
+    /// commit find their records already covered and return without a sync
+    /// of their own. Every acknowledged write is fsynced before its reply,
+    /// so the crash guarantees are unchanged.
+    pub fn commit(self: *Engine) !void {
+        try self.commit_lock.lock(self.io);
+        defer self.commit_lock.unlock(self.io);
+        // A commit is in flight; wait for it, then check whether the
+        // leader's seal covered this writer's append.
+        while (self.committing) self.commit_done.wait(self.io, &self.commit_lock) catch return;
+        try self.log_lock.lock(self.io);
+        const covered = self.log.end_pos == self.committed_end;
+        self.log_lock.unlock(self.io);
+        if (covered) {
+            return; // a concurrent commit already synced this writer's records
+        }
+        // Become the leader: the flag is set before the wait below, so any
+        // commit that arrives during it waits as a follower.
+        self.committing = true;
+        var done = false;
+        defer {
+            if (!done) {
+                self.committing = false;
+                self.commit_done.signal(self.io);
+            }
+        }
+        // Wait for writers mid-append to finish so the seal covers them.
+        while (self.pending_appends.load(.acquire) > 0) self.commit_done.wait(self.io, &self.commit_lock) catch return;
+        try self.log_lock.lock(self.io);
+        defer self.log_lock.unlock(self.io);
         try self.log.sync();
+        self.committed_end = self.log.end_pos;
+        done = true;
+        self.committing = false;
+        self.commit_done.signal(self.io);
+    }
+
+    /// Log an append (and its seq increment) under the log lock, marking
+    /// the append as in flight so a commit leader's seal covers it.
+    fn log_append(self: *Engine, comptime kind: LogKind, db: []const u8, coll: []const u8, doc: []const u8) !void {
+        _ = self.pending_appends.fetchAdd(1, .acq_rel);
+        defer {
+            _ = self.pending_appends.fetchSub(1, .acq_rel);
+            // Wake a commit leader waiting for in-flight appends.
+            self.commit_done.signal(self.io);
+        }
+        try self.log_lock.lock(self.io);
+        defer self.log_lock.unlock(self.io);
+        self.seq += 1;
+        switch (kind) {
+            .upsert => try self.log.append_upsert(db, coll, doc, self.seq),
+            .delete => try self.log.append_delete(db, coll, doc, self.seq),
+            .index_create => try self.log.append_index_create(db, coll, doc, self.seq),
+            .index_drop => try self.log.append_index_drop(db, coll, doc, self.seq),
+        }
+    }
+
+    /// Group commit within a command: every write command's appends are
+    /// deferred anyway, and the command epilogue (dispatch or a direct
+    /// caller) commits once — so these are no-ops kept for the batch
+    /// commands' pairing.
+    pub fn begin_batch(self: *Engine) void { _ = self; }
+
+    pub fn end_batch(self: *Engine) !void {
+        try self.commit();
     }
 
     /// Insert a document. Fails with error.DuplicateKey if the _id exists.
@@ -291,7 +428,7 @@ pub const Engine = struct {
         const id_key = try bson.serialize_value(self.gpa, id_value);
         var stored = false;
         errdefer if (!stored) self.gpa.free(id_key);
-        self.dup_index = null;
+        coll.dup_index = null;
 
         // 1. Build entries for every index. ParallelArrays escapes here,
         //    before anything is logged or mutated.
@@ -325,7 +462,7 @@ pub const Engine = struct {
         for (built_list.items) |*b| {
             if (!b.ix.unique) continue;
             b.ix.check_unique(b.built.entries.items, id_key) catch {
-                self.dup_index = b.ix.name;
+                coll.dup_index = b.ix.name;
                 return error.DuplicateKeyIndex;
             };
         }
@@ -336,9 +473,9 @@ pub const Engine = struct {
             try b.ix.reserve_for(self.gpa, b.built.entries.items);
         }
 
-        // 5. Log (and sync) before anything becomes visible.
-        self.seq += 1;
-        try self.log.append_upsert(db_name, coll_name, doc_bytes, self.seq);
+        // 5. Log (and sync) before anything becomes visible. The append
+        //    takes the log lock; durability (fsync) is the command's commit.
+        try self.log_append(.upsert, db_name, coll_name, doc_bytes);
 
         // 6. Replace drops the old document (and its index entries).
         if (mode == .replace) self.evict_doc(coll, id_key);
@@ -353,7 +490,7 @@ pub const Engine = struct {
             b.ix.insert_entries(&b.built);
         }
         stored = true;
-        try self.maybe_compact();
+        self.note_compact();
     }
 
     /// Remove a document by its `_id` value. Returns true if it existed.
@@ -366,7 +503,7 @@ pub const Engine = struct {
 
     fn remove(self: *Engine, db_name: []const u8, coll_name: []const u8, id_key: []const u8) !bool {
         const db = self.dbs.get(db_name) orelse return false;
-        const coll = db.collections.getPtr(coll_name) orelse return false;
+        const coll = db.collections.get(coll_name) orelse return false;
         const off = coll.docs.get(id_key) orelse return false;
 
         // Log (and sync) the delete before removing it from memory, so the
@@ -380,19 +517,18 @@ pub const Engine = struct {
         var id_doc: std.ArrayListUnmanaged(u8) = .empty;
         defer id_doc.deinit(self.gpa);
         try bson.write_doc(&id_pairs, self.gpa, &id_doc);
-        self.seq += 1;
-        try self.log.append_delete(db_name, coll_name, id_doc.items, self.seq);
+        try self.log_append(.delete, db_name, coll_name, id_doc.items);
 
         self.evict_doc(coll, id_key);
         // Deletes grow the log too. Without this a delete-heavy workload
         // never compacts, because only upsert and ttl_sweep used to check.
-        try self.maybe_compact();
+        self.note_compact();
         return true;
     }
 
     pub fn get_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) ?*Collection {
         const db = self.dbs.get(db_name) orelse return null;
-        return db.collections.getPtr(coll_name);
+        return db.collections.get(coll_name);
     }
 
     pub fn get_doc(self: *Engine, db_name: []const u8, coll_name: []const u8, id_key: []const u8) ?[]const u8 {
@@ -403,8 +539,8 @@ pub const Engine = struct {
 
     pub fn drop_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) !bool {
         const db = self.dbs.getPtr(db_name) orelse return false;
-        var removed = db.collections.fetchRemove(coll_name) orelse return false;
-        self.free_collection(&removed.value);
+        const removed = db.collections.fetchRemove(coll_name) orelse return false;
+        self.free_collection(removed.value);
         self.gpa.free(removed.key);
         return true;
     }
@@ -451,8 +587,7 @@ pub const Engine = struct {
         var spec_bytes: std.ArrayListUnmanaged(u8) = .empty;
         defer spec_bytes.deinit(self.gpa);
         try ix.write_spec(self.gpa, &spec_bytes);
-        self.seq += 1;
-        try self.log.append_index_create(db_name, coll_name, spec_bytes.items, self.seq);
+        try self.log_append(.index_create, db_name, coll_name, spec_bytes.items);
 
         coll.indexes.appendAssumeCapacity(ix);
         committed = true;
@@ -463,15 +598,14 @@ pub const Engine = struct {
     /// Returns false when no such index exists.
     pub fn drop_index(self: *Engine, db_name: []const u8, coll_name: []const u8, index_name: []const u8) !bool {
         const db = self.dbs.get(db_name) orelse return false;
-        const coll = db.collections.getPtr(coll_name) orelse return false;
+        const coll = db.collections.get(coll_name) orelse return false;
         if (coll.find_index(index_name) == null) return false;
 
         const name_pairs = [_]bson.Pair{.{ .key = "name", .value = .{ .string = index_name } }};
         var name_doc: std.ArrayListUnmanaged(u8) = .empty;
         defer name_doc.deinit(self.gpa);
         try bson.write_doc(&name_pairs, self.gpa, &name_doc);
-        self.seq += 1;
-        try self.log.append_index_drop(db_name, coll_name, name_doc.items, self.seq);
+        try self.log_append(.index_drop, db_name, coll_name, name_doc.items);
 
         _ = coll.remove_index(self.gpa, index_name);
         return true;
@@ -488,6 +622,30 @@ pub const Engine = struct {
     /// the next sweep.
     pub fn ttl_sweep(self: *Engine, now_ms: i64) !usize {
         var deleted: usize = 0;
+        // Catalog lock for the whole sweep (the collection pointers stay
+        // valid); each collection is swept under its own write lock, one at
+        // a time, never two at once.
+        try self.catalog_lock.lockShared(self.io);
+        defer self.catalog_lock.unlockShared(self.io);
+        var db_it = self.dbs.iterator();
+        while (db_it.next()) |db_entry| {
+            var coll_it = db_entry.value_ptr.collections.iterator();
+            while (coll_it.next()) |coll_entry| {
+                const coll = coll_entry.value_ptr.*;
+                deleted += try self.ttl_sweep_coll(coll, now_ms, db_entry.key_ptr.*, coll_entry.key_ptr.*);
+            }
+        }
+        // A TTL-only workload never reaches the threshold check in `upsert`,
+        // so the log would otherwise grow without bound.
+        if (deleted > 0) self.note_compact();
+        return deleted;
+    }
+
+    /// Sweep one collection under its write lock; the lock is released on
+    /// every return path. Returns how many documents were removed.
+    fn ttl_sweep_coll(self: *Engine, coll: *Collection, now_ms: i64, db_name: []const u8, coll_name: []const u8) !usize {
+        try coll.lock.lock(self.io);
+        defer coll.lock.unlock(self.io);
         // Ids are duped rather than aliased: `remove` frees the docs-map key
         // that `Entry.id` points at, which would leave the rest of the batch
         // pointing into freed memory.
@@ -497,57 +655,43 @@ pub const Engine = struct {
             ids.deinit(self.gpa);
         }
 
-        var db_it = self.dbs.iterator();
-        while (db_it.next()) |db_entry| {
-            var coll_it = db_entry.value_ptr.collections.iterator();
-            while (coll_it.next()) |coll_entry| {
-                for (ids.items) |id| self.gpa.free(id);
-                ids.clearRetainingCapacity();
-
-                for (coll_entry.value_ptr.indexes.items) |*ix| {
-                    const ttl = ix.ttl orelse continue;
-                    const cutoff: i128 = @as(i128, now_ms) - @as(i128, ttl) * 1000;
-                    // bson compare order ranks datetime above null, numbers
-                    // and strings and below only timestamp and maxKey, so
-                    // datetimes form a contiguous band in the encoded key
-                    // order: seek the minimum datetime and stop when the
-                    // leading type changes or the cutoff is passed.
-                    const min_dt = [_]u8{ bson.encoded_datetime_tag, 0, 0, 0, 0, 0, 0, 0, 0 };
-                    var it = ix.seek(&min_dt);
-                    while (it.next()) |e| {
-                        const ms = bson.encoded_leading_datetime(e.key) orelse break;
-                        if (@as(i128, ms) > cutoff) break;
-                        try ids.append(self.gpa, try self.gpa.dupe(u8, e.id));
-                    }
-                }
-                if (ids.items.len == 0) continue;
-
-                // One document can be expired by several entries (an array
-                // of dates) or by several TTL indexes.
-                std.mem.sort([]u8, ids.items, {}, less_id_bytes);
-                var w: usize = 1;
-                for (ids.items[1..]) |id| {
-                    if (std.mem.eql(u8, id, ids.items[w - 1])) {
-                        self.gpa.free(id);
-                    } else {
-                        ids.items[w] = id;
-                        w += 1;
-                    }
-                }
-                ids.items.len = w;
-
-                // `remove` only mutates the collection's docs map and index
-                // entries, never the dbs/collections maps, so both iterators
-                // above stay valid.
-                for (ids.items) |id| {
-                    if (try self.remove(db_entry.key_ptr.*, coll_entry.key_ptr.*, id)) deleted += 1;
-                }
+        for (coll.indexes.items) |*ix| {
+            const ttl = ix.ttl orelse continue;
+            const cutoff: i128 = @as(i128, now_ms) - @as(i128, ttl) * 1000;
+            // bson compare order ranks datetime above null, numbers
+            // and strings and below only timestamp and maxKey, so
+            // datetimes form a contiguous band in the encoded key
+            // order: seek the minimum datetime and stop when the
+            // leading type changes or the cutoff is passed.
+            const min_dt = [_]u8{ bson.encoded_datetime_tag, 0, 0, 0, 0, 0, 0, 0, 0 };
+            var it = ix.seek(&min_dt);
+            while (it.next()) |e| {
+                const ms = bson.encoded_leading_datetime(e.key) orelse break;
+                if (@as(i128, ms) > cutoff) break;
+                try ids.append(self.gpa, try self.gpa.dupe(u8, e.id));
             }
         }
-        // A TTL-only workload never reaches the threshold check in `upsert`,
-        // so the log would otherwise grow without bound.
-        if (deleted > 0) try self.maybe_compact();
-        return deleted;
+        if (ids.items.len == 0) return 0;
+
+        // One document can be expired by several entries (an array
+        // of dates) or by several TTL indexes.
+        std.mem.sort([]u8, ids.items, {}, less_id_bytes);
+        var w: usize = 1;
+        for (ids.items[1..]) |id| {
+            if (std.mem.eql(u8, id, ids.items[w - 1])) {
+                self.gpa.free(id);
+            } else {
+                ids.items[w] = id;
+                w += 1;
+            }
+        }
+        ids.items.len = w;
+
+        var removed: usize = 0;
+        for (ids.items) |id| {
+            if (try self.remove(db_name, coll_name, id)) removed += 1;
+        }
+        return removed;
     }
 
     pub fn database_names(self: *Engine, out: *std.ArrayListUnmanaged([]const u8)) !void {
@@ -570,13 +714,15 @@ pub const Engine = struct {
             try self.dbs.put(self.gpa, db_key, .{ .collections = .empty });
             return self.get_or_create_collection(db_name, coll_name);
         };
-        if (db.collections.getPtr(coll_name)) |coll| return coll;
+        if (db.collections.get(coll_name)) |coll| return coll;
         const coll_key = try self.gpa.dupe(u8, coll_name);
         errdefer self.gpa.free(coll_key);
-        var new_coll = try Collection.init(self.gpa);
+        const new_coll = try self.gpa.create(Collection);
+        errdefer self.gpa.destroy(new_coll);
+        new_coll.* = try Collection.init(self.gpa);
         errdefer new_coll.id_index.deinit(self.gpa);
         try db.collections.put(self.gpa, coll_key, new_coll);
-        return db.collections.getPtr(coll_name) orelse unreachable;
+        return new_coll;
     }
 
     /// Deep-copy a document into engine-owned storage, prepending a
@@ -612,7 +758,12 @@ pub const Engine = struct {
     /// perfectly compact file for nothing. `compact` reports how much it
     /// reclaimed; when that is little, we back the baseline off
     /// multiplicatively so a garbage-free log is left alone.
-    fn maybe_compact(self: *Engine) !void {
+    /// Called at the end of a write command's in-lock section: when the
+    /// garbage share crosses the threshold, record that a compaction is
+    /// wanted. It runs in the command epilogue, after the collection lock is
+    /// released — never inline, since compact takes the collection locks
+    /// itself and would deadlock against the caller's.
+    fn note_compact(self: *Engine) void {
         // The threshold counts data volume (uncompressed record bytes), not
         // the on-disk size: a compressed log would otherwise stay under any
         // byte threshold and never compact its garbage.
@@ -628,69 +779,111 @@ pub const Engine = struct {
         // file stays near 1.25x the live data and each compaction is paid
         // for by the space it reclaims.
         if (self.dead_docs * 4 < self.live_docs) return;
-        try self.compact();
+        self.compact_pending = true;
     }
 
-    /// Rewrite the log with only live documents, atomically swapping the file.
-    /// Callers must hold the write lock.
+    /// Whether a compaction is wanted; clears the flag. Racy by design (two
+    /// writers may both see it) — a redundant compact only rewrites an
+    /// already-compact log.
+    pub fn take_compact(self: *Engine) bool {
+        const p = self.compact_pending;
+        self.compact_pending = false;
+        return p;
+    }
+
+    /// Rewrite the log with only live documents, atomically swapping the
+    /// file. Runs outside every collection lock (called from a write
+    /// command's epilogue). The snapshot takes the collection locks one at
+    /// a time without the log lock — so a concurrent writer can always
+    /// finish its append — then takes the log lock and retries until no
+    /// writer appended during the snapshot (detected via the record seq),
+    /// which makes the snapshot consistent with what the log contains.
     pub fn compact(self: *Engine) !void {
         const tmp_path = try std.fmt.allocPrint(self.gpa, "{s}.tmp", .{self.log.path});
         defer self.gpa.free(tmp_path);
-        std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
-        var new_log = try storage.Log.open(self.gpa, self.io, tmp_path);
-        defer new_log.close();
-        // One fsync for the whole rewrite, not one per document. The
-        // rewrite's durability comes from the rename below, which is only
-        // safe to publish after a single sync of the finished file.
-        new_log.defer_sync = true;
 
-        var db_it = self.dbs.iterator();
-        while (db_it.next()) |db_entry| {
-            var coll_it = db_entry.value_ptr.collections.iterator();
-            while (coll_it.next()) |coll_entry| {
-                // Re-emit the index definitions first: a compacted log that
-                // dropped them would resurrect the collections without
-                // indexes on replay.
-                for (coll_entry.value_ptr.indexes.items) |*ix| {
-                    var spec_bytes: std.ArrayListUnmanaged(u8) = .empty;
-                    defer spec_bytes.deinit(self.gpa);
-                    try ix.write_spec(self.gpa, &spec_bytes);
-                    try new_log.append_index_create(db_entry.key_ptr.*, coll_entry.key_ptr.*, spec_bytes.items, self.seq);
+        while (true) {
+            std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+            var new_log = try storage.Log.open(self.gpa, self.io, tmp_path);
+            defer new_log.close();
+            // One fsync for the whole rewrite, not one per document. The
+            // rewrite's durability comes from the rename below, which is
+            // only safe to publish after a single sync of the finished file.
+            new_log.defer_sync = true;
+
+            const snapshot_seq = self.seq;
+            try self.catalog_lock.lockShared(self.io);
+            var catalog_err: ?anyerror = null;
+            var db_it = self.dbs.iterator();
+            while (db_it.next()) |db_entry| {
+                var coll_it = db_entry.value_ptr.collections.iterator();
+                while (coll_it.next()) |coll_entry| {
+                    const coll = coll_entry.value_ptr.*;
+                    self.compact_snapshot_coll(coll, &new_log, db_entry.key_ptr.*, coll_entry.key_ptr.*) catch |err| {
+                        catalog_err = err;
+                        break;
+                    };
                 }
-                var doc_it = coll_entry.value_ptr.docs.iterator();
-                while (doc_it.next()) |doc_entry| {
-                    // The slab bytes are the canonical serialization.
-                    const doc_bytes = coll_entry.value_ptr.doc_bytes(doc_entry.value_ptr.*);
-                    try new_log.append_upsert(db_entry.key_ptr.*, coll_entry.key_ptr.*, doc_bytes, self.seq);
-                }
+                if (catalog_err != null) break;
             }
+            self.catalog_lock.unlockShared(self.io);
+            if (catalog_err) |err| return err;
+
+            // Swap under the log lock, which also blocks appends: verify the
+            // snapshot saw no interleaved appends before replacing the file.
+            try self.log_lock.lock(self.io);
+            if (self.seq != snapshot_seq) {
+                self.log_lock.unlock(self.io);
+                continue; // a writer appended during the snapshot; retry
+            }
+            errdefer self.log_lock.unlock(self.io);
+            const new_end_pos = new_log.end_pos;
+            // Durable before the rename makes it the database.
+            try new_log.sync();
+
+            try std.Io.Dir.renameAbsolute(tmp_path, self.log.path, self.io);
+            // Persist the rename: fsync the parent directory so the new
+            // directory entry survives a power loss right after compaction.
+            const parent = parent_dir(self.log.path);
+            var dir_file = try std.Io.Dir.cwd().openFile(self.io, parent, .{ .mode = .read_only, .allow_directory = true });
+            defer dir_file.close(self.io);
+            try dir_file.sync(self.io);
+
+            const old_path = try self.gpa.dupe(u8, self.log.path);
+            self.log.close();
+            self.log = try storage.Log.open(self.gpa, self.io, old_path);
+            // Log.open starts at end_pos 0 and does not replay; continue
+            // appending where the compacted file actually ends.
+            self.log.end_pos = new_end_pos;
+            self.committed_end = new_end_pos;
+            // The rewritten log holds only live documents.
+            self.dead_docs = 0;
+            self.gpa.free(old_path);
+            self.log_lock.unlock(self.io);
+            return;
         }
-        const new_end_pos = new_log.end_pos;
-        // Durable before the rename makes it the database.
-        try new_log.sync();
+    }
 
-        try std.Io.Dir.renameAbsolute(tmp_path, self.log.path, self.io);
-        // Persist the rename: fsync the parent directory so the new
-        // directory entry survives a power loss right after compaction.
-        const parent = parent_dir(self.log.path);
-        var dir_file = try std.Io.Dir.cwd().openFile(self.io, parent, .{ .mode = .read_only, .allow_directory = true });
-        defer dir_file.close(self.io);
-        try dir_file.sync(self.io);
-
-        const old_path = try self.gpa.dupe(u8, self.log.path);
-        // A batch may span a compaction (a large insert crossing the
-        // threshold): keep the deferred-sync mode on the swapped-in log so
-        // the remaining batch records stay grouped with the same command.
-        const deferred = self.log.defer_sync;
-        self.log.close();
-        self.log = try storage.Log.open(self.gpa, self.io, old_path);
-        self.log.defer_sync = deferred;
-        // Log.open starts at end_pos 0 and does not replay; continue appending
-        // where the compacted file actually ends.
-        self.log.end_pos = new_end_pos;
-        // The rewritten log holds only live documents.
-        self.dead_docs = 0;
-        self.gpa.free(old_path);
+    /// Re-emit one collection's index specs and documents into the compacted
+    /// log, under the collection's write lock (released on every return
+    /// path, including errors).
+    fn compact_snapshot_coll(self: *Engine, coll: *Collection, new_log: *storage.Log, db_name: []const u8, coll_name: []const u8) !void {
+        try coll.lock.lock(self.io);
+        defer coll.lock.unlock(self.io);
+        // Re-emit the index definitions first: a compacted log that dropped
+        // them would resurrect the collections without indexes on replay.
+        for (coll.indexes.items) |*ix| {
+            var spec_bytes: std.ArrayListUnmanaged(u8) = .empty;
+            defer spec_bytes.deinit(self.gpa);
+            try ix.write_spec(self.gpa, &spec_bytes);
+            try new_log.append_index_create(db_name, coll_name, spec_bytes.items, self.seq);
+        }
+        var doc_it = coll.docs.iterator();
+        while (doc_it.next()) |doc_entry| {
+            // The slab bytes are the canonical serialization.
+            const doc_bytes = coll.doc_bytes(doc_entry.value_ptr.*);
+            try new_log.append_upsert(db_name, coll_name, doc_bytes, self.seq);
+        }
     }
 
     /// Rebuild every empty index from the live documents. Runs after replay
@@ -705,10 +898,10 @@ pub const Engine = struct {
         while (db_it.next()) |db_entry| {
             var coll_it = db_entry.value_ptr.collections.iterator();
             while (coll_it.next()) |coll_entry| {
-                for (coll_entry.value_ptr.indexes.items) |*ix| {
-                    try self.rebuild_index(coll_entry.value_ptr, ix);
+                for (coll_entry.value_ptr.*.indexes.items) |*ix| {
+                    try self.rebuild_index(coll_entry.value_ptr.*, ix);
                 }
-                try self.rebuild_index(coll_entry.value_ptr, &coll_entry.value_ptr.id_index);
+                try self.rebuild_index(coll_entry.value_ptr.*, &coll_entry.value_ptr.*.id_index);
             }
         }
     }
@@ -961,8 +1154,11 @@ test "compaction reclaims garbage but leaves a garbage-free log alone" {
         defer d.deinit();
         try engine.insert("app", "c", &d, &env.gen);
     }
+    try engine.commit();
     try testing.expectEqual(@as(u64, 0), engine.dead_docs);
-    const after_insert = engine.log.end_pos;
+    // The compaction threshold counts data volume (uncompressed bytes), not
+    // the compressed on-disk size.
+    const after_insert = engine.log.data_bytes;
     try testing.expect(after_insert > engine.compact_threshold);
 
     // Rewriting every document makes the log mostly garbage; compaction
@@ -973,11 +1169,16 @@ test "compaction reclaims garbage but leaves a garbage-free log alone" {
             defer d.deinit();
             try engine.replace("app", "c", &d, &env.gen);
         }
-        if (engine.log.end_pos < after_insert * 2) break;
+        try engine.commit();
+        if (engine.log.data_bytes >= after_insert * 2) break;
     }
+    // The server runs compaction in a write command's epilogue; the tests
+    // drive it directly.
+    if (engine.take_compact()) try engine.compact();
+    try engine.commit();
     try testing.expectEqual(@as(u64, 200), engine.live_docs);
     // Bounded well below the ~40x of record bytes those rewrites wrote.
-    try testing.expect(engine.log.end_pos < after_insert * 2);
+    try testing.expect(engine.log.data_bytes < after_insert * 2);
 }
 
 test "reopen replays log" {
@@ -1077,6 +1278,9 @@ test "compaction rewrites log and keeps data" {
             docs[i] = try make_doc(gpa, @intCast(i + 1), "user-{d}");
             try engine.insert("app", "users", &docs[i], &env.gen);
         }
+        try engine.commit();
+        // threshold 1 makes every write want a compaction; run it.
+        if (engine.take_compact()) try engine.compact();
         engine.unlock();
     }
 
@@ -1088,6 +1292,7 @@ test "compaction rewrites log and keeps data" {
     var extra = try make_doc(gpa, 5, "eve");
     defer extra.deinit();
     try engine2.insert("app", "users", &extra, &env.gen);
+    try engine2.commit();
     engine2.unlock();
 
     var engine3 = try Engine.open(gpa, io, tmp.path);
@@ -1237,7 +1442,7 @@ test "unique index enforced on insert, replace, and upsert-conflict" {
     var d2 = try make_user(gpa, 2, "a@x.io");
     defer d2.deinit();
     try testing.expectError(error.DuplicateKeyIndex, engine.insert("app", "users", &d2, &env.gen));
-    try testing.expectEqualStrings("email_1", engine.dup_index.?);
+    try testing.expectEqualStrings("email_1", engine.get_collection("app", "users").?.dup_index.?);
 
     // A replace that keeps its own email is fine (own entries excluded).
     var d1b = try make_user(gpa, 1, "a@x.io");

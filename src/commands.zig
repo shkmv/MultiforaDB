@@ -44,9 +44,20 @@ pub const ErrorCode = enum(i32) {
 /// `.none` commands must not touch the engine at all.
 const CommandKind = enum { none, read, write };
 
+/// Lock shape for one command, acquired by dispatch: the catalog lock mode
+/// and whether the command's target collection is locked (shared for reads,
+/// exclusive for writes/DDL). The target collection is the message field
+/// named after the command (find/count/insert/...), which every
+/// collection-targeting command uses.
+const LockShape = struct {
+    catalog: enum { none, shared, exclusive } = .none,
+    coll: enum { none, shared, exclusive } = .none,
+};
+
 const Command = struct {
     name: []const u8,
     kind: CommandKind,
+    locks: LockShape = .{},
     handler: *const fn (*Context, *wire.Message, *wire.Reply) anyerror!void,
 };
 
@@ -69,22 +80,23 @@ const command_table = [_]Command{
     .{ .name = "getMore", .kind = .none, .handler = cmd_get_more },
     .{ .name = "killCursors", .kind = .none, .handler = cmd_kill_cursors },
     // Read-only: scan the engine without mutating it.
-    .{ .name = "find", .kind = .read, .handler = cmd_find },
-    .{ .name = "count", .kind = .read, .handler = cmd_count },
-    .{ .name = "aggregate", .kind = .read, .handler = cmd_aggregate },
-    .{ .name = "listDatabases", .kind = .read, .handler = cmd_list_databases },
-    .{ .name = "listCollections", .kind = .read, .handler = cmd_list_collections },
-    // Writes: exclusive, totally ordered.
-    .{ .name = "create", .kind = .write, .handler = cmd_create },
-    .{ .name = "drop", .kind = .write, .handler = cmd_drop },
-    .{ .name = "dropDatabase", .kind = .write, .handler = cmd_drop_database },
-    .{ .name = "createIndexes", .kind = .write, .handler = cmd_create_indexes },
-    .{ .name = "dropIndexes", .kind = .write, .handler = cmd_drop_indexes },
-    .{ .name = "insert", .kind = .write, .handler = cmd_insert },
-    .{ .name = "update", .kind = .write, .handler = cmd_update },
-    .{ .name = "delete", .kind = .write, .handler = cmd_delete },
-    .{ .name = "findAndModify", .kind = .write, .handler = cmd_find_and_modify },
-    .{ .name = "listIndexes", .kind = .read, .handler = cmd_list_indexes },
+    .{ .name = "find", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_find },
+    .{ .name = "count", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_count },
+    .{ .name = "aggregate", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_aggregate },
+    .{ .name = "listDatabases", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_databases },
+    .{ .name = "listCollections", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_collections },
+    // Writes: the target collection exclusively; create/drop take the
+    // catalog exclusively (they mutate the maps).
+    .{ .name = "create", .kind = .write, .locks = .{ .catalog = .exclusive, .coll = .exclusive }, .handler = cmd_create },
+    .{ .name = "drop", .kind = .write, .locks = .{ .catalog = .exclusive, .coll = .exclusive }, .handler = cmd_drop },
+    .{ .name = "dropDatabase", .kind = .write, .locks = .{ .catalog = .exclusive }, .handler = cmd_drop_database },
+    .{ .name = "createIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_create_indexes },
+    .{ .name = "dropIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_drop_indexes },
+    .{ .name = "insert", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_insert },
+    .{ .name = "update", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_update },
+    .{ .name = "delete", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_delete },
+    .{ .name = "findAndModify", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_find_and_modify },
+    .{ .name = "listIndexes", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_list_indexes },
 };
 
 /// Command name to its index in `command_table`, resolved at comptime so a
@@ -104,22 +116,48 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         return reply.put_error(@intFromEnum(ErrorCode.command_not_found), "CommandNotFound", errmsg);
     };
 
-    switch (cmd.kind) {
-        .none => return cmd.handler(ctx, msg, reply),
-        .read => {
-            try ctx.engine.lock_read();
-            // Defers are block-scoped: this one is registered in the prong
-            // block, so it runs when the prong exits — after the handler
-            // returns. The shared lock is thus held for the whole command.
-            defer ctx.engine.unlock_read();
-            return cmd.handler(ctx, msg, reply);
-        },
-        .write => {
-            try ctx.engine.lock();
-            defer ctx.engine.unlock();
-            return cmd.handler(ctx, msg, reply);
-        },
+    // Lock the catalog (shared for most commands, exclusive for DDL), then
+    // the target collection, then run the handler. The collection lock is
+    // taken while the catalog lock is held, so a concurrent drop can never
+    // free the collection out from under us.
+    switch (cmd.locks.catalog) {
+        .none => {},
+        .shared => try ctx.engine.lock_catalog(false),
+        .exclusive => try ctx.engine.lock_catalog(true),
     }
+    var catalog_held = cmd.locks.catalog != .none;
+    var coll: ?*Collection = null;
+    errdefer {
+        if (coll) |c| ctx.engine.unlock_collection(c, cmd.locks.coll == .exclusive);
+        if (catalog_held) ctx.engine.unlock_catalog(cmd.locks.catalog == .exclusive);
+    }
+
+    if (cmd.locks.coll != .none) {
+        const db_name = msg.db_name() orelse return;
+        const coll_name = str_arg(msg.body.get(name)) orelse return;
+        // Write commands may create the collection on first use; the catalog
+        // lock is upgraded to exclusive for that, then restored to shared.
+        const create = cmd.kind == .write and cmd.locks.catalog == .shared;
+        if (try ctx.engine.lock_collection(db_name, coll_name, cmd.locks.coll == .exclusive, create)) |c| {
+            coll = c;
+        }
+    }
+
+    const result = cmd.handler(ctx, msg, reply);
+
+    // Release the collection and catalog locks before the commit: the
+    // commit may block on other writers' appends, and must never do so
+    // while holding a collection lock.
+    if (coll) |c| ctx.engine.unlock_collection(c, cmd.locks.coll == .exclusive);
+    coll = null;
+    if (catalog_held) ctx.engine.unlock_catalog(cmd.locks.catalog == .exclusive);
+    catalog_held = false;
+    if (cmd.locks.coll == .exclusive) {
+        // Durability (seal + fsync) coalesces across concurrent writers.
+        try ctx.engine.commit();
+        if (ctx.engine.take_compact()) try ctx.engine.compact();
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,18 +1461,22 @@ fn bad_value(reply: *wire.Reply, msg: []const u8) !void {
 }
 
 /// The E11000 text, shared by the top-level error reply and the per-document
-/// `writeErrors` entries of a batch insert. Uses engine.dup_index (set by a
-/// rejected unique-index write) when the conflict came from a secondary
-/// index; otherwise it is the _id_ index.
+/// `writeErrors` entries of a batch insert. Uses the collection's
+/// dup_index (set by a rejected unique-index write) when the conflict came
+/// from a secondary index; otherwise it is the _id_ index. Per-collection
+/// so concurrent writers on other collections cannot clobber it.
 fn duplicate_key_message(ctx: *Context, reply: *wire.Reply, db_name: []const u8, coll_name: []const u8, doc: *const bson.Document) ![]const u8 {
     var index_name: []const u8 = "_id_";
     var key_text: []const u8 = undefined;
-    if (ctx.engine.dup_index) |name| {
+    const coll = ctx.engine.get_collection(db_name, coll_name);
+    if (coll) |c| {
+        if (c.dup_index) |name| {
         index_name = name;
         key_text = try render_dup_key(ctx, reply, db_name, coll_name, name, doc);
-    } else {
-        key_text = try serialize_value_compact(reply, doc.get("_id") orelse bson.Value.null);
+        return e11000_message(reply, db_name, coll_name, index_name, key_text);
+        }
     }
+    key_text = try serialize_value_compact(reply, doc.get("_id") orelse bson.Value.null);
     return e11000_message(reply, db_name, coll_name, index_name, key_text);
 }
 

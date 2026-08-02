@@ -341,12 +341,8 @@ pub const Log = struct {
             try self.seal_block();
         }
         try self.block.appendSlice(self.gpa, buf.items);
-
-        if (!self.defer_sync) {
-            // Durable before the reply: seal this block and fsync.
-            try self.seal_block();
-            try self.file.sync(self.io);
-        }
+        // No sync here: durability is the commit point (Log.sync), which
+        // runs once per write command and coalesces across connections.
     }
 
     /// Compress and write the current block, then reset it. No-op when it is
@@ -653,6 +649,7 @@ test "append, replay, torn tail" {
     };
     try log.append_upsert("db1", "coll1", &doc_bytes, 1);
     try log.append_delete("db1", "coll1", &doc_bytes, 2);
+    try log.sync();
 
     var seen: std.ArrayListUnmanaged(u8) = .empty;
     defer seen.deinit(gpa);
@@ -697,6 +694,7 @@ test "record larger than the read chunk replays" {
     defer out.deinit(gpa);
     try bson.write_doc(&pairs, gpa, &out);
     try log.append_upsert("db", "big", out.items, 1);
+    try log.sync();
 
     var count: usize = 0;
     const Ctx = struct {
@@ -729,6 +727,7 @@ test "reject corrupt interior block" {
     const doc_bytes = [_]u8{ 0x0E, 0, 0, 0, 0x10, '_', 'i', 'd', 0, 42, 0, 0, 0, 0 };
     try log.append_upsert("db", "c", &doc_bytes, 1);
     try log.append_upsert("db", "c", &doc_bytes, 2); // a second block
+    try log.sync();
     log.close();
 
     // Corrupt the FIRST block's first record: flip a byte in the hashed
@@ -774,8 +773,12 @@ test "torn tail truncates cleanly and appends overwrite it" {
 
     var log = try Log.open(gpa, io, path);
     const doc_bytes = [_]u8{ 0x0E, 0, 0, 0, 0x10, '_', 'i', 'd', 0, 42, 0, 0, 0, 0 };
+    // One sync per record gives two blocks: the first is complete, the
+    // second is the one torn by the truncation.
     try log.append_upsert("db", "c", &doc_bytes, 1);
+    try log.sync();
     try log.append_upsert("db", "c", &doc_bytes, 2);
+    try log.sync();
     log.close();
 
     // Cut the file in the middle of the second block: a crash mid-append.
@@ -806,6 +809,7 @@ test "torn tail truncates cleanly and appends overwrite it" {
 
     // A new append overwrites from the replay end and replays cleanly.
     try log2.append_upsert("db", "c", &doc_bytes, 3);
+    try log2.sync();
     seen.clearRetainingCapacity();
     var log3 = try Log.open(gpa, io, path);
     defer log3.close();

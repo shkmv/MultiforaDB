@@ -224,10 +224,10 @@ storage (roadmap items 1–4) in `tests/e2e/results/phase2.txt` through
 Each is written up with its design decisions, ordering constraints and
 traps in [ROADMAP.md](ROADMAP.md).
 
-1. **Decompose the global lock** — one reader/writer lock covers the whole
-   engine and is held across fsync, compaction and reply construction.
-   Per-collection locks plus cross-connection group commit are the path to
-   using more than one core on writes.
+The remaining structure is the single-file log (appends and the commit
+serialize on one log lock, though appends no longer hold the collection
+locks), and the acknowledged-write fsync, which dominates sequential
+per-client workloads. All five roadmap items are landed.
 
 Done so far, with the measurement that drove each:
 
@@ -276,6 +276,16 @@ Done so far, with the measurement that drove each:
   use a borrowed spine into the slab. `server RSS` 1979 → 539 MB (2.4x
   smaller than MongoDB); `range-scan` 22.5 → ~12 ms (parity, best run
   faster); `proj` 4.1 → 3.4 ms.
+- **Decomposed locks** (roadmap item 5): collections are heap-allocated;
+  a catalog rwlock guards the maps and each collection has its own rwlock
+  (catalog → collection → log ordering, one collection at a time for the
+  TTL sweep and compaction). Appends never fsync; a write command's
+  epilogue commits once with a leader/follower group commit, and
+  compaction snapshots collections without the log lock, retrying if a
+  writer appended mid-snapshot. Acknowledged writes are fsynced before
+  their reply; an unacknowledged write may vanish (ordinary `w:1, j:true`,
+  no longer "the log describes ≥ memory"). Concurrent durable-insert
+  throughput scales ~5.1k → 12.5k docs/s from 1 → 8 clients, ~14.8k at 32.
 - **Entry removal is a binary search**, not a scan of the whole index.
   `updateMany` 15.4 → 5.5 ms.
 - **Top-k sort selection** and an allocation-free decorate pass, plus

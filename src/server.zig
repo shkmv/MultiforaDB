@@ -58,23 +58,26 @@ pub const Server = struct {
 };
 
 /// Expire documents under TTL indexes every `ttl_sweep_secs` seconds, until
-/// the group is canceled. Sweeping takes the engine's write lock, so it is
-/// serialized with commands exactly like any other write; a sweep failure is
-/// logged rather than fatal, since the next one will retry.
+/// the group is canceled. The sweep takes the catalog lock and one
+/// collection's write lock at a time, exactly like a write command; a sweep
+/// failure is logged rather than fatal, since the next one will retry.
 fn ttl_monitor(io: std.Io, server: *Server) error{Canceled}!void {
     const interval: std.Io.Duration = .fromSeconds(server.ttl_sweep_secs);
     while (true) {
         // Sleep first: at startup the engine has just replayed the log, and
         // an immediate sweep would race the listener's first connections for
-        // the write lock.
+        // the collection locks.
         try std.Io.sleep(io, interval, .awake);
-        try server.engine.lock();
-        defer server.engine.unlock();
         const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
         _ = server.engine.ttl_sweep(now_ms) catch |err| {
             std.debug.print("mongo-lite: TTL sweep failed: {s}\n", .{@errorName(err)});
             continue;
         };
+        if (server.engine.take_compact()) {
+            server.engine.compact() catch |err| {
+                std.debug.print("mongo-lite: compaction failed: {s}\n", .{@errorName(err)});
+            };
+        }
     }
 }
 
