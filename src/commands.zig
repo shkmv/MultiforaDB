@@ -564,18 +564,26 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     var matched: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     defer matched.deinit(ctx.gpa);
-    // Stop scanning once the page is filled. Only sound without a sort,
-    // which has to see every match before it can tell which ones the page
-    // contains, and the bound has to cover the skipped prefix too because
-    // scan_matching counts matches rather than returned documents.
-    const need: usize = if (sort_keys.len > 0 or limit == 0) 0 else blk: {
+    // Documents needed to fill the page, counting the skipped prefix; 0
+    // means unbounded.
+    const page_end: usize = if (limit == 0) 0 else blk: {
         const skip_usize = std.math.cast(usize, skip) orelse break :blk 0;
         break :blk skip_usize +| limit;
     };
-    _ = try scan_matching(ctx, db_name, coll_name, filter, need, &matched);
+    // Stop scanning once the page is filled. Only sound without a sort,
+    // which has to see every match before it can tell which ones the page
+    // contains.
+    _ = try scan_matching(ctx, db_name, coll_name, filter, if (sort_keys.len > 0) 0 else page_end, &matched);
 
     if (sort_keys.len > 0) {
-        try query.sort_docs(reply.arena_alloc(), matched.items, sort_keys);
+        // Selecting the page is much cheaper than ordering everything when
+        // the page is a small fraction of the matches. Above that fraction
+        // the heap's bookkeeping stops paying for itself.
+        if (page_end > 0 and page_end *| 4 <= matched.items.len) {
+            try query.sort_docs_top_k(reply.arena_alloc(), matched.items, sort_keys, page_end);
+        } else {
+            try query.sort_docs(reply.arena_alloc(), matched.items, sort_keys);
+        }
     }
     const rest = if (skip < matched.items.len) matched.items[skip..] else &.{};
     const page = if (limit > 0 and limit < rest.len) rest[0..limit] else rest;
