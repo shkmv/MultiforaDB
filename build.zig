@@ -46,4 +46,33 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(test_step);
     const test_help = b.step("test", "Run unit tests");
     test_help.dependOn(&run_tests.step);
+
+    // The B+tree harnesses were in no build step, so `zig build test` -- which
+    // only compiles src/lib.zig's test block -- could not see an API break in
+    // them. They are also the only coverage for records past the inline limit
+    // and for randomized split/remove interleavings, i.e. exactly what M0's
+    // arena work puts at risk. Wire them up so they cannot rot unnoticed.
+    //
+    // Kept out of `test` because stress.zig runs for seconds and the three
+    // main harnesses print rather than assert-and-exit; `zig build fuzz` is
+    // the gate to run alongside the e2e matrix on any index change.
+    const fuzz_step = b.step("fuzz", "Run the B+tree stress and fuzz harnesses");
+
+    const fuzz_split_mod = b.createModule(.{
+        .root_source_file = b.path("src/fuzz_split.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fuzz_split = b.addTest(.{ .root_module = fuzz_split_mod });
+    fuzz_step.dependOn(&b.addRunArtifact(fuzz_split).step);
+
+    for ([_][]const u8{ "spill", "spill2", "stress" }) |name| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
+            .target = target,
+            .optimize = optimize,
+        });
+        const harness = b.addExecutable(.{ .name = name, .root_module = mod });
+        fuzz_step.dependOn(&b.addRunArtifact(harness).step);
+    }
 }
