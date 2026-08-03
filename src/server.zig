@@ -143,9 +143,10 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
 
         reply.reset();
 
-        commands.dispatch(&ctx, &msg, &reply) catch {
+        commands.dispatch(&ctx, &msg, &reply) catch |err| {
             // Discard any partial reply (the client would read the first
             // ok field, which may already say 1) and send a clean error.
+            std.debug.print("mongo-lite: dispatch error on conn {d} cmd {s}: {s}\n", .{ connection_id, msg.command_name(), @errorName(err) });
             reply.pairs.clearRetainingCapacity();
             reply.put_error(
                 @intFromEnum(commands.ErrorCode.internal_error),
