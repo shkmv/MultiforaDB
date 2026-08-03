@@ -28,6 +28,18 @@ pub const Message = struct {
     body: bson.Document,
     seqs: []const Seq,
 
+    /// OP_MSG flagBits: bit 0 checksumPresent, bit 1 moreToCome, bit 16
+    /// exhaustAllowed.
+    pub const flag_more_to_come: u32 = 1 << 1;
+
+    /// Whether the client declared it will not read a reply to this request
+    /// (unacknowledged writes, `endSessions`). Answering one anyway leaves an
+    /// unread reply in the socket and desyncs every later command on the
+    /// connection -- see the handler in server.zig.
+    pub fn more_to_come(self: *const Message) bool {
+        return self.flags & flag_more_to_come != 0;
+    }
+
     pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Message {
         if (bytes.len < 16) return error.InvalidMessage;
         const total: u32 = std.mem.readInt(u32, bytes[0..4], .little);

@@ -170,6 +170,24 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
             ) catch return;
         };
 
+        // An OP_MSG request with moreToCome set is fire-and-forget: the driver
+        // will not read a reply, so sending one leaves it unread in the socket
+        // and every later command on this connection reads the wrong one. The
+        // command still runs -- only the reply is suppressed.
+        //
+        // This is not an obscure corner. The Node driver sends `endSessions`
+        // with `writeConcern: {w: 0}` when a client closes, and every
+        // unacknowledged write uses the same mechanism. Ignoring the flag
+        // desynced the connection on first use, which surfaced as an
+        // unrelated-looking timeout on the *next* command:
+        //
+        //   insert crud-v1.coll ... Command failed, durationMS: 8004,
+        //   failure: 'connection 2 to 127.0.0.1:27222 timed out'
+        //
+        // The engine was answering in microseconds the whole time; the driver
+        // was waiting for a reply it had already been sent, out of order.
+        if (msg.op_code == wire.op_code_msg and msg.more_to_come()) continue;
+
         out_buf.clearRetainingCapacity();
         const built = if (msg.op_code == wire.op_code_query)
             wire.write_reply_query(server.gpa, reply_request_id, msg.request_id, reply.pairs.items, &out_buf)
