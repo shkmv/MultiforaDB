@@ -12,6 +12,7 @@
 const std = @import("std");
 const bson = @import("bson.zig");
 const index = @import("index.zig");
+const pgr = @import("pager.zig");
 
 const testing = std.testing;
 
@@ -32,12 +33,33 @@ const Doc = struct {
     live: bool,
 };
 
+/// A throwaway data file for this harness. The B+tree's pages live in the data
+/// file now, so a standalone harness has to provide one.
+/// The Threaded is intentionally leaked: it must outlive the pager's io, and
+/// these harnesses are one-shot processes. fuzz_split runs under the testing
+/// allocator, which checks for leaks, so it uses the page allocator here.
+fn harness_pager(gpa: std.mem.Allocator, name: []const u8) !*pgr.Pager {
+    const threaded = try std.heap.page_allocator.create(std.Io.Threaded);
+    threaded.* = .init_single_threaded;
+    const io = threaded.io();
+    const path = try std.fmt.allocPrint(std.heap.page_allocator, ".zig-cache/{s}.data", .{name});
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const pg = try gpa.create(pgr.Pager);
+    pg.* = try pgr.Pager.open(gpa, io, path, .{});
+    return pg;
+}
+
 fn run(seed: u64, ops: usize, max_len: usize) !void {
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
 
-    var ix = try index.Index.init(gpa, "s_1", &.{.{ .path = "s", .descending = false }}, false, false, null);
+    const pg = try harness_pager(gpa, "fuzz_split");
+    defer {
+        pg.deinit();
+        gpa.destroy(pg);
+    }
+    var ix = try index.Index.init(gpa, pg, "s_1", &.{.{ .path = "s", .descending = false }}, false, false, null);
     defer ix.deinit(gpa);
 
     var docs: std.ArrayListUnmanaged(Doc) = .empty;

@@ -4,6 +4,7 @@
 // exact lookups and deletes half of them.
 const std = @import("std");
 const index = @import("index.zig");
+const pgr = @import("pager.zig");
 const bson = @import("bson.zig");
 
 fn doc_of(gpa: std.mem.Allocator, pairs: []const bson.Pair) ![]u8 {
@@ -13,11 +14,24 @@ fn doc_of(gpa: std.mem.Allocator, pairs: []const bson.Pair) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// A throwaway data file for this harness. The B+tree's pages live in the data
+/// file now, so a standalone harness has to provide one.
+fn harness_pager(gpa: std.mem.Allocator, name: []const u8) !*pgr.Pager {
+    const threaded = try gpa.create(std.Io.Threaded);
+    threaded.* = .init_single_threaded;
+    const io = threaded.io();
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/{s}.data", .{name});
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const pg = try gpa.create(pgr.Pager);
+    pg.* = try pgr.Pager.open(gpa, io, path, .{});
+    return pg;
+}
+
 pub fn main() !void {
     const gpa = std.heap.page_allocator;
 
     var keys = [_]index.IndexKey{.{ .path = "tag", .descending = false }};
-    var ix = try index.Index.init(gpa, "tag", &keys, false, false, null);
+    var ix = try index.Index.init(gpa, try harness_pager(gpa, "spill2"), "tag", &keys, false, false, null);
 
     // 5000 docs, each with a 2 KiB key: spills on every record, forcing
     // leaves and internal nodes to hold overflow references.
@@ -49,7 +63,7 @@ pub fn main() !void {
         ix.count(),
         ix.leaf_count,
         ix.depth,
-        ix.overflow.items.len,
+        ix.ovf_tail,
     });
     if (ix.count() != N) return error.Bad;
 

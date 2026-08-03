@@ -86,7 +86,7 @@ pub const Collection = struct {
         // where serialize_value is not, so int32 1 / int64 1 / double 1.0
         // collide as they do in MongoDB -- see the migration note in
         // apply_record.
-        self.id_index = try index.Index.init(gpa, "_id_", &keys, true, false, null);
+        self.id_index = try index.Index.init(gpa, pager, "_id_", &keys, true, false, null);
         return self;
     }
 
@@ -687,6 +687,9 @@ pub const Engine = struct {
             b.ix.insert_entries(&b.built, off);
         }
         stored = true;
+        // The write is published; anything the reservations above did not claim
+        // is dead. Leaving it promised would grow the file on every write.
+        self.pager.release_reservation();
         self.note_compact();
     }
 
@@ -771,7 +774,7 @@ pub const Engine = struct {
         spec_doc: *const bson.Document,
     ) !*index.Index {
         const coll = try self.get_or_create_collection(db_name, coll_name);
-        const parsed = try index.parse_spec(self.gpa, spec_doc);
+        const parsed = try index.parse_spec(self.gpa, self.pager, spec_doc);
         // Boxed before anything is built into it, so publishing is a pointer
         // append rather than a struct copy. An Index will own a mapping once
         // the arena is file-backed, and copying one then would duplicate that
@@ -806,6 +809,7 @@ pub const Engine = struct {
             try ix.append_doc_entries(self.gpa, coll.doc_bytes(entry.value_ptr.*), entry.value_ptr.*);
         }
         _ = try ix.finish_bulk(self.gpa, true);
+        self.pager.release_reservation();
 
         // Reserve the collection slot, then persist and publish.
         try coll.indexes.ensureUnusedCapacity(self.gpa, 1);
@@ -1237,6 +1241,7 @@ pub const Engine = struct {
             };
         }
         // Tolerated, not enforced: the database must always open.
+        defer self.pager.release_reservation();
         if (try ix.finish_bulk(self.gpa, false)) {
             std.debug.print(
                 "multiforadb: WARNING: unique index '{s}' has duplicate keys in existing " ++
@@ -1255,7 +1260,7 @@ pub const Engine = struct {
         coll: *Collection,
         spec_doc: *const bson.Document,
     ) !void {
-        const parsed = try index.parse_spec(self.gpa, spec_doc);
+        const parsed = try index.parse_spec(self.gpa, self.pager, spec_doc);
         const ix = self.gpa.create(index.Index) catch |err| {
             var dead = parsed;
             dead.deinit(self.gpa);
@@ -1337,6 +1342,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             defer self.gpa.free(doc_bytes);
             try coll.slab_reserve(self.gpa, doc_bytes.len);
             const off = coll.slab_append(doc_bytes);
+            self.pager.release_reservation();
             try coll.docs.put(self.gpa, id_key, off);
             self.live_docs += 1;
             key_owned = true;

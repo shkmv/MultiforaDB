@@ -42,6 +42,7 @@
 const std = @import("std");
 const bson = @import("bson.zig");
 const query = @import("query.zig");
+const pgr = @import("pager.zig");
 // Always active, including in the default ReleaseFast build. The tree's hot
 // inner loops keep std.debug.assert (see assert.zig's module comment); these
 // guard the reservation bounds, whose violation is a buffer overrun on a path
@@ -96,6 +97,10 @@ pub const BuiltEntries = struct {
 // ---------------------------------------------------------------------------
 // B+tree storage
 // ---------------------------------------------------------------------------
+
+/// Pages in a standard overflow extent: 1 MiB, enough that a batch of spilled
+/// records rarely needs more than one.
+const ovf_extent_pages: u32 = (1024 * 1024) / pgr.page_size;
 
 const page_size = 4096;
 /// Bytes of node payload: a 32-byte header plus the slotted region.
@@ -190,10 +195,30 @@ pub const Index = struct {
     multikey: bool,
 
     // -- the tree ----------------------------------------------------------
-    nodes: std.ArrayListUnmanaged(Node),
-    /// Append-only slab of spilled records; referenced by slots, never
-    /// rewritten or freed (offsets stay valid forever).
-    overflow: std.ArrayListUnmanaged(u8),
+    /// The data file the node pages and the overflow slab live in.
+    pager: *pgr.Pager,
+    /// Node id -> page number. A node is one page, but its id is *not* its page
+    /// number, and PLAN amendment A1 explains why: `Node.parent`, `next`, `prev`
+    /// and an internal slot's `extra` are back-pointers by id, so copy-on-write
+    /// moving a page would force every node referring to it to move too --
+    /// COWing one leaf would cascade through the whole leaf level, and one
+    /// internal node through its entire subtree.
+    ///
+    /// With this indirection the table slot is the single owner of a page
+    /// number, so copy-on-write has exactly one pointer to fix. It costs one
+    /// dependent load per node access and 4 bytes per node -- about 5.6 MB at
+    /// 100M documents, against the 64-100 bytes *per document* of the hashmap
+    /// this milestone removes.
+    node_pages: std.ArrayListUnmanaged(u32),
+    /// Spilled records live in the data file, in extents this index owns.
+    /// Append-only and never rewritten, so a `Slot.off` into it stays valid for
+    /// the life of the tree. Those offsets are *absolute file offsets* now,
+    /// which is the same change documents went through -- and the reason
+    /// `Slot.off` means two different things depending on `spill` is unchanged,
+    /// only the second meaning moved.
+    ovf_extents: std.ArrayListUnmanaged(pgr.Extent),
+    ovf_tail: u64,
+    ovf_end: u64,
     /// Bulk-build staging: entries appended unsorted by append_doc_entries,
     /// sorted and packed into the tree by finish_bulk. The keys are owned
     /// by the staging array until the pack consumes them.
@@ -213,6 +238,7 @@ pub const Index = struct {
 
     pub fn init(
         gpa: std.mem.Allocator,
+        pager: *pgr.Pager,
         name: []const u8,
         keys: []const IndexKey,
         unique: bool,
@@ -226,8 +252,11 @@ pub const Index = struct {
             .sparse = sparse,
             .ttl = ttl,
             .multikey = false,
-            .nodes = .empty,
-            .overflow = .empty,
+            .pager = pager,
+            .node_pages = .empty,
+            .ovf_extents = .empty,
+            .ovf_tail = 0,
+            .ovf_end = 0,
             .staging = .empty,
             .root = 0,
             .first_leaf = 0,
@@ -249,10 +278,14 @@ pub const Index = struct {
             owned_keys[n] = .{ .path = try gpa.dupe(u8, keys[n].path), .descending = keys[n].descending };
         }
         self.keys = owned_keys;
-        // nodes[0] is a dummy (0 is the null node id); the root is one
-        // empty leaf, so a fresh index is always a valid tree.
-        try self.nodes.append(gpa, empty_node(0));
-        try self.nodes.append(gpa, empty_node(1));
+        // Slot 0 is a dummy (0 is the null node id); the root is one empty
+        // leaf, so a fresh index is always a valid tree.
+        try self.node_pages.ensureUnusedCapacity(gpa, 2);
+        try pager.reserve_pages(2);
+        self.node_pages.appendAssumeCapacity(pager.alloc_pages_assume_reserved(1));
+        self.node_pages.appendAssumeCapacity(pager.alloc_pages_assume_reserved(1));
+        self.page_mut(0).* = empty_node(0);
+        self.page_mut(1).* = empty_node(1);
         self.root = 1;
         self.first_leaf = 1;
         self.leaf_count = 1;
@@ -262,8 +295,8 @@ pub const Index = struct {
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         for (self.staging.items) |e| gpa.free(e.key);
         self.staging.deinit(gpa);
-        self.nodes.deinit(gpa);
-        self.overflow.deinit(gpa);
+        self.node_pages.deinit(gpa);
+        self.ovf_extents.deinit(gpa);
         for (self.keys) |k| gpa.free(k.path);
         gpa.free(self.keys);
         gpa.free(self.name);
@@ -398,7 +431,11 @@ pub const Index = struct {
         // is exact, that assert becomes a real check on this expression.
         const growth: u64 = std.math.log2_int_ceil(u64, n + 1) + 1;
         const extra_nodes: u64 = n * (self.depth + 2 + growth) + 4;
-        try self.nodes.ensureUnusedCapacity(gpa, @intCast(extra_nodes));
+        // Two reservations, because a node now needs both a page in the file and
+        // a slot in the id->page table, and the insertion after the log append
+        // must not be able to fail on either.
+        try self.node_pages.ensureUnusedCapacity(gpa, @intCast(extra_nodes));
+        try self.pager.reserve_pages(@intCast(extra_nodes));
         try self.reserve_overflow(gpa, entries);
     }
 
@@ -415,7 +452,20 @@ pub const Index = struct {
             const rec_len: u64 = e.key.len + off_len;
             if (rec_len > inline_limit) overflow_bytes += rec_len;
         }
-        try self.overflow.ensureUnusedCapacity(gpa, @intCast(overflow_bytes));
+        if (overflow_bytes == 0) return;
+        if (self.ovf_tail + overflow_bytes <= self.ovf_end) return;
+        // One extent for the whole batch, or a bespoke one when a single
+        // record is larger than the standard extent (a BSON string reaches
+        // 16 MB).
+        const want_pages: u32 = @intCast(@max(
+            ovf_extent_pages,
+            (overflow_bytes + pgr.page_size - 1) / pgr.page_size,
+        ));
+        try self.pager.reserve_pages(want_pages);
+        const first = self.pager.alloc_pages_assume_reserved(want_pages);
+        try self.ovf_extents.append(gpa, .{ .first = first, .pages = want_pages });
+        self.ovf_tail = @as(u64, first) << pgr.page_shift;
+        self.ovf_end = self.ovf_tail + (@as(u64, want_pages) << pgr.page_shift);
     }
 
     /// Insert pre-built entries (maintaining order) and drain the batch.
@@ -496,11 +546,13 @@ pub const Index = struct {
     /// With `enforce_unique` false a duplicate is tolerated rather than
     /// rejected, matching `add_doc`; the return value reports whether that
     /// happened.
+    /// The error set widened when the overflow slab moved into the data file:
+    /// reserving it can now fail on file growth, not only on OOM.
     pub fn finish_bulk(
         self: *Index,
         gpa: std.mem.Allocator,
         enforce_unique: bool,
-    ) error{ DuplicateKeyIndex, OutOfMemory }!bool {
+    ) !bool {
         std.mem.sort(Staged, self.staging.items, {}, staged_less);
         var duplicate = false;
         if (self.unique and self.staging.items.len >= 2) {
@@ -869,17 +921,23 @@ pub const Index = struct {
     /// document can never be live but unindexed -- so panicking is the only
     /// honest response.
     fn alloc_node(self: *Index) u32 {
-        assert_msg(self.nodes.items.len < self.nodes.capacity, "node allocation overran reserve_for's bound");
-        self.nodes.appendAssumeCapacity(empty_node(0));
-        return @intCast(self.nodes.items.len - 1);
+        assert_msg(self.node_pages.items.len < self.node_pages.capacity, "node allocation overran reserve_for's bound");
+        const p = self.pager.alloc_pages_assume_reserved(1);
+        self.node_pages.appendAssumeCapacity(p);
+        const id: u32 = @intCast(self.node_pages.items.len - 1);
+        self.page_mut(id).* = empty_node(0);
+        return id;
     }
 
     /// Allocate a node id, growing the array. For the pack path, which is
     /// fallible anyway and would otherwise have to reserve one node per
     /// entry when it needs one per leaf.
     fn alloc_node_grow(self: *Index, gpa: std.mem.Allocator) !u32 {
-        try self.nodes.append(gpa, empty_node(0));
-        return @intCast(self.nodes.items.len - 1);
+        const p = try self.pager.alloc_pages(1);
+        try self.node_pages.append(gpa, p);
+        const id: u32 = @intCast(self.node_pages.items.len - 1);
+        self.page_mut(id).* = empty_node(0);
+        return id;
     }
 
     // -- arena access -------------------------------------------------------
@@ -910,19 +968,19 @@ pub const Index = struct {
 
     /// The page holding node `id`, for reading.
     inline fn page(self: *const Index, id: u32) *const Node {
-        return &self.nodes.items[id];
+        return @ptrCast(self.pager.page(self.node_pages.items[id]));
     }
 
     /// The page holding node `id`, for writing.
     inline fn page_mut(self: *Index, id: u32) *Node {
-        return &self.nodes.items[id];
+        return @ptrCast(self.pager.page_mut(self.node_pages.items[id]));
     }
 
     /// Overflow-slab bytes in `[from, to)`. Slot offsets are u64 because a
     /// spilled record can sit anywhere in the slab; the casts live here so
     /// the callers read as plain slicing.
     inline fn ovf(self: *const Index, from: u64, to: u64) []const u8 {
-        return self.overflow.items[@intCast(from)..@intCast(to)];
+        return self.pager.bytes(from, @intCast(to - from));
     }
 
     fn get_slot(node_page: *const Node, i: u32) Slot {
@@ -989,13 +1047,13 @@ pub const Index = struct {
             // Tripwire for reserve_overflow, for the same reason as
             // alloc_node's: this append runs after the log append and cannot
             // fail back to the caller.
-            assert_msg(self.overflow.items.len + rec_len <= self.overflow.capacity, "spilled record overran reserve_overflow's bound");
-            s.off = self.overflow.items.len;
-            self.overflow.appendSliceAssumeCapacity(rec.key);
+            assert_msg(self.ovf_tail + rec_len <= self.ovf_end, "spilled record overran reserve_overflow's bound");
+            s.off = self.ovf_tail;
+            @memcpy(self.pager.bytes_mut(self.ovf_tail, rec.key.len), rec.key);
+            self.ovf_tail += rec.key.len;
             if (rec.off) |o| {
-                var buf: [off_len]u8 = undefined;
-                std.mem.writeInt(u64, &buf, o, .little);
-                self.overflow.appendSliceAssumeCapacity(&buf);
+                std.mem.writeInt(u64, self.pager.bytes_mut(self.ovf_tail, off_len)[0..off_len], o, .little);
+                self.ovf_tail += off_len;
             }
             s.spill = true;
         } else {
@@ -1623,7 +1681,9 @@ pub const SpecError = error{ InvalidIndexSpec, TtlOnCompoundIndex, InvalidExpire
 
 /// Parse {key: {...}, name?, unique?, sparse?, expireAfterSeconds?} from a
 /// spec document — the form drivers send and the form the log stores.
-pub fn parse_spec(gpa: std.mem.Allocator, spec: *const bson.Document) SpecError!Index {
+/// The error set is inferred rather than `SpecError`, because building an index
+/// now allocates pages in the data file and so can fail on file growth too.
+pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.Document) !Index {
     const key_value = bson.get_pair(spec.pairs, "key") orelse return error.InvalidIndexSpec;
     const key_pairs = switch (key_value) {
         .doc => |p| p,
@@ -1655,13 +1715,13 @@ pub fn parse_spec(gpa: std.mem.Allocator, spec: *const bson.Document) SpecError!
     const name_value = bson.get_pair(spec.pairs, "name") orelse {
         const nm = try default_name(gpa, key_pairs);
         defer gpa.free(nm);
-        return Index.init(gpa, nm, keys[0..key_pairs.len], unique, sparse, ttl);
+        return Index.init(gpa, pager, nm, keys[0..key_pairs.len], unique, sparse, ttl);
     };
     const name = switch (name_value) {
         .string => |s| s,
         else => return error.InvalidIndexSpec,
     };
-    return Index.init(gpa, name, keys[0..key_pairs.len], unique, sparse, ttl);
+    return Index.init(gpa, pager, name, keys[0..key_pairs.len], unique, sparse, ttl);
 }
 
 /// MongoDB's bound on expireAfterSeconds. Keeping it means a TTL always
@@ -2202,15 +2262,40 @@ fn doc_of(pairs: []const bson.Pair) bson.Document {
     return .{ .arena = undefined, .pairs = pairs };
 }
 
+/// One data file shared by every test in this file, created on first use.
+///
+/// Shared rather than per-test because a pager needs an `io` and a temp path,
+/// and threading both through twenty tests would bury what each is about. The
+/// tests are independent regardless: each Index owns its own pages, and nothing
+/// here frees any, so they cannot interfere. Allocated from the page allocator
+/// so it is not reported as a leak by whichever test happens to create it.
+var test_pager_state: ?struct {
+    threaded: *std.Io.Threaded,
+    pager: *pgr.Pager,
+} = null;
+
+fn test_pager() *pgr.Pager {
+    if (test_pager_state) |st| return st.pager;
+    const a = std.heap.page_allocator;
+    const threaded = a.create(std.Io.Threaded) catch @panic("test pager");
+    threaded.* = .init_single_threaded;
+    const pg = a.create(pgr.Pager) catch @panic("test pager");
+    std.Io.Dir.cwd().deleteFile(threaded.io(), ".zig-cache/index-test.data") catch {};
+    pg.* = pgr.Pager.open(a, threaded.io(), ".zig-cache/index-test.data", .{}) catch @panic("test pager");
+    test_pager_state = .{ .threaded = threaded, .pager = pg };
+    return pg;
+}
+
 fn simple_index(
     gpa: std.mem.Allocator,
+    pager: *pgr.Pager,
     paths: []const []const u8,
     unique: bool,
     sparse: bool,
 ) !Index {
     var keys: [max_index_keys]IndexKey = undefined;
     for (paths, 0..) |p, i| keys[i] = .{ .path = p, .descending = false };
-    return Index.init(gpa, "test", keys[0..paths.len], unique, sparse, null);
+    return Index.init(gpa, pager, "test", keys[0..paths.len], unique, sparse, null);
 }
 
 /// Look up the documents under `key` and compare with the expected offsets.
@@ -2244,7 +2329,7 @@ fn ref_lt(a: EntryRef, b: EntryRef) bool {
 
 test "entries sort across numeric types and string/null/objectid" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
 
     const d_int = try bytes_of(gpa, &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .int32 = 5 } } });
@@ -2282,7 +2367,7 @@ test "entries sort across numeric types and string/null/objectid" {
 
 test "missing field is indexed as null; sparse skips the document" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
     const d = try bytes_of(gpa, &.{.{ .key = "_id", .value = .{ .int32 = 1 } }});
     defer gpa.free(d);
@@ -2290,7 +2375,7 @@ test "missing field is indexed as null; sparse skips the document" {
     try testing.expectEqual(@as(usize, 1), ix.count());
     try expect_offs(gpa, &ix, &.{.null}, &.{1});
 
-    var sp = try simple_index(gpa, &.{"a"}, false, true);
+    var sp = try simple_index(gpa, test_pager(), &.{"a"}, false, true);
     defer sp.deinit(gpa);
     _ = try sp.add_doc(gpa, d, 2, true);
     try testing.expectEqual(@as(usize, 0), sp.count());
@@ -2298,7 +2383,7 @@ test "missing field is indexed as null; sparse skips the document" {
 
 test "multikey expansion indexes the array and its elements" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"tags"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"tags"}, false, false);
     defer ix.deinit(gpa);
 
     const d = try bytes_of(gpa, &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "tags", .value = .{ .array = &.{ .{ .string = "a" }, .{ .string = "b" } } } } });
@@ -2317,7 +2402,7 @@ test "multikey expansion indexes the array and its elements" {
 
 test "per-document dedup keeps {a: [1,1]} under a unique index" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, true, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, true, false);
     defer ix.deinit(gpa);
     const d = try bytes_of(gpa, &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 1 } } } } });
     defer gpa.free(d);
@@ -2328,7 +2413,7 @@ test "per-document dedup keeps {a: [1,1]} under a unique index" {
 
 test "parallel arrays are rejected" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
     const d = try bytes_of(gpa, &.{
         .{ .key = "_id", .value = .{ .int32 = 1 } },
@@ -2351,7 +2436,7 @@ test "parallel arrays are rejected" {
 
 test "unique conflict across documents, replace of own entries allowed" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, true, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, true, false);
     defer ix.deinit(gpa);
 
     const d1 = try bytes_of(gpa, &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .int32 = 10 } } });
@@ -2386,7 +2471,7 @@ test "iter_reverse yields every entry in exact reverse order" {
     // wrong from the first entry; make descend_last follow `first_child`
     // unconditionally and it silently misses everything to the right.
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
 
     const n = 400;
@@ -2444,7 +2529,7 @@ test "Candidates streams the same offsets a materialized plan would" {
     // not here -- this index is not multikey. See Plan.full_scan for why that
     // test only reddens when *both* multikey guards are removed.
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
     for (0..50) |i| {
         const d = try bytes_of(gpa, &.{
@@ -2480,7 +2565,7 @@ test "lookup_exact matches whole keys only" {
     // key that merely starts the same way. Compound keys make that concrete --
     // the encoding of {a: 1} is a prefix of the encoding of {a: 1, b: 2}.
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
 
     const d = try bytes_of(gpa, &.{
@@ -2515,7 +2600,7 @@ test "lookup_exact matches whole keys only" {
 
 test "range bounds inclusive and exclusive" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
     const docs = [_]struct { off: u64, a: i32 }{
         .{ .off = 1, .a = 1 },
@@ -2550,7 +2635,7 @@ test "range bounds inclusive and exclusive" {
 
 test "empty index and remove_off" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"a"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
     var out: std.ArrayListUnmanaged(u64) = .empty;
     defer out.deinit(gpa);
@@ -2568,7 +2653,7 @@ test "empty index and remove_off" {
 
 test "compound index prefix search and range on the next key" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
 
     const id1: u64 = 1;
@@ -2614,9 +2699,9 @@ test "remove_doc leaves the index identical to a full scan removal" {
     const rand = prng.random();
 
     for ([_]bool{ false, true }) |sparse| {
-        var by_doc = try simple_index(gpa, &.{ "a", "b" }, false, sparse);
+        var by_doc = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, sparse);
         defer by_doc.deinit(gpa);
-        var by_scan = try simple_index(gpa, &.{ "a", "b" }, false, sparse);
+        var by_scan = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, sparse);
         defer by_scan.deinit(gpa);
 
         const n = 120;
@@ -2706,7 +2791,7 @@ test "incremental inserts and removals stay identical to a brute-force model" {
     var prng = std.Random.DefaultPrng.init(0x0dd_ba11);
     const rand = prng.random();
 
-    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
 
     var model: std.ArrayListUnmanaged(ModelFact) = .empty;
@@ -2803,7 +2888,7 @@ test "lookup_range matches a brute-force filter over random data" {
     var ids: std.ArrayListUnmanaged(u64) = .empty;
     defer ids.deinit(gpa);
 
-    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
 
     // Deliberately few distinct values so equal keys, and therefore the
@@ -2881,7 +2966,7 @@ test "TTL spec round-trips through write_spec and compares in spec_equal" {
         // A driver sends a plain JS number as a double.
         .{ .key = "expireAfterSeconds", .value = .{ .double = 60.0 } },
     });
-    var ix = try parse_spec(gpa, &spec);
+    var ix = try parse_spec(gpa, test_pager(), &spec);
     defer ix.deinit(gpa);
     try testing.expectEqual(@as(?i64, 60), ix.ttl);
 
@@ -2892,7 +2977,7 @@ test "TTL spec round-trips through write_spec and compares in spec_equal" {
     var reparsed_doc = try bson.Document.parse(gpa, bytes.items);
     defer reparsed_doc.deinit();
     try testing.expectEqual(@as(i32, 60), reparsed_doc.get("expireAfterSeconds").?.int32);
-    var ix2 = try parse_spec(gpa, &reparsed_doc);
+    var ix2 = try parse_spec(gpa, test_pager(), &reparsed_doc);
     defer ix2.deinit(gpa);
     try testing.expect(Index.spec_equal(&ix, &ix2));
 
@@ -2903,7 +2988,7 @@ test "TTL spec round-trips through write_spec and compares in spec_equal" {
         .{ .key = "name", .value = .{ .string = "expireAt_1" } },
         .{ .key = "expireAfterSeconds", .value = .{ .int32 = 90 } },
     });
-    var ix3 = try parse_spec(gpa, &other);
+    var ix3 = try parse_spec(gpa, test_pager(), &other);
     defer ix3.deinit(gpa);
     try testing.expect(!Index.spec_equal(&ix, &ix3));
 
@@ -2913,14 +2998,14 @@ test "TTL spec round-trips through write_spec and compares in spec_equal" {
         .{ .key = "key", .value = .{ .doc = &.{.{ .key = "expireAt", .value = .{ .int32 = 1 } }} } },
         .{ .key = "expireAfterSeconds", .value = .{ .int64 = max_expire_after_seconds } },
     });
-    var ix_big = try parse_spec(gpa, &big);
+    var ix_big = try parse_spec(gpa, test_pager(), &big);
     defer ix_big.deinit(gpa);
     bytes.clearRetainingCapacity();
     try ix_big.write_spec(gpa, &bytes);
     var big_doc = try bson.Document.parse(gpa, bytes.items);
     defer big_doc.deinit();
     try testing.expectEqual(@as(i32, 2147483647), big_doc.get("expireAfterSeconds").?.int32);
-    var ix_big2 = try parse_spec(gpa, &big_doc);
+    var ix_big2 = try parse_spec(gpa, test_pager(), &big_doc);
     defer ix_big2.deinit(gpa);
     try testing.expectEqual(@as(?i64, max_expire_after_seconds), ix_big2.ttl);
 
@@ -2929,7 +3014,7 @@ test "TTL spec round-trips through write_spec and compares in spec_equal" {
     const plain = doc_of(&.{
         .{ .key = "key", .value = .{ .doc = &.{.{ .key = "expireAt", .value = .{ .int32 = 1 } }} } },
     });
-    var ix4 = try parse_spec(gpa, &plain);
+    var ix4 = try parse_spec(gpa, test_pager(), &plain);
     defer ix4.deinit(gpa);
     try testing.expect(ix4.ttl == null);
     bytes.clearRetainingCapacity();
@@ -2948,7 +3033,7 @@ test "TTL spec rejects compound keys and bad expireAfterSeconds" {
         } } },
         .{ .key = "expireAfterSeconds", .value = .{ .int32 = 60 } },
     });
-    try testing.expectError(error.TtlOnCompoundIndex, parse_spec(gpa, &compound));
+    try testing.expectError(error.TtlOnCompoundIndex, parse_spec(gpa, test_pager(), &compound));
 
     const bad = [_]bson.Value{
         .{ .int32 = -1 },
@@ -2971,7 +3056,7 @@ test "TTL spec rejects compound keys and bad expireAfterSeconds" {
             .{ .key = "key", .value = .{ .doc = &.{.{ .key = "expireAt", .value = .{ .int32 = 1 } }} } },
             .{ .key = "expireAfterSeconds", .value = v },
         });
-        try testing.expectError(error.InvalidExpireAfterSeconds, parse_spec(gpa, &spec));
+        try testing.expectError(error.InvalidExpireAfterSeconds, parse_spec(gpa, test_pager(), &spec));
     }
 
     // 0 is legal: expire at exactly the stored instant.
@@ -2979,7 +3064,7 @@ test "TTL spec rejects compound keys and bad expireAfterSeconds" {
         .{ .key = "key", .value = .{ .doc = &.{.{ .key = "expireAt", .value = .{ .int32 = 1 } }} } },
         .{ .key = "expireAfterSeconds", .value = .{ .int32 = 0 } },
     });
-    var ix = try parse_spec(gpa, &zero);
+    var ix = try parse_spec(gpa, test_pager(), &zero);
     defer ix.deinit(gpa);
     try testing.expectEqual(@as(?i64, 0), ix.ttl);
     // The default name still comes from the key pattern.
@@ -3003,7 +3088,7 @@ test "a churned leaf of large keys splits without promoting from an empty half" 
     // then would hand the right half zero records and promote whatever the
     // uninitialised slot 0 happened to hold.
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"s"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"s"}, false, false);
     defer ix.deinit(gpa);
 
     const n = 12;
@@ -3043,7 +3128,7 @@ test "a split with lopsided record sizes keeps the new record inside its page" {
     // up on one side; the record that caused the split is then stored into
     // that half with no room left for it.
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"s"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"s"}, false, false);
     defer ix.deinit(gpa);
 
     var docs: std.ArrayListUnmanaged([]u8) = .empty;
@@ -3090,7 +3175,7 @@ test "the _id index plan covers equality, ranges and _id sort order" {
     // and a full scan of it is the sort planner's order supply for
     // sort({_id: ...}).
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{"_id"}, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{"_id"}, false, false);
     defer ix.deinit(gpa);
     for (0..5) |i| {
         const d = try bytes_of(gpa, &.{
@@ -3172,9 +3257,9 @@ test "the _id index plan covers equality, ranges and _id sort order" {
 
 test "planner picks eq run, ranges, and bails on sparse null" {
     const gpa = testing.allocator;
-    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
-    var sp = try simple_index(gpa, &.{ "a", "b" }, false, true);
+    var sp = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, true);
     defer sp.deinit(gpa);
 
     // {a: 1, b: 2} → full-key equality.

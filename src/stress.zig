@@ -5,6 +5,7 @@
 // lookups against a brute-force model throughout.
 const std = @import("std");
 const index = @import("index.zig");
+const pgr = @import("pager.zig");
 const bson = @import("bson.zig");
 
 fn doc_of(gpa: std.mem.Allocator, pairs: []const bson.Pair) ![]u8 {
@@ -48,6 +49,19 @@ fn check_range(
     }
 }
 
+/// A throwaway data file for this harness. The B+tree's pages live in the data
+/// file now, so a standalone harness has to provide one.
+fn harness_pager(gpa: std.mem.Allocator, name: []const u8) !*pgr.Pager {
+    const threaded = try gpa.create(std.Io.Threaded);
+    threaded.* = .init_single_threaded;
+    const io = threaded.io();
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/{s}.data", .{name});
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const pg = try gpa.create(pgr.Pager);
+    pg.* = try pgr.Pager.open(gpa, io, path, .{});
+    return pg;
+}
+
 pub fn main() !void {
     const gpa = std.heap.page_allocator;
     var prng = std.Random.DefaultPrng.init(0xBADCAFE);
@@ -61,7 +75,7 @@ pub fn main() !void {
 
     // 1. Bulk build an index over N docs.
     var keys = [_]index.IndexKey{ .{ .path = "a", .descending = false }, .{ .path = "b", .descending = false } };
-    var ix = try index.Index.init(gpa, "ab", &keys, false, false, null);
+    var ix = try index.Index.init(gpa, try harness_pager(gpa, "stress"), "ab", &keys, false, false, null);
     for (0..N) |i| {
         const id: u64 = @intCast(i + 1);
         try ids.append(gpa, id);
@@ -79,7 +93,7 @@ pub fn main() !void {
         ix.count(),
         ix.leaf_count,
         ix.depth,
-        ix.nodes.items.len,
+        ix.node_pages.items.len,
     });
     if (ix.count() != N) return error.BadCount;
 
@@ -111,7 +125,7 @@ pub fn main() !void {
         ix.count(),
         ix.leaf_count,
         ix.depth,
-        ix.nodes.items.len,
+        ix.node_pages.items.len,
     });
     if (ix.count() != N + M) return error.BadCount;
     for (0..500) |_| {
@@ -141,7 +155,7 @@ pub fn main() !void {
         ix.count(),
         ix.leaf_count,
         ix.depth,
-        ix.nodes.items.len,
+        ix.node_pages.items.len,
     });
     if (ix.count() != (N + M) - (N + M) / 3 - 1) return error.BadCount;
     for (0..500) |_| {
@@ -200,7 +214,7 @@ pub fn main() !void {
         ix.count(),
         ix.leaf_count,
         ix.depth,
-        ix.nodes.items.len,
+        ix.node_pages.items.len,
     });
     if (ix.count() != 0) return error.BadCount;
     // The drained tree still accepts and finds entries.

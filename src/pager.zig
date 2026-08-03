@@ -173,9 +173,15 @@ pub const Pager = struct {
     file_pages: u32,
     /// Pages [0, alloc_tail) have been handed out.
     alloc_tail: u32,
-    /// Headroom promised by `reserve_pages`, so allocation after it is
-    /// infallible. Never below alloc_tail.
-    reserved_tail: u32,
+    /// Pages promised by `reserve_pages` and not yet handed out.
+    ///
+    /// A count rather than a tail mark, because there is more than one consumer:
+    /// an upsert reserves tree pages for every index *and* slab room for the
+    /// document, all before the log append. A tail mark cannot express that --
+    /// the second reserver overwrites the first one's promise, and then the
+    /// first one's allocation asserts. Which is exactly what happened, on a
+    /// 512 MB load, with the tripwire in alloc_node catching it.
+    reserved_pages: u32,
 
     /// True when this file was created by this open (no checkpoint to load).
     fresh: bool,
@@ -252,7 +258,7 @@ pub const Pager = struct {
             .mapped_pages = 0,
             .file_pages = @intCast(existing_len / page_size),
             .alloc_tail = page_first_data,
-            .reserved_tail = page_first_data,
+            .reserved_pages = 0,
             .fresh = created,
             .loaded = .{},
             .generation = 0,
@@ -272,7 +278,6 @@ pub const Pager = struct {
             // Everything already in the file is allocated until a watermark
             // narrows it down.
             self.alloc_tail = @max(page_first_data, self.file_pages);
-            self.reserved_tail = self.alloc_tail;
             try self.load_watermark();
         }
         return self;
@@ -332,10 +337,7 @@ pub const Pager = struct {
     /// Hand out `n` contiguous pages, growing the file if needed.
     pub fn alloc_pages(self: *Pager, n: u32) !u32 {
         assert(n > 0);
-        try self.grow_to(self.alloc_tail + n);
-        // Growing satisfies the promise `alloc_pages_assume_reserved` checks;
-        // without this it would assert against a reservation nobody made.
-        self.reserved_tail = @max(self.reserved_tail, self.alloc_tail + n);
+        try self.reserve_pages(n);
         return self.alloc_pages_assume_reserved(n);
     }
 
@@ -348,15 +350,31 @@ pub const Pager = struct {
     /// leaves a sparse file, `ls -l` grows and `du` does not. That is what makes
     /// a generous reservation cheap.
     pub fn reserve_pages(self: *Pager, n: u32) !void {
-        try self.grow_to(self.alloc_tail + n);
-        self.reserved_tail = self.alloc_tail + n;
+        // Additive: room for what is already promised *plus* this. Two
+        // consumers reserving before the same log append must both be able to
+        // rely on their promise.
+        try self.grow_to(self.alloc_tail + self.reserved_pages + n);
+        self.reserved_pages += n;
+    }
+
+    /// Drop whatever is still promised but unclaimed.
+    ///
+    /// A reservation is scoped to one write: it is taken before the log append
+    /// so the publish afterwards cannot fail, and once the publish is done
+    /// anything unclaimed is dead. Without this the promise accumulates -- a
+    /// tree reservation covers the worst case of several splits and a typical
+    /// insert causes none, so `reserved_pages` grew by a handful per write and
+    /// dragged the file up with it. It showed as a 1.89 GB data file for 512 MB
+    /// of documents.
+    pub fn release_reservation(self: *Pager) void {
+        self.reserved_pages = 0;
     }
 
     /// Hand out `n` pages against a previous `reserve_pages`. Infallible.
     pub fn alloc_pages_assume_reserved(self: *Pager, n: u32) u32 {
         assert(n > 0);
         assert_msg(
-            self.alloc_tail + n <= self.reserved_tail,
+            n <= self.reserved_pages,
             "page allocation overran reserve_pages' promise",
         );
         assert_msg(
@@ -365,6 +383,7 @@ pub const Pager = struct {
         );
         const first = self.alloc_tail;
         self.alloc_tail += n;
+        self.reserved_pages -= n;
         return first;
     }
 
@@ -483,7 +502,7 @@ pub const Pager = struct {
             self.loaded = wm;
             self.generation = wm.generation;
             self.alloc_tail = wm.alloc_tail;
-            self.reserved_tail = wm.alloc_tail;
+            self.reserved_pages = 0;
             // Everything the published image references is off limits to
             // writes from here on.
             self.stable_pages = wm.alloc_tail;
@@ -828,6 +847,34 @@ test "the file is extended before any page in the range is reachable" {
         const on_disk = try pg.file.length(io);
         try testing.expect(on_disk >= @as(u64, pg.mapped_pages) << page_shift);
     }
+}
+
+test "two consumers reserving before one commit both keep their promise" {
+    // The reservation is a count, not a tail mark, and this is why. An upsert
+    // reserves tree pages for every index *and* slab room for the document,
+    // all before the log append, and both allocations happen after it. With a
+    // tail mark the second reserver overwrote the first one's promise and the
+    // first one's allocation then asserted -- which is how this was found, on a
+    // 512 MB load, by the tripwire in alloc_node.
+    //
+    // Mutation check: make reserve_pages assign `alloc_tail + n` instead of
+    // accumulating, and this goes red.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tp = try TmpPager.init(io, 256 << 20);
+    defer tp.deinit();
+    const pg = tp.pg();
+
+    // Consumer A reserves a few pages, then consumer B reserves a large extent
+    // and takes it -- exactly the order upsert uses.
+    try pg.reserve_pages(8);
+    try pg.reserve_pages(2048);
+    const b_first = pg.alloc_pages_assume_reserved(2048);
+    // A's promise must have survived B's reservation *and* B's allocation.
+    const a_first = pg.alloc_pages_assume_reserved(8);
+    try testing.expect(a_first >= b_first + 2048);
+    try testing.expectEqual(@as(u32, 0), pg.reserved_pages);
 }
 
 test "a reservation makes the following allocation infallible" {
