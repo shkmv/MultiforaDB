@@ -71,7 +71,12 @@ wait_ready "mongodb://127.0.0.1:$MFDB_PORT" || { echo "multiforadb never became 
 node tests/e2e/compare.js --url "mongodb://127.0.0.1:$MFDB_PORT" --label multiforadb --size "$SIZE" --doc-size "$DOC" \
   > "$CMPDIR/mfdb-report.txt" 2>&1 || { echo "multiforadb bench failed:"; tail -5 "$CMPDIR/mfdb-report.txt"; }
 MFDB_RSS=$(ps -o rss= -p $MFDB_PID | awk '{printf "%.0f", $1/1024}')
-MFDB_DISK=$(du -sm "$MFDB_LOG" | awk '{print $1}')
+# Both files. The documents live in "$MFDB_LOG".data since the mmap foundation
+# landed, and the log is truncated at every checkpoint -- so measuring the log
+# alone reported 20 MB for a 1 GB collection, against a `du` over mongod's whole
+# dbpath. `du` rather than `ls`: the data file is grown with setLength and is
+# sparse until written, and allocated blocks are what actually costs disk.
+MFDB_DISK=$(du -scm "$MFDB_LOG" "$MFDB_LOG.data" 2>/dev/null | tail -1 | awk '{print $1}')
 
 echo; echo "### multiforadb kill -9 + reopen (replay)"
 kill -9 $MFDB_PID; wait $MFDB_PID 2>/dev/null

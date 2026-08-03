@@ -119,10 +119,13 @@ async function stopServer(sig = 'SIGKILL') {
   serverDead = true;
   server = null;
 }
-async function rssMB() {
+// Synchronous on purpose. The async version sampled inside setInterval and a
+// short run could finish before any sample landed, reporting RSS 0 -- which reads
+// as "measured and tiny" rather than "not measured".
+function rssMB() {
   if (!server) return 0;
   try {
-    const out = (await new Promise((r) => require('child_process').exec(`ps -o rss= -p ${server.pid}`, (e, so) => r(so || '')))).trim();
+    const out = require('child_process').execSync(`ps -o rss= -p ${server.pid}`, { encoding: 'utf8' }).trim();
     return Math.round(Number(out) / 1024);
   } catch { return 0; }
 }
@@ -164,9 +167,9 @@ async function main() {
   const payload = 'x'.repeat(payloadLen);
   const { ObjectId } = require('mongodb');
   const t0 = Date.now();
-  const logSamples = [{ t: 0, size: fs.existsSync(DBFILE) ? fs.statSync(DBFILE).size : 0, rss: 0 }];
-  const sampler = setInterval(async () => {
-    logSamples.push({ t: Date.now() - t0, size: fs.existsSync(DBFILE) ? fs.statSync(DBFILE).size : 0, rss: await rssMB() });
+  const logSamples = [{ t: 0, size: fs.existsSync(DBFILE) ? fs.statSync(DBFILE).size : 0, rss: rssMB() }];
+  const sampler = setInterval(() => {
+    logSamples.push({ t: Date.now() - t0, size: fs.existsSync(DBFILE) ? fs.statSync(DBFILE).size : 0, rss: rssMB() });
   }, 2000);
 
   // Rate curve: avg MB/s per progress chunk, to show how throughput changes
@@ -215,12 +218,18 @@ async function main() {
   row('throughput', `${(bytes / 1e6 / (insertMs / 1000)).toFixed(1)} MB/s (${(inserted / (insertMs / 1000)).toFixed(0)} docs/s)`);
   row('rate curve (MB/s per chunk)', rates.join(' → ') || 'n/a');
 
-  const compactions = logSamples.filter((s, i) => i > 0 && s.size < logSamples[i - 1].size - 2 * 1024 * 1024).length;
+  // A shrinking log means a *checkpoint* now, not a compaction: the checkpoint
+  // publishes the data file and truncates the log to its header. Compaction
+  // (which rewrites the data file) leaves no signature in the log's size, so
+  // this counter cannot see it and must not claim to.
+  const truncations = logSamples.filter((s, i) => i > 0 && s.size < logSamples[i - 1].size - 2 * 1024 * 1024).length;
   const sizes = logSamples.map((s) => s.size);
   row('log file size (min → final)', `${fmt(Math.min(...sizes))} → ${fmt(sizes[sizes.length - 1])}`);
-  row('compaction events observed', compactions, '(log shrank by >2MB between samples)');
+  const dataFileSize = fs.existsSync(DBFILE + '.data') ? fs.statSync(DBFILE + '.data').size : 0;
+  row('data file size', fmt(dataFileSize));
+  row('log truncations (checkpoints)', truncations, '(log shrank by >2MB between samples)');
   const peakRss = Math.max(...logSamples.map((s) => s.rss));
-  row('peak server RSS', `${peakRss} MB`, '(in-memory engine: docs live in RAM)');
+  row('peak server RSS', `${peakRss} MB`, '(a write touches its pages; see the after-reopen row)');
 
   // ---- find / read -------------------------------------------------------
   console.log('\n== find / read on full dataset ==');
@@ -298,7 +307,12 @@ async function main() {
   await client.close();
   await stopServer('SIGKILL');
   const reopenMs = await startServer();
-  row('kill -9 then reopen (replay of full log)', `${(reopenMs / 1000).toFixed(1)} s`);
+  row('kill -9 then reopen', `${(reopenMs / 1000).toFixed(1)} s`);
+  // The point of the mmap work: what an open pays for is the working set, not
+  // the size of the database. Sampled right after the server answers its first
+  // ping, before any query has touched a document.
+  const rssAfterReopen = rssMB();
+  row('RSS after reopen (working set)', `${rssAfterReopen} MB`);
   const c2 = new MongoClient(URL, { serverSelectionTimeoutMS: 10000 });
   await c2.connect();
   const db2 = c2.db('big');
@@ -335,10 +349,13 @@ async function main() {
   await stopServer('SIGKILL');
 
   console.log('\n== summary ==');
-  console.log(`  multiforadb handles a ${fmt(bytes)} collection fully in RAM (RSS ${peakRss} MB)`);
+  // Values captured while the server was alive: by the time the summary prints,
+  // it has been stopped and its files removed, so sampling here reports zero.
+  console.log(`  multiforadb handles a ${fmt(bytes)} collection in a ${fmt(dataFileSize)} data file`);
+  console.log(`  peak RSS during load ${peakRss} MB; after reopen ${rssAfterReopen} MB — the working set, not the data size`);
   console.log(`  insert: ${(bytes / 1e6 / (insertMs / 1000)).toFixed(1)} MB/s — fsync per write is by design (crash safety)`);
-  if (compactions > 0) {
-    console.log(`  ${compactions} compaction rewrites observed: every 16MB of writes rewrites the whole log — for multi-GB loads the cumulative rewrite traffic dominates`);
+  if (truncations > 0) {
+    console.log(`  ${truncations} checkpoints reclaimed the log during the load, which is why it ends at ${fmt(sizes[sizes.length - 1])} rather than ${fmt(bytes)}`);
   }
   console.log('BIG_OK');
 }

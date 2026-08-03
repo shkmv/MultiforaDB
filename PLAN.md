@@ -532,13 +532,79 @@ discipline lives, and `ls`/`du` stay honest for D6.6's backup story.
 | 16 | drop the docs hashmap | original step 7 |
 | 17 | gates | D7's six items; churn gate per amended D6.2 |
 
-M0 is done when D7's six items pass. Two harness fixes are prerequisites for
-the gate rather than the work: `bench-run.sh` copies its report over
-`bench-latest.txt` unconditionally, including after a run that only warned,
-so the baseline being defended can be clobbered; and the four B+tree dev
-harnesses (`spill.zig`, `spill2.zig`, `stress.zig`, `fuzz_split.zig`) are in
-no build step, so `zig build test` will not notice an API break in the one
-place that fuzzes splits and >1 KB keys.
+All seventeen commits are landed. Both harness fixes that were prerequisites
+for the gate rather than the work are in: `bench-run.sh` no longer copies its
+report over `bench-latest.txt` after a degraded run (it used to, so the
+baseline being defended could be clobbered), and the four B+tree dev harnesses
+(`spill.zig`, `spill2.zig`, `stress.zig`, `fuzz_split.zig`) now have a
+`zig build fuzz` step — they were in no build step, so `zig build test` could
+not notice an API break in the one place that fuzzes splits and >1 KB keys.
+
+### The gate result
+
+Measured numbers, and the command that reproduces each, are in
+`tests/e2e/results/m0-gates.txt`. In short:
+
+| D7 | gate | outcome |
+|---|---|---|
+| 1 | unit tests RF + RS | pass, 122/122 both |
+| 2 | e2e matrix unchanged | pass, every suite |
+| 3 | 20-30 GB smoke, RSS ≈ working set, fast reopen | pass at 21.5 GB |
+| 4 | churn gate | measured, bounded, above the hoped-for 1.3x |
+| 5 | benchmark parity | pass except bulk insert, -24% |
+| 6 | spec runner + scorecard | pass, scorecard unchanged |
+
+Two of those need reading rather than a tick.
+
+**D7.4** hoped for ~1.3x of live data and settles at 1.65x (delete-heavy) to
+2.47x (update-heavy), flat in both cases. Before the gate's own findings were
+fixed it was 4.1x and *climbing linearly* — nothing was being reclaimed at
+all. The gate's stated purpose (amendment A2) was to decide whether doc-level
+free lists are needed after M0, and the answer is yes, in M1: a rebuild needs
+a whole second copy of the live data before the first can be freed, so
+rebuild-only reclamation cannot reach 1.3x however it is tuned. What M0 owed
+was a bound, and there is one.
+
+**D7.5** says "no phase8 row regresses". Bulk insert throughput regresses
+24%, reproducibly (732 → 555 MB/s). That is risk 1 as written: document bytes
+now reach the disk uncompressed in the data file on top of the LZ4 log, and
+that writeback bandwidth is new. Every other row is inside this machine's
+run-to-run spread, which two consecutive runs of the same binary showed to be
+27-51% on the sub-10 ms rows — so the gate is met for the read and latency
+rows and not for bulk load. `createIndex` improves 62%, also reproducibly,
+from the same change.
+
+### What the gates found
+
+Five bugs, none of which any unit test or e2e suite had reached, and four of
+which need either a long-running workload or a second concurrent writer to
+appear at all:
+
+1. The compaction trigger had been dead since commit 14 — it gated on
+   `log.data_bytes`, and truncating the log at every checkpoint zeroes that.
+2. `page_mut_cow` asked `p >= stable_pages`, which is false for a recycled
+   page, so every write to one copied and freed it again.
+3. First fit let copy-on-write's one-page requests shave the extents the doc
+   slab needs, so the free list drained every generation.
+4. A rebuild's freed space took two unrelated checkpoints to become reusable,
+   so the next rebuild grew the file instead of reusing it.
+5. `reserve_pages`' promise was a single counter on the pager, and two upserts
+   on different collections release it independently — so the first to finish
+   revoked the second's promise mid-write. This aborted the server at four
+   concurrent clients on the first concurrent benchmark since the data file
+   landed. Risk 3, whose mitigation (private pre-allocated runs) was listed in
+   this document and never built.
+
+The lesson worth carrying into M1 is the shape of 1-4: every one is a
+*reclamation* bug, invisible to any test that does not run long enough to
+reach a steady state. The unit suite proved each mechanism works once. Only
+the churn gate showed that none of them worked twice.
+
+A compatibility gap also surfaced, out of M0's scope and left alone:
+`update.apply` (`src/update.zig:18`) rejects any update document whose first
+key is not `$`, so `replaceOne`, `findOneAndReplace` and `bulkWrite`'s
+`replaceOne` all fail with "bad update". It is a CRUD feature rather than
+storage, and it is already inside what the 161 spec failures cover.
 
 ---
 
