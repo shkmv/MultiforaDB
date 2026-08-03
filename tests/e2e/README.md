@@ -1,6 +1,6 @@
 # End-to-end tests with the official MongoDB Node.js driver
 
-These exercise mongo-lite from a real driver over TCP: full CRUD, query
+These exercise MultiforaDB from a real driver over TCP: full CRUD, query
 operators, aggregation, error codes, concurrent clients, crash recovery, and
 the whole lifecycle including server restarts.
 
@@ -18,7 +18,7 @@ Most suites expect a server running on port 27020:
 
 ```sh
 zig build
-zig-out/bin/mongo-lite --port 27020 --db /tmp/ml-e2e.log --ttl-sweep-secs 1 &
+zig-out/bin/multiforadb --port 27020 --db /tmp/mfdb-e2e.log --ttl-sweep-secs 1 &
 
 node tests/e2e/e2e.js          # CRUD + operators + aggregate + errors (29 checks)
 node tests/e2e/e2e2.js concurrent   # 8 clients: 4 writers + 4 readers (2 checks)
@@ -43,7 +43,7 @@ E2E6_PORT=27300 node tests/e2e/e2e6.js   # different port if 27220 is taken
 
 Rebuild with `zig build` after any change under `src/` before restarting the
 server: `zig build test` compiles the test binary only and leaves
-`zig-out/bin/mongo-lite` stale, so the suites keep running against the old
+`zig-out/bin/multiforadb` stale, so the suites keep running against the old
 rules and report failures that the source no longer explains.
 
 `e2e2.js concurrent` is safe to repeat against a running server (it drops its
@@ -92,9 +92,9 @@ Measured behavior (all documented in the top-level README):
 bash tests/e2e/compare-run.sh [size] [doc-size]   # e.g. 1g 16k
 ```
 
-Starts mongod (`brew install mongodb-community`) on :27018 and mongo-lite
+Starts mongod (`brew install mongodb-community`) on :27018 and MultiforaDB
 on :27019, runs the same driver workload against each (durable writes:
-mongo-lite fsyncs per command, mongod runs with `j: true`), measures kill -9
+MultiforaDB fsyncs per command, mongod runs with `j: true`), measures kill -9
 reopen for both, and prints a side-by-side table. `compare.js` alone runs
 one side (see its `--help`-style header comment).
 
@@ -109,7 +109,7 @@ comparison (`concurrent.js`, N clients each doing sequential `insertOne`
 with `{w:1, j:true}` — the group-commit path under real contention), then
 writes a machine-readable, versioned report to
 `tests/e2e/results/bench-<timestamp>.txt` and prints a diff of the
-mongo-lite numbers against the previous run (`results/bench-latest.txt`).
+MultiforaDB numbers against the previous run (`results/bench-latest.txt`).
 The report has `[main]` / `[concurrency]` / `[meta]` sections with
 `name<TAB>value` rows; `bench-run.sh 1g 16k` reproduces the phase8 gate
 (see `results/phase8.txt`).

@@ -17,14 +17,14 @@ const std = @import("std");
 
 /// Panic unless `ok`. Active in every optimize mode; see the module comment.
 pub fn assert(ok: bool) void {
-    if (!ok) @panic("mongo-lite: assertion failed");
+    if (!ok) @panic("multiforadb: assertion failed");
 }
 
 /// Panic unless `ok`, naming the invariant that broke. Prefer this where the
 /// condition alone does not say what went wrong -- the message lands in the
 /// crash output, which may be all an operator has to go on.
 pub fn assert_msg(ok: bool, comptime message: []const u8) void {
-    if (!ok) @panic("mongo-lite: assertion failed: " ++ message);
+    if (!ok) @panic("multiforadb: assertion failed: " ++ message);
 }
 
 test "assert passes on true and is callable in every mode" {

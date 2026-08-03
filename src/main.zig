@@ -2,12 +2,12 @@ const std = @import("std");
 const mongo = @import("mongo");
 
 const usage =
-    \\mongo-lite — lightweight MongoDB-compatible document database
+    \\MultiforaDB — lightweight MongoDB-compatible document database
     \\
-    \\usage: mongo-lite [options]
+    \\usage: multiforadb [options]
     \\  --port <n>    listen port (default 27017)
     \\  --bind <ip>   bind address (default 127.0.0.1)
-    \\  --db <path>   database file (default mongo-lite.log)
+    \\  --db <path>   database file (default multiforadb.log)
     \\  --ttl-sweep-secs <n>
     \\                seconds between TTL index sweeps (default 60, 0 disables)
     \\  --compact-threshold <bytes>
@@ -47,7 +47,7 @@ fn parse_size_suffix(v: []const u8) ?u64 {
 pub fn main(init: std.process.Init) !void {
     var port: u16 = 27017;
     var bind_ip: []const u8 = "127.0.0.1";
-    var db_path: []const u8 = "mongo-lite.log";
+    var db_path: []const u8 = "multiforadb.log";
     var ttl_sweep_secs: i64 = 60;
     var compact_threshold: u64 = 16 * 1024 * 1024;
 
@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--port")) {
             const v = it.next() orelse return error.MissingValue;
             port = std.fmt.parseInt(u16, v, 10) catch {
-                std.debug.print("mongo-lite: invalid port '{s}'\n", .{v});
+                std.debug.print("multiforadb: invalid port '{s}'\n", .{v});
                 return error.InvalidPort;
             };
         } else if (std.mem.eql(u8, arg, "--bind")) {
@@ -72,17 +72,17 @@ pub fn main(init: std.process.Init) !void {
             // only thing parseInt would otherwise let through.
             ttl_sweep_secs = std.fmt.parseInt(i64, v, 10) catch -1;
             if (ttl_sweep_secs < 0) {
-                std.debug.print("mongo-lite: invalid ttl sweep interval '{s}'\n", .{v});
+                std.debug.print("multiforadb: invalid ttl sweep interval '{s}'\n", .{v});
                 return error.InvalidTtlSweepSecs;
             }
         } else if (std.mem.eql(u8, arg, "--compact-threshold")) {
             const v = it.next() orelse return error.MissingValue;
             const parsed = parse_size_suffix(v) orelse {
-                std.debug.print("mongo-lite: invalid compact threshold '{s}'\n", .{v});
+                std.debug.print("multiforadb: invalid compact threshold '{s}'\n", .{v});
                 return error.InvalidCompactThreshold;
             };
             if (parsed < 1024 * 1024) {
-                std.debug.print("mongo-lite: compact threshold must be at least 1m\n", .{});
+                std.debug.print("multiforadb: compact threshold must be at least 1m\n", .{});
                 return error.InvalidCompactThreshold;
             }
             compact_threshold = parsed;
@@ -90,7 +90,7 @@ pub fn main(init: std.process.Init) !void {
             try std.Io.File.writeStreamingAll(.stdout(), init.io, usage);
             return;
         } else {
-            std.debug.print("mongo-lite: unknown option '{s}'\n{s}", .{ arg, usage });
+            std.debug.print("multiforadb: unknown option '{s}'\n{s}", .{ arg, usage });
             return error.UnknownOption;
         }
     }
@@ -99,7 +99,7 @@ pub fn main(init: std.process.Init) !void {
     var engine = try mongo.db.Engine.open(init.gpa, init.io, db_path);
     defer engine.deinit();
     engine.compact_threshold = compact_threshold;
-    std.debug.print("mongo-lite: opened database '{s}' (compact threshold {d})\n", .{ db_path, compact_threshold });
+    std.debug.print("multiforadb: opened database '{s}' (compact threshold {d})\n", .{ db_path, compact_threshold });
 
     var server = mongo.server.Server{
         .gpa = init.gpa,

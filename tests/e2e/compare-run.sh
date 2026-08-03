@@ -1,26 +1,26 @@
 #!/bin/bash
-# Compare mongo-lite against a real MongoDB with the same workload, same driver.
+# Compare multiforadb against a real MongoDB with the same workload, same driver.
 #
 #   bash tests/e2e/compare-run.sh [size] [doc-size]
 #   (defaults: 1g, 16k)
 #
-# Starts mongod on :27018 and mongo-lite on :27019, runs compare.js against
-# each (durable writes: mongo-lite fsyncs per doc, mongod ack'd with j:true),
+# Starts mongod on :27018 and multiforadb on :27019, runs compare.js against
+# each (durable writes: multiforadb fsyncs per doc, mongod ack'd with j:true),
 # measures kill -9 reopen time for both, and prints a side-by-side table.
 set -u
 cd "$(dirname "$0")/../.."
 SIZE="${1:-1g}"
 DOC="${2:-16k}"
-echo "comparing mongo-lite vs mongodb — dataset ${SIZE}, docs ~${DOC}"
+echo "comparing multiforadb vs mongodb — dataset ${SIZE}, docs ~${DOC}"
 
 CMPDIR=/tmp/mongo-cmp
 mkdir -p "$CMPDIR/mongod"
-ML_LOG="$CMPDIR/ml.log"
-ML_OUT="$CMPDIR/ml-srv.out"
+MFDB_LOG="$CMPDIR/mfdb.log"
+MFDB_OUT="$CMPDIR/mfdb-srv.out"
 MD_OUT="$CMPDIR/md-srv.out"
-ML_PORT=27019
+MFDB_PORT=27019
 MD_PORT=27018
-rm -f "$ML_LOG"
+rm -f "$MFDB_LOG"
 rm -rf "$CMPDIR/mongod" && mkdir -p "$CMPDIR/mongod"
 
 # ---- MongoDB -------------------------------------------------------------
@@ -60,26 +60,26 @@ setTimeout(poll, 300);
 ')
 kill -9 $MD_PID 2>/dev/null
 
-# ---- mongo-lite ----------------------------------------------------------
-echo; echo "### mongo-lite (recommended config: --compact-threshold 1g)"
+# ---- multiforadb ----------------------------------------------------------
+echo; echo "### multiforadb (recommended config: --compact-threshold 1g)"
 # Debug is ~10-200x slower (see the README's perf section) — the comparison
 # must use the optimized build.
 zig build -Doptimize=ReleaseFast 2>&1 | grep -c "^error" | grep -q "^0" || { echo "build failed"; exit 1; }
-./zig-out/bin/mongo-lite --port $ML_PORT --db "$ML_LOG" --compact-threshold 1g >"$ML_OUT" 2>&1 &
-ML_PID=$!
-wait_ready "mongodb://127.0.0.1:$ML_PORT" || { echo "mongo-lite never became ready" >&2; exit 1; }
-node tests/e2e/compare.js --url "mongodb://127.0.0.1:$ML_PORT" --label mongo-lite --size "$SIZE" --doc-size "$DOC" \
-  > "$CMPDIR/ml-report.txt" 2>&1 || { echo "mongo-lite bench failed:"; tail -5 "$CMPDIR/ml-report.txt"; }
-ML_RSS=$(ps -o rss= -p $ML_PID | awk '{printf "%.0f", $1/1024}')
-ML_DISK=$(du -sm "$ML_LOG" | awk '{print $1}')
+./zig-out/bin/multiforadb --port $MFDB_PORT --db "$MFDB_LOG" --compact-threshold 1g >"$MFDB_OUT" 2>&1 &
+MFDB_PID=$!
+wait_ready "mongodb://127.0.0.1:$MFDB_PORT" || { echo "multiforadb never became ready" >&2; exit 1; }
+node tests/e2e/compare.js --url "mongodb://127.0.0.1:$MFDB_PORT" --label multiforadb --size "$SIZE" --doc-size "$DOC" \
+  > "$CMPDIR/mfdb-report.txt" 2>&1 || { echo "multiforadb bench failed:"; tail -5 "$CMPDIR/mfdb-report.txt"; }
+MFDB_RSS=$(ps -o rss= -p $MFDB_PID | awk '{printf "%.0f", $1/1024}')
+MFDB_DISK=$(du -sm "$MFDB_LOG" | awk '{print $1}')
 
-echo; echo "### mongo-lite kill -9 + reopen (replay)"
-kill -9 $ML_PID; wait $ML_PID 2>/dev/null
-ML_REOPEN=$(cd tests/e2e && node -e '
+echo; echo "### multiforadb kill -9 + reopen (replay)"
+kill -9 $MFDB_PID; wait $MFDB_PID 2>/dev/null
+MFDB_REOPEN=$(cd tests/e2e && node -e '
 const { spawn } = require("child_process");
 const { MongoClient } = require("mongodb");
 const t0 = Date.now();
-const p = spawn("/Users/shkmv/workspace/sandbox/mongo-lite/zig-out/bin/mongo-lite", ["--port","27019","--db","/tmp/mongo-cmp/ml.log","--compact-threshold","1g"], {stdio:"ignore"});
+const p = spawn("../../zig-out/bin/multiforadb", ["--port","27019","--db","/tmp/mongo-cmp/mfdb.log","--compact-threshold","1g"], {stdio:"ignore"});
 const poll = async () => {
   const c = new MongoClient("mongodb://127.0.0.1:27019", {serverSelectionTimeoutMS: 800});
   try { await c.connect(); await c.db("admin").command({ping:1}); await c.close(); p.kill("SIGKILL"); console.log(((Date.now()-t0)/1000).toFixed(1)); }
@@ -87,12 +87,12 @@ const poll = async () => {
 };
 setTimeout(poll, 300);
 ')
-kill -9 $ML_PID 2>/dev/null
+kill -9 $MFDB_PID 2>/dev/null
 
 # ---- side by side ----------------------------------------------------------
 echo; echo "### side by side — ${SIZE} dataset, ~${DOC} docs"
 cat > "$CMPDIR/meta.json" <<EOF
-{"ml_rss_mb": "$ML_RSS", "md_rss_mb": "$MD_RSS", "ml_reopen": "${ML_REOPEN}s", "md_reopen": "${MD_REOPEN}s", "ml_disk_mb": "${ML_DISK}MB", "md_disk_mb": "${MD_DISK}MB"}
+{"mfdb_rss_mb": "$MFDB_RSS", "md_rss_mb": "$MD_RSS", "mfdb_reopen": "${MFDB_REOPEN}s", "md_reopen": "${MD_REOPEN}s", "mfdb_disk_mb": "${MFDB_DISK}MB", "md_disk_mb": "${MD_DISK}MB"}
 EOF
 node -e '
 const fs = require("fs");
@@ -105,7 +105,7 @@ const read = (p) => {
   }
   return m;
 };
-const a = read("/tmp/mongo-cmp/ml-report.txt");
+const a = read("/tmp/mongo-cmp/mfdb-report.txt");
 const b = read("/tmp/mongo-cmp/mongo-report.txt");
 const meta = JSON.parse(fs.readFileSync("/tmp/mongo-cmp/meta.json", "utf8"));
 const keys = ["insertOne (sequential) ×200","bulk insert throughput","docs loaded","createIndex({k: 1})",
@@ -113,17 +113,17 @@ const keys = ["insertOne (sequential) ×200","bulk insert throughput","docs load
   "find({}).sort({_id:-1}).limit(20)","find({}, {proj}).limit(1000)","aggregate $group by k",
   "updateOne({_id}) ×50","updateMany({k: 7}, {$inc})","deleteOne({_id}) + insertOne","node client RSS"];
 const col = (v) => String(v).padEnd(22);
-console.log(`${"benchmark".padEnd(42)}  ${col("mongo-lite")}  ${col("mongodb")}  ratio`);
+console.log(`${"benchmark".padEnd(42)}  ${col("multiforadb")}  ${col("mongodb")}  ratio`);
 for (const k of keys) {
   const av = a[k] || "—", bv = b[k] || "—";
   const ar = parseFloat(av), br = parseFloat(bv);
   const ratio = isFinite(ar) && isFinite(br) && ar > 0 && br > 0 ? (ar / br).toFixed(1) + "x" : "";
   console.log(`${k.padEnd(42)}  ${col(av)}  ${col(bv)}  ${ratio}`);
 }
-console.log(`${`server RSS`.padEnd(42)}  ${col(meta.ml_rss_mb + " MB")}  ${col(meta.md_rss_mb + " MB")}`);
-console.log(`${`kill -9 reopen`.padEnd(42)}  ${col(meta.ml_reopen)}  ${col(meta.md_reopen)}`);
-console.log(`${`db on disk`.padEnd(42)}  ${col(meta.ml_disk_mb)}  ${col(meta.md_disk_mb)}`);
+console.log(`${`server RSS`.padEnd(42)}  ${col(meta.mfdb_rss_mb + " MB")}  ${col(meta.md_rss_mb + " MB")}`);
+console.log(`${`kill -9 reopen`.padEnd(42)}  ${col(meta.mfdb_reopen)}  ${col(meta.md_reopen)}`);
+console.log(`${`db on disk`.padEnd(42)}  ${col(meta.mfdb_disk_mb)}  ${col(meta.md_disk_mb)}`);
 '
 
-pkill -9 -f "mongo-lite --port $ML_PORT" 2>/dev/null
-echo; echo "done — reports: $CMPDIR/ml-report.txt, $CMPDIR/mongo-report.txt"
+pkill -9 -f "multiforadb --port $MFDB_PORT" 2>/dev/null
+echo; echo "done — reports: $CMPDIR/mfdb-report.txt, $CMPDIR/mongo-report.txt"

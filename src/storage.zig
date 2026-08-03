@@ -227,14 +227,14 @@ pub const Log = struct {
         while (true) {
             var hdr: [block_header_len]u8 = undefined;
             const n = self.file.readPositionalAll(self.io, &hdr, pos) catch |err| {
-                std.debug.print("mongo-lite: log read error at {d}: {s}\n", .{ pos, @errorName(err) });
+                std.debug.print("multiforadb: log read error at {d}: {s}\n", .{ pos, @errorName(err) });
                 return error.InvalidLog;
             };
             if (n == 0) return; // clean end
             if (n < block_header_len) return; // torn tail: partial block header
             const total: u32 = std.mem.readInt(u32, hdr[0..4], .little);
             if (total < block_header_len or total - block_header_len > max_block_payload) {
-                std.debug.print("mongo-lite: corrupt block length {d} at {d}\n", .{ total, pos });
+                std.debug.print("multiforadb: corrupt block length {d} at {d}\n", .{ total, pos });
                 return; // torn tail: impossible length, nothing to validate
             }
             const payload_len: usize = total - block_header_len;
@@ -262,7 +262,7 @@ pub const Log = struct {
                 codec_raw => try decomp.appendSlice(self.gpa, payload),
                 codec_lz4 => try lz4_decompress(self.gpa, payload, &decomp),
                 else => {
-                    std.debug.print("mongo-lite: unknown block codec {d} at {d}\n", .{ codec, pos });
+                    std.debug.print("multiforadb: unknown block codec {d} at {d}\n", .{ codec, pos });
                     return error.InvalidLog;
                 },
             }
@@ -284,12 +284,12 @@ pub const Log = struct {
         if (bytes.len < 4) return error.InvalidLog;
         const total: u32 = std.mem.readInt(u32, bytes[0..4], .little);
         if (total < header_len) {
-            std.debug.print("mongo-lite: corrupt record length {d} at {d}\n", .{ total, pos });
+            std.debug.print("multiforadb: corrupt record length {d} at {d}\n", .{ total, pos });
             return error.InvalidLog;
         }
         const payload_len: usize = total - 4;
         if (payload_len > max_record_payload) {
-            std.debug.print("mongo-lite: record too large at {d}\n", .{pos});
+            std.debug.print("multiforadb: record too large at {d}\n", .{pos});
             return error.InvalidLog;
         }
         if (bytes.len < total) return error.InvalidLog; // record crosses the block end
@@ -309,7 +309,7 @@ pub const Log = struct {
         const doc = try self.gpa.create(bson.Document);
         doc.* = bson.Document.parse(self.gpa, doc_bytes) catch {
             self.gpa.destroy(doc);
-            std.debug.print("mongo-lite: unparseable doc in log at {d}\n", .{pos});
+            std.debug.print("multiforadb: unparseable doc in log at {d}\n", .{pos});
             return error.InvalidLog;
         };
         try callback(ctx, .{

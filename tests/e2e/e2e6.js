@@ -1,6 +1,6 @@
 // E2E part 6: the full lifecycle, self-contained.
 //
-// Spawns its own mongo-lite server on a fresh log file and drives the whole
+// Spawns its own multiforadb server on a fresh log file and drives the whole
 // feature surface through the official driver: CRUD + query operators +
 // aggregation + error codes + secondary indexes + TTL expiry + admin
 // commands, then restarts the server twice — once gracefully, once with
@@ -12,7 +12,7 @@
 //   node tests/e2e/e2e6.js
 //
 // Env:  E2E6_PORT  listen port (default 27220)
-//       ML_BIN     server binary (default ../../zig-out/bin/mongo-lite)
+//       MFDB_BIN     server binary (default ../../zig-out/bin/multiforadb)
 //       E2E6_KEEP  keep the log file after the run
 const { MongoClient, ObjectId } = require('mongodb');
 const { spawn } = require('child_process');
@@ -20,7 +20,7 @@ const fs = require('fs');
 const path = require('path');
 
 const PORT = Number(process.env.E2E6_PORT || 27220);
-const BIN = process.env.ML_BIN || path.resolve(__dirname, '../../zig-out/bin/mongo-lite');
+const BIN = process.env.MFDB_BIN || path.resolve(__dirname, '../../zig-out/bin/multiforadb');
 const DBFILE = process.env.E2E6_DB || path.resolve(__dirname, '../../.zig-cache/e2e6-full.log');
 const URL = `mongodb://127.0.0.1:${PORT}`;
 

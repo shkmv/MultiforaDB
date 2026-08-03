@@ -4,7 +4,7 @@
 // server must reject with CannotCreateIndex (67).
 //
 // The server must run with a short sweep interval, e.g.
-//   zig-out/bin/mongo-lite --port 27020 --db /tmp/ml-e2e.log --ttl-sweep-secs 1
+//   zig-out/bin/multiforadb --port 27020 --db /tmp/mfdb-e2e.log --ttl-sweep-secs 1
 const { MongoClient } = require('mongodb');
 
 const URL = 'mongodb://127.0.0.1:27020';

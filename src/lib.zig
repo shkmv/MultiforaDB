@@ -1,4 +1,4 @@
-// mongo-lite core library. Public entry point for tests and the server.
+// multiforadb core library. Public entry point for tests and the server.
 
 pub const assert = @import("assert.zig");
 pub const bson = @import("bson.zig");
