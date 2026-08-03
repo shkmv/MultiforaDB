@@ -481,7 +481,7 @@ fn cmd_list_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
     id_pairs[0] = .{ .key = "v", .value = .{ .int32 = 2 } };
     id_pairs[1] = .{ .key = "key", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } };
     values[0] = .{ .doc = try index_pairs_append(reply, id_pairs, "_id_") };
-    for (coll.indexes.items, 0..) |*ix, i| {
+    for (coll.indexes.items, 0..) |ix, i| {
         // The pairs live in the reply arena (freed with it); the values
         // array below references them.
         var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
