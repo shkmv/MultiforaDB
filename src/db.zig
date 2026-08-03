@@ -276,9 +276,10 @@ pub const Engine = struct {
 
     /// Drop the document stored under `id_key`, freeing it and its key.
     /// No-op when the id is absent. This is the single chokepoint where a
-    /// document dies, so index entries are removed here — while the
-    /// document and the docs map key are both still alive, which is what
-    /// keeps `Entry.id`'s aliasing of that key safe.
+    /// document dies, so index entries are removed here, keyed by the slab
+    /// offset the map hands back. It used to matter that the map key was still
+    /// alive at this point, because entries aliased it; entries carry an
+    /// offset now, so that constraint is gone.
     ///
     /// The document itself is handed to the index: entries are located by
     /// regenerating them from it, which is far cheaper than scanning.
@@ -287,8 +288,10 @@ pub const Engine = struct {
         // Resolve the bytes before any mutation; the slab is untouched by
         // index removal, so the slice is safe for the call.
         const old_bytes = coll.doc_bytes(old.value);
-        coll.id_index.remove_doc(self.gpa, old_bytes, old.key);
-        for (coll.indexes.items) |ix| ix.remove_doc(self.gpa, old_bytes, old.key);
+        // Entries are keyed by the document's slab offset now, which is exactly
+        // what the map just gave us.
+        coll.id_index.remove_doc(self.gpa, old_bytes, old.value);
+        for (coll.indexes.items) |ix| ix.remove_doc(self.gpa, old_bytes, old.value);
         self.gpa.free(old.key);
         // This document's log record (and its slab bytes) just became garbage.
         // The fetchRemove above succeeded, so a live document was counted.
@@ -564,14 +567,14 @@ pub const Engine = struct {
             // before the log append, inserted infallibly after it. Built
             // *first* so it is checked first below -- MongoDB reports _id_
             // when a write violates both it and a unique secondary.
-            var built = try coll.id_index.build_entries(self.gpa, doc_bytes, id_key);
+            var built = try coll.id_index.build_entries(self.gpa, doc_bytes);
             built_list.append(self.gpa, .{ .built = built, .ix = &coll.id_index }) catch |err| {
                 built.deinit(self.gpa);
                 return err;
             };
         }
         for (coll.indexes.items) |ix| {
-            var built = try ix.build_entries(self.gpa, doc_bytes, id_key);
+            var built = try ix.build_entries(self.gpa, doc_bytes);
             built_list.append(self.gpa, .{ .built = built, .ix = ix }) catch |err| {
                 built.deinit(self.gpa);
                 return err;
@@ -584,9 +587,11 @@ pub const Engine = struct {
         //    (PLAN amendment A3) -- and the tree answers it better, since it
         //    is keyed on the canonical encode_key rather than serialize_value
         //    (A4). Exclude-self is null for an insert: the document has no
-        //    entries yet, and passing its id would hide precisely the
-        //    same-_id collision this must catch.
-        const exclude: ?[]const u8 = if (mode == .replace) id_key else null;
+        //    entries yet, and passing its offset would hide precisely the
+        //    same-_id collision this must catch. For a replace it is the
+        //    document's *current* slab offset, since that is what its existing
+        //    entries carry -- the new offset does not exist yet.
+        const exclude: ?u64 = if (mode == .replace) coll.docs.get(id_key) else null;
         for (built_list.items) |*b| {
             if (!b.ix.unique) continue;
             b.ix.check_unique(b.built.entries.items, exclude) catch {
@@ -620,7 +625,7 @@ pub const Engine = struct {
         self.live_docs += 1;
         for (built_list.items) |*b| {
             if (b.built.multikey) b.ix.multikey = true;
-            b.ix.insert_entries(&b.built);
+            b.ix.insert_entries(&b.built, off);
         }
         stored = true;
         self.note_compact();
@@ -739,7 +744,7 @@ pub const Engine = struct {
         // ix.deinit frees every appended key. Nothing is persisted.
         var doc_it = coll.docs.iterator();
         while (doc_it.next()) |entry| {
-            try ix.append_doc_entries(self.gpa, coll.doc_bytes(entry.value_ptr.*), entry.key_ptr.*);
+            try ix.append_doc_entries(self.gpa, coll.doc_bytes(entry.value_ptr.*), entry.value_ptr.*);
         }
         _ = try ix.finish_bulk(self.gpa, true);
 
@@ -818,14 +823,13 @@ pub const Engine = struct {
     ) !usize {
         try coll.lock.lock(self.io);
         defer coll.lock.unlock(self.io);
-        // Ids are duped rather than aliased: `remove` frees the docs-map key
-        // that `Entry.id` points at, which would leave the rest of the batch
-        // pointing into freed memory.
-        var ids: std.ArrayListUnmanaged([]u8) = .empty;
-        defer {
-            for (ids.items) |id| self.gpa.free(id);
-            ids.deinit(self.gpa);
-        }
+        // Offsets, collected before any removal. They are values, so unlike
+        // the id slices this used to dupe -- which aliased a docs-map key that
+        // `remove` would free out from under the rest of the batch -- there is
+        // nothing to own here. Collect-then-remove still matters, because the
+        // iterator below aliases tree pages that removal reshapes.
+        var offs: std.ArrayListUnmanaged(u64) = .empty;
+        defer offs.deinit(self.gpa);
 
         for (coll.indexes.items) |ix| {
             const ttl = ix.ttl orelse continue;
@@ -840,28 +844,33 @@ pub const Engine = struct {
             while (it.next()) |e| {
                 const ms = bson.encoded_leading_datetime(e.key) orelse break;
                 if (@as(i128, ms) > cutoff) break;
-                try ids.append(self.gpa, try self.gpa.dupe(u8, e.id));
+                try offs.append(self.gpa, e.off);
             }
         }
-        if (ids.items.len == 0) return 0;
+        if (offs.items.len == 0) return 0;
 
         // One document can be expired by several entries (an array
         // of dates) or by several TTL indexes.
-        std.mem.sort([]u8, ids.items, {}, less_id_bytes);
+        std.mem.sort(u64, offs.items, {}, std.sort.asc(u64));
         var w: usize = 1;
-        for (ids.items[1..]) |id| {
-            if (std.mem.eql(u8, id, ids.items[w - 1])) {
-                self.gpa.free(id);
-            } else {
-                ids.items[w] = id;
+        for (offs.items[1..]) |off| {
+            if (off != offs.items[w - 1]) {
+                offs.items[w] = off;
                 w += 1;
             }
         }
-        ids.items.len = w;
+        offs.items.len = w;
 
+        // `remove` works by _id, so recover each one from the document its
+        // offset names. get_at materializes a spine, hence the arena; the slab
+        // is untouched by the removals, so the bytes stay valid throughout.
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
         var removed: usize = 0;
-        for (ids.items) |id| {
-            if (try self.remove(db_name, coll_name, id)) removed += 1;
+        for (offs.items) |off| {
+            const id_value = (try bson.get_at(arena.allocator(), coll.doc_bytes(off), "_id")) orelse continue;
+            const id_key = try bson.serialize_value(arena.allocator(), id_value);
+            if (try self.remove(db_name, coll_name, id_key)) removed += 1;
         }
         return removed;
     }
@@ -1154,7 +1163,7 @@ pub const Engine = struct {
         if (ix.count() > 0) return; // defensive
         var doc_it = coll.docs.iterator();
         while (doc_it.next()) |doc_entry| {
-            ix.append_doc_entries(self.gpa, coll.doc_bytes(doc_entry.value_ptr.*), doc_entry.key_ptr.*) catch |err| switch (err) {
+            ix.append_doc_entries(self.gpa, coll.doc_bytes(doc_entry.value_ptr.*), doc_entry.value_ptr.*) catch |err| switch (err) {
                 error.ParallelArrays => {
                     std.debug.print(
                         "multiforadb: WARNING: index '{s}' cannot index an existing " ++
@@ -1204,10 +1213,6 @@ pub const Engine = struct {
         committed = true;
     }
 };
-
-fn less_id_bytes(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
 
 fn parent_dir(path: []const u8) []const u8 {
     const last = std.mem.lastIndexOfScalar(u8, path, '/') orelse return ".";
@@ -1835,7 +1840,7 @@ fn index_count(
     const coll = engine.get_collection(db_name, coll_name) orelse return 0;
     for (coll.indexes.items) |ix| {
         if (std.mem.eql(u8, ix.name, name)) {
-            var out: std.ArrayListUnmanaged([]const u8) = .empty;
+            var out: std.ArrayListUnmanaged(u64) = .empty;
             defer out.deinit(gpa);
             try ix.lookup_eq(gpa, &.{key_value}, &out);
             return out.items.len;

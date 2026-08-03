@@ -22,11 +22,8 @@ pub fn main() !void {
     // 5000 docs, each with a 2 KiB key: spills on every record, forcing
     // leaves and internal nodes to hold overflow references.
     const N = 5000;
-    var ids: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (ids.items) |x| gpa.free(x);
-        ids.deinit(gpa);
-    }
+    var ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer ids.deinit(gpa);
     var pairs: [2]bson.Pair = undefined;
     var buf = try gpa.alloc(u8, 2000);
     defer gpa.free(buf);
@@ -41,7 +38,7 @@ pub fn main() !void {
         std.mem.writeInt(u32, buf[0..4], @intCast(i), .little);
         const key = try gpa.dupe(u8, buf);
         try facts.append(gpa, .{ .key = key });
-        const id = try std.fmt.allocPrint(gpa, "id{d}", .{i});
+        const id: u64 = @intCast(i + 1);
         try ids.append(gpa, id);
         pairs[0] = .{ .key = "_id", .value = .{ .int32 = @intCast(i) } };
         pairs[1] = .{ .key = "tag", .value = .{ .string = key } };
@@ -61,10 +58,10 @@ pub fn main() !void {
     const rand2 = prng2.random();
     for (0..300) |_| {
         const i = rand2.intRangeAtMost(usize, 0, N - 1);
-        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        var out: std.ArrayListUnmanaged(u64) = .empty;
         defer out.deinit(gpa);
         try ix.lookup_eq(gpa, &.{.{ .string = facts.items[i].key }}, &out);
-        if (out.items.len != 1 or !std.mem.eql(u8, out.items[0], ids.items[i])) {
+        if (out.items.len != 1 or out.items[0] != ids.items[i]) {
             std.debug.print("lookup mismatch at {d}\n", .{i});
             return error.Bad;
         }
@@ -87,7 +84,7 @@ pub fn main() !void {
         }
     }
     for (order.items) |i| {
-        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        var out: std.ArrayListUnmanaged(u64) = .empty;
         defer out.deinit(gpa);
         try ix.lookup_eq(gpa, &.{.{ .string = facts.items[i].key }}, &out);
         if (out.items.len != 0) return error.Bad;

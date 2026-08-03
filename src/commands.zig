@@ -753,18 +753,22 @@ fn scan_sorted(
     var n: usize = 0;
 
     // Index plan (the implicit _id_ index first, then the secondaries):
-    // candidates in index order, re-filtered. The returned ids alias the
-    // docs map keys, valid under the read lock.
+    // candidates in index order, re-filtered. A candidate *is* a slab offset
+    // now, so the map lookup that used to translate an id into one is gone --
+    // and so is the accidental safety net it provided: a stale entry used to be
+    // dropped silently by `orelse continue`, where now it resolves to
+    // superseded-but-parseable bytes that the re-applied filter might accept.
+    // Loud beats silent: a wrong answer a test can see beats a missing
+    // candidate nothing can.
     if (try index.plan(ctx.gpa, &coll.id_index, coll.indexes.items, filter, sort)) |p| {
         var plan = p;
         defer plan.deinit(ctx.gpa);
-        var ids: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer ids.deinit(ctx.gpa);
-        try plan.search(ctx.gpa, &ids);
+        var offs: std.ArrayListUnmanaged(u64) = .empty;
+        defer offs.deinit(ctx.gpa);
+        try plan.search(ctx.gpa, &offs);
         if (sorted) |flag| flag.* = plan.provides_sort;
         if (plan.provides_sort) lim = limit;
-        for (ids.items) |id| {
-            const off = coll.docs.get(id) orelse continue;
+        for (offs.items) |off| {
             if (!try query.matches_bytes(ctx.gpa, filter, coll.doc_bytes(off))) continue;
             if (out) |list| try list.append(ctx.gpa, off);
             n += 1;

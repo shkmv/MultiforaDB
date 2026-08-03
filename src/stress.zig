@@ -25,7 +25,7 @@ fn check_range(
     facts: []const Fact,
     alive: []const bool,
 ) !void {
-    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    var out: std.ArrayListUnmanaged(u64) = .empty;
     defer out.deinit(gpa);
     try ix.lookup_range(gpa, &.{prefix}, lo, true, hi, false, &out);
     var expected: usize = 0;
@@ -54,7 +54,7 @@ pub fn main() !void {
     const rand = prng.random();
 
     const N = 30_000;
-    var ids: std.ArrayListUnmanaged([]u8) = .empty;
+    var ids: std.ArrayListUnmanaged(u64) = .empty;
     var facts: std.ArrayListUnmanaged(Fact) = .empty;
     var alive: std.ArrayListUnmanaged(bool) = .empty;
     var pairs: [2]bson.Pair = undefined;
@@ -63,7 +63,7 @@ pub fn main() !void {
     var keys = [_]index.IndexKey{ .{ .path = "a", .descending = false }, .{ .path = "b", .descending = false } };
     var ix = try index.Index.init(gpa, "ab", &keys, false, false, null);
     for (0..N) |i| {
-        const id = try std.fmt.allocPrint(gpa, "id{d}", .{i});
+        const id: u64 = @intCast(i + 1);
         try ids.append(gpa, id);
         const a = rand.intRangeAtMost(i32, 0, 99);
         const b = rand.intRangeAtMost(i32, 0, 999);
@@ -96,7 +96,7 @@ pub fn main() !void {
     // 2. Incremental inserts, random order (splits + rebalancing-free path).
     const M = 20_000;
     for (0..M) |i| {
-        const id = try std.fmt.allocPrint(gpa, "new{d}", .{i});
+        const id: u64 = @intCast(100_000 + i);
         try ids.append(gpa, id);
         const a = rand.intRangeAtMost(i32, 0, 99);
         const b = rand.intRangeAtMost(i32, 0, 999);
@@ -156,7 +156,7 @@ pub fn main() !void {
     // 4. Equality lookups still exact.
     for (0..300) |_| {
         const a = rand.intRangeAtMost(i32, 0, 99);
-        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        var out: std.ArrayListUnmanaged(u64) = .empty;
         defer out.deinit(gpa);
         try ix.lookup_eq(gpa, &.{.{ .int32 = a }}, &out);
         var expected: usize = 0;
@@ -208,8 +208,8 @@ pub fn main() !void {
     pairs[1] = .{ .key = "b", .value = .{ .int32 = 42 } };
     const d2 = try doc_of(gpa, &pairs);
     defer gpa.free(d2);
-    _ = try ix.add_doc(gpa, d2, "final", false);
-    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    _ = try ix.add_doc(gpa, d2, 999_999, false);
+    var out: std.ArrayListUnmanaged(u64) = .empty;
     defer out.deinit(gpa);
     try ix.lookup_eq(gpa, &.{.{ .int32 = 7 }}, &out);
     if (out.items.len != 1) return error.BadCount;

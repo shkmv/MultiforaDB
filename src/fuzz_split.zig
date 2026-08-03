@@ -26,9 +26,9 @@ fn make_doc(gpa: std.mem.Allocator, i: usize, s: []const u8) ![]u8 {
 }
 
 const Doc = struct {
-    id: []u8,
     s: []u8,
     bytes: []u8,
+    off: u64,
     live: bool,
 };
 
@@ -43,7 +43,6 @@ fn run(seed: u64, ops: usize, max_len: usize) !void {
     var docs: std.ArrayListUnmanaged(Doc) = .empty;
     defer {
         for (docs.items) |d| {
-            gpa.free(d.id);
             gpa.free(d.s);
             gpa.free(d.bytes);
         }
@@ -58,7 +57,7 @@ fn run(seed: u64, ops: usize, max_len: usize) !void {
             for (docs.items) |*d| {
                 if (!d.live) continue;
                 if (pick == 0) {
-                    ix.remove_doc(gpa, d.bytes, d.id);
+                    ix.remove_doc(gpa, d.bytes, d.off);
                     d.live = false;
                     live -= 1;
                     break;
@@ -77,12 +76,11 @@ fn run(seed: u64, ops: usize, max_len: usize) !void {
             errdefer gpa.free(s);
             // A small alphabet so keys collide and share prefixes.
             for (s) |*c| c.* = 'a' + rand.uintLessThan(u8, 4);
-            const id = try std.fmt.allocPrint(gpa, "id{d}", .{op});
-            errdefer gpa.free(id);
+            const id: u64 = @intCast(op + 1);
             const bytes = try make_doc(gpa, op, s);
             errdefer gpa.free(bytes);
             _ = try ix.add_doc(gpa, bytes, id, false);
-            try docs.append(gpa, .{ .id = id, .s = s, .bytes = bytes, .live = true });
+            try docs.append(gpa, .{ .off = id, .s = s, .bytes = bytes, .live = true });
             live += 1;
         }
 
@@ -101,7 +99,7 @@ fn run(seed: u64, ops: usize, max_len: usize) !void {
 
         // Every live document is reachable by a descent, not just by
         // walking the leaf chain: a bad separator breaks only the descent.
-        var found: std.ArrayListUnmanaged([]const u8) = .empty;
+        var found: std.ArrayListUnmanaged(u64) = .empty;
         defer found.deinit(gpa);
         for (docs.items) |d| {
             if (!d.live) continue;
@@ -110,13 +108,13 @@ fn run(seed: u64, ops: usize, max_len: usize) !void {
             try ix.lookup_eq(gpa, &.{.{ .string = d.s }}, &found);
             var hit = false;
             for (found.items) |got| {
-                if (std.mem.eql(u8, got, d.id)) hit = true;
+                if (got == d.off) hit = true;
             }
             if (!hit) {
-                std.debug.print("seed {d} op {d}: id {s} (key len {d}) not found by descent\n", .{
+                std.debug.print("seed {d} op {d}: off {d} (key len {d}) not found by descent\n", .{
                     seed,
                     op,
-                    d.id,
+                    d.off,
                     d.s.len,
                 });
                 return error.EntryUnreachable;

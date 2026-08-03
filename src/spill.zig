@@ -35,7 +35,7 @@ pub fn main() !void {
         pairs[0] = .{ .key = "_id", .value = .{ .int32 = @intCast(i) } };
         pairs[1] = .{ .key = "tag", .value = .{ .string = strings[i] } };
         docs[i] = try doc_of(gpa, &pairs);
-        _ = try ix.add_doc(gpa, docs[i], &[_]u8{ 'i', 'd', @intCast(i + 1) }, true);
+        _ = try ix.add_doc(gpa, docs[i], @intCast(i + 1), true);
     }
     std.debug.print("count={d} leaves={d} depth={d} overflow={d}\n", .{
         ix.count(),
@@ -47,25 +47,25 @@ pub fn main() !void {
 
     // Every entry is found by exact key.
     for (lens, 0..) |_, i| {
-        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        var out: std.ArrayListUnmanaged(u64) = .empty;
         defer out.deinit(gpa);
         try ix.lookup_eq(gpa, &.{.{ .string = strings[i] }}, &out);
         if (out.items.len != 1) {
             std.debug.print("lookup {d} got {d}\n", .{ i, out.items.len });
             return error.Bad;
         }
-        if (!std.mem.eql(u8, out.items[0], &[_]u8{ 'i', 'd', @intCast(i + 1) })) return error.Bad;
+        if (out.items[0] != i + 1) return error.Bad;
     }
 
     // Delete the spilled ones and the inline ones alternately.
     for (lens, 0..) |_, i| {
         if (i % 2 == 0) continue;
-        ix.remove_doc(gpa, docs[i], &[_]u8{ 'i', 'd', @intCast(i + 1) });
+        ix.remove_doc(gpa, docs[i], @intCast(i + 1));
     }
     if (ix.count() != 3) return error.Bad;
     for (lens, 0..) |_, i| {
         if (i % 2 == 0) continue;
-        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        var out: std.ArrayListUnmanaged(u64) = .empty;
         defer out.deinit(gpa);
         try ix.lookup_eq(gpa, &.{.{ .string = strings[i] }}, &out);
         if (out.items.len != 0) return error.Bad;
