@@ -458,13 +458,18 @@ pub const Index = struct {
             if (rec_len > inline_limit) overflow_bytes += rec_len;
         }
         if (overflow_bytes == 0) return;
-        // Same rule as the document slab: a checkpoint freezes the page the tail
-        // points into, so a frozen tail means starting a fresh extent rather
-        // than writing inside the durable image.
-        // Same reasoning as the document slab: a recycled extent is below the
-        // stable mark and still writable, so ask whether these bytes are in the
-        // published image rather than where they sit.
+        // Same rules as the document slab, for the same reasons. Ask whether the
+        // bytes are in the published image rather than where they sit, because a
+        // recycled extent is below the stable mark and still writable; and when
+        // the tail's page is frozen, skip to the next system page and keep the
+        // extent rather than abandoning what is left of it.
         if (self.pager.is_unpublished_at(self.ovf_tail) and self.ovf_tail + overflow_bytes <= self.ovf_end) return;
+        const resumed = std.mem.alignForward(u64, self.ovf_tail, pgr.map_align);
+        if (self.ovf_tail != 0 and resumed + overflow_bytes <= self.ovf_end) {
+            self.pager.mark_appendable(resumed, self.ovf_end);
+            self.ovf_tail = resumed;
+            return;
+        }
         // One extent for the whole batch, or a bespoke one when a single
         // record is larger than the standard extent (a BSON string reaches
         // 16 MB).

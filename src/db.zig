@@ -139,6 +139,25 @@ pub const Collection = struct {
         // still writable. Asking the mark meant every recycled extent was thrown
         // away after one document, so churn never reused anything.
         if (self.pager.is_unpublished_at(self.slab_tail) and self.slab_tail + len <= self.slab_end) return;
+        // The page holding the tail is frozen, but the *rest* of the extent is
+        // not: nothing above the live cursor is referenced by the image or by an
+        // index. So skip to the next system page and keep the extent, instead of
+        // throwing away what is left of 8 MiB.
+        //
+        // This is what the plan called for ("append cursors are rounded up to the
+        // system page size at each checkpoint") and it matters more than it
+        // sounds: abandoning the extent costs ~8 MiB per collection per
+        // checkpoint, and a pure-insert workload generates no garbage, so
+        // compaction never fires and nothing ever gives it back. Measured at 40
+        // collections: the data file reached 11.8x the live data and grew by
+        // ~335 MB per checkpoint, heading for DatabaseTooLarge at around 6 GB of
+        // real data.
+        const resumed = std.mem.alignForward(u64, self.slab_tail, pgr.map_align);
+        if (resumed + len <= self.slab_end) {
+            self.pager.mark_appendable(resumed, self.slab_end);
+            self.slab_tail = resumed;
+            return;
+        }
         // A document larger than the standard extent gets one of its own; BSON
         // reaches 16 MB and the extent is 8 MiB.
         const want_pages: u32 = @intCast(@max(
@@ -2085,6 +2104,84 @@ test "compaction reclaims garbage but leaves a garbage-free log alone" {
     try testing.expectEqual(@as(u64, 200), engine.live_docs);
     // Bounded well below the ~40x of record bytes those rewrites wrote.
     try testing.expect(engine.log.data_bytes < after_insert * 2);
+}
+
+test "an append after a checkpoint keeps its extent instead of abandoning it" {
+    // Mutation check: delete the `resumed` branch in `slab_reserve`. Red on the
+    // extent count -- every checkpoint would take a fresh 8 MiB extent per
+    // collection and leave the old one's remaining space stranded, reclaimable
+    // only by a rebuild. A pure-insert workload produces no garbage, so no
+    // rebuild is ever triggered and nothing gives it back: measured at 40
+    // collections, the data file reached 11.8x the live data and grew ~335 MB per
+    // checkpoint, on course for DatabaseTooLarge at ~6 GB of real data.
+    //
+    // Second mutation: round `resumed` to `pgr.page_size` instead of
+    // `pgr.map_align`. Red on the frozen-page assertion below on any host whose
+    // system page is larger than 4 KiB (16 KiB on Apple Silicon) -- a 4 KiB store
+    // dirties the whole system page, so a torn writeback would take the published
+    // bytes sharing it.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+    engine.compact_threshold = std.math.maxInt(u64); // no rebuild may intervene
+    try engine.lock();
+    defer engine.unlock();
+
+    var first = try make_doc(gpa, 1, "alice");
+    defer first.deinit();
+    try engine.insert("app", "users", &first, &env.gen);
+    try engine.commit();
+
+    const coll = engine.get_collection("app", "users").?;
+    try testing.expectEqual(@as(usize, 1), coll.slab_extents.items.len);
+    const extent_start = @as(u64, coll.slab_extents.items[0].first) << pgr.page_shift;
+
+    try engine.checkpoint();
+    const tail_at_checkpoint = coll.slab_tail;
+    try testing.expect(tail_at_checkpoint > extent_start);
+    const tail_before = engine.pager.alloc_tail;
+
+    // The next write must land in the same extent, past the frozen page.
+    var second = try make_doc(gpa, 2, "bob");
+    defer second.deinit();
+    try engine.insert("app", "users", &second, &env.gen);
+    try engine.commit();
+
+    try testing.expectEqual(@as(usize, 1), coll.slab_extents.items.len);
+    // A page or two for the tree's copy-on-write is expected; a whole slab
+    // extent is the regression this guards against.
+    try testing.expect(engine.pager.alloc_tail < tail_before + slab_extent_pages);
+    try testing.expect(coll.slab_tail > tail_at_checkpoint);
+
+    // The document itself landed on the next system-page boundary past the
+    // frozen tail -- checked at the offset the index recorded, since `slab_tail`
+    // has already advanced past it by the document's length.
+    const bob_enc = try id_key_for(gpa, bson.Value{ .int32 = 2 });
+    defer gpa.free(bob_enc);
+    const bob_off = coll.id_index.lookup_exact(bob_enc).?;
+    try testing.expectEqual(std.mem.alignForward(u64, tail_at_checkpoint, pgr.map_align), bob_off);
+
+    // And the page holding the last published byte is still frozen, so the
+    // resumed append cannot have shared a page with the durable image.
+    try testing.expect(!engine.pager.is_unpublished_at(tail_at_checkpoint - 1));
+
+    // Both documents readable, and the first one -- which lives below the
+    // checkpoint's tail -- unharmed.
+    try testing.expectEqual(@as(u64, 2), engine.live_docs);
+    for ([_]i32{ 1, 2 }) |id| {
+        const id_enc = try id_key_for(gpa, bson.Value{ .int32 = id });
+        defer gpa.free(id_enc);
+        const off = coll.id_index.lookup_exact(id_enc).?;
+        const name = try bson.get_at(gpa, coll.doc_bytes(off), "name");
+        try testing.expectEqualStrings(if (id == 1) "alice" else "bob", name.?.string);
+    }
 }
 
 test "a replace that changes nothing is not a write" {

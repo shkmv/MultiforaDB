@@ -425,6 +425,44 @@ pub const Pager = struct {
         return p < self.unpublished.bit_length and self.unpublished.isSet(p);
     }
 
+    /// Reclaim the unwritten tail of an extent for appending again after a
+    /// checkpoint, from `off` (which must already be clear of every byte the
+    /// published image references) to the end of the extent.
+    ///
+    /// The append cursors need this because `publish` clears `unpublished`
+    /// wholesale, which makes an extent the appender still owns read as part of
+    /// the image. Without it the only safe move was to abandon the rest of the
+    /// extent and take a fresh one -- ~8 MiB per collection at every checkpoint,
+    /// never reclaimed when the workload produces no garbage for compaction to
+    /// find. Measured: 40 collections of pure inserts put the data file at 11.8x
+    /// the live data and rising by ~335 MB per checkpoint, on course to exhaust
+    /// the address-space reservation after about 6 GB of real data.
+    ///
+    /// The caller's contract, which is what makes this sound: `off` is rounded up
+    /// past the *live* append cursor to a system-page boundary, so no page in
+    /// `[off, end)` holds a byte referenced by the image or by the live indexes.
+    /// System pages rather than 4 KiB ones because writeback tears at the
+    /// granularity the kernel manages -- a 4 KiB store dirties the whole 16 KiB
+    /// page on Apple Silicon, and a torn writeback there would take out the image
+    /// bytes sharing it.
+    pub fn mark_appendable(self: *Pager, off: u64, end: u64) void {
+        assert(off <= end);
+        assert(off % map_align == 0);
+        const first: u32 = @intCast(off >> page_shift);
+        const last: u32 = @intCast(end >> page_shift); // exclusive
+        if (last <= first) return;
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        assert_msg(
+            last <= self.mapped_pages,
+            "marking pages appendable past the mapped end of the data file",
+        );
+        self.unpublished.setRangeValue(.{ .start = first, .end = last }, true);
+        // These pages may sit below the stable mark, where `protect_image` has
+        // made them hardware read-only.
+        self.unprotect(first, last - first);
+    }
+
     /// The same question for the byte-offset consumers: may an append at `off`
     /// land in place, or does its page belong to the durable image? Used by the
     /// document slab and the overflow slab, which would otherwise have to guess
