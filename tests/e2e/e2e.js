@@ -93,6 +93,23 @@ async function main() {
   const cnt = await users.aggregate([{ $match: {} }, { $count: 'n' }]).toArray();
   check('aggregate $count', cnt[0]?.n === 4, JSON.stringify(cnt));
 
+  // $sort with NO preceding $group. This shape used to kill the server: the
+  // stage materialized its document list from the reply arena and it was then
+  // freed with the general allocator. Every aggregate case above happens to
+  // sort after a $group, which leaves the stream already materialized and the
+  // guilty branch unreached -- so the bug survived the whole suite. The second
+  // aggregate is the part that actually proves recovery: if the server died,
+  // this connection is gone.
+  const sorted = await users.aggregate([{ $sort: { age: -1 } }]).toArray();
+  const ages = sorted.map((d) => d.age);
+  check(
+    'aggregate bare $sort (no $group) returns sorted docs',
+    ages.length === 4 && ages.every((a, i) => i === 0 || ages[i - 1] >= a),
+    JSON.stringify(ages),
+  );
+  const stillAlive = await users.aggregate([{ $match: {} }, { $count: 'n' }]).toArray();
+  check('server survives a bare $sort pipeline', stillAlive[0]?.n === 4, JSON.stringify(stillAlive));
+
   // --- duplicate key ---
   let dupErr = null;
   try {
