@@ -579,6 +579,30 @@ pub const Index = struct {
         return duplicate;
     }
 
+    /// Throw the tree away and start from an empty root, so a rebuild can pack a
+    /// fresh one. The old pages go on the free list, which withholds them for two
+    /// generations -- the image that still references them stays intact.
+    pub fn reset_tree(self: *Index, gpa: std.mem.Allocator) !void {
+        for (self.node_pages.items) |p| try self.pager.free_pages(p, 1);
+        for (self.ovf_extents.items) |e| try self.pager.free_pages(e.first, e.pages);
+        self.node_pages.clearRetainingCapacity();
+        self.ovf_extents.clearRetainingCapacity();
+        self.ovf_tail = 0;
+        self.ovf_end = 0;
+        try self.node_pages.ensureUnusedCapacity(gpa, 2);
+        try self.pager.reserve_pages(2);
+        self.node_pages.appendAssumeCapacity(self.pager.alloc_pages_assume_reserved(1));
+        self.node_pages.appendAssumeCapacity(self.pager.alloc_pages_assume_reserved(1));
+        self.page_mut(0).* = empty_node(0);
+        self.page_mut(1).* = empty_node(1);
+        self.root = 1;
+        self.first_leaf = 1;
+        self.leaf_count = 1;
+        self.depth = 0;
+        self.entry_count = 0;
+        self.multikey = false;
+    }
+
     /// Remove every entry for `id`, in one pass over the leaves. Infallible.
     /// Used directly by remove_id's own callers and as the fallback when
     /// regeneration cannot locate entries.
