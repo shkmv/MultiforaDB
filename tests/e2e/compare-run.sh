@@ -20,7 +20,7 @@ MFDB_OUT="$CMPDIR/mfdb-srv.out"
 MD_OUT="$CMPDIR/md-srv.out"
 MFDB_PORT=27019
 MD_PORT=27018
-rm -f "$MFDB_LOG"
+rm -f "$MFDB_LOG" "$MFDB_LOG.data"
 rm -rf "$CMPDIR/mongod" && mkdir -p "$CMPDIR/mongod"
 
 # ---- MongoDB -------------------------------------------------------------

@@ -136,6 +136,7 @@ async function main() {
     process.exit(1);
   }
   fs.rmSync(DBFILE, { force: true });
+  fs.rmSync(DBFILE + '.data', { force: true });
   const fmt = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1e3 ? (n / 1e3).toFixed(1) + ' KB' : n + ' B');
   console.log(`multiforadb big-collection harness`);
   console.log(`  size ${fmt(SIZE)} · doc ~${fmt(DOC_SIZE)} · batch ${opt.batch} · index ${opt.index || 'none'} · ids ${opt.oid ? 'ObjectId' : 'int'} · compact-threshold ${opt.compactThreshold || '16m'} · db ${DBFILE}`);
@@ -327,7 +328,10 @@ async function main() {
   row('kill -9 after 200 committed writes', `${crashN}/200 survived (${crashN === 200 ? 'OK' : 'MISMATCH!'})`);
   await c3.close();
 
-  if (!opt.keep) fs.rmSync(DBFILE, { force: true });
+  if (!opt.keep) {
+    fs.rmSync(DBFILE, { force: true });
+    fs.rmSync(DBFILE + '.data', { force: true });
+  }
   await stopServer('SIGKILL');
 
   console.log('\n== summary ==');

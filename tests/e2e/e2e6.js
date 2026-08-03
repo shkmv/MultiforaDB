@@ -423,7 +423,10 @@ async function main() {
   console.log('phase 3: kill -9 crash recovery');
   await phase3(client2);
 
-  if (process.env.E2E6_KEEP !== '1') fs.rmSync(DBFILE, { force: true });
+  if (process.env.E2E6_KEEP !== '1') {
+    fs.rmSync(DBFILE, { force: true });
+    fs.rmSync(DBFILE + '.data', { force: true });
+  }
   await stopServer('SIGTERM');
 
   const failed = results.filter((r) => !r.ok);
