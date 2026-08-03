@@ -169,6 +169,26 @@ pub const OpenOptions = struct {
     reserve_bytes: usize = default_reserve_bytes,
 };
 
+/// One consumer's outstanding promise, in pages.
+///
+/// The promise used to be a single counter on the pager, and that is not
+/// something concurrent writers can share. Two upserts on different
+/// collections run at the same time (they hold different collection locks),
+/// and each one ends by dropping "whatever is still promised" -- so the first
+/// to finish zeroed the second's promise, and the second's supposedly
+/// infallible allocation then tripped its own tripwire:
+///
+///   assertion failed: page allocation overran reserve_pages' promise
+///     src/index.zig:955 in alloc_node
+///
+/// Reliably, at four concurrent clients, on the first benchmark run after the
+/// data file landed (PLAN risk 3). Each consumer -- every index, every
+/// collection's slab, the checkpoint -- now holds its own, and only ever
+/// releases its own. The pager keeps the sum, which is all `grow_to` needs.
+pub const Reservation = struct {
+    pages: u32 = 0,
+};
+
 pub const Pager = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -196,6 +216,15 @@ pub const Pager = struct {
     /// first one's allocation asserts. Which is exactly what happened, on a
     /// 512 MB load, with the tripwire in alloc_node catching it.
     reserved_pages: u32,
+    /// Serialises the allocator's bookkeeping: the tail, the reservation total,
+    /// the free lists, the unpublished set and file growth. Writers on different
+    /// collections hold different collection locks and allocate from this one
+    /// pager, so none of that can be a plain field (PLAN risk 3).
+    ///
+    /// Taken uncancelable: the critical section is bookkeeping that leaves the
+    /// allocator inconsistent if abandoned half way, and it is never held across
+    /// the log append -- that is what per-consumer reservations buy.
+    alloc_lock: std.Io.Mutex,
 
     /// True when this file was created by this open (no checkpoint to load).
     fresh: bool,
@@ -297,6 +326,7 @@ pub const Pager = struct {
             .file_pages = @intCast(existing_len / page_size),
             .alloc_tail = page_first_data,
             .reserved_pages = 0,
+            .alloc_lock = .init,
             .fresh = created,
             .loaded = .{},
             .generation = 0,
@@ -444,14 +474,17 @@ pub const Pager = struct {
 
     // -- allocation ---------------------------------------------------------
 
-    /// Hand out `n` contiguous pages, growing the file if needed.
+    /// Hand out `n` contiguous pages, growing the file if needed. For callers
+    /// with nothing to protect against failure -- copy-on-write, the catalog --
+    /// where reserving and claiming are one step.
     pub fn alloc_pages(self: *Pager, n: u32) !u32 {
         assert(n > 0);
-        try self.reserve_pages(n);
-        return self.alloc_pages_assume_reserved(n);
+        var hold: Reservation = .{};
+        try self.reserve_pages(&hold, n);
+        return self.alloc_pages_assume_reserved(&hold, n);
     }
 
-    /// Guarantee that the next `n` pages can be handed out without failing.
+    /// Guarantee that `hold` can have `n` more pages handed out without failing.
     /// Fallible, and meant to run *before* the log append on a write path, so
     /// that publishing afterwards cannot fail — the invariant that keeps a
     /// document from ever being live but unindexed.
@@ -459,25 +492,35 @@ pub const Pager = struct {
     /// Nothing is dirtied here, so nothing is allocated on disk: `setLength`
     /// leaves a sparse file, `ls -l` grows and `du` does not. That is what makes
     /// a generous reservation cheap.
-    pub fn reserve_pages(self: *Pager, n: u32) !void {
-        // Additive: room for what is already promised *plus* this. Two
-        // consumers reserving before the same log append must both be able to
+    pub fn reserve_pages(self: *Pager, hold: *Reservation, n: u32) !void {
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        // Additive: room for every promise outstanding anywhere *plus* this one.
+        // Two consumers reserving before the same log append must both be able to
         // rely on their promise.
         try self.grow_to(self.alloc_tail + self.reserved_pages + n);
         self.reserved_pages += n;
+        hold.pages += n;
     }
 
-    /// Drop whatever is still promised but unclaimed.
+    /// Drop whatever `hold` still promises but has not claimed.
     ///
     /// A reservation is scoped to one write: it is taken before the log append
     /// so the publish afterwards cannot fail, and once the publish is done
     /// anything unclaimed is dead. Without this the promise accumulates -- a
     /// tree reservation covers the worst case of several splits and a typical
-    /// insert causes none, so `reserved_pages` grew by a handful per write and
-    /// dragged the file up with it. It showed as a 1.89 GB data file for 512 MB
-    /// of documents.
-    pub fn release_reservation(self: *Pager) void {
-        self.reserved_pages = 0;
+    /// insert causes none, so the total grew by a handful per write and dragged
+    /// the file up with it. It showed as a 1.89 GB data file for 512 MB of
+    /// documents.
+    pub fn release_reservation(self: *Pager, hold: *Reservation) void {
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        assert_msg(
+            self.reserved_pages >= hold.pages,
+            "a consumer released more pages than the pager had promised",
+        );
+        self.reserved_pages -= hold.pages;
+        hold.pages = 0;
     }
 
     /// Hand out `n` pages against a previous `reserve_pages`. Infallible.
@@ -540,17 +583,24 @@ pub const Pager = struct {
         self.free_ready.items.len = w + 1;
     }
 
-    pub fn alloc_pages_assume_reserved(self: *Pager, n: u32) u32 {
+    pub fn alloc_pages_assume_reserved(self: *Pager, hold: *Reservation, n: u32) u32 {
         assert(n > 0);
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        assert_msg(
+            n <= hold.pages,
+            "page allocation overran reserve_pages' promise",
+        );
         assert_msg(
             n <= self.reserved_pages,
-            "page allocation overran reserve_pages' promise",
+            "page allocation overran the pager's total promise",
         );
         assert_msg(
             self.alloc_tail + n <= self.mapped_pages,
             "page allocation past the mapped end of the data file",
         );
         self.reserved_pages -= n;
+        hold.pages -= n;
         // Reuse before growing. Without this the free list is decorative and the
         // file grows without bound under churn, because copy-on-write abandons
         // every page it touches in every generation (PLAN amendment A2).
@@ -841,6 +891,10 @@ pub const Pager = struct {
         //    rotate the free lists by one generation.
         self.generation = wm.generation;
         self.loaded = wm;
+        // The free lists and the unpublished set are allocator state, so the
+        // rotation below takes the same lock every allocation does.
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
         self.stable_pages = self.alloc_tail;
         self.protect_image();
         try self.free_ready.appendSlice(self.gpa, self.free_hold.items);
@@ -1104,12 +1158,47 @@ test "two consumers reserving before one commit both keep their promise" {
 
     // Consumer A reserves a few pages, then consumer B reserves a large extent
     // and takes it -- exactly the order upsert uses.
-    try pg.reserve_pages(8);
-    try pg.reserve_pages(2048);
-    const b_first = pg.alloc_pages_assume_reserved(2048);
+    var a: Reservation = .{};
+    var b: Reservation = .{};
+    try pg.reserve_pages(&a, 8);
+    try pg.reserve_pages(&b, 2048);
+    const b_first = pg.alloc_pages_assume_reserved(&b, 2048);
     // A's promise must have survived B's reservation *and* B's allocation.
-    const a_first = pg.alloc_pages_assume_reserved(8);
+    const a_first = pg.alloc_pages_assume_reserved(&a, 8);
     try testing.expect(a_first >= b_first + 2048);
+    try testing.expectEqual(@as(u32, 0), pg.reserved_pages);
+}
+
+test "one consumer's release leaves another's promise intact" {
+    // Mutation check: make `release_reservation` zero `self.reserved_pages`
+    // (what it did when the promise was a single counter on the pager) and the
+    // allocation below goes red on `overran the pager's total promise`.
+    //
+    // Not hypothetical: two upserts on different collections hold different
+    // collection locks and run at the same time, so the first to publish
+    // released the second's promise out from under it. It aborted the server
+    // reliably at four concurrent clients (PLAN risk 3).
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tp = try TmpPager.init(io, 256 << 20);
+    defer tp.deinit();
+    const pg = tp.pg();
+
+    var writer_a: Reservation = .{};
+    var writer_b: Reservation = .{};
+    try pg.reserve_pages(&writer_a, 16);
+    try pg.reserve_pages(&writer_b, 16);
+
+    // A finishes its write and drops what it did not use.
+    _ = pg.alloc_pages_assume_reserved(&writer_a, 4);
+    pg.release_reservation(&writer_a);
+    try testing.expectEqual(@as(u32, 0), writer_a.pages);
+
+    // B's promise is untouched, and still claimable in full.
+    try testing.expectEqual(@as(u32, 16), writer_b.pages);
+    try testing.expectEqual(@as(u32, 16), pg.reserved_pages);
+    for (0..16) |_| _ = pg.alloc_pages_assume_reserved(&writer_b, 1);
     try testing.expectEqual(@as(u32, 0), pg.reserved_pages);
 }
 
@@ -1121,10 +1210,11 @@ test "a reservation makes the following allocation infallible" {
     defer tp.deinit();
     const pg = tp.pg();
 
-    try pg.reserve_pages(64);
+    var hold: Reservation = .{};
+    try pg.reserve_pages(&hold, 64);
     const before = pg.alloc_tail;
     // Exactly the promised amount, one page at a time.
-    for (0..64) |_| _ = pg.alloc_pages_assume_reserved(1);
+    for (0..64) |_| _ = pg.alloc_pages_assume_reserved(&hold, 1);
     try testing.expectEqual(before + 64, pg.alloc_tail);
 }
 
