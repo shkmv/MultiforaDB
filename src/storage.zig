@@ -116,13 +116,34 @@ pub const Log = struct {
     compressed: std.ArrayListUnmanaged(u8),
     /// LZ4 hash table (positions of recent 4-byte sequences).
     lz4_table: []u32,
-    /// Group commit: while set, appends skip the per-block fsync and the
-    /// caller issues one sync for the whole batch (see Engine.begin_batch /
-    /// end_batch). Every acknowledged write is still fsynced before the
-    /// reply, so the crash guarantees are unchanged.
-    defer_sync: bool = false,
 
+    /// Whether an existing file's contents are kept or discarded.
+    ///
+    /// `.keep` is the database's own log: its bytes are the database, and
+    /// `replay` reads them. `.truncate` is for a file being written from
+    /// scratch (compaction's tmp), where leftover bytes from an earlier,
+    /// longer file would survive past the new content as intact blocks and be
+    /// replayed as live records.
+    const OpenMode = enum { keep, truncate };
+
+    /// Open the log at `path`, keeping whatever is already there for `replay`.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
+        return open_mode(gpa, io, path, .keep);
+    }
+
+    /// Open `path` as a brand-new empty log, discarding anything already there.
+    ///
+    /// Compaction's tmp file must start empty. `open` keeps an existing file's
+    /// bytes and only rewinds end_pos to the header, so a longer previous tmp
+    /// (a retried or crashed compaction) would leave valid, hash-correct
+    /// blocks past the new content -- which `replay` applies as live records
+    /// once the rename publishes the file as the database, resurrecting
+    /// documents that were deleted.
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
+        return open_mode(gpa, io, path, .truncate);
+    }
+
+    fn open_mode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, mode: OpenMode) !Log {
         // Resolve to an absolute path so compaction can rename the file
         // without depending on the caller's working directory.
         const abs_path = blk: {
@@ -134,9 +155,14 @@ pub const Log = struct {
         errdefer gpa.free(abs_path);
 
         const dir = std.Io.Dir.cwd();
-        const file: std.Io.File = dir.openFile(io, abs_path, .{ .mode = .read_write }) catch |err| switch (err) {
-            error.FileNotFound => try dir.createFile(io, abs_path, .{ .read = true }),
-            else => return err,
+        const file: std.Io.File = switch (mode) {
+            // createFile truncates by default, so this both creates a missing
+            // file and empties an existing one -- the whole point of .truncate.
+            .truncate => try dir.createFile(io, abs_path, .{ .read = true, .truncate = true }),
+            .keep => dir.openFile(io, abs_path, .{ .mode = .read_write }) catch |err| switch (err) {
+                error.FileNotFound => try dir.createFile(io, abs_path, .{ .read = true }),
+                else => return err,
+            },
         };
 
         var self: Log = .{
@@ -151,7 +177,6 @@ pub const Log = struct {
             .block = .empty,
             .compressed = .empty,
             .lz4_table = undefined,
-            .defer_sync = false,
         };
         errdefer {
             self.scratch.deinit(gpa);
@@ -376,9 +401,11 @@ pub const Log = struct {
         self.log_bytes += total;
     }
 
-    /// One fsync for the whole deferred batch, sealing the current block
-    /// first. Callers must have set defer_sync, appended, and cleared
-    /// defer_sync again before the reply.
+    /// The log's only commit point: seal the open block, then one fsync.
+    ///
+    /// Appends never sync (see `append_record`), so nothing is durable until
+    /// this returns -- which is why Engine.commit calls it exactly once per
+    /// write command, coalescing every writer in flight into a single fsync.
     pub fn sync(self: *Log) !void {
         try self.seal_block();
         try self.file.sync(self.io);
@@ -816,4 +843,75 @@ test "torn tail truncates cleanly and appends overwrite it" {
     ctx.seen = &seen;
     try log3.replay(@ptrCast(&ctx), Ctx.apply);
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 3 }, seen.items);
+}
+
+test "Log.create discards a leftover file; Log.open keeps it" {
+    // Compaction reuses one tmp path, so a crashed or retried rewrite can leave
+    // a *longer* file there. `open` only rewinds end_pos to the header, so the
+    // predecessor's trailing blocks would survive past the new content -- and
+    // they are intact and hash-correct, so replay applies them as live records
+    // once the rename publishes the file. `create` is what prevents that.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    const path = tmp.path;
+    const doc_bytes = [_]u8{ 0x0E, 0, 0, 0, 0x10, '_', 'i', 'd', 0, 42, 0, 0, 0, 0 };
+
+    // Stand in for the abandoned rewrite: three records, synced, then closed.
+    {
+        var old = try Log.open(gpa, io, path);
+        defer old.close();
+        try old.append_upsert("db", "c", &doc_bytes, 1);
+        try old.append_upsert("db", "c", &doc_bytes, 2);
+        try old.append_upsert("db", "c", &doc_bytes, 3);
+        try old.sync();
+        try testing.expect(try old.file.length(io) > file_header_len);
+    }
+
+    const Ctx = struct {
+        seen: *std.ArrayListUnmanaged(u8),
+        gpa: std.mem.Allocator,
+        fn apply(ctx: *anyopaque, record: Record, doc: *bson.Document) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.seen.append(self.gpa, @intCast(record.seq));
+            doc.deinit();
+            self.gpa.destroy(doc);
+        }
+    };
+    var seen: std.ArrayListUnmanaged(u8) = .empty;
+    defer seen.deinit(gpa);
+    var ctx = Ctx{ .seen = &seen, .gpa = gpa };
+
+    // `open` keeps the leftover bytes: this is the hazard being guarded against.
+    {
+        var kept = try Log.open(gpa, io, path);
+        defer kept.close();
+        try testing.expect(try kept.file.length(io) > file_header_len);
+        try kept.replay(@ptrCast(&ctx), Ctx.apply);
+        try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, seen.items);
+    }
+
+    // `create` leaves an empty log: nothing past the header, on disk or in the
+    // append position, so no stale record can be replayed.
+    {
+        var fresh = try Log.create(gpa, io, path);
+        defer fresh.close();
+        try testing.expectEqual(@as(u64, file_header_len), try fresh.file.length(io));
+        try testing.expectEqual(@as(u64, file_header_len), fresh.end_pos);
+
+        // One short record where three used to be: replay must see only it,
+        // proving the old tail is gone rather than merely skipped.
+        try fresh.append_upsert("db", "c", &doc_bytes, 9);
+        try fresh.sync();
+        try testing.expectEqual(try fresh.file.length(io), fresh.end_pos);
+    }
+    seen.clearRetainingCapacity();
+    var reopened = try Log.open(gpa, io, path);
+    defer reopened.close();
+    try reopened.replay(@ptrCast(&ctx), Ctx.apply);
+    try testing.expectEqualSlices(u8, &[_]u8{9}, seen.items);
 }

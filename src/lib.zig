@@ -1,5 +1,6 @@
 // mongo-lite core library. Public entry point for tests and the server.
 
+pub const assert = @import("assert.zig");
 pub const bson = @import("bson.zig");
 pub const wire = @import("wire.zig");
 pub const commands = @import("commands.zig");
@@ -11,6 +12,7 @@ pub const update = @import("update.zig");
 pub const index = @import("index.zig");
 
 test {
+    _ = @import("assert.zig");
     _ = @import("bson.zig");
     _ = @import("wire.zig");
     _ = @import("commands.zig");
