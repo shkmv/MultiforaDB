@@ -65,7 +65,12 @@ pub const Collection = struct {
     fn init(gpa: std.mem.Allocator) !Collection {
         var self: Collection = .{ .docs = .empty, .slab = .empty, .seg_starts = .empty, .indexes = .empty, .id_index = undefined };
         const keys = [_]index.IndexKey{.{ .path = "_id", .descending = false }};
-        self.id_index = try index.Index.init(gpa, "_id_", &keys, false, false, null);
+        // unique: the tree, not the docs map, is what enforces _id uniqueness
+        // now (PLAN A3/A4). It is keyed on bson.encode_key, which is canonical
+        // where serialize_value is not, so int32 1 / int64 1 / double 1.0
+        // collide as they do in MongoDB -- see the migration note in
+        // apply_record.
+        self.id_index = try index.Index.init(gpa, "_id_", &keys, true, false, null);
         return self;
     }
 
@@ -554,6 +559,17 @@ pub const Engine = struct {
             for (built_list.items) |*b| b.built.deinit(self.gpa);
             built_list.deinit(self.gpa);
         }
+        {
+            // The implicit _id_ index, through the same protocol: reserved
+            // before the log append, inserted infallibly after it. Built
+            // *first* so it is checked first below -- MongoDB reports _id_
+            // when a write violates both it and a unique secondary.
+            var built = try coll.id_index.build_entries(self.gpa, doc_bytes, id_key);
+            built_list.append(self.gpa, .{ .built = built, .ix = &coll.id_index }) catch |err| {
+                built.deinit(self.gpa);
+                return err;
+            };
+        }
         for (coll.indexes.items) |ix| {
             var built = try ix.build_entries(self.gpa, doc_bytes, id_key);
             built_list.append(self.gpa, .{ .built = built, .ix = ix }) catch |err| {
@@ -561,24 +577,24 @@ pub const Engine = struct {
                 return err;
             };
         }
-        {
-            // The implicit _id_ index, through the same protocol: reserved
-            // before the log append, inserted infallibly after it.
-            var built = try coll.id_index.build_entries(self.gpa, doc_bytes, id_key);
-            built_list.append(self.gpa, .{ .built = built, .ix = &coll.id_index }) catch |err| {
-                built.deinit(self.gpa);
-                return err;
-            };
-        }
 
-        // 2. The _id check, mirroring the pre-index behavior.
-        if (mode == .insert and coll.docs.contains(id_key)) return error.DuplicateKey;
-
-        // 3. Unique secondary-index checks; a rejected write never reaches
-        //    the log.
+        // 2. Unique-index checks, _id_ included; a rejected write never
+        //    reaches the log. `_id` uniqueness used to be a `docs.contains`
+        //    probe here, which the docs map will not be around to answer
+        //    (PLAN amendment A3) -- and the tree answers it better, since it
+        //    is keyed on the canonical encode_key rather than serialize_value
+        //    (A4). Exclude-self is null for an insert: the document has no
+        //    entries yet, and passing its id would hide precisely the
+        //    same-_id collision this must catch.
+        const exclude: ?[]const u8 = if (mode == .replace) id_key else null;
         for (built_list.items) |*b| {
             if (!b.ix.unique) continue;
-            b.ix.check_unique(b.built.entries.items, id_key) catch {
+            b.ix.check_unique(b.built.entries.items, exclude) catch {
+                // The implicit index keeps its own error identity, so
+                // commands.zig renders E11000 with index "_id_" exactly as
+                // before and needs no change; `dup_index` stays null, which is
+                // what that rendering treats as "the _id_ index".
+                if (b.ix == &coll.id_index) return error.DuplicateKey;
                 coll.dup_index = b.ix.name;
                 return error.DuplicateKeyIndex;
             };
@@ -1261,6 +1277,14 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             key_owned = true;
             // The _id_ entry is added after replay, in build_all_indexes,
             // together with the secondary indexes.
+            //
+            // Which is why making _id_ unique cannot lose a document here:
+            // eviction above goes through the docs map, keyed on
+            // serialize_value, so a database holding both {_id: int32 1} and
+            // {_id: int64 1} keeps both. The bulk build then finds duplicate
+            // canonical keys, tolerates them and warns (rule: the database
+            // must always open). The commit that drops the docs map is where
+            // that stops being true -- see PLAN amendment A4.
         },
         storage.record_type_delete => self.evict_doc(coll, id_key),
         else => {},

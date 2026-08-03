@@ -541,18 +541,36 @@ pub const Index = struct {
     /// Reject when any of `new_entries` has a key already present under a
     /// different id. Entries with `exclude_id` (the replacing document's
     /// own old entries) are allowed.
+    /// `exclude_id` is the document whose own existing entries do not count as
+    /// duplicates -- a replace re-inserts its entries, so its old ones must be
+    /// ignored. It must be **null for an insert**, where the document has no
+    /// entries yet: passing its id there would make a colliding entry with the
+    /// *same* id invisible, which is exactly the case the implicit `_id_` index
+    /// has to catch.
     pub fn check_unique(
         self: *const Index,
         new_entries: []const Entry,
-        exclude_id: []const u8,
+        exclude_id: ?[]const u8,
     ) error{DuplicateKeyIndex}!void {
         for (new_entries) |e| {
             var it = self.seek(e.key);
             while (it.next()) |have| {
                 if (cmp_prefix(e.key, have.key) != .eq) break;
-                if (!std.mem.eql(u8, have.id, exclude_id)) return error.DuplicateKeyIndex;
+                const is_self = exclude_id != null and std.mem.eql(u8, have.id, exclude_id.?);
+                if (!is_self) return error.DuplicateKeyIndex;
             }
         }
+    }
+
+    /// The id stored under exactly `key`, or null. Exact byte equality rather
+    /// than `cmp_prefix`, because this answers "is this document present"
+    /// rather than "what is in this key band". On a non-unique index it
+    /// returns the first entry of the band.
+    pub fn lookup_exact(self: *const Index, key: []const u8) ?[]const u8 {
+        var it = self.seek(key);
+        const e = it.next() orelse return null;
+        if (!std.mem.eql(u8, e.key, key)) return null;
+        return e.id;
     }
 
     // -- search -------------------------------------------------------------
@@ -2199,6 +2217,46 @@ test "unique conflict across documents, replace of own entries allowed" {
     _ = try ix.add_doc(gpa, d1b, "u1", true);
     try expect_ids(gpa, &ix, &.{.{ .int32 = 20 }}, &.{"u1"});
     try expect_ids(gpa, &ix, &.{.{ .int32 = 10 }}, &.{});
+}
+
+test "lookup_exact matches whole keys only" {
+    // The point of exact byte equality rather than cmp_prefix: this answers
+    // "is this document present", which is what the engine will ask once the
+    // docs hashmap is gone, and a prefix match would answer yes for a longer
+    // key that merely starts the same way. Compound keys make that concrete --
+    // the encoding of {a: 1} is a prefix of the encoding of {a: 1, b: 2}.
+    const gpa = testing.allocator;
+    var ix = try simple_index(gpa, &.{ "a", "b" }, false, false);
+    defer ix.deinit(gpa);
+
+    const d = try bytes_of(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "a", .value = .{ .int32 = 1 } },
+        .{ .key = "b", .value = .{ .int32 = 2 } },
+    });
+    defer gpa.free(d);
+    _ = try ix.add_doc(gpa, d, "e1", false);
+
+    var enc_full: std.ArrayListUnmanaged(u8) = .empty;
+    defer enc_full.deinit(gpa);
+    try bson.encode_key(.{ .int32 = 1 }, gpa, &enc_full);
+    var enc_prefix: std.ArrayListUnmanaged(u8) = .empty;
+    defer enc_prefix.deinit(gpa);
+    try enc_prefix.appendSlice(gpa, enc_full.items);
+    try bson.encode_key(.{ .int32 = 2 }, gpa, &enc_full);
+
+    // The full two-column key hits.
+    try testing.expect(ix.lookup_exact(enc_full.items) != null);
+    try testing.expectEqualStrings("e1", ix.lookup_exact(enc_full.items).?);
+    // Its proper prefix must not, even though seek lands on the same entry.
+    // Mutation check: swapping the eql for cmp_prefix == .eq makes this line
+    // return "e1".
+    try testing.expect(ix.lookup_exact(enc_prefix.items) == null);
+    // And an absent key misses.
+    var enc_other: std.ArrayListUnmanaged(u8) = .empty;
+    defer enc_other.deinit(gpa);
+    try bson.encode_key(.{ .int32 = 9 }, gpa, &enc_other);
+    try testing.expect(ix.lookup_exact(enc_other.items) == null);
 }
 
 test "range bounds inclusive and exclusive" {

@@ -301,10 +301,24 @@ in real MongoDB. Making `_id_` a `unique` index is therefore a
 of `src/index.zig` anticipated when it fenced off the old map fast path.
 
 Migration hazard, accepted deliberately: a database written by the current
-code may legitimately hold two such documents, and replay evicts by
-canonical key, so one is lost on reopen. Mitigation is a loud replay warning
-naming the namespace and both `_id` values, plus a documented one-way
-migration. Agreed with the human rather than assumed.
+code may legitimately hold two such documents. Agreed with the human rather
+than assumed.
+
+*Corrected while implementing:* the hazard does **not** bite when `_id_`
+becomes unique, and the reason matters for sequencing. Replay does not
+maintain `_id_` entries — `apply_record` evicts through the docs map, keyed on
+`serialize_value`, and the tree is bulk-built afterwards by
+`build_all_indexes`. That build calls `finish_bulk` with enforcement off,
+which tolerates duplicate keys and already warns ("unique index '_id_' has
+duplicate keys in existing data"), honouring the "database must always open"
+rule. So such a database reopens with both documents intact and a loud
+warning, and new colliding inserts are rejected from then on.
+
+The document *loss* arrives only with the commit that drops the docs hashmap,
+because eviction then goes through the canonical tree and the second document
+takes the first one's place. That commit is where this needs handling — a
+pre-flight scan for compare-equal `_id`s, refusing to drop the map silently
+while any exist — not here.
 
 ---
 
