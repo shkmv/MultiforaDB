@@ -288,10 +288,26 @@ async function phase2(client, { users, aliceId }) {
   // reclaimed it). ~48 MB of records are written here and ~12 MB of it
   // survives, so without compaction the file would end near 48 MB.
   //
-  // Both bounds are relative to the live size on purpose: compaction now
-  // triggers on the share of the log that is garbage rather than on bytes
-  // appended, so the absolute peak depends on when that share crosses the
-  // threshold and is not a stable number to assert on.
+  // `peak > final` is the assertion with teeth, and it is worth saying why,
+  // because the intuitive alternative does not work here. The log is
+  // LZ4-compressed and this payload is one repeated character, so ~48 MB of
+  // records compress to ~3 MB whether or not anything is reclaimed -- with
+  // compaction disabled entirely the file still ends at only 3.1 MB. So no
+  // absolute size bound distinguishes a working compactor from a broken one at
+  // this scale; the 24 MB below is a sanity guard, nothing more.
+  //
+  // What does distinguish them is the shape: an append-only log grows
+  // monotonically, so its maximum *is* its final size. A file that was ever
+  // larger than it ended can only have been rewritten. Verified by disabling
+  // compaction: final 3.1 MB against a peak of 2.7 MB, and this check goes red.
+  //
+  // The previous form required peak > final * 1.4, which measured the schedule
+  // rather than the engine: compaction also fires from the once-per-second TTL
+  // monitor, so whether one lands inside this batch moves the peak a long way
+  // while leaving the result identical. Measured by changing only the order
+  // updateMany({}) walks its matches -- hash order gave 1.65, _id order 1.28,
+  // and the final sizes differed by one byte. Any threshold between those two
+  // fails for a reason that has nothing to do with compaction.
   let peakSize = fs.statSync(DBFILE).size;
   const watcher = setInterval(() => {
     const s = fs.statSync(DBFILE).size;
@@ -305,6 +321,9 @@ async function phase2(client, { users, aliceId }) {
   clearInterval(watcher);
 
   const logSize = fs.statSync(DBFILE).size;
+  if (process.env.E2E6_DEBUG || process.env.E2E6_PEAK) {
+    console.log(`DEBUG phase2 peak=${peakSize} final=${logSize} ratio=${(peakSize / logSize).toFixed(2)}`);
+  }
   if (process.env.E2E6_DEBUG) {
     const dbg = await users.findOne({ name: 'alice' });
     console.log('DEBUG phase2 after replace+delete alice _id:', String(dbg._id), 'same:', String(dbg._id) === String(aliceId));
@@ -312,7 +331,7 @@ async function phase2(client, { users, aliceId }) {
   }
   check(
     'compaction reclaimed junk (file ~ live size)',
-    logSize < 24 * 1024 * 1024 && peakSize > logSize * 1.4,
+    logSize < 24 * 1024 * 1024 && peakSize > logSize,
     `file peaked at ${(peakSize / 1e6).toFixed(1)}MB, ended at ${(logSize / 1e6).toFixed(1)}MB after ~48MB of records were written (~12MB live)`,
   );
   check('bulk survivors intact', (await bulk.findOne({ _id: 1999 })).payload === payload2);
