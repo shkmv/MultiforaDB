@@ -456,7 +456,10 @@ pub const Index = struct {
         // Same rule as the document slab: a checkpoint freezes the page the tail
         // points into, so a frozen tail means starting a fresh extent rather
         // than writing inside the durable image.
-        if (self.ovf_tail >= self.pager.stable_bytes() and self.ovf_tail + overflow_bytes <= self.ovf_end) return;
+        // Same reasoning as the document slab: a recycled extent is below the
+        // stable mark and still writable, so ask whether these bytes are in the
+        // published image rather than where they sit.
+        if (self.pager.is_unpublished_at(self.ovf_tail) and self.ovf_tail + overflow_bytes <= self.ovf_end) return;
         // One extent for the whole batch, or a bespoke one when a single
         // record is larger than the standard extent (a BSON string reaches
         // 16 MB).
