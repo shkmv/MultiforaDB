@@ -626,13 +626,27 @@ pub const Pager = struct {
             // writes from here on.
             self.stable_pages = wm.alloc_tail;
             try self.read_freelist(wm);
-        } else if (self.file_pages > page_first_data) {
+        } else if (self.watermark_attempted()) {
+            // Only worth saying when a watermark was *written* and cannot be
+            // read: a data file that simply never reached its first checkpoint
+            // is the normal state of a young database, and warning about it
+            // trains people to ignore the warning that matters.
             std.debug.print(
-                "multiforadb: WARNING: data file '{s}' has no valid watermark; " ++
+                "multiforadb: WARNING: data file '{s}' has a damaged watermark; " ++
                     "treating it as having no checkpoint and replaying the log in full\n",
                 .{self.path},
             );
         }
+    }
+
+    /// Whether either slot holds anything at all. A never-checkpointed file has
+    /// both slots as written by create: all zeroes.
+    fn watermark_attempted(self: *const Pager) bool {
+        for ([_]u32{ page_watermark_a, page_watermark_b }) |p| {
+            if (p >= self.mapped_pages) continue;
+            for (self.page(p)) |byte| if (byte != 0) return true;
+        }
+        return false;
     }
 
     fn read_slot(self: *const Pager, p: u32) ?Watermark {

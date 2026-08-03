@@ -73,6 +73,12 @@ fn ttl_monitor(io: std.Io, server: *Server) error{Canceled}!void {
             std.debug.print("multiforadb: TTL sweep failed: {s}\n", .{@errorName(err)});
             continue;
         };
+        if (server.engine.take_checkpoint()) {
+            server.engine.checkpoint() catch |err| {
+                std.debug.print("multiforadb: checkpoint failed: {s}\n", .{@errorName(err)});
+                server.engine.checkpoint_pending.store(true, .release);
+            };
+        }
         if (server.engine.take_compact()) {
             server.engine.compact() catch |err| {
                 std.debug.print("multiforadb: compaction failed: {s}\n", .{@errorName(err)});

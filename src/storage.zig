@@ -460,6 +460,27 @@ pub const Log = struct {
     /// Appends never sync (see `append_record`), so nothing is durable until
     /// this returns -- which is why Engine.commit calls it exactly once per
     /// write command, coalescing every writer in flight into a single fsync.
+    /// Discard every record, keeping only the file header.
+    ///
+    /// Only a checkpoint may call this, and only after the watermark that covers
+    /// these records is durable. The whole point of a lagging checkpoint is that
+    /// the log can be reclaimed once the data file holds its effect -- and the
+    /// order is not negotiable: truncate before the watermark is durable and a
+    /// crash in between leaves records gone from the log and absent from the
+    /// image.
+    ///
+    /// Caller holds the log lock. The open block is dropped rather than sealed:
+    /// its records are below the watermark too, so writing them out would only
+    /// be work the next open throws away.
+    pub fn truncate_to_header(self: *Log) !void {
+        self.block.clearRetainingCapacity();
+        try self.file.setLength(self.io, file_header_len);
+        try self.file.sync(self.io);
+        self.end_pos = file_header_len;
+        self.log_bytes = 0;
+        self.data_bytes = 0;
+    }
+
     pub fn sync(self: *Log) !void {
         try self.seal_block();
         try self.file.sync(self.io);

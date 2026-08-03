@@ -188,6 +188,18 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // The write is durable by now, so a compaction failure is a maintenance
         // problem and not the client's. Report it and hand the request back
         // rather than turning an applied write into an error the client retries.
+        // A checkpoint reclaims the log, so an open stops paying for every write
+        // ever made. Runs here, with no lock held, for the same reason
+        // compaction does: it takes the log lock and must not do that while
+        // holding a collection lock.
+        if (ctx.engine.take_checkpoint()) {
+            ctx.engine.checkpoint() catch |err| {
+                // Durability is unaffected -- the log still holds everything.
+                // The cost is a slower next open, which is not the client's
+                // problem, so report and carry on.
+                std.debug.print("multiforadb: checkpoint failed: {s}\n", .{@errorName(err)});
+            };
+        }
         if (ctx.engine.take_compact()) {
             ctx.engine.compact() catch |err| {
                 std.debug.print("multiforadb: compaction failed: {s}\n", .{@errorName(err)});
