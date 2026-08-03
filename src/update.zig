@@ -10,13 +10,84 @@ pub const UpdateError = error{ ImmutableId, InvalidUpdate, OutOfMemory };
 
 const max_path_segments = 16;
 
-/// Apply an update document (whose fields are operator documents) to `doc`.
+/// Whether an update document is a *replacement* rather than a set of
+/// operators. MongoDB decides on the first field and nothing else: a
+/// `$`-prefixed one means operators. An empty document is a replacement, and a
+/// legal one -- it strips every field but `_id`.
+///
+/// This distinction is the whole of `replaceOne`, `findOneAndReplace` and
+/// `bulkWrite`'s `replaceOne`. Without it `apply` rejected every update whose
+/// first key was not `$`-prefixed, so all three failed with "bad update".
+pub fn is_replacement(pairs: []const bson.Pair) bool {
+    if (pairs.len == 0) return true;
+    return !is_operator_key(pairs[0].key);
+}
+
+fn is_operator_key(key: []const u8) bool {
+    return key.len > 0 and key[0] == '$';
+}
+
+/// Apply an update document to `doc`: a replacement, or a set of operators.
 pub fn apply(doc: *bson.Document, update: *const bson.Document) UpdateError!void {
+    if (is_replacement(update.pairs)) return apply_replacement(doc, update.pairs);
     const arena = doc.arena.allocator();
     var pairs = try copy_to_list(bson.Pair, arena, doc.pairs);
     for (update.pairs) |op| {
-        if (op.key.len == 0 or op.key[0] != '$') return error.InvalidUpdate;
+        // The first field decided this is an operator update, so a field that
+        // is not one is a mixed document -- which MongoDB rejects rather than
+        // guessing at.
+        if (!is_operator_key(op.key)) return error.InvalidUpdate;
         try apply_operator(arena, &pairs, op.key, op.value);
+    }
+    doc.pairs = try pairs.toOwnedSlice(arena);
+}
+
+/// Replace every field of `doc` with `replacement`'s, except `_id`.
+///
+/// `_id` is immutable, so it survives and keeps its position at the front (which
+/// is also where MongoDB stores it, and what the `_id_` index descends on). A
+/// replacement carrying an `_id` is allowed only when it is the *same* `_id`;
+/// anything else is an attempt to change a document's identity by rewriting it.
+///
+/// `doc` may legitimately have no `_id` yet: that is the upsert path, where the
+/// caller has seeded the document from the filter's equalities and `insert`
+/// generates an ObjectId afterwards. Then the replacement's own `_id`, if it has
+/// one, is what the new document gets.
+fn apply_replacement(doc: *bson.Document, replacement: []const bson.Pair) UpdateError!void {
+    const arena = doc.arena.allocator();
+    const old_id = doc.get("_id");
+
+    var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    errdefer pairs.deinit(arena);
+    try pairs.ensureTotalCapacity(arena, replacement.len + 1);
+
+    if (old_id) |id| {
+        try pairs.append(arena, .{
+            .key = try arena.dupe(u8, "_id"),
+            .value = try bson.copy_value(arena, id),
+        });
+    }
+    for (replacement) |p| {
+        // A replacement is data, not instructions. `{$set: {...}}` reaching here
+        // would mean the first field was not an operator and a later one was,
+        // i.e. a mixed document.
+        if (is_operator_key(p.key)) return error.InvalidUpdate;
+        if (std.mem.eql(u8, p.key, "_id")) {
+            if (old_id) |id| {
+                if (bson.compare(id, p.value) != .eq) return error.ImmutableId;
+                continue; // already at the front
+            }
+            // No stored `_id`: this replacement supplies it.
+            try pairs.insert(arena, 0, .{
+                .key = try arena.dupe(u8, "_id"),
+                .value = try bson.copy_value(arena, p.value),
+            });
+            continue;
+        }
+        try pairs.append(arena, .{
+            .key = try arena.dupe(u8, p.key),
+            .value = try bson.copy_value(arena, p.value),
+        });
     }
     doc.pairs = try pairs.toOwnedSlice(arena);
 }
@@ -417,10 +488,128 @@ test "$set nested creation and _id protection" {
     })));
 }
 
-test "non-operator update rejected" {
+test "a replacement keeps _id and drops every other field" {
+    // Mutation check: seed `apply_replacement`'s list from `doc.pairs` (as the
+    // operator path does) instead of starting empty. Red -- `gone` survives, and
+    // a replacement that does not remove fields is not a replacement.
     var doc = bson.Document{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .pairs = &.{} };
     defer doc.arena.deinit();
+    doc.pairs = try doc.arena.allocator().dupe(bson.Pair, &.{
+        .{ .key = "_id", .value = .{ .int32 = 7 } },
+        .{ .key = "gone", .value = .{ .int32 = 1 } },
+        .{ .key = "also_gone", .value = .{ .string = "x" } },
+    });
+
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "fresh", .value = .{ .int32 = 42 } },
+    }));
+
+    try testing.expectEqual(@as(usize, 2), doc.pairs.len);
+    // _id survives, and stays at the front where it is stored.
+    try testing.expectEqualStrings("_id", doc.pairs[0].key);
+    try testing.expectEqual(@as(i64, 7), doc.pairs[0].value.int32);
+    try testing.expectEqual(@as(i64, 42), bson.get_pair(doc.pairs, "fresh").?.int32);
+    try testing.expect(bson.get_pair(doc.pairs, "gone") == null);
+    try testing.expect(bson.get_pair(doc.pairs, "also_gone") == null);
+}
+
+test "an empty replacement leaves a document holding only its _id" {
+    var doc = bson.Document{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .pairs = &.{} };
+    defer doc.arena.deinit();
+    doc.pairs = try doc.arena.allocator().dupe(bson.Pair, &.{
+        .{ .key = "_id", .value = .{ .int32 = 7 } },
+        .{ .key = "a", .value = .{ .int32 = 1 } },
+    });
+
+    // Legal, and the reason `is_replacement` treats an empty document as one
+    // rather than as a no-op set of operators.
+    try apply(&doc, &doc_of(&.{}));
+    try testing.expectEqual(@as(usize, 1), doc.pairs.len);
+    try testing.expectEqualStrings("_id", doc.pairs[0].key);
+}
+
+test "a replacement may repeat the _id it is replacing, but not change it" {
+    // Mutation check: drop the `bson.compare` in `apply_replacement`. Red on the
+    // second half -- a replacement would silently rewrite a document's identity,
+    // and since the `_id_` index is keyed on it, the stored entry and the stored
+    // document would disagree.
+    var doc = bson.Document{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .pairs = &.{} };
+    defer doc.arena.deinit();
+    const original = [_]bson.Pair{
+        .{ .key = "_id", .value = .{ .int32 = 7 } },
+        .{ .key = "a", .value = .{ .int32 = 1 } },
+    };
+    doc.pairs = try doc.arena.allocator().dupe(bson.Pair, &original);
+
+    // The same _id, restated: accepted.
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "_id", .value = .{ .int32 = 7 } },
+        .{ .key = "b", .value = .{ .int32 = 2 } },
+    }));
+    try testing.expectEqual(@as(i64, 7), doc.pairs[0].value.int32);
+    try testing.expectEqual(@as(i64, 2), bson.get_pair(doc.pairs, "b").?.int32);
+    // And only once, not twice.
+    try testing.expectEqual(@as(usize, 2), doc.pairs.len);
+
+    // A different _id: refused.
+    try testing.expectError(error.ImmutableId, apply(&doc, &doc_of(&.{
+        .{ .key = "_id", .value = .{ .int32 = 8 } },
+    })));
+
+    // Equal across numeric types is the same _id, matching the canonical key
+    // encoding the _id_ index descends on.
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "_id", .value = .{ .double = 7.0 } },
+        .{ .key = "c", .value = .{ .int32 = 3 } },
+    }));
+    try testing.expectEqual(@as(i64, 3), bson.get_pair(doc.pairs, "c").?.int32);
+}
+
+test "a replacement supplies the _id when the document has none" {
+    // The upsert path: the caller seeds a document from the filter's equalities
+    // and the replacement carries the _id.
+    //
+    // Mutation check: make the `old_id == null` arm `continue` without adding the
+    // pair. Red -- the upserted document loses the _id the client asked for and
+    // gets a generated ObjectId instead, so a retried upsert inserts twice.
+    var doc = bson.Document{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .pairs = &.{} };
+    defer doc.arena.deinit();
+
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "a", .value = .{ .int32 = 1 } },
+        .{ .key = "_id", .value = .{ .int32 = 99 } },
+    }));
+
+    try testing.expectEqual(@as(usize, 2), doc.pairs.len);
+    try testing.expectEqualStrings("_id", doc.pairs[0].key);
+    try testing.expectEqual(@as(i64, 99), doc.pairs[0].value.int32);
+}
+
+test "a mixed update document is refused from either side" {
+    // Mutation check: drop the `is_operator_key` guard in `apply`'s operator loop
+    // (first case) or in `apply_replacement`'s loop (second). Each leaves one
+    // half green and the other red.
+    var doc = bson.Document{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .pairs = &.{} };
+    defer doc.arena.deinit();
+
+    // Starts with an operator, so operators are expected throughout.
     try testing.expectError(error.InvalidUpdate, apply(&doc, &doc_of(&.{
+        .{ .key = "$set", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
         .{ .key = "plain", .value = .{ .int32 = 1 } },
     })));
+
+    // Starts with data, so it is a replacement and an operator has no meaning.
+    try testing.expectError(error.InvalidUpdate, apply(&doc, &doc_of(&.{
+        .{ .key = "plain", .value = .{ .int32 = 1 } },
+        .{ .key = "$set", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
+    })));
+}
+
+test "is_replacement decides on the first field only" {
+    try testing.expect(is_replacement(&.{}));
+    try testing.expect(is_replacement(&.{.{ .key = "a", .value = .{ .int32 = 1 } }}));
+    try testing.expect(!is_replacement(&.{.{ .key = "$set", .value = .{ .doc = &.{} } }}));
+    // An empty key cannot be an operator, so it reads as data -- and the
+    // replacement path then stores it, which is what MongoDB does with it.
+    try testing.expect(is_replacement(&.{.{ .key = "", .value = .{ .int32 = 1 } }}));
 }

@@ -872,6 +872,21 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         const u_doc = doc_arg(spec.get("u")) orelse return bad_value(reply, "update spec requires u");
         const multi = bool_arg(spec.get("multi")) orelse false;
         const upsert = bool_arg(spec.get("upsert")) orelse false;
+        // `sort` on an update spec picks *which* match to write when the filter
+        // matches several -- a MongoDB 8.0 addition. This server advertises 4.4,
+        // and ignoring the field would be the worst of the three possible
+        // answers: the client asked for a specific document and would silently
+        // get a different one. So refuse it, which is also what a real 4.4 does
+        // with an unknown update-spec field.
+        if (spec.get("sort") != null) {
+            return failed_to_parse(reply, "Unknown option to update: sort");
+        }
+        // A replacement describes one document, so there is no coherent meaning
+        // for applying it to many: every match would end up identical apart from
+        // its `_id`. MongoDB rejects the combination rather than doing that.
+        if (multi and update.is_replacement(u_doc)) {
+            return failed_to_parse(reply, "multi update is not supported for replacement-style update");
+        }
 
         var matched: std.ArrayListUnmanaged(u64) = .empty;
         defer matched.deinit(ctx.gpa);
@@ -1603,6 +1618,10 @@ fn invalid_arg(reply: *wire.Reply, msg: []const u8) !void {
 
 fn bad_value(reply: *wire.Reply, msg: []const u8) !void {
     return reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", msg);
+}
+
+fn failed_to_parse(reply: *wire.Reply, msg: []const u8) !void {
+    return reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", msg);
 }
 
 /// The E11000 text, shared by the top-level error reply and the per-document

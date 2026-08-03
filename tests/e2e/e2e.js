@@ -68,6 +68,66 @@ async function main() {
   check('upsert', ups.upsertedCount === 1 && ups.matchedCount === 0, ups);
   check('upsert doc exists', (await users.findOne({ name: 'erin' }))?.age === 28);
 
+  // --- replacement-style writes ---
+  // A replacement is data, not instructions: it replaces every field except
+  // `_id`. Distinct enough from operator updates to be worth its own block --
+  // these all used to fail with "bad update", because the update path required
+  // a $-prefixed first field.
+  const repl = db.collection('repl');
+  await repl.drop().catch(() => {});
+  await repl.insertMany([{ _id: 1, a: 1, gone: 'x' }, { _id: 2, a: 2 }, { _id: 3, a: 3 }]);
+
+  const rp = await repl.replaceOne({ _id: 1 }, { fresh: 9 });
+  check('replaceOne modifies one', rp.modifiedCount === 1, JSON.stringify(rp));
+  const rpDoc = await repl.findOne({ _id: 1 });
+  check(
+    'replaceOne keeps _id and drops the old fields',
+    rpDoc._id === 1 && rpDoc.fresh === 9 && rpDoc.a === undefined && rpDoc.gone === undefined,
+    JSON.stringify(rpDoc),
+  );
+
+  const farRaw = await repl.findOneAndReplace({ _id: 2 }, { swapped: true }, { returnDocument: 'after' });
+  const far = farRaw.value ?? farRaw;
+  check('findOneAndReplace returns the new document', far.swapped === true && far._id === 2, JSON.stringify(farRaw));
+
+  const bulkRep = await repl.bulkWrite([{ replaceOne: { filter: { _id: 3 }, replacement: { via: 'bulk' } } }]);
+  check('bulkWrite replaceOne', bulkRep.modifiedCount === 1, String(bulkRep.modifiedCount));
+
+  const rpUp = await repl.replaceOne({ _id: 99 }, { u: 1 }, { upsert: true });
+  check('replacement upsert takes the _id from the filter', String(rpUp.upsertedId) === '99', JSON.stringify(rpUp.upsertedId));
+  const rpUpDoc = await repl.findOne({ _id: 99 });
+  check(
+    'upserted document is the replacement plus _id',
+    rpUpDoc && rpUpDoc.u === 1 && Object.keys(rpUpDoc).length === 2,
+    JSON.stringify(rpUpDoc),
+  );
+
+  let idChangeRefused = false;
+  try { await repl.replaceOne({ _id: 1 }, { _id: 1234, x: 1 }); } catch { idChangeRefused = true; }
+  check('a replacement may not change _id', idChangeRefused);
+
+  const rpEmpty = await repl.replaceOne({ _id: 1 }, {});
+  const rpEmptyDoc = await repl.findOne({ _id: 1 });
+  check(
+    'an empty replacement leaves only _id',
+    rpEmpty.modifiedCount === 1 && Object.keys(rpEmptyDoc).length === 1,
+    JSON.stringify(rpEmptyDoc),
+  );
+
+  // Raw command: the driver refuses updateMany-with-a-replacement client side,
+  // so going through it would test the driver rather than this server.
+  let multiRefused = null;
+  try {
+    await db.command({ update: 'repl', updates: [{ q: {}, u: { a: 1 }, multi: true }] });
+  } catch (e) { multiRefused = e; }
+  check(
+    'multi with a replacement is refused with FailedToParse',
+    multiRefused?.code === 9 && /replacement-style/.test(multiRefused.message),
+    `code=${multiRefused?.code} ${multiRefused?.message?.slice(0, 50)}`,
+  );
+  const multiOps = await db.command({ update: 'repl', updates: [{ q: {}, u: { $set: { touched: 1 } }, multi: true }] });
+  check('multi with operators still runs', multiOps.ok === 1 && multiOps.n === 4, JSON.stringify(multiOps));
+
   // --- findOneAndUpdate (findAndModify) ---
   const fam = await users.findOneAndUpdate(
     { name: 'bob' },
