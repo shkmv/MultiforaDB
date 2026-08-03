@@ -453,7 +453,10 @@ pub const Index = struct {
             if (rec_len > inline_limit) overflow_bytes += rec_len;
         }
         if (overflow_bytes == 0) return;
-        if (self.ovf_tail + overflow_bytes <= self.ovf_end) return;
+        // Same rule as the document slab: a checkpoint freezes the page the tail
+        // points into, so a frozen tail means starting a fresh extent rather
+        // than writing inside the durable image.
+        if (self.ovf_tail >= self.pager.stable_bytes() and self.ovf_tail + overflow_bytes <= self.ovf_end) return;
         // One extent for the whole batch, or a bespoke one when a single
         // record is larger than the standard extent (a BSON string reaches
         // 16 MB).
@@ -972,8 +975,15 @@ pub const Index = struct {
     }
 
     /// The page holding node `id`, for writing.
+    /// Writable, via copy-on-write: a node inside the published image is copied
+    /// to a fresh page and its table slot updated, so the durable bytes are
+    /// never disturbed. Infallible in practice because `reserve_for` reserves
+    /// the pages a batch can need -- the `catch` here would mean the reservation
+    /// was short, which its own assert reports first and more precisely.
     inline fn page_mut(self: *Index, id: u32) *Node {
-        return @ptrCast(self.pager.page_mut(self.node_pages.items[id]));
+        const p = self.pager.page_mut_cow(&self.node_pages.items[id]) catch
+            @panic("multiforadb: out of pages while writing an index node");
+        return @ptrCast(p);
     }
 
     /// Overflow-slab bytes in `[from, to)`. Slot offsets are u64 because a

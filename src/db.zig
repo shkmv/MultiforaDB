@@ -110,7 +110,11 @@ pub const Collection = struct {
     /// committed and reporting an error for it would be a lie the next open
     /// contradicts. Reserving first keeps the fallible half before the log.
     fn slab_reserve(self: *Collection, gpa: std.mem.Allocator, len: usize) !void {
-        if (self.slab_tail + len <= self.slab_end) return;
+        // A checkpoint can land in the middle of an extent, which freezes the
+        // page the tail points into. Appending there would store inside the
+        // durable image, so abandon the rest of the extent and start a fresh
+        // one. The waste is bounded by one extent per collection per checkpoint.
+        if (self.slab_tail >= self.pager.stable_bytes() and self.slab_tail + len <= self.slab_end) return;
         // A document larger than the standard extent gets one of its own; BSON
         // reaches 16 MB and the extent is 8 MiB.
         const want_pages: u32 = @intCast(@max(
