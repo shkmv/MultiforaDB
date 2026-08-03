@@ -2106,6 +2106,50 @@ test "compaction reclaims garbage but leaves a garbage-free log alone" {
     try testing.expect(engine.log.data_bytes < after_insert * 2);
 }
 
+test "reopening without a checkpoint reuses the data file instead of appending to it" {
+    // Mutation check: delete the `loaded.generation == 0` reset of `alloc_tail`
+    // in `Pager.open`. Red -- each reopen starts allocating above the previous
+    // file end, so the file grows by a slab extent every time and no watermark
+    // exists to put the abandoned copy on a free list. Unbounded, and it needs no
+    // crash: a database too small to reach the checkpoint threshold never
+    // publishes a watermark, so every clean reopen took that path. Measured
+    // through the server at 20 documents per cycle: +17 MB per reopen.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+
+    // Three rounds of open, write a little, close -- with no checkpoint, so the
+    // data file never gets a watermark and replay rebuilds everything each time.
+    var tails: [3]u32 = undefined;
+    for (0..3) |round| {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        try testing.expectEqual(@as(u64, 0), engine.pager.loaded.generation);
+        try engine.lock();
+        for (0..5) |i| {
+            var d = try make_doc(gpa, @intCast(round * 10 + i), "x");
+            defer d.deinit();
+            try engine.insert("app", "c", &d, &env.gen);
+        }
+        try engine.commit();
+        engine.unlock();
+        tails[round] = engine.pager.alloc_tail;
+        // Every document written so far is readable, so reuse is not data loss.
+        try testing.expectEqual(@as(u64, (round + 1) * 5), engine.live_docs);
+    }
+
+    // The third open must not have allocated a third copy of the arena. Reuse
+    // makes the tail essentially flat; appending makes it grow by a slab extent
+    // (2048 pages) per round.
+    try testing.expect(tails[2] < tails[0] + slab_extent_pages);
+    try testing.expect(tails[1] < tails[0] + slab_extent_pages);
+}
+
 test "an append after a checkpoint keeps its extent instead of abandoning it" {
     // Mutation check: delete the `resumed` branch in `slab_reserve`. Red on the
     // extent count -- every checkpoint would take a fresh 8 MiB extent per

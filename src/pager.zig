@@ -352,6 +352,30 @@ pub const Pager = struct {
             // narrows it down.
             self.alloc_tail = @max(page_first_data, self.file_pages);
             try self.load_watermark();
+            if (self.loaded.generation == 0) {
+                // No usable checkpoint: either none was ever published, or both
+                // watermark slots were unreadable. Then *nothing* in this file is
+                // referenced -- the log is the whole truth and replay is about to
+                // rebuild the slab, the trees and the overflow from it -- so the
+                // file is free space, not allocated space.
+                //
+                // Leaving `alloc_tail` at the file end instead made every reopen
+                // append a fresh copy above the last one, with no watermark and
+                // therefore no free list to ever give the old copy back. Linear
+                // growth per open, unbounded, and it does not need a crash: a
+                // database small enough never to reach the checkpoint threshold
+                // never publishes a watermark at all, so *every* clean reopen
+                // took this path. Measured at 20 documents per cycle: +17 MB per
+                // reopen, 269 MB after twelve, on course for DatabaseTooLarge.
+                //
+                // The file is not truncated here on purpose. The mapping is
+                // already established over these pages, and `grow_to` extends the
+                // file only when the mapping is too small -- so shortening the
+                // file behind a mapping that still covers it would turn a later
+                // write into SIGBUS. Reusing from the front bounds the file at
+                // its high-water mark, which is what the unbounded growth needed.
+                self.alloc_tail = page_first_data;
+            }
         }
         return self;
     }
