@@ -48,7 +48,12 @@ pub fn main() !void {
         const d = try doc_of(gpa, &pairs);
         _ = try ix.add_doc(gpa, d, id, false);
     }
-    std.debug.print("count={d} leaves={d} depth={d} overflow={d}\n", .{ ix.count(), ix.leaf_count, ix.depth, ix.overflow.items.len });
+    std.debug.print("count={d} leaves={d} depth={d} overflow={d}\n", .{
+        ix.count(),
+        ix.leaf_count,
+        ix.depth,
+        ix.overflow.items.len,
+    });
     if (ix.count() != N) return error.Bad;
 
     // Spot-check exact lookups.

@@ -113,7 +113,12 @@ fn run(seed: u64, ops: usize, max_len: usize) !void {
                 if (std.mem.eql(u8, got, d.id)) hit = true;
             }
             if (!hit) {
-                std.debug.print("seed {d} op {d}: id {s} (key len {d}) not found by descent\n", .{ seed, op, d.id, d.s.len });
+                std.debug.print("seed {d} op {d}: id {s} (key len {d}) not found by descent\n", .{
+                    seed,
+                    op,
+                    d.id,
+                    d.s.len,
+                });
                 return error.EntryUnreachable;
             }
         }

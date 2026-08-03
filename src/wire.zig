@@ -256,7 +256,13 @@ pub const Reply = struct {
     }
 
     /// Serialize this reply as a full OP_MSG message.
-    pub fn build(self: *Reply, gpa: std.mem.Allocator, request_id: u32, response_to: u32, out: *std.ArrayListUnmanaged(u8)) !void {
+    pub fn build(
+        self: *Reply,
+        gpa: std.mem.Allocator,
+        request_id: u32,
+        response_to: u32,
+        out: *std.ArrayListUnmanaged(u8),
+    ) !void {
         try write_message(gpa, request_id, response_to, 0, self.pairs.items, out);
     }
 };

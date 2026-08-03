@@ -99,7 +99,10 @@ pub fn main(init: std.process.Init) !void {
     var engine = try mongo.db.Engine.open(init.gpa, init.io, db_path);
     defer engine.deinit();
     engine.compact_threshold = compact_threshold;
-    std.debug.print("multiforadb: opened database '{s}' (compact threshold {d})\n", .{ db_path, compact_threshold });
+    std.debug.print("multiforadb: opened database '{s}' (compact threshold {d})\n", .{
+        db_path,
+        compact_threshold,
+    });
 
     var server = mongo.server.Server{
         .gpa = init.gpa,

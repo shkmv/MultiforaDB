@@ -14,7 +14,11 @@ const bson = @import("bson.zig");
 /// input — but it must still be a possible error, not a panic.
 pub const QueryError = error{ OutOfMemory, InvalidBson };
 
-pub fn matches(gpa: std.mem.Allocator, filter: *const bson.Document, doc: *const bson.Document) QueryError!bool {
+pub fn matches(
+    gpa: std.mem.Allocator,
+    filter: *const bson.Document,
+    doc: *const bson.Document,
+) QueryError!bool {
     for (filter.pairs) |p| {
         if (p.key.len > 0 and p.key[0] == '$') {
             if (!try match_top_level(gpa, p.key, p.value, doc)) return false;
@@ -25,7 +29,12 @@ pub fn matches(gpa: std.mem.Allocator, filter: *const bson.Document, doc: *const
     return true;
 }
 
-fn match_top_level(gpa: std.mem.Allocator, op: []const u8, value: bson.Value, doc: *const bson.Document) QueryError!bool {
+fn match_top_level(
+    gpa: std.mem.Allocator,
+    op: []const u8,
+    value: bson.Value,
+    doc: *const bson.Document,
+) QueryError!bool {
     if (std.mem.eql(u8, op, "$and") or std.mem.eql(u8, op, "$or")) {
         const want_and = std.mem.eql(u8, op, "$and");
         const filters = switch (value) {
@@ -89,7 +98,12 @@ fn is_operator_doc(value: bson.Value) ?[]const bson.Pair {
 /// collection scan.
 const inline_candidates = 8;
 
-fn field_matches(gpa: std.mem.Allocator, path: []const u8, expected: bson.Value, doc: *const bson.Document) QueryError!bool {
+fn field_matches(
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    expected: bson.Value,
+    doc: *const bson.Document,
+) QueryError!bool {
     var stack_fallback = std.heap.stackFallback(inline_candidates * @sizeOf(bson.Value), gpa);
     const alloc = stack_fallback.get();
 
@@ -103,7 +117,12 @@ fn field_matches(gpa: std.mem.Allocator, path: []const u8, expected: bson.Value,
 /// The byte counterpart of field_matches: collects values by walking the
 /// canonical BSON element stream of a stored document, skipping by length
 /// any field the filter does not name.
-fn field_matches_bytes(gpa: std.mem.Allocator, path: []const u8, expected: bson.Value, bytes: []const u8) QueryError!bool {
+fn field_matches_bytes(
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    expected: bson.Value,
+    bytes: []const u8,
+) QueryError!bool {
     // An arena, not a stack fallback: the byte walker materializes nested
     // doc/array values (whole-array equality, embedded docs) into the
     // allocator it is given, and those must be freed with it.
@@ -120,7 +139,10 @@ fn field_matches_bytes(gpa: std.mem.Allocator, path: []const u8, expected: bson.
 /// MongoDB applies queries to array elements as well as the array itself.
 /// Index the snapshot length, re-reading items each iteration: appending
 /// may reallocate the buffer, which would invalidate a captured slice.
-fn expand_arrays(alloc: std.mem.Allocator, candidates: *std.ArrayListUnmanaged(bson.Value)) QueryError!void {
+fn expand_arrays(
+    alloc: std.mem.Allocator,
+    candidates: *std.ArrayListUnmanaged(bson.Value),
+) QueryError!void {
     const direct_count = candidates.items.len;
     var i: usize = 0;
     while (i < direct_count) : (i += 1) {
@@ -133,7 +155,11 @@ fn expand_arrays(alloc: std.mem.Allocator, candidates: *std.ArrayListUnmanaged(b
 
 /// The operator/equality half of field matching, shared by the tree and
 /// byte collectors.
-fn apply_expected(gpa: std.mem.Allocator, expected: bson.Value, candidates: []const bson.Value) QueryError!bool {
+fn apply_expected(
+    gpa: std.mem.Allocator,
+    expected: bson.Value,
+    candidates: []const bson.Value,
+) QueryError!bool {
     if (is_operator_doc(expected)) |pairs| {
         // $options modifies $regex wherever it appears in the document, so
         // it has to be known before any operator runs.
@@ -166,7 +192,11 @@ fn apply_expected(gpa: std.mem.Allocator, expected: bson.Value, candidates: []co
 /// byte-matcher counterpart of `matches`, used by scans. Same semantics,
 /// different collection: fields the filter does not name are skipped by
 /// length instead of materialized.
-pub fn matches_bytes(gpa: std.mem.Allocator, filter: []const bson.Pair, bytes: []const u8) QueryError!bool {
+pub fn matches_bytes(
+    gpa: std.mem.Allocator,
+    filter: []const bson.Pair,
+    bytes: []const u8,
+) QueryError!bool {
     for (filter) |p| {
         if (p.key.len > 0 and p.key[0] == '$') {
             if (!try match_top_level_bytes(gpa, p.key, p.value, bytes)) return false;
@@ -177,7 +207,12 @@ pub fn matches_bytes(gpa: std.mem.Allocator, filter: []const bson.Pair, bytes: [
     return true;
 }
 
-fn match_top_level_bytes(gpa: std.mem.Allocator, op: []const u8, value: bson.Value, bytes: []const u8) QueryError!bool {
+fn match_top_level_bytes(
+    gpa: std.mem.Allocator,
+    op: []const u8,
+    value: bson.Value,
+    bytes: []const u8,
+) QueryError!bool {
     if (std.mem.eql(u8, op, "$and") or std.mem.eql(u8, op, "$or")) {
         const want_and = std.mem.eql(u8, op, "$and");
         const filters = switch (value) {
@@ -215,7 +250,13 @@ fn match_top_level_bytes(gpa: std.mem.Allocator, op: []const u8, value: bson.Val
 /// Collect values reachable at `path` from a document's canonical bytes —
 /// the byte counterpart of `collect_values`, with the same traversal, the
 /// same order and the same multikey semantics. Appends into `out`.
-pub fn collect_values_bytes(gpa: std.mem.Allocator, bytes: []const u8, path: []const u8, out: *std.ArrayListUnmanaged(bson.Value), depth: usize) QueryError!void {
+pub fn collect_values_bytes(
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    path: []const u8,
+    out: *std.ArrayListUnmanaged(bson.Value),
+    depth: usize,
+) QueryError!void {
     var it = std.mem.splitScalar(u8, path, '.');
     const first = it.next() orelse return;
     const rest = it.rest();
@@ -241,7 +282,15 @@ pub fn collect_values_bytes(gpa: std.mem.Allocator, bytes: []const u8, path: []c
     }
 }
 
-fn collect_from_value_bytes(gpa: std.mem.Allocator, bytes: []const u8, idx: *usize, tag: u8, path: []const u8, out: *std.ArrayListUnmanaged(bson.Value), depth: usize) QueryError!void {
+fn collect_from_value_bytes(
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    idx: *usize,
+    tag: u8,
+    path: []const u8,
+    out: *std.ArrayListUnmanaged(bson.Value),
+    depth: usize,
+) QueryError!void {
     if (depth > 8) {
         try bson.skip_value(bytes, idx, tag);
         return;
@@ -345,7 +394,13 @@ fn parse_op(name: []const u8) Op {
     return op_names.get(name) orelse .unknown;
 }
 
-fn match_operator(gpa: std.mem.Allocator, op: Op, value: bson.Value, actuals: []const bson.Value, regex_options: []const u8) QueryError!bool {
+fn match_operator(
+    gpa: std.mem.Allocator,
+    op: Op,
+    value: bson.Value,
+    actuals: []const bson.Value,
+    regex_options: []const u8,
+) QueryError!bool {
     if (op == .eq) {
         for (actuals) |a| if (bson.compare(a, value) == .eq) return true;
         return false;
@@ -489,7 +544,13 @@ fn match_operator(gpa: std.mem.Allocator, op: Op, value: bson.Value, actuals: []
 /// Appends into `out`; on OOM, collection stops early (the engine is
 /// already failing at that point). Public because index entry generation
 /// must mirror field_matches exactly (src/index.zig).
-pub fn collect_values(gpa: std.mem.Allocator, pairs: []const bson.Pair, path: []const u8, out: *std.ArrayListUnmanaged(bson.Value), depth: usize) QueryError!void {
+pub fn collect_values(
+    gpa: std.mem.Allocator,
+    pairs: []const bson.Pair,
+    path: []const u8,
+    out: *std.ArrayListUnmanaged(bson.Value),
+    depth: usize,
+) QueryError!void {
     var it = std.mem.splitScalar(u8, path, '.');
     const first = it.next() orelse return;
 
@@ -506,7 +567,13 @@ pub fn collect_values(gpa: std.mem.Allocator, pairs: []const bson.Pair, path: []
     }
 }
 
-fn collect_from_value(gpa: std.mem.Allocator, v: bson.Value, path: []const u8, out: *std.ArrayListUnmanaged(bson.Value), depth: usize) QueryError!void {
+fn collect_from_value(
+    gpa: std.mem.Allocator,
+    v: bson.Value,
+    path: []const u8,
+    out: *std.ArrayListUnmanaged(bson.Value),
+    depth: usize,
+) QueryError!void {
     if (depth > 8) return;
     switch (v) {
         .doc => |pairs| try collect_values(gpa, pairs, path, out, depth),
@@ -581,7 +648,14 @@ pub fn regex_match(pattern: []const u8, options: []const u8, text: []const u8) b
 
 /// Match `pattern[p..]` against `text[t..]`, returning the new text
 /// position on success (null on failure). Backtracks via recursion.
-fn match_here(pattern: []const u8, p: *usize, text: []const u8, t: usize, ci: bool, dot_all: bool) ?usize {
+fn match_here(
+    pattern: []const u8,
+    p: *usize,
+    text: []const u8,
+    t: usize,
+    ci: bool,
+    dot_all: bool,
+) ?usize {
     var pos = t;
     while (p.* < pattern.len) {
         const c = pattern[p.*];
@@ -669,7 +743,9 @@ fn match_here(pattern: []const u8, p: *usize, text: []const u8, t: usize, ci: bo
                 var q_end = element_end;
                 var min: usize = 1;
                 var max: usize = 1;
-                if (element_end < pattern.len and (pattern[element_end] == '*' or pattern[element_end] == '+' or pattern[element_end] == '?')) {
+                if (element_end < pattern.len and (pattern[element_end] == '*' or pattern[element_end] == '+' or pattern[
+                    element_end
+                ] == '?')) {
                     switch (pattern[element_end]) {
                         '*' => {
                             min = 0;
@@ -847,7 +923,11 @@ const SortCtx = struct {
 
 /// Pull each document's sort-key values into one flat allocation, so the
 /// comparator is pure and cannot fail.
-fn decorate(arena: std.mem.Allocator, docs: []*const bson.Document, keys: []const SortKey) QueryError![]SortedDoc {
+fn decorate(
+    arena: std.mem.Allocator,
+    docs: []*const bson.Document,
+    keys: []const SortKey,
+) QueryError![]SortedDoc {
     const entries = try arena.alloc(SortedDoc, docs.len);
     const flat = try arena.alloc(bson.Value, docs.len * keys.len);
     for (docs, 0..) |d, i| {
@@ -861,7 +941,11 @@ fn decorate(arena: std.mem.Allocator, docs: []*const bson.Document, keys: []cons
 }
 
 /// Sort `docs` in place by `keys`.
-pub fn sort_docs(arena: std.mem.Allocator, docs: []*const bson.Document, keys: []const SortKey) QueryError!void {
+pub fn sort_docs(
+    arena: std.mem.Allocator,
+    docs: []*const bson.Document,
+    keys: []const SortKey,
+) QueryError!void {
     if (keys.len == 0 or docs.len < 2) return;
     const entries = try decorate(arena, docs, keys);
     std.mem.sort(SortedDoc, entries, SortCtx{ .keys = keys }, SortCtx.less);
@@ -876,7 +960,12 @@ pub fn sort_docs(arena: std.mem.Allocator, docs: []*const bson.Document, keys: [
 /// n log n comparisons to discard almost all of the result. This keeps a
 /// k-element max-heap instead: one comparison against the heap root per
 /// document, and only the survivors are ever ordered.
-pub fn sort_docs_top_k(arena: std.mem.Allocator, docs: []*const bson.Document, keys: []const SortKey, k: usize) QueryError!void {
+pub fn sort_docs_top_k(
+    arena: std.mem.Allocator,
+    docs: []*const bson.Document,
+    keys: []const SortKey,
+    k: usize,
+) QueryError!void {
     if (keys.len == 0 or docs.len < 2) return;
     if (k == 0) return;
     if (k >= docs.len) return sort_docs(arena, docs, keys);
@@ -936,7 +1025,12 @@ pub const ProjectionError = std.mem.Allocator.Error;
 
 /// Apply a projection document, writing resulting pairs into `out` (which
 /// should use the caller's arena so strings are owned).
-pub fn project(arena: std.mem.Allocator, doc: *const bson.Document, proj: *const bson.Document, out: *std.ArrayListUnmanaged(bson.Pair)) ProjectionError!void {
+pub fn project(
+    arena: std.mem.Allocator,
+    doc: *const bson.Document,
+    proj: *const bson.Document,
+    out: *std.ArrayListUnmanaged(bson.Pair),
+) ProjectionError!void {
     var inclusion: ?bool = null;
     var non_id_count: usize = 0;
     for (proj.pairs) |p| {
@@ -984,7 +1078,12 @@ pub fn project(arena: std.mem.Allocator, doc: *const bson.Document, proj: *const
 }
 
 /// Recursively apply exclusions to a nested document given the parent path.
-fn exclude_doc(arena: std.mem.Allocator, pairs: []const bson.Pair, proj: *const bson.Document, parent: []const u8) ProjectionError![]const bson.Pair {
+fn exclude_doc(
+    arena: std.mem.Allocator,
+    pairs: []const bson.Pair,
+    proj: *const bson.Document,
+    parent: []const u8,
+) ProjectionError![]const bson.Pair {
     var out: std.ArrayListUnmanaged(bson.Pair) = .empty;
     errdefer out.deinit(arena);
     for (pairs) |p| {
@@ -1024,7 +1123,12 @@ pub fn truthy(v: bson.Value) bool {
 }
 
 /// Include a dotted path (e.g. "a.b.c"), creating nested documents as needed.
-fn project_path(arena: std.mem.Allocator, pairs: []const bson.Pair, path: []const u8, out: *std.ArrayListUnmanaged(bson.Pair)) ProjectionError!void {
+fn project_path(
+    arena: std.mem.Allocator,
+    pairs: []const bson.Pair,
+    path: []const u8,
+    out: *std.ArrayListUnmanaged(bson.Pair),
+) ProjectionError!void {
     var it = std.mem.splitScalar(u8, path, '.');
     const first = it.next() orelse return;
     const rest = it.rest();
@@ -1294,10 +1398,10 @@ test "first_value_at agrees with collect_values on its first element" {
     });
 
     const paths = [_][]const u8{
-        "n",        "sub",      "sub.x",     "sub.y",  "sub.missing",
-        "items",    "items.v",  "items.0",   "items.1.v", "items.9",
-        "nums",     "nums.0",   "nums.1",    "nums.5",
-        "dup",      "missing",  "n.deeper",  "",       "sub.x.y",
+        "n",       "sub",      "sub.x",   "sub.y",     "sub.missing",
+        "items",   "items.v",  "items.0", "items.1.v", "items.9",
+        "nums",    "nums.0",   "nums.1",  "nums.5",    "dup",
+        "missing", "n.deeper", "",        "sub.x.y",
     };
 
     for (paths) |path| {
@@ -1308,12 +1412,17 @@ test "first_value_at agrees with collect_values on its first element" {
         const first = first_value_at(d.pairs, path, 0);
         if (list.items.len == 0) {
             testing.expect(first == null) catch |e| {
-                std.debug.print("path '{s}': collect empty but first_value_at returned a value\n", .{path});
+                std.debug.print("path '{s}': collect empty but first_value_at returned a value\n", .{
+                    path,
+                });
                 return e;
             };
         } else {
             testing.expect(first != null) catch |e| {
-                std.debug.print("path '{s}': collect got {d} values but first_value_at returned null\n", .{ path, list.items.len });
+                std.debug.print("path '{s}': collect got {d} values but first_value_at returned null\n", .{
+                    path,
+                    list.items.len,
+                });
                 return e;
             };
             testing.expectEqual(std.math.Order.eq, bson.compare(list.items[0], first.?)) catch |e| {
@@ -1372,7 +1481,11 @@ test "top-k selection matches a full sort on the leading page" {
                     const want = first_value_at(full[i].pairs, sk.path, 0) orelse bson.Value.null;
                     const got = first_value_at(topk[i].pairs, sk.path, 0) orelse bson.Value.null;
                     testing.expectEqual(std.math.Order.eq, bson.compare(want, got)) catch |e| {
-                        std.debug.print("k={d} pos={d} key='{s}' diverged from the full sort\n", .{ k, i, sk.path });
+                        std.debug.print("k={d} pos={d} key='{s}' diverged from the full sort\n", .{
+                            k,
+                            i,
+                            sk.path,
+                        });
                         return e;
                     };
                 }
@@ -1482,7 +1595,7 @@ test "byte matcher agrees with the tree matcher on a corpus" {
             np += 1;
         }
         if (rand.boolean()) {
-            pairs[np] = .{ .key = "d", .value = .{ .doc = &.{ .{ .key = "e", .value = .{ .int32 = a } } } } };
+            pairs[np] = .{ .key = "d", .value = .{ .doc = &.{.{ .key = "e", .value = .{ .int32 = a } }} } };
             np += 1;
         }
         var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -1541,7 +1654,11 @@ test "byte matcher agrees with the tree matcher on a corpus" {
             const tree = try matches(gpa, &filter_doc, &doc);
             const byt = try matches_bytes(gpa, f_pairs.items, bytes);
             if (tree != byt) {
-                std.debug.print("case {d}: filter mismatch: tree={} bytes={}\n", .{ case, tree, byt });
+                std.debug.print("case {d}: filter mismatch: tree={} bytes={}\n", .{
+                    case,
+                    tree,
+                    byt,
+                });
                 return error.ByteMatcherMismatch;
             }
         }
@@ -1549,7 +1666,12 @@ test "byte matcher agrees with the tree matcher on a corpus" {
 }
 
 /// Public single-value operator matcher, used by $pull and $elemMatch.
-pub fn value_matches_operator(gpa: std.mem.Allocator, op: []const u8, value: bson.Value, actual: bson.Value) QueryError!bool {
+pub fn value_matches_operator(
+    gpa: std.mem.Allocator,
+    op: []const u8,
+    value: bson.Value,
+    actual: bson.Value,
+) QueryError!bool {
     var single: [1]bson.Value = .{actual};
     return match_operator(gpa, parse_op(op), value, single[0..], "");
 }

@@ -37,7 +37,12 @@ pub fn main() !void {
         docs[i] = try doc_of(gpa, &pairs);
         _ = try ix.add_doc(gpa, docs[i], &[_]u8{ 'i', 'd', @intCast(i + 1) }, true);
     }
-    std.debug.print("count={d} leaves={d} depth={d} overflow={d}\n", .{ ix.count(), ix.leaf_count, ix.depth, ix.overflow.items.len });
+    std.debug.print("count={d} leaves={d} depth={d} overflow={d}\n", .{
+        ix.count(),
+        ix.leaf_count,
+        ix.depth,
+        ix.overflow.items.len,
+    });
     if (ix.overflow.items.len < 100_000) return error.NoSpill;
 
     // Every entry is found by exact key.
