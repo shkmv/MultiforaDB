@@ -920,7 +920,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 error.ImmutableId, error.InvalidUpdate => return bad_value(reply, "bad update"),
                 else => return err,
             };
-            ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
+            const written = ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
                     const e = try reply.arena_alloc().alloc(bson.Pair, 3);
                     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
@@ -931,7 +931,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 },
                 else => return err,
             };
-            n_modified += 1;
+            // `n` counts matches, `nModified` counts documents the update
+            // actually altered. A write that would store the same bytes is
+            // neither logged nor counted here.
+            if (written == .modified) n_modified += 1;
         }
     }
 
@@ -1040,7 +1043,9 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
             error.ImmutableId, error.InvalidUpdate => return bad_value(reply, "bad update"),
             else => return err,
         };
-        try ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen);
+        // findAndModify reports `n` (matched) and `updatedExisting`, neither of
+        // which distinguishes a no-op, so whether it wrote is not needed here.
+        _ = try ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen);
         n = 1;
         updated_existing = true;
         value = if (ret_new) try project_doc(reply, copy, proj_pairs) else .{ .doc = before };

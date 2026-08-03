@@ -13,7 +13,7 @@
 # semantics; ignoring them makes some cases pass that a full runner would
 # fail, so treat `pass` as an upper bound until M1 wires events up.
 
-total	161 pass	131 fail	195 skip	175 files	0 errored
+total	163 pass	129 fail	195 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -57,7 +57,7 @@ bulkWrite-updateOne-let.json	0	1	1
 bulkWrite-updateOne-pipeline.json	0	1	0
 bulkWrite-updateOne-rawdata.json	0	1	1
 bulkWrite-updateOne-sort.json	1	0	1
-bulkWrite.json	8	2	0
+bulkWrite.json	10	0	0
 bypassDocumentValidation.json	8	1	0
 client-bulkWrite-delete-options.json	0	0	2
 client-bulkWrite-delete-rawdata.json	0	0	2
@@ -213,7 +213,7 @@ aggregate.json	SKIP	aggregate with a document comment - pre 4.4	needs server <= 
 aggregate.json	SKIP	aggregate with comment does not set comment on getMore - pre 4.4	needs server <= 4.3.99
 bulkWrite-arrayFilters.json	FAIL	BulkWrite updateOne with arrayFilters	outcome crud-tests.test[0].y: expected an array, got {"$[i]":{"b":2}}
 bulkWrite-arrayFilters.json	FAIL	BulkWrite updateMany with arrayFilters	outcome crud-tests.test[0].y: expected an array, got {"$[i]":{"b":2}}
-bulkWrite-arrayFilters.json	FAIL	BulkWrite with arrayFilters	outcome crud-tests.test[0].y: expected an array, got {"$[i]":{"b":2}}
+bulkWrite-arrayFilters.json	FAIL	BulkWrite with arrayFilters	bulkWrite.modifiedCount: expected 3, got 2
 bulkWrite-collation.json	FAIL	BulkWrite with delete operations and collation	bulkWrite.deletedCount: expected 4, got 0
 bulkWrite-collation.json	FAIL	BulkWrite with update operations and collation	bulkWrite.matchedCount: expected 6, got 2
 bulkWrite-comment.json	SKIP	BulkWrite with comment - pre 4.4	needs server <= 4.2.99
@@ -266,8 +266,6 @@ bulkWrite-updateOne-pipeline.json	FAIL	UpdateOne in bulk write using pipelines	M
 bulkWrite-updateOne-rawdata.json	SKIP	BulkWrite updateOne with rawData option	needs server >= 8.2.0
 bulkWrite-updateOne-rawdata.json	FAIL	BulkWrite updateOne with rawData option on less than 8.2.0 - ignore argument	MongoBulkWriteError: update spec requires u
 bulkWrite-updateOne-sort.json	SKIP	BulkWrite updateOne with sort option	needs server >= 8.0
-bulkWrite.json	FAIL	BulkWrite with updateOne operations	bulkWrite.modifiedCount: expected 1, got 2
-bulkWrite.json	FAIL	BulkWrite with updateMany operations	bulkWrite.modifiedCount: expected 2, got 4
 bypassDocumentValidation.json	FAIL	Aggregate with $out passes bypassDocumentValidation: false	MongoServerError: Unrecognized pipeline stage name: '$out'
 client-bulkWrite-delete-options.json	SKIP	*	needs server >= 8.0
 client-bulkWrite-delete-rawdata.json	SKIP	client bulk write delete with rawData option	needs server >= 8.2.0

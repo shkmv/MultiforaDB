@@ -60,6 +60,30 @@ async function main() {
   const um = await users.updateMany({}, { $set: { seen: true } });
   check('updateMany', um.modifiedCount === 4, um);
 
+  // `_id` comes back first, whatever order the client sent it in. The driver
+  // fills a missing `_id` by assigning the property, which in JavaScript appends
+  // it, so this document reaches the server as {name, age, _id}.
+  const ordered = db.collection('ordering');
+  await ordered.drop().catch(() => {});
+  await ordered.insertOne({ zzz: 1, aaa: 2 });
+  const orderedDoc = await ordered.findOne({});
+  check('_id is stored first however the client ordered it', Object.keys(orderedDoc)[0] === '_id', Object.keys(orderedDoc).join(','));
+  await ordered.insertOne({ mid: 1, _id: 'explicit', tail: 2 });
+  const explicitDoc = await ordered.findOne({ _id: 'explicit' });
+  check(
+    '_id moves to the front and the other fields keep their order',
+    Object.keys(explicitDoc).join(',') === '_id,mid,tail',
+    Object.keys(explicitDoc).join(','),
+  );
+
+  // Matched but not modified: MongoDB counts a document as modified only if the
+  // update altered it, and writes nothing when it did not. Setting a field to
+  // the value it already holds is the plain case.
+  const noop = await users.updateMany({}, { $set: { seen: true } });
+  check('a no-op update matches without modifying', noop.matchedCount === 4 && noop.modifiedCount === 0, JSON.stringify(noop));
+  const noopRep = await users.replaceOne({ name: 'alice' }, await users.findOne({ name: 'alice' }));
+  check('replacing a document with itself modifies nothing', noopRep.matchedCount === 1 && noopRep.modifiedCount === 0, JSON.stringify(noopRep));
+
   const push = await users.updateOne({ name: 'dave' }, { $push: { tags: 'x' } });
   check('$push', push.modifiedCount === 1);
   check('$push visible', (await users.findOne({ name: 'dave' })).tags.length === 1);
