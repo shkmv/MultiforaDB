@@ -57,6 +57,7 @@ for C in $CLIENTS; do
   MD_D=$(echo "$MD" | sed -E 's/.*\t([0-9.]+) docs\/s.*/\1/')
   if [ -z "$MFDB_D" ] || [ -z "$MD_D" ]; then
     echo "WARNING: concurrent run at $C clients produced no result (mfdb='$MFDB' md='$MD')" >&2
+    DEGRADED=1
   fi
   RATIO=$(node -e "const m=Number('$MFDB_D'),d=Number('$MD_D');console.log(d>0?(m/d).toFixed(1)+'x':'—')")
   echo "clients	$C	$MFDB_D	$MD_D	$RATIO" | tee -a "$CC"
@@ -147,6 +148,18 @@ if [ -f "$LATEST" ]; then
   ' "$LATEST" "$REPORT"
 else
   echo "(no previous run to diff — this is the baseline)"
+fi
+# bench-latest.txt is the baseline the next run diffs against, and PLAN D7.5
+# makes "no phase8 row regresses" a milestone gate -- so a run that only
+# half-produced its numbers must not become the thing we compare to. This used
+# to be an unconditional copy, which meant a degraded run silently replaced the
+# baseline it was supposed to be measured against, and the missing rows then
+# read as "no change" forever.
+if [ "${DEGRADED:-0}" = "1" ]; then
+  echo >&2
+  echo "NOT updating $LATEST: this run was degraded (see WARNING above)." >&2
+  echo "The report is still at $REPORT if you want it." >&2
+  exit 1
 fi
 cp "$REPORT" "$LATEST"
 echo; echo "latest: $LATEST"

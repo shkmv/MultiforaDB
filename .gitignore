@@ -2,3 +2,5 @@
 zig-out/
 *.log
 node_modules/
+# Pinned upstream spec suites, fetched by tests/spec/fetch.sh (PLAN D2).
+tests/spec/specifications/
