@@ -314,11 +314,38 @@ class Unsupported extends Error {}
 // Argument keys the spec passes positionally rather than as driver options.
 const POSITIONAL = new Set(['filter', 'document', 'documents', 'update', 'replacement', 'pipeline', 'fieldName', 'models', 'requests', 'keys', 'name', 'indexes', 'command', 'session', 'entity', 'to']);
 
+// Driver options the driver only honours as a JavaScript number. The suites are
+// parsed with `EJSON.parse(text, {relaxed: false})` so that `$numberLong` and
+// friends keep their exact BSON type in *data* -- but that also turns a plain
+// JSON `2` in an *option* into a BSON Int32 object, and the driver gates every
+// one of these on `typeof options.skip === 'number'`
+// (node_modules/mongodb/lib/operations/find.js:68-95). A BSON wrapper therefore
+// failed the check and the option was dropped on the floor: `skip`, `limit` and
+// `batchSize` never reached the wire at all, and three find.json cases failed
+// with the *unclipped* match count while the engine was applying both correctly.
+// Read as an engine bug for a whole milestone. Coerce by name, not by shape:
+// unwrapping every numeric-looking value would rewrite the wire type of the
+// `comment` and `hint` values that other suites assert on.
+const NUMERIC_OPTIONS = new Set([
+    'skip',
+    'limit',
+    'batchSize',
+    'maxTimeMS',
+    'maxAwaitTimeMS',
+    'expireAfterSeconds',
+]);
+
+function numeric_option(v) {
+    if (v === null || typeof v !== 'object' || typeof v.valueOf !== 'function') return v;
+    const n = v.valueOf();
+    return typeof n === 'number' ? n : v;
+}
+
 function options(args, drop = []) {
     const o = {};
     for (const [k, v] of Object.entries(args || {})) {
         if (POSITIONAL.has(k) || drop.includes(k)) continue;
-        o[k] = v;
+        o[k] = NUMERIC_OPTIONS.has(k) ? numeric_option(v) : v;
     }
     return Object.keys(o).length ? o : undefined;
 }

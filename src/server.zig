@@ -20,6 +20,9 @@ pub const Server = struct {
     /// because that is what std.Io.Duration.fromSeconds takes — the CLI
     /// rejects negatives.
     ttl_sweep_secs: i64,
+    /// Seconds between idle-cursor sweeps; 0 leaves that monitor unspawned.
+    /// mongod's own `clientCursorMonitorFrequencySecs` default is 4.
+    cursor_sweep_secs: i64,
 
     pub fn run(self: *Server) !void {
         // Unbounded async limit: connection handlers otherwise fall back to
@@ -43,6 +46,12 @@ pub const Server = struct {
         // The TTL monitor is just another member of the connection group, so
         // the `group.cancel` above stops it with everything else.
         if (self.ttl_sweep_secs > 0) group.async(io, ttl_monitor, .{ io, self });
+        // A separate fiber rather than a branch inside ttl_monitor, for two
+        // reasons: the cadences differ by more than an order of magnitude (4 s
+        // against 60 s), and a TTL sweep that fails must not stop cursors being
+        // reclaimed. It is also spawned when TTL sweeping is disabled entirely,
+        // which is the configuration the spec runner uses.
+        if (self.cursor_sweep_secs > 0) group.async(io, cursor_monitor, .{ io, self });
 
         while (true) {
             const stream = listener.accept(io) catch |err| switch (err) {
@@ -84,6 +93,20 @@ fn ttl_monitor(io: std.Io, server: *Server) error{Canceled}!void {
                 std.debug.print("multiforadb: compaction failed: {s}\n", .{@errorName(err)});
             };
         }
+    }
+}
+
+/// Reap cursors nobody has touched for `cursor_timeout_ms`, until the group is
+/// canceled. Takes no engine lock: a cursor owns its own arena, and the store's
+/// mutex is a leaf.
+fn cursor_monitor(io: std.Io, server: *Server) error{Canceled}!void {
+    const interval: std.Io.Duration = .fromSeconds(server.cursor_sweep_secs);
+    while (true) {
+        // Sleep first, for the same reason the TTL monitor does: at startup
+        // there is nothing to reap and the listener wants the CPU.
+        try std.Io.sleep(io, interval, .awake);
+        const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        _ = server.engine.cursors.sweep(io, now_ms);
     }
 }
 

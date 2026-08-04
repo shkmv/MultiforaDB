@@ -13,7 +13,7 @@
 # semantics; ignoring them makes some cases pass that a full runner would
 # fail, so treat `pass` as an upper bound until M1 wires events up.
 
-total	163 pass	129 fail	195 skip	175 files	0 errored
+total	168 pass	124 fail	195 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -78,7 +78,7 @@ client-bulkWrite-updateOne-sort.json	0	0	1
 count-collation.json	1	0	1
 count-empty.json	2	0	1
 count-rawdata.json	0	0	2
-count.json	3	1	3
+count.json	4	0	3
 countDocuments-comment.json	2	0	1
 countDocuments-rawdata.json	1	0	1
 create-null-ids.json	0	6	1
@@ -116,8 +116,8 @@ find-collation.json	0	1	0
 find-comment.json	1	2	2
 find-let.json	0	1	1
 find-rawdata.json	1	0	1
-find.json	2	3	0
-findOne.json	1	1	0
+find.json	5	0	0
+findOne.json	2	0	0
 findOneAndDelete-collation.json	0	1	0
 findOneAndDelete-comment.json	2	0	1
 findOneAndDelete-hint-serverError.json	0	0	2
@@ -292,7 +292,6 @@ count-collation.json	SKIP	Deprecated count with collation	runner: operation coun
 count-empty.json	SKIP	Deprecated count with empty collection	runner: operation count
 count-rawdata.json	SKIP	Deprecated count with rawData option	needs server >= 8.2.0
 count-rawdata.json	SKIP	Deprecated count with rawData option on less than 8.2.0 - ignore argument	runner: operation count
-count.json	FAIL	Count documents with skip and limit	countDocuments: expected 2, got 3
 count.json	SKIP	Deprecated count without a filter	runner: operation count
 count.json	SKIP	Deprecated count with a filter	runner: operation count
 count.json	SKIP	Deprecated count with skip and limit	runner: operation count
@@ -354,10 +353,6 @@ find-comment.json	SKIP	find with comment does not set comment on getMore - pre 4
 find-let.json	SKIP	Find with let option	needs server >= 5.0
 find-let.json	FAIL	Find with let option unsupported (server-side error)	find: expected an error, the operation succeeded
 find-rawdata.json	SKIP	Find with rawData option	needs server >= 8.2.0
-find.json	FAIL	Find with filter, sort, skip, and limit	find: expected 2 elements, got 4
-find.json	FAIL	Find with limit, sort, and batchsize	find: expected 4 elements, got 6
-find.json	FAIL	Find with batchSize equal to limit	find: expected 4 elements, got 5
-findOne.json	FAIL	FindOne with filter, sort, and skip	findOne._id: expected 5, got 3
 findOneAndDelete-collation.json	FAIL	FindOneAndDelete when one document matches with collation	findOneAndDelete: expected a document, got null
 findOneAndDelete-comment.json	SKIP	findOneAndDelete with comment - pre 4.4	needs server <= 4.2.99
 findOneAndDelete-hint-serverError.json	SKIP	*	needs server <= 4.3.3

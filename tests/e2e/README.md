@@ -41,6 +41,19 @@ node tests/e2e/e2e6.js              # 73 checks, ~15 s, needs no running server
 E2E6_PORT=27300 node tests/e2e/e2e6.js   # different port if 27220 is taken
 ```
 
+`e2e7.js` is the cursor suite, self-contained for a different reason: cursor
+behaviour is only observable with non-default flags. It spawns three servers in
+turn -- default flags for batching/streaming/aggregate, then
+`--cursor-timeout-ms 800 --cursor-sweep-secs 1 --max-open-cursors 4` for idle
+expiry and registry capacity, then a restart on the same database to confirm a
+cursor does not survive one. Most of it uses raw `runCommand`, because the
+driver hides `cursor.id` and that is the thing under test:
+
+```sh
+node tests/e2e/e2e7.js              # 86 checks, needs no running server
+E2E7_PORT=27310 node tests/e2e/e2e7.js   # different port if 27230 is taken
+```
+
 Rebuild with `zig build` after any change under `src/` before restarting the
 server: `zig build test` compiles the test binary only and leaves
 `zig-out/bin/multiforadb` stale, so the suites keep running against the old

@@ -12,8 +12,9 @@ maximally MongoDB-compatible database — its decision record, milestones
 and gates live in [PLAN.md](PLAN.md). Milestone 0 (mmap + WAL storage
 foundation) has landed; its measured gate results are in
 [`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt).
-Milestone 1 (cursors, and the doc-level free list the churn gate showed is
-needed) is next.
+Milestone 1 is in progress: server-side cursors have landed (see
+**Cursors** below); the doc-level free list the churn gate showed is needed
+is still open.
 
 ## Quick start
 
@@ -145,10 +146,43 @@ whole pass, so the interval is the tuning knob: expiry is never more
 precise than `--ttl-sweep-secs`, and a very large TTL index wants a
 longer one.
 
+## Cursors
+
+`find`, `aggregate`, `listCollections` and `listIndexes` return real cursor
+ids, and `getMore`/`killCursors` work. Batching follows MongoDB: a first
+batch of 101 documents unless `batchSize` says otherwise, a `getMore` with
+no `batchSize` bounded only by the 16 MiB batch cap, `batchSize: 0` as an
+empty batch with a live cursor, and `limit` honoured across batches. Every
+default here was measured against a real `mongod` rather than assumed.
+
+A cursor holds no lock between requests, so what it remembers has to survive
+arbitrary concurrent writes. Three shapes, picked by the query:
+
+| query | what the cursor keeps |
+| --- | --- |
+| a whole-index walk (`find({})`, or a sort an index provides) | the last key and offset it yielded — O(key), whatever the collection size |
+| a narrowed index plan | the matching offsets, 8 bytes each |
+| a sort no index provides, or aggregate/listing output | a snapshot of the remaining documents |
+
+The first is what lets a cursor walk a collection larger than memory. It
+also survives a compaction, because a repack changes no key; the offsets
+form cannot, and says so with `QueryPlanKilled` rather than returning
+documents from the wrong place.
+
+Cursors are not pinned to the connection that created them, so a `getMore`
+may arrive on any connection — which is what the driver specification
+allows. They are reclaimed when exhausted, when killed, or after
+`--cursor-timeout-ms` idle (default 600000, MongoDB's own
+`cursorTimeoutMillis`); `--max-open-cursors` bounds the registry and evicts
+the least recently used cursor at capacity, whose client then sees the same
+`CursorNotFound` an idle timeout gives.
+
 ## Not (yet) implemented
 
 - Authentication (SCRAM) — run without credentials
-- Real cursors (all results are returned in one batch, cursor id 0)
+- Tailable/awaitData cursors, which need capped collections; a tailable
+  `find` is rejected, exactly as MongoDB rejects one on a non-capped
+  collection
 - Transactions, change streams, replicasets
 - Compression (OP_COMPRESSED)
 - `collMod`, so an index's `expireAfterSeconds` cannot be changed in

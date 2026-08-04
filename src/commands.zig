@@ -10,6 +10,7 @@ const Collection = db.Collection;
 const query = @import("query.zig");
 const update = @import("update.zig");
 const index = @import("index.zig");
+const cursor = @import("cursor.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
@@ -27,17 +28,30 @@ pub const Context = struct {
 pub const ErrorCode = enum(i32) {
     command_not_found = 59,
     bad_value = 2,
-    invalid_argument = 72,
+    /// 72 is MongoDB's `InvalidOptions`. There is no `InvalidArgument` in its
+    /// table at all, so that is the name this used to send.
+    invalid_options = 72,
     namespace_not_found = 26,
     index_not_found = 27,
     duplicate_key = 11000,
     namespace_exists = 48,
     failed_to_parse = 9,
     internal_error = 1,
-    invalid_pipeline_operator = 40324,
+    /// "Unrecognized pipeline stage name". A `Location` code, so mongod names it
+    /// `Location40324` rather than after any symbol.
+    location_unrecognized_stage = 40324,
     index_options_conflict = 85,
     cannot_create_index = 67,
     invalid_index_specification_option = 197,
+    // Cursor codes. Taken from MongoDB's own error_codes.js rather than
+    // recalled -- CursorInUse in particular is 143, not the 12051 that turns up
+    // in older notes.
+    cursor_not_found = 43,
+    cursor_in_use = 143,
+    query_plan_killed = 175,
+    unauthorized = 13,
+    type_mismatch = 14,
+    operation_failed = 96,
 };
 
 /// Which lock (if any) a command needs on the engine. Contract: only
@@ -45,13 +59,18 @@ pub const ErrorCode = enum(i32) {
 /// remove, drop*, get_or_create_collection, compact); `.read` commands may
 /// only read (`get_collection`, `database_names`, `collection_names`);
 /// `.none` commands must not touch the engine at all.
+///
+/// This describes engine *data* only. The cursor store is a separate resource
+/// with its own leaf mutex, and any kind may mutate it: `getMore` is `.read`
+/// because it only reads documents, even though it advances cursor state, and
+/// `killCursors` is `.none` because the store is all it touches.
 const CommandKind = enum { none, read, write };
 
 /// Lock shape for one command, acquired by dispatch: the catalog lock mode
 /// and whether the command's target collection is locked (shared for reads,
 /// exclusive for writes/DDL). The target collection is the message field
 /// named after the command (find/count/insert/...), which every
-/// collection-targeting command uses.
+/// collection-targeting command uses except `getMore` -- see `Command.coll_field`.
 const LockShape = struct {
     catalog: enum { none, shared, exclusive } = .none,
     coll: enum { none, shared, exclusive } = .none,
@@ -61,6 +80,9 @@ const Command = struct {
     name: []const u8,
     kind: CommandKind,
     locks: LockShape = .{},
+    /// Body field naming the target collection, when it is not the command's
+    /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
+    coll_field: ?[]const u8 = null,
     handler: *const fn (*Context, *wire.Message, *wire.Reply) anyerror!void,
 };
 
@@ -80,10 +102,20 @@ const command_table = [_]Command{
     .{ .name = "serverStatus", .kind = .none, .handler = cmd_server_status },
     .{ .name = "endSessions", .kind = .none, .handler = cmd_end_sessions },
     .{ .name = "connectionStatus", .kind = .none, .handler = cmd_connection_status },
-    .{ .name = "getMore", .kind = .none, .handler = cmd_get_more },
+    // killCursors touches only the cursor store, so it needs no lock -- and its
+    // own field really is the collection name, unlike getMore's.
     .{ .name = "killCursors", .kind = .none, .handler = cmd_kill_cursors },
     // Read-only: scan the engine without mutating it.
     .{ .name = "find", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_find },
+    // getMore is the one command whose collection is not its own field: its
+    // value is an int64 cursor id, so dispatch reads `collection` instead.
+    .{
+        .name = "getMore",
+        .kind = .read,
+        .locks = .{ .catalog = .shared, .coll = .shared },
+        .coll_field = "collection",
+        .handler = cmd_get_more,
+    },
     .{ .name = "count", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_count },
     .{ .name = "aggregate", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_aggregate },
     .{ .name = "listDatabases", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_databases },
@@ -140,7 +172,8 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (cmd.locks.coll != .none) {
         const db_name = msg.db_name() orelse
             return bad_value(reply, "command requires a $db");
-        const coll_name = str_arg(msg.body.get(name)) orelse
+        const field = cmd.coll_field orelse name;
+        const coll_name = str_arg(msg.body.get(field)) orelse
             return bad_value(reply, "command requires a collection name");
         ns = .{ .db = db_name, .coll = coll_name };
     }
@@ -368,21 +401,30 @@ fn cmd_list_databases(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void
     try reply.put_ok();
 }
 
+/// The collection part of the namespace a `listCollections` cursor reports.
+/// mongod uses this pseudo-collection, and the exact string matters: the previous
+/// `"<db>."` had an *empty* collection part, and the driver throws client-side
+/// when it tries to build a getMore or killCursors from a namespace like that --
+/// so the moment such a cursor stopped being id 0 it would have broken.
+const list_collections_ns: []const u8 = "$cmd.listCollections";
+
 fn cmd_list_collections(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "listCollections requires $db");
+    const batch_size = (try aggregate_batch_size(reply, msg) orelse return).value;
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer names.deinit(ctx.gpa);
     try ctx.engine.collection_names(db_name, &names);
 
-    const values = try reply.arena_alloc().alloc(bson.Value, names.items.len);
+    const arena = reply.arena_alloc();
+    const docs = try arena.alloc(*const bson.Document, names.items.len);
     for (names.items, 0..) |n, i| {
-        const entry = try reply.arena_alloc().alloc(bson.Pair, 3);
-        entry[0] = .{ .key = "name", .value = .{ .string = try reply.arena_alloc().dupe(u8, n) } };
+        const entry = try arena.alloc(bson.Pair, 3);
+        entry[0] = .{ .key = "name", .value = .{ .string = try arena.dupe(u8, n) } };
         entry[1] = .{ .key = "type", .value = .{ .string = "collection" } };
         entry[2] = .{ .key = "options", .value = .{ .doc = &.{} } };
-        values[i] = .{ .doc = entry };
+        docs[i] = try doc_from_pairs(arena, entry);
     }
-    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, ""), "firstBatch", values) });
+    try emit_first_batch(ctx, reply, db_name, list_collections_ns, null, docs, batch_size);
     try reply.put_ok();
 }
 
@@ -506,21 +548,22 @@ fn cmd_list_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse
         return reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
 
+    const batch_size = (try aggregate_batch_size(reply, msg) orelse return).value;
     // The _id_ index first, then the secondaries.
-    const n = coll.indexes.items.len + 1;
-    const values = try reply.arena_alloc().alloc(bson.Value, n);
-    const id_pairs = try reply.arena_alloc().alloc(bson.Pair, 2);
+    const arena = reply.arena_alloc();
+    const values = try arena.alloc(*const bson.Document, coll.indexes.items.len + 1);
+    const id_pairs = try arena.alloc(bson.Pair, 2);
     id_pairs[0] = .{ .key = "v", .value = .{ .int32 = 2 } };
     id_pairs[1] = .{ .key = "key", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } };
-    values[0] = .{ .doc = try index_pairs_append(reply, id_pairs, "_id_") };
+    values[0] = try doc_from_pairs(arena, try index_pairs_append(reply, id_pairs, "_id_"));
     for (coll.indexes.items, 0..) |ix, i| {
-        // The pairs live in the reply arena (freed with it); the values
-        // array below references them.
+        // The pairs live in the reply arena (freed with it); the docs array
+        // below references them.
         var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
-        try ix.spec_pairs(reply.arena_alloc(), &pairs);
-        values[1 + i] = .{ .doc = pairs.items };
+        try ix.spec_pairs(arena, &pairs);
+        values[1 + i] = try doc_from_pairs(arena, pairs.items);
     }
-    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, coll_name), "firstBatch", values) });
+    try emit_first_batch(ctx, reply, db_name, coll_name, null, values, batch_size);
     try reply.put_ok();
 }
 
@@ -656,68 +699,307 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
+/// Parse a `batchSize`-shaped option. Null means the error reply is already
+/// written. `zero_is_default` distinguishes `find`, where 0 is a real request for
+/// an empty batch, from `getMore`, where mongod reads it as "no document target"
+/// -- which is also what an absent field means.
+fn batch_size_arg(
+    reply: *wire.Reply,
+    v: bson.Value,
+    label: []const u8,
+    zero_is_default: bool,
+) !??u32 {
+    const n = int_value(v) orelse {
+        const text = try std.fmt.allocPrint(reply.arena_alloc(), "{s} must be a number", .{label});
+        try bad_value(reply, text);
+        return null;
+    };
+    if (n < 0) {
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "{s} value must be non-negative",
+            .{label},
+        );
+        try bad_value(reply, text);
+        return null;
+    }
+    if (n == 0 and zero_is_default) return @as(?u32, null);
+    return @as(?u32, std.math.cast(u32, n) orelse std.math.maxInt(u32));
+}
+
+/// The `find` options that shape the cursor rather than the query.
+const CursorOpts = struct {
+    batch_size: ?u32 = null,
+    /// One batch and no cursor. Set explicitly, and also by a negative `limit`.
+    single_batch: bool = false,
+    no_timeout: bool = false,
+};
+
+/// Parse the cursor-shaping options, or write an error reply and return null.
+fn parse_cursor_opts(reply: *wire.Reply, msg: *wire.Message) !?CursorOpts {
+    // Every tailable form is refused, and that is parity rather than a gap:
+    // mongod rejects a tailable cursor on a non-capped collection, and this
+    // engine has no capped collections at all. Silently ignoring the flag would
+    // be worse than erroring -- the cursor would report EOF and a driver's tail
+    // loop would exit, which reads to the application as data loss.
+    if (bool_arg(msg.body.get("tailable")) orelse false) {
+        try bad_value(reply, "tailable cursor requested on non capped collection");
+        return null;
+    }
+    if (bool_arg(msg.body.get("awaitData")) orelse false) {
+        try bad_value(reply, "Cannot set 'awaitData' without also setting 'tailable'");
+        return null;
+    }
+
+    var opts = CursorOpts{};
+    if (msg.body.get("batchSize")) |v| {
+        opts.batch_size = try batch_size_arg(reply, v, "batchSize", false) orelse return null;
+    }
+    opts.single_batch = bool_arg(msg.body.get("singleBatch")) orelse false;
+    opts.no_timeout = bool_arg(msg.body.get("noCursorTimeout")) orelse false;
+    return opts;
+}
+
+/// Whether a source may outlive the request that built it.
+///
+/// Only a snapshot can fail this: it is the one arm that pins bytes proportional
+/// to the result set, and holding a large one for the idle timeout times the
+/// number of live cursors is exactly what `cursor_buffer_max` exists to prevent.
+/// Over the bound the caller emits everything in one batch instead -- which is
+/// what this server did before cursors existed.
+fn source_keepable(source: cursor.Source) bool {
+    const buffered = switch (source) {
+        .buffered => |b| b,
+        else => return true,
+    };
+    var total: u64 = 0;
+    for (buffered.docs) |d| total += d.len;
+    return total <= cursor_buffer_max;
+}
+
 fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "find requires $db");
     const coll_name = str_arg(msg.body.get("find")) orelse return bad_value(reply, "find requires a collection name");
-
     const filter = doc_arg(msg.body.get("filter")) orelse return bad_value(reply, "filter must be a document");
-
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const proj_pairs = doc_arg(msg.body.get("projection"));
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
-    // A negative limit means "return this many in a single batch"; we always
-    // reply with one batch, so only the magnitude matters.
-    const limit: usize = @abs(int_value(msg.body.get("limit")) orelse 0);
+    const limit_raw = int_value(msg.body.get("limit")) orelse 0;
+    const opts = try parse_cursor_opts(reply, msg) orelse return;
 
+    // A negative limit is the historical `ntoreturn` shape: this many documents
+    // in exactly one batch. Drivers translate it before sending, but the wire
+    // form is still legal.
+    const single_batch = opts.single_batch or limit_raw < 0;
+    const limit: u64 = @abs(limit_raw);
+    const target = cursor.batch_target(opts.batch_size, true);
+
+    // A find on a namespace that does not exist is an empty cursor, not an
+    // error, and the ordinary path below says exactly that.
+    const coll = ctx.engine.get_collection(db_name, coll_name);
+
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    var arena_owned = false;
+    defer if (!arena_owned) arena.deinit();
+
+    // Whether this reply is the whole answer, which is what makes the top-k
+    // sort shortcut legal -- it leaves everything past k unspecified, and an
+    // open cursor would later need those documents.
+    const closes_here = single_batch or (limit > 0 and limit <= (target orelse 0));
+
+    var feed = try find_feed(ctx, reply, &arena, coll, .{
+        .db_name = db_name,
+        .coll_name = coll_name,
+        .filter = filter,
+        .sort_keys = sort_keys,
+        .skip = skip,
+        .limit = limit,
+        .closes_here = closes_here,
+    });
+
+    var values: std.ArrayListUnmanaged(bson.Value) = .empty;
+    const exhausted = try fill_batch(ctx, reply, coll, &feed, filter, proj_pairs, target, &values);
+
+    var cursor_id: i64 = 0;
+    if (!exhausted and !single_batch and source_keepable(feed.source)) {
+        cursor_id = keep_find_cursor(ctx, &arena, coll, &feed, .{
+            .db = db_name,
+            .coll = coll_name,
+        }, filter, proj_pairs, opts);
+        arena_owned = cursor_id != 0;
+    }
+    // No cursor, but documents still to come: one batch holding the rest.
+    if (cursor_id == 0 and !exhausted and !single_batch) {
+        _ = try fill_batch(ctx, reply, coll, &feed, filter, proj_pairs, null, &values);
+    }
+
+    const ns = try format_namespace(reply, db_name, coll_name);
+    const batch = try cursor_doc(reply, cursor_id, ns, "firstBatch", values.items);
+    try reply.put("cursor", .{ .doc = batch });
+    try reply.put_ok();
+}
+
+/// Register the remainder of a `find` as a cursor, returning its id or 0.
+fn keep_find_cursor(
+    ctx: *Context,
+    arena: *std.heap.ArenaAllocator,
+    coll: ?*Collection,
+    feed: *const Feed,
+    ns: cursor.Ns,
+    filter: []const bson.Pair,
+    proj_pairs: ?[]const bson.Pair,
+    opts: CursorOpts,
+) i64 {
+    // Serialized before the arena is handed over: `open_cursor` takes it by
+    // value, so anything allocated after that call would be invisible to the copy
+    // the cursor keeps.
+    const a = arena.allocator();
+    const filter_bytes = serialize_pairs(a, filter) catch return 0;
+    const proj_bytes = if (proj_pairs) |pp| (serialize_pairs(a, pp) catch return 0) else "";
+    return open_cursor(ctx, arena.*, .{
+        .ns = ns,
+        .layout_epoch = if (coll) |c| c.layout_epoch else 0,
+        .filter_bytes = filter_bytes,
+        .proj_bytes = proj_bytes,
+        .remaining_limit = feed.remaining_limit,
+        .batch_size = opts.batch_size,
+        .no_timeout = opts.no_timeout,
+        // feed.source, not the source it started as: the first batch advanced it,
+        // and for a stream that advance *is* the resume point.
+        .source = feed.source,
+    });
+}
+
+/// Everything `find_feed` needs that is not a lock or an arena.
+const FindRequest = struct {
+    db_name: []const u8,
+    coll_name: []const u8,
+    filter: []const bson.Pair,
+    sort_keys: []const query.SortKey,
+    skip: u64,
+    limit: u64,
+    closes_here: bool,
+};
+
+/// Choose the source for a `find` and open the feed that fills its first batch.
+///
+/// A whole-index walk is served without materializing anything: the cursor
+/// remembers a key and an offset, so this is what makes `find({})` over a
+/// collection larger than memory possible at all. Every other shape collects its
+/// matches first, exactly as before cursors existed.
+fn find_feed(
+    ctx: *Context,
+    reply: *wire.Reply,
+    arena: *std.heap.ArenaAllocator,
+    coll: ?*Collection,
+    req: FindRequest,
+) !Feed {
+    const remaining: ?u64 = if (req.limit == 0) null else req.limit;
+
+    // One plan for the whole request: `stream_shape` reads it to decide whether a
+    // resumable walk is possible, and the fallback scan reuses it instead of
+    // planning the same query a second time.
+    var plan_opt = if (coll) |c|
+        try index.plan(ctx.gpa, &c.id_index, c.indexes.items, req.filter, req.sort_keys)
+    else
+        null;
+    defer if (plan_opt) |*p| p.deinit(ctx.gpa);
+    const plan: ?*const index.Plan = if (plan_opt) |*p| p else null;
+
+    if (coll) |c| {
+        if (stream_shape(c, plan, req.sort_keys)) |st| {
+            var feed = Feed{ .source = .{ .stream = st }, .remaining_limit = remaining };
+            feed.scan = open_scan(c, &feed.source.stream);
+            // `skip` is consumed once, here, through the same anchor the batch
+            // uses -- which is what lets a cursor whose entire first batch falls
+            // inside the skipped prefix still resume from the right place.
+            try stream_skip(ctx, c, &feed, req.filter, req.skip);
+            return feed;
+        }
+    }
+
+    // Documents needed to fill the page, counting the skipped prefix; 0 means
+    // unbounded. Only an index-ordered scan may stop there.
+    const page_end: usize = if (req.limit == 0) 0 else blk: {
+        const skip_usize = std.math.cast(usize, req.skip) orelse break :blk 0;
+        break :blk skip_usize +| req.limit;
+    };
+    // Lives only until `find_source` copies what it needs into `arena`.
     var matched: std.ArrayListUnmanaged(u64) = .empty;
     defer matched.deinit(ctx.gpa);
-    // Documents needed to fill the page, counting the skipped prefix; 0
-    // means unbounded.
-    const page_end: usize = if (limit == 0) 0 else blk: {
-        const skip_usize = std.math.cast(usize, skip) orelse break :blk 0;
-        break :blk skip_usize +| limit;
-    };
-    // An index whose order already is the requested one lets the scan stop
-    // at the page boundary and skip sorting entirely. Otherwise a sort has
-    // to see every match before it can tell which ones the page contains.
     var index_sorted = false;
-    _ = try scan_sorted(ctx, db_name, coll_name, filter, page_end, &matched, sort_keys, &index_sorted);
+    _ = try scan_planned(
+        ctx,
+        req.db_name,
+        req.coll_name,
+        req.filter,
+        page_end,
+        &matched,
+        req.sort_keys,
+        &index_sorted,
+        plan,
+    );
+    if (coll == null) {
+        assert_msg(matched.items.len == 0, "find matched in a collection that does not exist");
+    }
+    const source = try find_source(reply, arena, coll, matched.items, .{
+        .sort_keys = req.sort_keys,
+        .index_sorted = index_sorted,
+        .skip = req.skip,
+        .page_end = page_end,
+        .closes_here = req.closes_here,
+    });
+    return .{ .source = source, .remaining_limit = remaining };
+}
 
-    // Sorting and emitting need the documents as trees; materialize the
-    // matched page into the reply arena (the slab itself is never copied).
-    // A find on a namespace that does not exist is an empty cursor, not an
-    // error and not a reply missing `ok`: the scan above matched nothing, so
-    // falling through to the emit at the end of this function says exactly
-    // that without a second exit path to keep in step with it.
-    const coll = ctx.engine.get_collection(db_name, coll_name);
-    // The scan above ran against this same collection with the catalog lock
-    // held, so a missing collection means nothing matched. Asserted rather than
-    // left implicit: if that ever stops holding, the loop below silently emits
-    // an empty page for a query that did match, which is the hardest kind of
-    // wrong answer to notice.
-    if (coll == null) assert_msg(matched.items.len == 0, "find matched documents in a collection that does not exist");
-    // Lives in the reply arena; freed with it.
+/// How `find_source` should turn a match list into a source.
+const SourceShape = struct {
+    sort_keys: []const query.SortKey,
+    index_sorted: bool,
+    skip: u64,
+    page_end: usize,
+    closes_here: bool,
+};
+
+/// Build the source `find` pulls from, with `skip` already consumed.
+///
+/// The query shape decides which source is possible. An index-ordered scan
+/// yields offsets -- 8 bytes apiece, and valid until the collection is rebuilt.
+/// A sort no index provides had to materialize and order every match, so there
+/// is no ordered offset list to point at and the remainder is snapshotted.
+fn find_source(
+    reply: *wire.Reply,
+    arena: *std.heap.ArenaAllocator,
+    coll: ?*Collection,
+    matched: []const u64,
+    shape: SourceShape,
+) !cursor.Source {
+    const c = coll orelse return .{ .offsets = .{ .items = &.{} } };
+    if (shape.sort_keys.len == 0 or shape.index_sorted) {
+        // Already in the order the client asked for, so skip is a slice.
+        const rest = if (shape.skip < matched.len) matched[shape.skip..] else &.{};
+        return .{ .offsets = .{ .items = try arena.allocator().dupe(u64, rest) } };
+    }
+
+    // Ordering needs the values: materialize into the reply arena and sort.
+    const reply_arena = reply.arena_alloc();
     var tree_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-    const arena = reply.arena_alloc();
-    if (coll) |c| {
-        for (matched.items) |off| {
-            try tree_docs.append(arena, try doc_tree(arena, c, off));
-        }
+    for (matched) |off| try tree_docs.append(reply_arena, try doc_tree(reply_arena, c, off));
+    if (shape.closes_here and shape.page_end > 0 and shape.page_end *| 4 <= tree_docs.items.len) {
+        try query.sort_docs_top_k(reply_arena, tree_docs.items, shape.sort_keys, shape.page_end);
+    } else {
+        try query.sort_docs(reply_arena, tree_docs.items, shape.sort_keys);
     }
-    if (sort_keys.len > 0 and !index_sorted) {
-        // Selecting the page is much cheaper than ordering everything when
-        // the page is a small fraction of the matches. Above that fraction
-        // the heap's bookkeeping stops paying for itself.
-        if (page_end > 0 and page_end *| 4 <= tree_docs.items.len) {
-            try query.sort_docs_top_k(arena, tree_docs.items, sort_keys, page_end);
-        } else {
-            try query.sort_docs(arena, tree_docs.items, sort_keys);
-        }
-    }
-    const rest = if (skip < tree_docs.items.len) tree_docs.items[skip..] else &.{};
-    const page = if (limit > 0 and limit < rest.len) rest[0..limit] else rest;
-    try emit_docs_tree(reply, db_name, coll_name, proj_pairs, page);
-    try reply.put_ok();
+    const rest = if (shape.skip < tree_docs.items.len) tree_docs.items[shape.skip..] else &.{};
+    return buffered_source(arena.allocator(), rest);
+}
+
+/// Serialize `pairs` into `arena`. A cursor cannot keep the parsed form: those
+/// pairs point into the per-request message arena.
+fn serialize_pairs(arena: std.mem.Allocator, pairs: []const bson.Pair) ![]const u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    try bson.write_doc(pairs, arena, &buf);
+    return buf.items;
 }
 
 /// Collect the documents in `db_name.coll_name` matching `filter`, stopping
@@ -755,6 +1037,27 @@ fn scan_sorted(
     sort: []const query.SortKey,
     sorted: ?*bool,
 ) !usize {
+    return scan_planned(ctx, db_name, coll_name, filter, limit, out, sort, sorted, null);
+}
+
+/// `scan_sorted` with the plan supplied. `find` decides between a resumable walk
+/// and a materializing scan by looking at the plan, so without this it would plan
+/// once to choose and `scan_sorted` would plan the identical query again --
+/// `index.plan` flattens the filter's clauses and evaluates every index, both
+/// allocating, on the hot read path.
+///
+/// `prebuilt` is borrowed: the caller keeps ownership, including its `deinit`.
+fn scan_planned(
+    ctx: *Context,
+    db_name: []const u8,
+    coll_name: []const u8,
+    filter: []const bson.Pair,
+    limit: usize,
+    out: ?*std.ArrayListUnmanaged(u64),
+    sort: []const query.SortKey,
+    sorted: ?*bool,
+    prebuilt: ?*const index.Plan,
+) !usize {
     if (sorted) |flag| flag.* = false;
     // Stopping early is only meaningful when the candidates come out in the
     // order the caller asked for. Without a sort any subset of that size is
@@ -781,10 +1084,16 @@ fn scan_sorted(
     var offs: std.ArrayListUnmanaged(u64) = .empty;
     defer offs.deinit(ctx.gpa);
     var cands: index.Candidates = undefined;
-    var plan_opt = try index.plan(ctx.gpa, &coll.id_index, coll.indexes.items, filter, sort);
-    defer if (plan_opt) |*p| p.deinit(ctx.gpa);
+    // Only plan here when the caller did not; theirs is borrowed, so only ours
+    // is freed.
+    var owned_plan = if (prebuilt != null)
+        null
+    else
+        try index.plan(ctx.gpa, &coll.id_index, coll.indexes.items, filter, sort);
+    defer if (owned_plan) |*p| p.deinit(ctx.gpa);
+    const plan_opt: ?*const index.Plan = prebuilt orelse if (owned_plan) |*p| p else null;
 
-    if (plan_opt) |*plan| {
+    if (plan_opt) |plan| {
         if (sorted) |flag| flag.* = plan.provides_sort;
         if (plan.provides_sort) lim = limit;
         if (plan.full_scan()) {
@@ -818,26 +1127,384 @@ fn scan_sorted(
 /// the pair/value skeleton is allocated. The arena owns the skeleton, so
 /// the result is never deinit'd — the reply arena frees it with the reply.
 fn doc_tree(arena: std.mem.Allocator, coll: *const Collection, off: u64) !*const bson.Document {
+    return doc_tree_bytes(arena, coll.doc_bytes(off));
+}
+
+/// The same borrowed spine over bytes that are already in hand -- the slab for a
+/// live scan, or a cursor's own snapshot for a buffered one.
+fn doc_tree_bytes(arena: std.mem.Allocator, bytes: []const u8) !*const bson.Document {
     const doc = try arena.create(bson.Document);
-    doc.* = bson.Document{ .arena = undefined, .pairs = try bson.spine(arena, coll.doc_bytes(off)) };
+    doc.* = bson.Document{ .arena = undefined, .pairs = try bson.spine(arena, bytes) };
     return doc;
 }
 
-fn emit_docs_tree(
-    reply: *wire.Reply,
-    db_name: []const u8,
-    coll_name: []const u8,
-    proj_pairs: ?[]const bson.Pair,
-    docs: []const *const bson.Document,
-) !void {
-    const values = try reply.arena_alloc().alloc(bson.Value, docs.len);
-    for (docs, 0..) |d, i| {
-        values[i] = try project_doc(reply, d, proj_pairs);
+// ---------------------------------------------------------------------------
+// Cursors: filling a batch, and the sources a batch pulls from
+// ---------------------------------------------------------------------------
+
+/// Largest snapshot a cursor will copy into its own arena. Mirrors MongoDB's
+/// 32 MiB in-memory sort limit, and only the shapes that had to materialize
+/// anyway can reach it.
+///
+/// Over the bound the cursor is *declined* and the whole result goes out in one
+/// batch -- exactly what this server did before cursors existed. Declining is
+/// the right direction to fail: the alternative, holding the snapshot anyway,
+/// pins it for the idle timeout times the number of live cursors.
+const cursor_buffer_max: u64 = 32 * 1024 * 1024;
+
+/// The part of a cursor that a batch consumes. Kept separate from
+/// `cursor.Cursor` so `find` can fill its first batch and only then decide
+/// whether a cursor needs to exist at all.
+const Feed = struct {
+    source: cursor.Source,
+    /// Documents still owed across every remaining batch; null is unbounded.
+    remaining_limit: ?u64,
+    /// A `.stream` source's live position in the tree, valid for **this request
+    /// only**. It is deliberately not part of `cursor.Source`: a tree position
+    /// must never outlive the collection lock that made it safe to hold, which is
+    /// the whole reason the stored form is a value-typed anchor instead.
+    scan: ?Scan = null,
+
+    fn limit_exhausted(self: *const Feed) bool {
+        const rem = self.remaining_limit orelse return false;
+        return rem == 0;
     }
-    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, coll_name), "firstBatch", values) });
+};
+
+/// A walk over one index, in one direction, for the duration of one request.
+const Scan = struct {
+    walk: union(enum) {
+        fwd: index.Index.Iter,
+        rev: index.Index.RevIter,
+    },
+    /// The entry `peek_bytes` has produced but the batch has not yet accepted.
+    /// Held because a batch that turns out to be full must not consume it.
+    pending: ?index.Index.Positioned = null,
+
+    fn next(self: *Scan) ?index.Index.Positioned {
+        return switch (self.walk) {
+            .fwd => |*it| it.positioned(),
+            .rev => |*it| it.positioned(),
+        };
+    }
+};
+
+/// The next document the source will yield, *without* consuming it -- a batch
+/// that turns out to be full must not swallow a document it cannot carry.
+///
+/// Candidates whose document no longer matches are consumed and skipped here.
+/// That re-check is the index invariant (`src/index.zig`) applied per batch, and
+/// it is also what makes a saved offset safe once documents start being
+/// recycled: a reused offset either fails the filter or resolves to a document
+/// that genuinely matches it.
+fn peek_bytes(
+    ctx: *Context,
+    coll: ?*Collection,
+    filter: []const bson.Pair,
+    feed: *Feed,
+) !?[]const u8 {
+    switch (feed.source) {
+        // A snapshot of documents that already matched, and that nothing can
+        // mutate underneath us -- so it is not re-filtered.
+        .buffered => |*b| {
+            if (b.next >= b.docs.len) return null;
+            return b.docs[b.next];
+        },
+        .offsets => |*o| {
+            const c = coll orelse return null;
+            while (o.next < o.items.len) {
+                const bytes = c.doc_bytes(o.items[o.next]);
+                if (try query.matches_bytes(ctx.gpa, filter, bytes)) return bytes;
+                o.next += 1;
+            }
+            return null;
+        },
+        .stream => {
+            const c = coll orelse return null;
+            const sc = &(feed.scan orelse return null);
+            if (sc.pending) |p| return c.doc_bytes(p.off);
+            while (sc.next()) |p| {
+                const bytes = c.doc_bytes(p.off);
+                if (!try query.matches_bytes(ctx.gpa, filter, bytes)) {
+                    // A candidate the filter rejects is still progress: the
+                    // anchor must move past it, or a resume would walk it again.
+                    feed.source.stream.advance(p.key, p.off, p.leaf, p.slot);
+                    continue;
+                }
+                sc.pending = p;
+                return bytes;
+            }
+            return null;
+        },
+    }
 }
 
-/// Project a stored doc (or deep-copy it) into the reply arena.
+fn consume_one(feed: *Feed) void {
+    switch (feed.source) {
+        .buffered => |*b| b.next += 1,
+        .offsets => |*o| o.next += 1,
+        .stream => |*st| {
+            const sc = &(feed.scan orelse return);
+            const p = sc.pending orelse return;
+            st.advance(p.key, p.off, p.leaf, p.slot);
+            sc.pending = null;
+        },
+    }
+}
+
+/// Resolve the index a `.stream` cursor names. Empty is the implicit `_id_`,
+/// which is deliberately kept out of `Collection.indexes` and so is not findable
+/// by name.
+fn stream_index(coll: *Collection, name: []const u8) ?*const index.Index {
+    if (name.len == 0) return &coll.id_index;
+    return coll.find_index(name);
+}
+
+/// Open this request's walk over the index a `.stream` cursor is following.
+///
+/// Null means the cursor can never produce another document: the index it was
+/// following is gone. The caller turns that into `QueryPlanKilled` rather than
+/// an empty batch, because an empty batch would claim the result set ended.
+fn open_scan(coll: *Collection, st: *cursor.Stream) ?Scan {
+    const ix = stream_index(coll, st.index_name()) orelse return null;
+    // A hint is a node id plus a slot, and `reset_tree` recycles ids 0 and 1 as
+    // different nodes -- so the hint is only meaningful at the epoch it was
+    // taken. The *anchor* is unaffected: it is key bytes and an offset, both
+    // values, so an epoch change costs a band walk rather than correctness.
+    const trusted = st.index_epoch == ix.epoch;
+    st.index_epoch = ix.epoch;
+
+    if (!st.started()) {
+        // `batchSize: 0` leaves a cursor with no anchor yet, so a first getMore
+        // starts the walk from the beginning rather than resuming.
+        return .{ .walk = if (st.backward)
+            .{ .rev = ix.iter_reverse() }
+        else
+            .{ .fwd = ix.iter() } };
+    }
+    if (st.backward) {
+        const r = ix.resume_reverse(
+            st.anchor_key(),
+            st.anchor_off,
+            st.hint_leaf,
+            st.hint_slot,
+            trusted,
+        );
+        if (r.capped) return null;
+        return .{ .walk = .{ .rev = r.it } };
+    }
+    const r = ix.resume_forward(
+        st.anchor_key(),
+        st.anchor_off,
+        st.band_index,
+        st.hint_leaf,
+        st.hint_slot,
+        trusted,
+    );
+    if (r.capped) return null;
+    return .{ .walk = .{ .fwd = r.it } };
+}
+
+/// Whether this query can be served by walking one index end to end, and if so
+/// which index and in which direction.
+///
+/// This is the shape that lets a cursor outlive its result set: it holds a key
+/// and an offset instead of a list, so `find({})` over a collection larger than
+/// memory costs O(key) of cursor state rather than 8 bytes per matching
+/// document. Everything else keeps the materialized sources.
+///
+/// Two shapes qualify. A query the planner declines outright (`{}` with no sort)
+/// walks the `_id_` index forward -- every document has an `_id` and the index is
+/// not sparse, so a full walk cannot miss one. And a plan whose `full_scan()`
+/// holds is by construction a whole-index walk in the requested order; note that
+/// `full_scan()` implies `provides_sort`, since a plan with no run, no range and
+/// no sort direction is declined before it is built.
+///
+/// A narrowed plan is excluded on purpose: it dedupes `$in` and multikey
+/// candidates across the whole set, which a stream cannot do without remembering
+/// what it has already emitted.
+fn stream_shape(
+    coll: *Collection,
+    plan_opt: ?*const index.Plan,
+    sort: []const query.SortKey,
+) ?cursor.Stream {
+    var st = cursor.Stream{};
+    if (plan_opt) |plan| {
+        if (!plan.full_scan()) return null;
+        st.backward = plan.backward;
+        if (plan.index != &coll.id_index) {
+            if (plan.index.name.len > cursor.index_name_max) return null;
+            @memcpy(st.index_name_buf[0..plan.index.name.len], plan.index.name);
+            st.index_name_len = @intCast(plan.index.name.len);
+        }
+        st.index_epoch = plan.index.epoch;
+        return st;
+    }
+    // No usable predicate and no ordering to honour: every document in _id
+    // order, which is what the old materializing fallback did too.
+    if (sort.len != 0) return null;
+    st.index_epoch = coll.id_index.epoch;
+    return st;
+}
+
+/// Consume `skip` matching documents without emitting them, advancing the anchor
+/// as it goes so a resume does not walk them again.
+fn stream_skip(
+    ctx: *Context,
+    coll: *Collection,
+    feed: *Feed,
+    filter: []const bson.Pair,
+    skip: u64,
+) !void {
+    var left = skip;
+    while (left > 0) {
+        _ = try peek_bytes(ctx, coll, filter, feed) orelse return;
+        consume_one(feed);
+        left -= 1;
+    }
+}
+
+/// Fill one batch from `feed`, projecting into the reply arena. Returns whether
+/// the source is **exhausted**.
+///
+/// Exhaustion is observed, never predicted: a batch that reached its document
+/// target returns false even when the source happens to have nothing left, so
+/// the cursor stays open and the client gets one more (possibly empty) batch.
+/// Predicting it here would close the cursor a round trip early and break the
+/// command-count assertions in the pinned spec suites.
+fn fill_batch(
+    ctx: *Context,
+    reply: *wire.Reply,
+    coll: ?*Collection,
+    feed: *Feed,
+    filter: []const bson.Pair,
+    proj_pairs: ?[]const bson.Pair,
+    target: ?u32,
+    out: *std.ArrayListUnmanaged(bson.Value),
+) !bool {
+    var builder = cursor.BatchBuilder.init(target);
+    const arena = reply.arena_alloc();
+    while (true) {
+        // Checked before the target so the batch that takes the last document
+        // the limit allows is itself the one that closes the cursor. This is
+        // what lets `batchSize == limit` finish in a single round trip.
+        if (feed.limit_exhausted()) return true;
+        if (builder.full()) return false;
+        const bytes = try peek_bytes(ctx, coll, filter, feed) orelse return true;
+        // The stored length is exact with no projection and an upper bound with
+        // one, since `query.project` only ever drops fields.
+        if (builder.offer(bytes.len) == .batch_full) return false;
+        const doc = try doc_tree_bytes(arena, bytes);
+        try out.append(arena, try project_doc(reply, doc, proj_pairs));
+        consume_one(feed);
+        if (feed.remaining_limit) |rem| feed.remaining_limit = rem - 1;
+    }
+}
+
+/// Register `feed`'s remainder as a cursor and return its id, or 0 when no
+/// cursor is needed or one could not be had.
+///
+/// Every "could not" path degrades to `id: 0` rather than to an error: the
+/// client then has the batch it was given and no cursor, which is precisely how
+/// this server behaved before cursors existed.
+fn open_cursor(ctx: *Context, arena: std.heap.ArenaAllocator, spec: cursor.OpenSpec) i64 {
+    var owned = arena;
+    return ctx.engine.cursors.open(ctx.io, now_ms(ctx), owned, spec) catch |err| switch (err) {
+        // A namespace too long for the fixed buffers, a store whose every slot
+        // is pinned, or an allocation failure. None is worth failing a query
+        // whose documents are already in the reply.
+        error.NameTooLong, error.TooManyCursors, error.OutOfMemory, error.Canceled => {
+            owned.deinit();
+            return 0;
+        },
+    };
+}
+
+fn now_ms(ctx: *Context) i64 {
+    return std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
+}
+
+/// Copy `docs` into `arena` as canonical BSON, for a result with no stable
+/// backing store to point at.
+fn buffered_source(
+    arena: std.mem.Allocator,
+    docs: []const *const bson.Document,
+) !cursor.Source {
+    const out = try arena.alloc([]const u8, docs.len);
+    for (docs, 0..) |d, i| out[i] = try serialize_pairs(arena, d.pairs);
+    return .{ .buffered = .{ .docs = out } };
+}
+
+/// Wrap pairs already living in an arena as a borrowed document, so generated
+/// results can go through the same batch path as stored ones.
+fn doc_from_pairs(arena: std.mem.Allocator, pairs: []const bson.Pair) !*const bson.Document {
+    const doc = try arena.create(bson.Document);
+    doc.* = bson.Document{ .arena = undefined, .pairs = pairs };
+    return doc;
+}
+
+/// Emit a first batch from documents already materialized in the reply arena,
+/// registering a cursor for whatever does not fit in it.
+///
+/// The snapshot source is the only one available here: these documents are either
+/// generated (`$group`, a listing) or the output of a pipeline that has already
+/// materialized its window, so there is no stable structure to point back into.
+/// That also makes the resulting cursor independent of its collection, which is
+/// what lets a listing hold a cursor over a `$cmd.*` namespace.
+///
+/// `ns_coll` is the collection part of the reported namespace and the one a
+/// `getMore` must name -- for a listing that is `$cmd.listCollections`, not the
+/// empty string that used to be reported. An empty collection part makes the
+/// driver throw client-side before it even sends the getMore.
+fn emit_first_batch(
+    ctx: *Context,
+    reply: *wire.Reply,
+    ns_db: []const u8,
+    ns_coll: []const u8,
+    proj_pairs: ?[]const bson.Pair,
+    docs: []const *const bson.Document,
+    batch_size: ?u32,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    var arena_owned = false;
+    defer if (!arena_owned) arena.deinit();
+
+    const source = try buffered_source(arena.allocator(), docs);
+    var feed = Feed{ .source = source, .remaining_limit = null };
+    var values: std.ArrayListUnmanaged(bson.Value) = .empty;
+    const target = cursor.batch_target(batch_size, true);
+    const exhausted = try fill_batch(ctx, reply, null, &feed, &.{}, proj_pairs, target, &values);
+
+    var cursor_id: i64 = 0;
+    if (!exhausted and source_keepable(feed.source)) {
+        cursor_id = open_cursor(ctx, arena, .{
+            .ns = .{ .db = ns_db, .coll = ns_coll },
+            // Nothing about this cursor depends on the collection's layout.
+            .layout_epoch = 0,
+            .batch_size = batch_size,
+            .source = feed.source,
+        });
+        arena_owned = cursor_id != 0;
+    }
+    if (cursor_id == 0 and !exhausted) {
+        _ = try fill_batch(ctx, reply, null, &feed, &.{}, proj_pairs, null, &values);
+    }
+
+    const ns = try format_namespace(reply, ns_db, ns_coll);
+    const batch = try cursor_doc(reply, cursor_id, ns, "firstBatch", values.items);
+    try reply.put("cursor", .{ .doc = batch });
+}
+
+/// `batchSize` out of an `aggregate`'s `cursor` option. A bare `cursor: {}` means
+/// the default; a missing `cursor` is accepted as the same thing, which is looser
+/// than mongod (it requires the field) but cannot surprise any driver.
+fn aggregate_batch_size(reply: *wire.Reply, msg: *wire.Message) !?struct { value: ?u32 } {
+    const spec = doc_arg(msg.body.get("cursor")) orelse return .{ .value = null };
+    const v = bson.get_pair(spec, "batchSize") orelse return .{ .value = null };
+    const parsed = try batch_size_arg(reply, v, "cursor.batchSize", false) orelse return null;
+    return .{ .value = parsed };
+}
+
 fn project_doc(
     reply: *wire.Reply,
     doc: *const bson.Document,
@@ -1065,8 +1732,22 @@ fn cmd_count(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "count requires $db");
     const coll_name = str_arg(msg.body.get("count")) orelse return bad_value(reply, "count requires a collection name");
     const q = doc_arg(msg.body.get("query")) orelse &.{};
+    // `count` takes skip and limit like `find` does, and ignoring them was a
+    // silent wrong answer for `countDocuments(f, {limit})`.
+    const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
+    const limit: u64 = @abs(int_value(msg.body.get("limit")) orelse 0);
 
-    const n = try scan_matching(ctx, db_name, coll_name, q, 0, null);
+    // Counting only needs to know whether the matches reach skip + limit, so the
+    // scan may stop there. Unlike `find` this needs no index to be an early stop:
+    // the *count* of a window does not depend on which documents fall in it.
+    const ceiling: usize = if (limit == 0) 0 else blk: {
+        const s = std.math.cast(usize, skip) orelse break :blk 0;
+        const l = std.math.cast(usize, limit) orelse break :blk 0;
+        break :blk s +| l;
+    };
+    const matched = try scan_matching(ctx, db_name, coll_name, q, ceiling, null);
+    const after_skip = matched -| (std.math.cast(usize, skip) orelse matched);
+    const n = if (limit == 0) after_skip else @min(after_skip, limit);
     try reply.put("n", .{ .int32 = @intCast(n) });
     try reply.put_ok();
 }
@@ -1075,6 +1756,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "aggregate requires $db");
     const coll_name = str_arg(msg.body.get("aggregate")) orelse return bad_value(reply, "aggregate requires a collection name");
 
+    const batch_size = (try aggregate_batch_size(reply, msg) orelse return).value;
     const pipeline_value = msg.body.get("pipeline") orelse return bad_value(reply, "aggregate requires pipeline");
     var stages = switch (pipeline_value) {
         .array => |a| a,
@@ -1106,13 +1788,12 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                         .{ .double = sum },
                 };
             }
-            const doc = try arena.create(bson.Document);
-            doc.* = bson.Document{ .arena = undefined, .pairs = pairs };
+            const doc = try doc_from_pairs(arena, pairs);
             const one = try arena.alloc(*const bson.Document, 1);
             one[0] = doc;
             docs = one;
         }
-        try emit_docs_tree(reply, db_name, coll_name, null, docs);
+        try emit_first_batch(ctx, reply, db_name, coll_name, null, docs, batch_size);
         return reply.put_ok();
     }
 
@@ -1132,7 +1813,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // collection. MongoDB answers an aggregate over a missing collection with
     // an empty cursor.
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
-        try emit_docs_tree(reply, db_name, coll_name, null, &.{});
+        try emit_first_batch(ctx, reply, db_name, coll_name, null, &.{}, batch_size);
         return reply.put_ok();
     };
     // A leading $match is pushed down into an indexed candidate scan; the
@@ -1249,7 +1930,12 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             };
         } else {
             const msg_text = try std.fmt.allocPrint(reply.arena_alloc(), "Unrecognized pipeline stage name: '{s}'", .{stage_name});
-            return reply.put_error(@intFromEnum(ErrorCode.invalid_pipeline_operator), "InvalidPipelineOperator", msg_text);
+            // 40324 is right for "unrecognized stage" but its name is not
+            // `InvalidPipelineOperator` (that is 168). mongod reports numeric
+            // Location codes under a `Location<n>` name -- verified by asking a
+            // real mongod for an unknown stage.
+            const code = @intFromEnum(ErrorCode.location_unrecognized_stage);
+            return reply.put_error(code, "Location40324", msg_text);
         }
     }
 
@@ -1257,17 +1943,19 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         const len = if (in_trees) trees.items[start..end].len else offs.items[start..end].len;
         const c = try reply.arena_alloc().alloc(bson.Pair, 1);
         c[0] = .{ .key = try reply.arena_alloc().dupe(u8, name), .value = .{ .int32 = @intCast(len) } };
-        const values = try reply.arena_alloc().alloc(bson.Value, 1);
-        values[0] = .{ .doc = c };
-        try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, try format_namespace(reply, db_name, coll_name), "firstBatch", values) });
+        const one = try reply.arena_alloc().alloc(*const bson.Document, 1);
+        one[0] = try doc_from_pairs(reply.arena_alloc(), c);
+        try emit_first_batch(ctx, reply, db_name, coll_name, null, one, batch_size);
     } else {
         const arena = reply.arena_alloc();
         if (in_trees) {
-            try emit_docs_tree(reply, db_name, coll_name, proj_pairs, trees.items[start..end]);
+            const window = trees.items[start..end];
+            try emit_first_batch(ctx, reply, db_name, coll_name, proj_pairs, window, batch_size);
         } else {
             var page: std.ArrayListUnmanaged(*const bson.Document) = .empty;
             for (offs.items[start..end]) |off| try page.append(arena, try doc_tree(arena, coll, off));
-            try emit_docs_tree(reply, db_name, coll_name, proj_pairs, page.items);
+            const window = page.items;
+            try emit_first_batch(ctx, reply, db_name, coll_name, proj_pairs, window, batch_size);
         }
     }
     try reply.put_ok();
@@ -1471,16 +2159,227 @@ fn query_path_value_bytes(
     return cur;
 }
 
-fn cmd_get_more(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
-    // Cursors are never left open, so getMore always yields an empty batch.
-    try reply.put("cursor", .{ .doc = try cursor_doc(reply, 0, "test.$cmd", "nextBatch", &.{}) });
+/// A cursor id from the wire. Accepts int32 as well as int64, so a hand-written
+/// `runCommand` is not rejected on a technicality; the driver always sends a
+/// long.
+fn cursor_id_arg(v: ?bson.Value) ?i64 {
+    return switch (v orelse return null) {
+        .int64 => |i| i,
+        .int32 => |i| i,
+        else => null,
+    };
+}
+
+fn cursor_not_found(reply: *wire.Reply, id: i64) !void {
+    const text = try std.fmt.allocPrint(reply.arena_alloc(), "cursor id {d} not found", .{id});
+    return reply.put_error(@intFromEnum(ErrorCode.cursor_not_found), "CursorNotFound", text);
+}
+
+fn query_plan_killed(reply: *wire.Reply, why: []const u8) !void {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "query plan killed :: caused by :: {s}",
+        .{why},
+    );
+    const code = @intFromEnum(ErrorCode.query_plan_killed);
+    return reply.put_error(code, "QueryPlanKilled", text);
+}
+
+/// Whether this cursor can still be answered from `coll`, or why not.
+///
+/// What a rebuild since the cursor was created costs depends entirely on what the
+/// cursor remembers. `.offsets` holds slab offsets and a rebuild moved every
+/// document, so those offsets now name unrelated bytes. `.stream` holds key
+/// bytes, and a repack changes no key -- only the anchor's offset and position
+/// hint go stale, and both are checked before they are believed, so the walk
+/// resumes at the right key and the offsets it yields come fresh out of the tree.
+/// `.buffered` holds copies of the documents and needs no collection at all,
+/// which is what lets a listing hold a cursor over a `$cmd.*` namespace.
+fn cursor_still_valid(c: *cursor.Cursor, coll: ?*Collection) ?[]const u8 {
+    const live = coll orelse {
+        // A snapshot needs no collection at all, which is what lets a listing
+        // hold a cursor over a `$cmd.*` namespace nothing backs.
+        return if (c.source == .buffered) null else "collection dropped";
+    };
+    if (live.layout_epoch == c.layout_epoch) return null;
+    if (c.source == .offsets) return "collection rebuilt";
+    // Survived the rebuild: adopt the new layout so the next getMore does not
+    // re-examine it.
+    c.layout_epoch = live.layout_epoch;
+    return null;
+}
+
+/// The stored filter and projection, reparsed for this request. They were
+/// serialized into the cursor's own arena because the parsed forms pointed into
+/// the request that created them; `spine` parses the structure and borrows the
+/// leaf bytes, so this costs no copy of the filter's strings.
+fn cursor_query(reply: *wire.Reply, c: *const cursor.Cursor) !struct {
+    filter: []const bson.Pair,
+    proj: ?[]const bson.Pair,
+} {
+    const arena = reply.arena_alloc();
+    return .{
+        .filter = if (c.filter_bytes.len == 0) &.{} else try bson.spine(arena, c.filter_bytes),
+        .proj = if (c.proj_bytes.len == 0) null else try bson.spine(arena, c.proj_bytes),
+    };
+}
+
+/// The shape of a `getMore` request, or null once the error reply is written.
+fn parse_get_more(reply: *wire.Reply, msg: *wire.Message) !?struct { id: i64, batch_size: ?u32 } {
+    const id = cursor_id_arg(msg.body.get("getMore")) orelse {
+        const text = "BSON field 'getMore.getMore' is the wrong type";
+        try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+        return null;
+    };
+    var batch_size: ?u32 = null;
+    if (msg.body.get("batchSize")) |v| {
+        batch_size = try batch_size_arg(reply, v, "batchSize", true) orelse return null;
+    }
+    return .{ .id = id, .batch_size = batch_size };
+}
+
+/// Claim the cursor for this request, or write the error reply and return null.
+///
+/// The namespace check inside `pin` is load-bearing rather than cosmetic:
+/// dispatch locks the collection the *message* names, so a getMore quoting one
+/// cursor's id and another collection's name would otherwise iterate the first
+/// collection's index while holding the second collection's lock.
+fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*cursor.Cursor {
+    return ctx.engine.cursors.pin(ctx.io, id, ns, now_ms(ctx)) catch |err| switch (err) {
+        error.CursorNotFound => {
+            try cursor_not_found(reply, id);
+            return null;
+        },
+        error.CursorNamespaceMismatch => {
+            var found: cursor.NsBuf = .{};
+            const arena = reply.arena_alloc();
+            const text = if (ctx.engine.cursors.ns_of(ctx.io, id, &found))
+                try std.fmt.allocPrint(
+                    arena,
+                    "Requested getMore on namespace '{s}.{s}', but cursor belongs to" ++
+                        " a different namespace {s}.{s}",
+                    .{ ns.db, ns.coll, found.ns().db, found.ns().coll },
+                )
+            else
+                try std.fmt.allocPrint(
+                    arena,
+                    "Requested getMore on namespace '{s}.{s}', but cursor belongs to" ++
+                        " a different namespace",
+                    .{ ns.db, ns.coll },
+                );
+            try reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+            return null;
+        },
+        error.CursorInUse => {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "cursor id {d} is already in use",
+                .{id},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.cursor_in_use), "CursorInUse", text);
+            return null;
+        },
+        error.Canceled => return err,
+    };
+}
+
+fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "getMore requires $db");
+    const coll_name = str_arg(msg.body.get("collection")) orelse
+        return bad_value(reply, "Field 'collection' must be of type string");
+    if (coll_name.len == 0) return bad_value(reply, "Collection names cannot be empty");
+    const req = try parse_get_more(reply, msg) orelse return;
+    const id = req.id;
+
+    const ns = cursor.Ns{ .db = db_name, .coll = coll_name };
+    const c = try pin_cursor(ctx, reply, id, ns) orelse return;
+    // Set to true by every path that must not leave the cursor behind, including
+    // the error paths below: a cursor whose collection is gone can never answer
+    // again, so keeping it would only occupy a slot until the idle sweep.
+    var done = false;
+    defer ctx.engine.cursors.release(ctx.io, c, now_ms(ctx), done);
+
+    const coll = ctx.engine.get_collection(db_name, coll_name);
+    if (cursor_still_valid(c, coll)) |why| {
+        done = true;
+        return query_plan_killed(reply, why);
+    }
+    const q = try cursor_query(reply, c);
+
+    var feed = Feed{ .source = c.source, .remaining_limit = c.remaining_limit };
+    // Persist on every exit, not just the success path. For a stream the advance
+    // *is* the resume anchor, so an early return that skipped this would report a
+    // batch and then hand the same documents out again on the next getMore.
+    // Registered after `release`'s defer, so it runs before it.
+    defer {
+        c.source = feed.source;
+        c.remaining_limit = feed.remaining_limit;
+    }
+    if (feed.source == .stream) {
+        // Only a stream needs the collection here; `open_scan` walks its index.
+        assert_msg(coll != null, "a streaming cursor reached getMore with no collection");
+        // Reopening the walk is where a resume actually happens. Null means the
+        // index the cursor was following is gone, or its anchor could not be
+        // located within the walk bound -- either way there is no honest way to
+        // continue, and an empty batch would falsely claim the result ended.
+        feed.scan = open_scan(coll.?, &feed.source.stream);
+        if (feed.scan == null) {
+            done = true;
+            return query_plan_killed(reply, "the index this cursor was following is gone");
+        }
+    }
+    var values: std.ArrayListUnmanaged(bson.Value) = .empty;
+    // Deliberately not `batch_size orelse c.batch_size`: mongod does not carry
+    // the find's batchSize into a bare getMore. Measured -- find with
+    // batchSize 2 then a bare getMore returns 4998 of 5000 documents.
+    const target = cursor.batch_target(req.batch_size, false);
+    done = try fill_batch(ctx, reply, coll, &feed, q.filter, q.proj, target, &values);
+
+    const ns_str = try format_namespace(reply, db_name, coll_name);
+    const live_id: i64 = if (done) 0 else id;
+    const batch = try cursor_doc(reply, live_id, ns_str, "nextBatch", values.items);
+    try reply.put("cursor", .{ .doc = batch });
     try reply.put_ok();
 }
 
-fn cmd_kill_cursors(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
-    try reply.put("cursorsKilled", .{ .array = &.{} });
-    try reply.put("cursorsNotFound", .{ .array = &.{} });
+fn cmd_kill_cursors(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "killCursors requires $db");
+    // Unlike getMore, killCursors' own field really is the collection name.
+    const coll_name = str_arg(msg.body.get("killCursors")) orelse
+        return bad_value(reply, "killCursors requires a collection name");
+    const cursors_arg = msg.body.get("cursors") orelse
+        return bad_value(reply, "killCursors requires a cursors array");
+    const ids = switch (cursors_arg) {
+        .array => |a| a,
+        else => return bad_value(reply, "cursors must be an array"),
+    };
+
+    const arena = reply.arena_alloc();
+    var killed: std.ArrayListUnmanaged(bson.Value) = .empty;
+    var not_found: std.ArrayListUnmanaged(bson.Value) = .empty;
+    const ns = cursor.Ns{ .db = db_name, .coll = coll_name };
+    for (ids) |v| {
+        const id = cursor_id_arg(v) orelse {
+            try not_found.append(arena, v);
+            continue;
+        };
+        // A namespace mismatch reports not-found rather than erroring:
+        // killCursors is best-effort by design, and the driver ignores its reply
+        // entirely.
+        switch (ctx.engine.cursors.kill(ctx.io, id, ns)) {
+            .killed => try killed.append(arena, .{ .int64 = id }),
+            .not_found => try not_found.append(arena, .{ .int64 = id }),
+        }
+    }
+
+    try reply.put("cursorsKilled", .{ .array = killed.items });
+    try reply.put("cursorsNotFound", .{ .array = not_found.items });
+    // Empty by construction: a cursor pinned by an in-flight getMore is marked
+    // and reported killed, since the client's intent is satisfied and the
+    // request frees it on release. `cursorsUnknown` exists for shape -- every
+    // outcome here is classified.
     try reply.put("cursorsAlive", .{ .array = &.{} });
+    try reply.put("cursorsUnknown", .{ .array = &.{} });
     try reply.put_ok();
 }
 
@@ -1618,7 +2517,7 @@ fn batch_arg(
 }
 
 fn invalid_arg(reply: *wire.Reply, msg: []const u8) !void {
-    return reply.put_error(@intFromEnum(ErrorCode.invalid_argument), "InvalidArgument", msg);
+    return reply.put_error(@intFromEnum(ErrorCode.invalid_options), "InvalidOptions", msg);
 }
 
 fn bad_value(reply: *wire.Reply, msg: []const u8) !void {
@@ -2075,8 +2974,8 @@ fn dispatch_find_ids(
     defer reply.deinit();
     try dispatch(&ctx, &msg, &reply);
     try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
-    const cursor = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
-    const batch = switch (bson.get_pair(cursor.doc, "firstBatch") orelse return error.TestUnexpectedResult) {
+    const cur = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
+    const batch = switch (bson.get_pair(cur.doc, "firstBatch") orelse return error.TestUnexpectedResult) {
         .array => |a| a,
         else => return error.TestUnexpectedResult,
     };
@@ -2132,8 +3031,8 @@ test "createIndexes, listIndexes, dropIndexes, and idempotent re-create" {
         defer reply.deinit();
         try dispatch(&ctx, &msg, &reply);
         try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
-        const cursor = bson.get_pair(reply.pairs.items, "cursor").?;
-        const batch = bson.get_pair(cursor.doc, "firstBatch").?.array;
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?;
+        const batch = bson.get_pair(cur.doc, "firstBatch").?.array;
         try testing.expectEqual(@as(usize, 2), batch.len);
         try testing.expectEqualStrings("_id_", bson.get_pair(batch[0].doc, "name").?.string);
         try testing.expectEqualStrings("email_1", bson.get_pair(batch[1].doc, "name").?.string);
@@ -2210,8 +3109,8 @@ test "TTL index round-trips through createIndexes/listIndexes; bad specs give 67
         var reply = wire.Reply.init(testing.allocator);
         defer reply.deinit();
         try dispatch(&ctx, &msg, &reply);
-        const cursor = bson.get_pair(reply.pairs.items, "cursor").?;
-        const batch = bson.get_pair(cursor.doc, "firstBatch").?.array;
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?;
+        const batch = bson.get_pair(cur.doc, "firstBatch").?.array;
         try testing.expectEqual(@as(usize, 2), batch.len);
         try testing.expectEqual(@as(i32, 60), bson.get_pair(batch[1].doc, "expireAfterSeconds").?.int32);
         // The _id_ entry never carries one.
@@ -2380,8 +3279,8 @@ test "aggregate $sort without a preceding $group sorts and frees correctly" {
     try dispatch(&ctx, &msg, &reply);
 
     try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
-    const cursor = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
-    const batch = switch (bson.get_pair(cursor.doc, "firstBatch") orelse return error.TestUnexpectedResult) {
+    const cur = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
+    const batch = switch (bson.get_pair(cur.doc, "firstBatch") orelse return error.TestUnexpectedResult) {
         .array => |a| a,
         else => return error.TestUnexpectedResult,
     };
@@ -2489,8 +3388,8 @@ test "a sorted full scan over a multikey index returns each document once" {
     defer reply.deinit();
     try dispatch(&ctx, &msg, &reply);
     try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
-    const cursor = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
-    const batch = switch (bson.get_pair(cursor.doc, "firstBatch") orelse return error.TestUnexpectedResult) {
+    const cur = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
+    const batch = switch (bson.get_pair(cur.doc, "firstBatch") orelse return error.TestUnexpectedResult) {
         .array => |arr| arr,
         else => return error.TestUnexpectedResult,
     };
@@ -2800,4 +3699,137 @@ test "indexed queries are equivalent to scans over a mixed corpus" {
         try testing.expectEqual(scanned.items.len, indexed.items.len);
         for (scanned.items, indexed.items) |a, b| try testing.expectEqualSlices(u8, a, b);
     }
+}
+
+/// Insert `n` documents `{_id: 1..n, a: i % 5, pad}` in one batch.
+///
+/// Goes through `dispatch_insert` rather than dispatching itself, because that
+/// helper checks `ok`, `writeErrors` *and* `n` -- and its comment records what
+/// omitting those cost last time: a corpus silently lost a document and every
+/// test over it still passed. A cursor test whose premise is "60 documents" must
+/// not be able to become "0 documents" quietly.
+const seed_pad = "0123456789012345678901234567890123456789";
+
+fn seed_docs(tdb: *TestDb, io: std.Io, coll: []const u8, n: i32) !void {
+    const arena = testing.allocator;
+    const docs = try arena.alloc(bson.Value, @intCast(n));
+    defer {
+        for (docs) |d| arena.free(d.doc);
+        arena.free(docs);
+    }
+    for (docs, 0..) |*d, i| {
+        const pairs = try arena.alloc(bson.Pair, 3);
+        pairs[0] = .{ .key = "_id", .value = .{ .int32 = @intCast(i + 1) } };
+        pairs[1] = .{ .key = "a", .value = .{ .int32 = @intCast(@mod(i + 1, 5)) } };
+        pairs[2] = .{ .key = "pad", .value = .{ .string = seed_pad } };
+        d.* = .{ .doc = pairs };
+    }
+    try dispatch_insert(tdb, io, coll, docs);
+}
+
+/// Run `find` and return (cursor id, first-batch length).
+fn dispatch_find(
+    ctx: *Context,
+    coll: []const u8,
+    filter: []const bson.Pair,
+    batch_size: i32,
+) !struct { id: i64, n: usize } {
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    var msg = try parse_fake_msg("find", .{ .string = coll }, &.{
+        .{ .key = "filter", .value = .{ .doc = filter } },
+        .{ .key = "batchSize", .value = .{ .int32 = batch_size } },
+    });
+    defer msg.deinit();
+    try dispatch(ctx, &msg, &reply);
+    const cur = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
+    const id = bson.get_pair(cur.doc, "id").?.int64;
+    const batch = bson.get_pair(cur.doc, "firstBatch").?.array;
+    return .{ .id = id, .n = batch.len };
+}
+
+/// Run `getMore` and return the error code, or 0 on success.
+fn dispatch_get_more(ctx: *Context, coll: []const u8, id: i64) !i32 {
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    var msg = try parse_fake_msg("getMore", .{ .int64 = id }, &.{
+        .{ .key = "collection", .value = .{ .string = coll } },
+        .{ .key = "batchSize", .value = .{ .int32 = 5 } },
+    });
+    defer msg.deinit();
+    try dispatch(ctx, &msg, &reply);
+    if (bson.get_pair(reply.pairs.items, "code")) |c| return c.int32;
+    return 0;
+}
+
+test "a rebuild kills an offsets cursor and spares a streaming one" {
+    // This is also the test that proves the streaming source is *selected*: a
+    // whole-index walk and an indexed-predicate scan are given different sources,
+    // and a rebuild is exactly what tells them apart. If `find({})` quietly fell
+    // back to materializing offsets, both would die here.
+    //
+    // A rebuild is triggered directly rather than through churn, because whether
+    // churn crosses the compaction threshold is not something a test should have
+    // to guess at.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try seed_docs(&tdb, io, "c", 60);
+
+    // A whole-index walk: no predicate, no sort.
+    const walk = try dispatch_find(&ctx, "c", &.{}, 5);
+    try testing.expectEqual(@as(usize, 5), walk.n);
+    try testing.expect(walk.id != 0);
+    // A narrowed plan over the _id_ index, which materializes its candidates.
+    const narrowed = try dispatch_find(&ctx, "c", &.{
+        .{ .key = "_id", .value = .{ .doc = &.{.{ .key = "$gte", .value = .{ .int32 = 1 } }} } },
+    }, 5);
+    try testing.expect(narrowed.id != 0);
+
+    // Both still work before the rebuild, so the difference below is the rebuild.
+    try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", walk.id));
+    try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", narrowed.id));
+
+    try ctx.engine.compact();
+
+    // The stream remembers key bytes, which a repack does not change.
+    try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", walk.id));
+    // The offsets name bytes that have moved, so continuing would be a wrong
+    // answer; QueryPlanKilled says so instead.
+    try testing.expectEqual(
+        @intFromEnum(ErrorCode.query_plan_killed),
+        try dispatch_get_more(&ctx, "c", narrowed.id),
+    );
+    // And a second getMore on the killed cursor no longer knows it at all.
+    try testing.expectEqual(
+        @intFromEnum(ErrorCode.cursor_not_found),
+        try dispatch_get_more(&ctx, "c", narrowed.id),
+    );
+
+    // The surviving stream drains to exactly the 60 documents, once each.
+    // Three batches of 5 are already out: the first batch, the getMore before the
+    // rebuild, and the one just after it.
+    var seen: u32 = 5 + 5 + 5;
+    var id = walk.id;
+    var rounds: u32 = 0;
+    while (rounds < 100) : (rounds += 1) {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("getMore", .{ .int64 = id }, &.{
+            .{ .key = "collection", .value = .{ .string = "c" } },
+            .{ .key = "batchSize", .value = .{ .int32 = 7 } },
+        });
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?;
+        seen += @intCast(bson.get_pair(cur.doc, "nextBatch").?.array.len);
+        id = bson.get_pair(cur.doc, "id").?.int64;
+        if (id == 0) break;
+    }
+    try testing.expectEqual(@as(i64, 0), id);
+    try testing.expectEqual(@as(u32, 60), seen);
 }

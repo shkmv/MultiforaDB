@@ -13,9 +13,11 @@ indexes, and TTL/unique/sparse/compound index support.
 
 **Forward plan**: the project's direction — a full-fledged embedded,
 tens-of-GB, maximally MongoDB-compatible database — is decided and written
-in **[PLAN.md](PLAN.md)**. The current milestone is **M0 (mmap + WAL
-storage foundation)**. Before starting any work, read PLAN.md; its decision
-record (D1-D9) and ground rules are binding.
+in **[PLAN.md](PLAN.md)**. M0 (mmap + WAL storage foundation) has landed;
+the current milestone is **M1 (cursors + wire polish)**, whose cursor work is
+done — see `src/cursor.zig` and `tests/e2e/e2e7.js`. Before starting any
+work, read PLAN.md; its decision record (D1-D9) and ground rules are
+binding.
 
 ## Read first, in order
 
@@ -71,6 +73,7 @@ node tests/e2e/e2e2.js crash-b # restart, verify all 50 survived
 node tests/e2e/e2e3.js         # secondary indexes
 node tests/e2e/e2e4.js         # TTL indexes (server must run --ttl-sweep-secs 1)
 node tests/e2e/e2e6.js         # self-contained full lifecycle (spawns its own server, incl. kill -9)
+node tests/e2e/e2e7.js         # self-contained cursors (spawns its own servers; needs no server running)
 ```
 
 Which suites to run for a given change:
@@ -78,6 +81,7 @@ Which suites to run for a given change:
 - anything touching the write path or log format → the crash pair
   (e2e2 crash-a/b) and e2e6
 - anything touching indexes → e2e3.js and e2e4.js
+- anything touching cursors, batching or the reply size → e2e7.js
 - everything → all of the above
 
 `tests/e2e/README.md` has the full matrix, ports, and harness docs
@@ -180,7 +184,8 @@ src/server.zig   TCP accept loop, per-connection handlers, TTL sweep monitor
 src/db.zig       engine: db → collection → _id → document maps, slab storage
 src/storage.zig  append-only log: blocks, LZ4, XxHash3, replay, compaction
 src/query.zig    filter matcher, regex engine, sort, projection
-src/index.zig    B+tree indexes: entries, search, query planner
+src/index.zig    B+tree indexes: entries, search, query planner, scan resume
+src/cursor.zig   server-side cursor state: registry, batch policy, expiry
 src/update.zig   update operators with dot-path navigation
 src/main.zig     CLI: --port, --bind, --db, --ttl-sweep-secs, --compact-threshold
 ```
@@ -193,6 +198,8 @@ src/main.zig     CLI: --port, --bind, --db, --ttl-sweep-secs, --compact-threshol
    baseline.
 3. Commit scorecard and benchmark results with each milestone (PLAN D9) so
    progress stays verifiable across sessions.
-4. Deferred designs (cursors, aggregation, transactions, change streams,
-   C API) are deliberately *not* specified yet — grill the design with the
-   human before implementing (PLAN section 6).
+4. Deferred designs (aggregation, transactions, change streams, C API) are
+   deliberately *not* specified yet — grill the design with the human before
+   implementing (PLAN section 6). Cursors are no longer among them: the
+   design was settled and implemented in M1, and `src/cursor.zig`'s module
+   comment is where it is written down.

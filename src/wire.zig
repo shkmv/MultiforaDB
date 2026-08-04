@@ -299,9 +299,20 @@ fn begin_message(
 }
 
 /// Patch in the total length of the message started at `len_pos`.
+///
+/// The bound is `max_message_size`, the same 48 MiB we advertise to drivers as
+/// `maxMessageSizeBytes`, not `maxInt(u32)`. A reply past what we told the
+/// client to expect is not a large reply, it is a desynchronized connection:
+/// the driver reads the length, refuses or mis-frames it, and every later
+/// command on that socket reads the wrong bytes. Failing here turns that into
+/// one honest error on the request that caused it.
+///
+/// Reachable today: nothing caps how many documents a `find` puts in its single
+/// batch, so ~3000 documents of 16 KiB clears 48 MB. The cursor batch budget
+/// makes it unreachable, which is the point of keeping this as the backstop.
 fn end_message(out: *std.ArrayListUnmanaged(u8), len_pos: usize) !void {
     const total = out.items.len - len_pos;
-    if (total > std.math.maxInt(u32)) return error.MessageTooLarge;
+    if (total > max_message_size) return error.MessageTooLarge;
     std.mem.writeInt(u32, out.items[len_pos..][0..4], @intCast(total), .little);
 }
 
@@ -410,4 +421,32 @@ test "parse OP_QUERY handshake" {
     defer msg.deinit();
     try testing.expectEqual(@as(i32, op_code_query), msg.op_code);
     try testing.expectEqualStrings("isMaster", msg.command_name());
+}
+
+test "a reply past the advertised message size fails to build" {
+    // The guard exists because exceeding it desynchronizes the connection
+    // rather than merely making one reply large, so it must be an error return
+    // and not a truncation. One oversized string is the cheapest way past it
+    // without allocating 48 MB of documents.
+    const gpa = testing.allocator;
+    var reply = Reply.init(gpa);
+    defer reply.deinit();
+
+    const big = try reply.arena_alloc().alloc(u8, max_message_size + 1);
+    @memset(big, 'x');
+    try reply.put_ok();
+    try reply.put("payload", .{ .string = big });
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(gpa);
+    try testing.expectError(error.MessageTooLarge, reply.build(gpa, 1, 1, &out));
+
+    // And a reply comfortably inside the bound still builds, so the guard is
+    // not simply rejecting everything.
+    var small = Reply.init(gpa);
+    defer small.deinit();
+    try small.put_ok();
+    out.clearRetainingCapacity();
+    try small.build(gpa, 1, 1, &out);
+    try testing.expect(out.items.len < max_message_size);
 }

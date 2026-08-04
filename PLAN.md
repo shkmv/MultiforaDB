@@ -635,9 +635,47 @@ it.
 
 ## 6. Deferred designs (grill each at its milestone)
 
-- **M1 cursors**: cursor id allocation, idle expiration, batchSize
-  semantics, getMore against a lagging/compactable engine, cursor state
-  lifecycle across compaction.
+- **M1 cursors** — *settled and implemented.* The design lives in
+  `src/cursor.zig`'s module comment; the decisions it records, and how each
+  was reached:
+  - **Cursor ids** are `(nonce << 20) | slot`, always positive, never 0. The
+    nonce is not decoration: without it a recycled slot serves one client
+    another's documents, which is the worst failure this feature could have.
+  - **batchSize semantics** were *measured against mongod 8.3.7*, not
+    recalled, and three assumptions were wrong: a bare `getMore` does **not**
+    inherit the find's batchSize (4998 of 5000 documents come back), a
+    namespace mismatch is `Unauthorized` (13) rather than `CursorNotFound`,
+    and `CursorInUse` is 143 rather than the 12051 an earlier note claimed.
+    `internalQueryFindCommandBatchSize` is 101, `cursorTimeoutMillis`
+    600000, `clientCursorMonitorFrequencySecs` 4.
+  - **Never look ahead**: a batch that met its target leaves the cursor open
+    even when the source is in fact exhausted, so four documents at
+    `batchSize: 2` take three commands. The pinned suites assert that count.
+  - **Idle expiration** is a second monitor fiber, separate from the TTL one:
+    the cadences differ by an order of magnitude, and a TTL sweep failure
+    must not stop cursors being reclaimed. The registry is fixed-capacity and
+    evicts the least recently used cursor, whose client sees the same
+    `CursorNotFound` an idle timeout gives.
+  - **Against a lagging/compactable engine**, what survives depends on what
+    the cursor remembers, so the check is per-source: a repack changes no
+    key, so a streaming cursor resumes; slab offsets all move, so an offsets
+    cursor is killed with `QueryPlanKilled`; a snapshot needs no collection at
+    all. `Collection.layout_epoch` and `Index.epoch` are the tokens.
+  - **Resume** anchors on `(key, off)` plus a position hint gated on
+    `Index.epoch`, with an exact-order band walk bounded by
+    `resume_walk_max`. Two hazards found while implementing: a deleted anchor
+    must resume at its band position or the rest of an equal-key band is
+    silently dropped, and on a *unique* index a same-key entry can only be
+    the anchor rewritten — resuming at it returned updated documents twice,
+    caught by draining a collection being updated underneath.
+
+  Still open in M1: the doc-level free list, sessions plumbing (`lsid`
+  accepted), and command-monitoring (`expectEvents`) in the spec runner.
+  **A prerequisite the free list must honour**, recorded here while it is
+  still being designed: *an offset that was ever a record start must remain a
+  record start.* `doc_bytes` reads a `u32` length prefix in place, so an
+  offset landing mid-record after a re-split is a garbage-length read rather
+  than a wrong answer — and an offsets cursor holds exactly such offsets.
 - **M2 aggregation**: stage/expression tiers, which spec-test files are
   the gate, whether $lookup/$unwind/facet make the first cut.
 - **M4 transactions**: snapshot isolation over mmap (COW vs undo), read

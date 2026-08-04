@@ -22,6 +22,7 @@ const bson = @import("bson.zig");
 const storage = @import("storage.zig");
 const index = @import("index.zig");
 const pgr = @import("pager.zig");
+const cursor = @import("cursor.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -97,8 +98,21 @@ pub const Collection = struct {
     /// replaces the old serialization-guarded docs-map fast path for
     /// integer/string/etc. _id lookups.
     id_index: index.Index,
+    /// Identity-and-layout token for open cursors. Drawn from
+    /// `Engine.layout_epoch_seq`, so it is unique across the engine's life and
+    /// bumped again by every rebuild.
+    ///
+    /// It answers two questions a cursor cannot answer any other way. A rebuild
+    /// moves every document, so a saved slab offset (or a saved index anchor's
+    /// offset) is stale -- and the keys surviving unchanged makes that *worse*,
+    /// because a lookup then succeeds and quietly resolves to the wrong bytes.
+    /// And a cursor holds namespace *strings*, not a `*Collection`, so a
+    /// drop-and-recreate under the same name would otherwise be invisible to it;
+    /// drawing from an engine-wide sequence rather than starting each collection
+    /// at zero is what makes the recreated one compare unequal.
+    layout_epoch: u64,
 
-    fn init(gpa: std.mem.Allocator, pager: *pgr.Pager) !Collection {
+    fn init(gpa: std.mem.Allocator, pager: *pgr.Pager, layout_epoch: u64) !Collection {
         var self: Collection = .{
             .doc_count = 0,
             .pager = pager,
@@ -110,6 +124,7 @@ pub const Collection = struct {
             .hold = .{},
             .indexes = .empty,
             .id_index = undefined,
+            .layout_epoch = layout_epoch,
         };
         const keys = [_]index.IndexKey{.{ .path = "_id", .descending = false }};
         // unique: the tree, not the docs map, is what enforces _id uniqueness
@@ -290,6 +305,15 @@ pub const Engine = struct {
     /// rewrite is worth doing — see `note_compact`.
     live_docs: u64 = 0,
     dead_docs: u64 = 0,
+    /// Hands out `Collection.layout_epoch` values. Monotonic and never reset, so
+    /// no two collection instances -- including a drop followed by a recreate
+    /// under the same name -- ever share one.
+    layout_epoch_seq: u64 = 0,
+    /// Open cursors. Lives on the engine rather than the server because the C
+    /// API seam (PLAN D1) lists cursor iteration, and because the unit tests
+    /// build an Engine with no server at all. Its mutex is a leaf: see
+    /// `cursor.Store`.
+    cursors: cursor.Store,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -324,6 +348,12 @@ pub const Engine = struct {
     /// command reads it while still holding the write lock.
     dup_index: ?[]const u8 = null,
 
+    /// The registry an embedded caller gets without configuring anything; the
+    /// CLI replaces it through `reconfigure_cursors`.
+    fn default_cursor_store(gpa: std.mem.Allocator, io: std.Io) !cursor.Store {
+        return cursor.Store.init(gpa, io, cursor.default_capacity, cursor.default_idle_timeout_ms);
+    }
+
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Engine {
         var log = try storage.Log.open(gpa, io, path);
         errdefer log.close();
@@ -346,8 +376,10 @@ pub const Engine = struct {
             .dbs = .empty,
             .seq = 0,
             .compact_threshold = 16 * 1024 * 1024,
+            .cursors = try default_cursor_store(gpa, io),
         };
         errdefer {
+            engine.cursors.deinit();
             engine.pager.deinit();
             engine.dbs.deinit(gpa);
         }
@@ -393,6 +425,17 @@ pub const Engine = struct {
         return engine;
     }
 
+    /// Replace the cursor registry with one of a different shape. Only legal
+    /// before the server starts accepting connections, because it drops every
+    /// cursor -- asserted rather than left to the comment, since the method is
+    /// public and a later caller would otherwise get silent data loss.
+    pub fn reconfigure_cursors(self: *Engine, capacity: u32, idle_timeout_ms: i64) !void {
+        assert_msg(self.cursors.live == 0, "reconfigured the cursor registry with cursors open");
+        const fresh = try cursor.Store.init(self.gpa, self.io, capacity, idle_timeout_ms);
+        self.cursors.deinit();
+        self.cursors = fresh;
+    }
+
     pub fn deinit(self: *Engine) void {
         var db_it = self.dbs.iterator();
         while (db_it.next()) |db_entry| {
@@ -400,6 +443,11 @@ pub const Engine = struct {
             self.gpa.free(db_entry.key_ptr.*);
         }
         self.dbs.deinit(self.gpa);
+        // Before the pager: a cursor's arena is its own, but freeing cursors
+        // first keeps the teardown order the same as the construction order
+        // reversed, which is the only order that stays obviously correct as
+        // cursors grow to hold more.
+        self.cursors.deinit();
         self.pager.deinit();
         self.gpa.destroy(self.pager);
         self.log.close();
@@ -936,6 +984,11 @@ pub const Engine = struct {
         const removed = db.collections.fetchRemove(coll_name) orelse return false;
         self.free_collection(removed.value);
         self.gpa.free(removed.key);
+        // A cursor on this namespace is already safe -- it holds names, so its
+        // next getMore finds nothing to lock -- but reaping here frees the slots
+        // now instead of at the idle timeout, and keeps the open-cursor metric
+        // describing cursors that can still return something.
+        _ = self.cursors.kill_namespace(self.io, db_name, coll_name);
         return true;
     }
 
@@ -943,6 +996,7 @@ pub const Engine = struct {
         var removed = self.dbs.fetchRemove(db_name) orelse return false;
         self.free_db(&removed.value);
         self.gpa.free(removed.key);
+        _ = self.cursors.kill_namespace(self.io, db_name, null);
         return true;
     }
 
@@ -1156,7 +1210,8 @@ pub const Engine = struct {
         errdefer self.gpa.free(coll_key);
         const new_coll = try self.gpa.create(Collection);
         errdefer self.gpa.destroy(new_coll);
-        new_coll.* = try Collection.init(self.gpa, self.pager);
+        self.layout_epoch_seq += 1;
+        new_coll.* = try Collection.init(self.gpa, self.pager, self.layout_epoch_seq);
         errdefer new_coll.id_index.deinit(self.gpa);
         try db.collections.put(self.gpa, coll_key, new_coll);
         return new_coll;
@@ -1389,6 +1444,13 @@ pub const Engine = struct {
         for (coll.indexes.items) |ix| try self.repack_index(coll, ix, moved.items);
 
         for (old_extents) |e| try self.pager.free_pages(e.first, e.pages);
+
+        // Every document has moved, so every offset an open cursor is holding
+        // now names different bytes. Bumped last, after the rebuild can no
+        // longer fail: a cursor invalidated by a rebuild that then errored out
+        // would have been invalidated for nothing.
+        self.layout_epoch_seq += 1;
+        coll.layout_epoch = self.layout_epoch_seq;
     }
 
     fn repack_index(
@@ -3886,3 +3948,64 @@ const Reader = struct {
         return self.take(n);
     }
 };
+
+test "the epochs that invalidate a cursor move exactly when they must" {
+    // Three separate promises, each one load-bearing for an open cursor:
+    //
+    //  - a rebuild moves every document, so a saved slab offset is stale;
+    //  - a drop-and-recreate under the same name is a different collection,
+    //    which a cursor holding only namespace strings cannot otherwise see;
+    //  - `Index.reset_tree` re-creates node ids 0 and 1 as different nodes, so a
+    //    saved (leaf, slot) position becomes valid-and-wrong rather than absent.
+    //
+    // A cursor's whole safety story is these three bumps, so assert them here
+    // rather than inferring them from cursor behaviour later.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+
+    try engine.lock();
+    var i: i32 = 0;
+    while (i < 40) : (i += 1) {
+        var d = try make_doc(gpa, i, "payload");
+        defer d.deinit();
+        try engine.insert("app", "c", &d, &env.gen);
+    }
+    const before = engine.get_collection("app", "c").?.layout_epoch;
+    engine.unlock();
+    try testing.expect(before != 0);
+
+    // A rebuild moves documents, so the epoch must move with them.
+    try engine.compact();
+    try engine.lock();
+    const after_rebuild = engine.get_collection("app", "c").?.layout_epoch;
+    engine.unlock();
+    try testing.expect(after_rebuild != before);
+
+    // A recreated collection must not be mistaken for the one that was
+    // dropped. Starting each collection's epoch at zero would fail here.
+    try engine.lock();
+    try testing.expect(try engine.drop_collection("app", "c"));
+    var fresh_doc = try make_doc(gpa, 1, "fresh");
+    defer fresh_doc.deinit();
+    try engine.insert("app", "c", &fresh_doc, &env.gen);
+    const after_recreate = engine.get_collection("app", "c").?.layout_epoch;
+    engine.unlock();
+    try testing.expect(after_recreate != after_rebuild);
+    try testing.expect(after_recreate != before);
+
+    // And the index-level token, which guards the position hint.
+    try engine.lock();
+    const coll = engine.get_collection("app", "c").?;
+    const index_before = coll.id_index.epoch;
+    try coll.id_index.reset_tree(gpa);
+    try testing.expect(coll.id_index.epoch != index_before);
+    engine.unlock();
+}

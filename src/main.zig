@@ -10,6 +10,18 @@ const usage =
     \\  --db <path>   database file (default multiforadb.log)
     \\  --ttl-sweep-secs <n>
     \\                seconds between TTL index sweeps (default 60, 0 disables)
+    \\  --cursor-timeout-ms <n>
+    \\                idle milliseconds before an open cursor is reaped
+    \\                (default 600000, matching MongoDB's cursorTimeoutMillis;
+    \\                0 disables expiry)
+    \\  --cursor-sweep-secs <n>
+    \\                seconds between idle-cursor sweeps (default 4, matching
+    \\                MongoDB's clientCursorMonitorFrequencySecs; 0 disables)
+    \\  --max-open-cursors <n>
+    \\                cursor registry capacity (default 4096). At capacity the
+    \\                least recently used cursor is evicted, and its client
+    \\                sees CursorNotFound -- the same answer an idle timeout
+    \\                gives, which every driver already handles.
     \\  --compact-threshold <bytes>
     \\                minimum log bytes between compactions; suffixes k/m/g
     \\                (default 16m). The actual trigger also scales with the
@@ -44,34 +56,77 @@ fn parse_size_suffix(v: []const u8) ?u64 {
     return n * mult;
 }
 
-pub fn main(init: std.process.Init) !void {
-    var port: u16 = 27017;
-    var bind_ip: []const u8 = "127.0.0.1";
-    var db_path: []const u8 = "multiforadb.log";
-    var ttl_sweep_secs: i64 = 60;
-    var compact_threshold: u64 = 16 * 1024 * 1024;
+/// Everything the CLI can set. Parsed apart from `main` so the option table has
+/// room to grow without main outgrowing the 70-line limit.
+const Options = struct {
+    port: u16 = 27017,
+    bind_ip: []const u8 = "127.0.0.1",
+    db_path: []const u8 = "multiforadb.log",
+    ttl_sweep_secs: i64 = 60,
+    compact_threshold: u64 = 16 * 1024 * 1024,
+    cursor_timeout_ms: i64 = mongo.cursor.default_idle_timeout_ms,
+    cursor_sweep_secs: i64 = 4,
+    max_open_cursors: u32 = mongo.cursor.default_capacity,
+    /// Set when --help was given: print usage and exit without opening anything.
+    help: bool = false,
+};
 
+pub fn main(init: std.process.Init) !void {
+    const opts = try parse_args(init) orelse {
+        try std.Io.File.writeStreamingAll(.stdout(), init.io, usage);
+        return;
+    };
+
+    const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
+    var engine = try mongo.db.Engine.open(init.gpa, init.io, opts.db_path);
+    defer engine.deinit();
+    engine.compact_threshold = opts.compact_threshold;
+    // The engine builds its registry with the defaults so an embedded caller
+    // needs no configuration; the CLI replaces it when asked for something else.
+    try engine.reconfigure_cursors(opts.max_open_cursors, opts.cursor_timeout_ms);
+    std.debug.print("multiforadb: opened database '{s}' (compact threshold {d})\n", .{
+        opts.db_path,
+        opts.compact_threshold,
+    });
+
+    var server = mongo.server.Server{
+        .gpa = init.gpa,
+        .port = opts.port,
+        .bind_ip = opts.bind_ip,
+        .oid_gen = oid_gen,
+        .connection_counter = .init(1),
+        .engine = &engine,
+        .start_time = std.Io.Timestamp.now(init.io, .real),
+        .ttl_sweep_secs = opts.ttl_sweep_secs,
+        .cursor_sweep_secs = opts.cursor_sweep_secs,
+    };
+    try server.run();
+}
+
+/// Null means --help: the caller prints usage and exits.
+fn parse_args(init: std.process.Init) !?Options {
+    var o = Options{};
     var it = std.process.Args.Iterator.init(init.minimal.args);
     defer it.deinit();
     _ = it.next(); // program name
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--port")) {
             const v = it.next() orelse return error.MissingValue;
-            port = std.fmt.parseInt(u16, v, 10) catch {
+            o.port = std.fmt.parseInt(u16, v, 10) catch {
                 std.debug.print("multiforadb: invalid port '{s}'\n", .{v});
                 return error.InvalidPort;
             };
         } else if (std.mem.eql(u8, arg, "--bind")) {
-            bind_ip = it.next() orelse return error.MissingValue;
+            o.bind_ip = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--db")) {
-            db_path = it.next() orelse return error.MissingValue;
+            o.db_path = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--ttl-sweep-secs")) {
             const v = it.next() orelse return error.MissingValue;
-            // i64 is the width std.Io.Duration.fromSeconds takes, so the
-            // value reaches the sweeper without a cast; negatives are the
-            // only thing parseInt would otherwise let through.
-            ttl_sweep_secs = std.fmt.parseInt(i64, v, 10) catch -1;
-            if (ttl_sweep_secs < 0) {
+            // i64 is the width std.Io.Duration.fromSeconds takes, so the value
+            // reaches the sweeper without a cast; negatives are the only thing
+            // parseInt would otherwise let through.
+            o.ttl_sweep_secs = std.fmt.parseInt(i64, v, 10) catch -1;
+            if (o.ttl_sweep_secs < 0) {
                 std.debug.print("multiforadb: invalid ttl sweep interval '{s}'\n", .{v});
                 return error.InvalidTtlSweepSecs;
             }
@@ -85,34 +140,45 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("multiforadb: compact threshold must be at least 1m\n", .{});
                 return error.InvalidCompactThreshold;
             }
-            compact_threshold = parsed;
+            o.compact_threshold = parsed;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try std.Io.File.writeStreamingAll(.stdout(), init.io, usage);
-            return;
+            return null;
+        } else if (try parse_cursor_flag(arg, &it, &o)) {
+            // Handled: one of the cursor-registry flags.
         } else {
             std.debug.print("multiforadb: unknown option '{s}'\n{s}", .{ arg, usage });
             return error.UnknownOption;
         }
     }
+    return o;
+}
 
-    const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
-    var engine = try mongo.db.Engine.open(init.gpa, init.io, db_path);
-    defer engine.deinit();
-    engine.compact_threshold = compact_threshold;
-    std.debug.print("multiforadb: opened database '{s}' (compact threshold {d})\n", .{
-        db_path,
-        compact_threshold,
-    });
-
-    var server = mongo.server.Server{
-        .gpa = init.gpa,
-        .port = port,
-        .bind_ip = bind_ip,
-        .oid_gen = oid_gen,
-        .connection_counter = .init(1),
-        .engine = &engine,
-        .start_time = std.Io.Timestamp.now(init.io, .real),
-        .ttl_sweep_secs = ttl_sweep_secs,
-    };
-    try server.run();
+/// The cursor-registry flags, grouped so `parse_args` stays one flat table of
+/// options. Returns whether `arg` was one of them; consumes its value if so.
+fn parse_cursor_flag(arg: []const u8, it: *std.process.Args.Iterator, o: *Options) !bool {
+    if (std.mem.eql(u8, arg, "--cursor-timeout-ms")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.cursor_timeout_ms = std.fmt.parseInt(i64, v, 10) catch -1;
+        if (o.cursor_timeout_ms < 0) {
+            std.debug.print("multiforadb: invalid cursor timeout '{s}'\n", .{v});
+            return error.InvalidCursorTimeout;
+        }
+    } else if (std.mem.eql(u8, arg, "--cursor-sweep-secs")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.cursor_sweep_secs = std.fmt.parseInt(i64, v, 10) catch -1;
+        if (o.cursor_sweep_secs < 0) {
+            std.debug.print("multiforadb: invalid cursor sweep interval '{s}'\n", .{v});
+            return error.InvalidCursorSweepSecs;
+        }
+    } else if (std.mem.eql(u8, arg, "--max-open-cursors")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.max_open_cursors = std.fmt.parseInt(u32, v, 10) catch 0;
+        if (o.max_open_cursors == 0 or o.max_open_cursors > mongo.cursor.max_capacity) {
+            std.debug.print("multiforadb: invalid max open cursors '{s}'\n", .{v});
+            return error.InvalidMaxOpenCursors;
+        }
+    } else {
+        return false;
+    }
+    return true;
 }
