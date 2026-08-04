@@ -1,11 +1,23 @@
-//! In-memory database engine backed by the append-only log. Maps
-//! db -> collection -> _id(serialized) -> owned Document. All mutations are
-//! logged and synced before they become visible in memory, so a crash never
-//! loses a committed write. Callers must hold the write lock (`lock`) around
-//! any command that mutates state, and the read lock (`lock_read`) around
-//! read-only commands so reads overlap with each other.
+//! Database engine over an mmap'd data file with the append-only log in front
+//! of it as the write-ahead log. Maps db -> collection -> `_id_` B+tree ->
+//! absolute slab offset; documents, tree pages and overflow records all live in
+//! the data file, so resident memory is the working set rather than the size of
+//! the database. All mutations are logged and synced before they become visible,
+//! so a crash never loses a committed write, and a checkpoint publishes the data
+//! file and truncates the log so an open does not replay everything ever
+//! written. Callers must hold the write lock (`lock`) around any command that
+//! mutates state, and the read lock (`lock_read`) around read-only commands so
+//! reads overlap with each other.
+//!
+//! Two invariants the rest of this file depends on. A checkpoint never renumbers
+//! slab offsets, because index leaves hold them physically -- only `compact`
+//! moves documents, and it rebuilds every index in the same pass. And an index
+//! must never under-approximate: it generates candidates and the full filter is
+//! re-applied to those, so a missing entry is a missing query result that
+//! nothing else detects (see `assert_indexes_cover_every_document`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const bson = @import("bson.zig");
 const storage = @import("storage.zig");
 const index = @import("index.zig");
@@ -374,6 +386,7 @@ pub const Engine = struct {
         // once replay completes (order-independent). A checkpointed open finds
         // them already populated, and the guard in rebuild_index skips them.
         try engine.build_all_indexes();
+        engine.assert_indexes_cover_every_document();
         // Everything replayed is durable by definition -- it was read back off
         // the log -- so the commit watermark starts level with the sequence.
         engine.committed_seq = engine.seq;
@@ -1408,6 +1421,55 @@ pub const Engine = struct {
     /// as a candidate generator; future writes are still enforced) — the
     /// database always opens, leaving dropIndexes as an in-band recovery
     /// path.
+    /// Every document is reachable through every index that is supposed to cover
+    /// it, checked once at the end of an open.
+    ///
+    /// An index that is merely *incomplete* is the worst failure this engine can
+    /// have, because nothing reports it: the index only generates candidates and
+    /// the full filter is re-applied to those, so a missing entry is a missing
+    /// query result and every other check still passes. That is exactly how the
+    /// replay-time `createIndex` bug survived -- `countDocuments` was right,
+    /// `find({})` was right, and only `find({k: v})` was quietly short.
+    ///
+    /// `_id_` is exact: one entry per document, always. A secondary index is
+    /// checked only when its shape makes the count exact -- `sparse` omits
+    /// documents missing the key, and `multikey` contributes several entries for
+    /// one document -- so those are compared as a lower bound instead of an
+    /// equality. Debug and ReleaseSafe only; an open is not a hot path, but a
+    /// full index walk per collection is not free either.
+    fn assert_indexes_cover_every_document(self: *Engine) void {
+        if (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSmall) return;
+        var db_it = self.dbs.iterator();
+        while (db_it.next()) |db_entry| {
+            var coll_it = db_entry.value_ptr.collections.iterator();
+            while (coll_it.next()) |coll_entry| {
+                const coll = coll_entry.value_ptr.*;
+                assert_msg(
+                    coll.id_index.count() == coll.doc_count,
+                    "the _id_ index must hold exactly one entry per document after an open",
+                );
+                assert_msg(
+                    coll.id_index.unreachable_key_count() == 0,
+                    "every _id_ entry must be findable by descent, not only by iteration",
+                );
+                for (coll.indexes.items) |ix| {
+                    // Reachability applies to every index whatever its shape: an
+                    // entry in the leaf chain that a descent cannot find is a
+                    // query result that silently goes missing.
+                    if (ix.unreachable_key_count() != 0) {
+                        ix.dbg_root();
+                        @panic("unreachable index entries");
+                    }
+                    if (ix.sparse or ix.multikey) continue;
+                    assert_msg(
+                        ix.count() >= coll.doc_count,
+                        "a non-sparse index must cover every document after an open",
+                    );
+                }
+            }
+        }
+    }
+
     fn build_all_indexes(self: *Engine) !void {
         var db_it = self.dbs.iterator();
         while (db_it.next()) |db_entry| {
@@ -1812,11 +1874,15 @@ pub const Engine = struct {
 
     /// Register an (empty) index from a persisted spec document. A repeated
     /// create record for the same name is an idempotent no-op.
+    /// Register an index from a logged spec. Returns the new index, or null when
+    /// one of that name was already present (a re-registration is a no-op, not an
+    /// error). The caller needs the pointer because an index registered during
+    /// replay may have to be built over documents that replay will never see.
     fn register_index_from_spec(
         self: *Engine,
         coll: *Collection,
         spec_doc: *const bson.Document,
-    ) !void {
+    ) !?*index.Index {
         const parsed = try index.parse_spec(self.gpa, self.pager, spec_doc);
         const ix = self.gpa.create(index.Index) catch |err| {
             var dead = parsed;
@@ -1829,9 +1895,10 @@ pub const Engine = struct {
             ix.deinit(self.gpa);
             self.gpa.destroy(ix);
         };
-        if (coll.find_index(ix.name) != null) return;
+        if (coll.find_index(ix.name) != null) return null;
         try coll.indexes.append(self.gpa, ix);
         committed = true;
+        return ix;
     }
 };
 
@@ -1864,12 +1931,38 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     // after replay completes.
     switch (record.type) {
         storage.record_type_index_create => {
-            self.register_index_from_spec(coll, doc) catch |err| {
+            const registered = self.register_index_from_spec(coll, doc) catch |err| {
                 std.debug.print("multiforadb: index create record failed to apply: {s}\n", .{
                     @errorName(err),
                 });
                 return;
             };
+            // A checkpointed open replays only what the watermark does not cover,
+            // so the documents already in the image never reach this index. Build
+            // it over them now, which is what the live `create_index` command
+            // does with pre-existing documents.
+            //
+            // Leaving it to `build_all_indexes` does not work and fails silently:
+            // the next upsert in the log puts one entry in, and a non-empty index
+            // is skipped by the `count() > 0` guard there -- so the index ends up
+            // holding the documents logged after its creation and none of the
+            // ones logged before, which is an index that under-approximates.
+            //
+            // Only for a maintaining replay. A full replay leaves every secondary
+            // index empty on purpose and `build_all_indexes` fills them in one
+            // pass at the end, which is cheaper than one pass per index here.
+            if (self.replay_maintains_indexes) {
+                if (registered) |ix| self.rebuild_index(coll, ix) catch |err| {
+                    // The database must always open (ground rule 4). A failure
+                    // here leaves the index short, so say so rather than leaving
+                    // a query to be quietly wrong about it.
+                    std.debug.print(
+                        "multiforadb: WARNING: index '{s}' could not be built over existing " ++
+                            "documents during replay: {s}; drop and re-create it\n",
+                        .{ ix.name, @errorName(err) },
+                    );
+                };
+            }
             return;
         },
         storage.record_type_index_drop => {
@@ -2104,6 +2197,174 @@ test "compaction reclaims garbage but leaves a garbage-free log alone" {
     try testing.expectEqual(@as(u64, 200), engine.live_docs);
     // Bounded well below the ~40x of record bytes those rewrites wrote.
     try testing.expect(engine.log.data_bytes < after_insert * 2);
+}
+
+test "a secondary index stays reachable across checkpoints, churn and a rebuild" {
+    // The one path the index unit tests cannot reach: copy-on-write. `test_pager`
+    // never publishes a watermark, so `stable_pages` is 0 there and every page is
+    // writable in place -- no node page is ever relocated. Through the engine a
+    // checkpoint makes the whole image stable, so the next tree mutation copies
+    // each node it touches to a fresh page and rewrites the id->page slot.
+    //
+    // Few distinct keys on purpose: ten values over thousands of documents means
+    // each value spans many leaves and most interior separators are duplicates,
+    // which is the shape the crash fuzzer fails on.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+    engine.compact_threshold = 64 * 1024; // rebuild often, like --heavy
+    try engine.lock();
+    defer engine.unlock();
+
+    var spec = try index_spec(gpa, "k", "k_1", false, false, null);
+    defer spec.deinit();
+    _ = try engine.create_index("app", "c", &spec);
+
+    const n_keys: i32 = 10;
+    const n: i32 = 1200;
+    var id: i32 = 0;
+    while (id < n) : (id += 1) {
+        var d = try make_keyed(gpa, id, @mod(id, n_keys));
+        defer d.deinit();
+        try engine.insert("app", "c", &d, &env.gen);
+
+        // Checkpoint, churn and rebuild interleaved with the writes, so tree
+        // mutations land on pages the last checkpoint froze.
+        if (@mod(id, 150) == 0) {
+            try engine.commit();
+            try engine.checkpoint();
+        }
+        if (@mod(id, 7) == 0 and id > 20) {
+            _ = try engine.remove_by_id("app", "c", .{ .int32 = id - 20 });
+        }
+        if (engine.take_compact()) try engine.compact();
+    }
+    try engine.commit();
+    try engine.checkpoint();
+
+    const coll = engine.get_collection("app", "c").?;
+    const ix = coll.find_index("k_1").?;
+
+    // Every entry the leaf chain holds must also be findable by descending from
+    // the root, which is the only way a query reaches it.
+    try testing.expectEqual(@as(u32, 0), ix.unreachable_key_count());
+    try testing.expectEqual(@as(u32, 0), coll.id_index.unreachable_key_count());
+
+    // And per key, the index must agree with a scan of the documents.
+    var k: i32 = 0;
+    while (k < n_keys) : (k += 1) {
+        var want: usize = 0;
+        var scan = coll.id_index.iter();
+        while (scan.next()) |e| {
+            const kv = try bson.get_at(gpa, coll.doc_bytes(e.off), "k");
+            if (kv) |v| if (v.int32 == k) {
+                want += 1;
+            };
+        }
+        var out: std.ArrayListUnmanaged(u64) = .empty;
+        defer out.deinit(gpa);
+        try ix.lookup_eq(gpa, &.{.{ .int32 = k }}, &out);
+        testing.expectEqual(want, out.items.len) catch |err| {
+            std.debug.print("  key {d}: index {d}, scan {d}, entry_count {d}\n", .{
+                k,
+                out.items.len,
+                want,
+                ix.count(),
+            });
+            return err;
+        };
+    }
+}
+
+test "an index created after the checkpoint indexes the documents that predate it" {
+    // Found by tests/fuzz/crash-fuzz.js in --heavy mode, roughly once per 700
+    // crash/reopen cycles, as `find({k:v})` returning nothing for a key that has
+    // documents. `countDocuments` and `find({})` were right, so the documents
+    // were there and only the index's answer about them was wrong -- an index
+    // that under-approximates, which is silent by construction: the index only
+    // generates candidates and the full filter is re-applied to those, so a
+    // missing entry is a missing result and nothing complains.
+    //
+    // The sequence needs three things at once: a checkpoint, a `createIndex`
+    // logged after it, and a write after that.
+    //
+    //   1. documents exist and a checkpoint puts them in the durable image
+    //   2. createIndex is logged *after* the watermark
+    //   3. another document is written, also after the watermark
+    //
+    // On reopen the catalog restores step 1's documents but not the index, so
+    // replay starts at the watermark and never sees them. Replay registers the
+    // index empty and -- because a checkpointed open maintains indexes as it
+    // replays -- step 3's document goes in. The index is now non-empty and
+    // incomplete, so `rebuild_index`'s `count() > 0` guard skips it and step 1's
+    // documents are never indexed at all.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        try engine.lock();
+
+        // 1. Two documents, made durable in the data file.
+        var d1 = try make_user(gpa, 1, "a@x.io");
+        defer d1.deinit();
+        var d2 = try make_user(gpa, 2, "b@x.io");
+        defer d2.deinit();
+        try engine.insert("app", "users", &d1, &env.gen);
+        try engine.insert("app", "users", &d2, &env.gen);
+        try engine.commit();
+        try engine.checkpoint();
+
+        // 2. The index arrives after the watermark.
+        var spec = try index_spec(gpa, "email", "email_1", false, false, null);
+        defer spec.deinit();
+        _ = try engine.create_index("app", "users", &spec);
+
+        // 3. And a write after that, which is what makes the index non-empty on
+        //    replay and so hides the two documents behind the `count() > 0` guard.
+        var d3 = try make_user(gpa, 3, "c@x.io");
+        defer d3.deinit();
+        try engine.insert("app", "users", &d3, &env.gen);
+        try engine.commit();
+        engine.unlock();
+        // No second checkpoint: the watermark still predates the createIndex.
+    }
+
+    var engine2 = try Engine.open(gpa, io, tmp.path);
+    defer engine2.deinit();
+    const coll = engine2.get_collection("app", "users").?;
+    const ix = coll.find_index("email_1").?;
+
+    // One entry per document. Under-approximation is the whole failure mode, so
+    // the count is the assertion that matters.
+    try testing.expectEqual(@as(u64, 3), coll.doc_count);
+    try testing.expectEqual(@as(usize, 3), ix.count());
+
+    // And every entry resolves to a document whose email re-encodes to its key,
+    // so the entries are the right ones and not merely the right number.
+    var seen: [3]bool = .{ false, false, false };
+    var it = ix.iter();
+    while (it.next()) |entry| {
+        const doc_id = (try bson.get_at(gpa, coll.doc_bytes(entry.off), "_id")).?;
+        const idx: usize = @intCast(doc_id.int32 - 1);
+        try testing.expect(idx < seen.len);
+        try testing.expect(!seen[idx]);
+        seen[idx] = true;
+    }
+    try testing.expect(seen[0] and seen[1] and seen[2]);
 }
 
 test "reopening without a checkpoint reuses the data file instead of appending to it" {
@@ -2829,6 +3090,15 @@ fn index_count(
         }
     }
     return 0;
+}
+
+fn make_keyed(gpa: std.mem.Allocator, id: i32, k: i32) !bson.Document {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const pairs = try arena.allocator().alloc(bson.Pair, 2);
+    pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
+    pairs[1] = .{ .key = try arena.allocator().dupe(u8, "k"), .value = .{ .int32 = k } };
+    return .{ .arena = arena, .pairs = pairs };
 }
 
 fn make_user(gpa: std.mem.Allocator, id: i32, email: []const u8) !bson.Document {

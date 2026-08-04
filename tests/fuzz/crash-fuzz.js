@@ -561,8 +561,41 @@ async function verify(client, base, r, cycleNo) {
       .map((d) => canon(d))
       .sort();
     if (got.length !== want.length || got.some((c, i) => c !== want[i])) {
+      // Decisive diagnostic: the same question asked without the index. `dbDocs`
+      // came from find({}) on this same reopened server, so filtering it here
+      // says whether the *documents* are wrong or only the index's answer about
+      // them. An index that returns fewer documents than a scan is the canonical
+      // under-approximation -- candidates are generated from the index and the
+      // full filter is only re-applied to those, so a missing entry is a
+      // silently missing result.
+      const scanGot = dbDocs.filter((d) => d.k === v).map((d) => canon(d)).sort();
       throw new Fail(`cycle ${cycleNo}: find({k:${v}}) mismatch at prefix ${matched}`, {
-        cycleNo, v, matched, got, want,
+        cycleNo,
+        v,
+        matched,
+        verdict:
+          scanGot.length === want.length && scanGot.every((c, i) => c === want[i])
+            ? 'INDEX under-approximates: a scan of the same server returns the expected documents'
+            : 'DOCUMENTS differ too: the scan does not match the model either',
+        indexReturned: got.length,
+        scanReturned: scanGot.length,
+        modelExpected: want.length,
+        // Per-key totals, so a single lost leaf is distinguishable from an
+        // index that came back empty.
+        perKeyIndexVsScan: await (async () => {
+          const rows = [];
+          for (let u = 0; u < 10; u++) {
+            const idx = (await coll.find({ k: u }).toArray()).length;
+            const scan = dbDocs.filter((d) => d.k === u).length;
+            rows.push({ k: u, index: idx, scan });
+          }
+          return rows;
+        })(),
+        indexes: dbIndexes.map((i) => i.name),
+        totalDocs: dbDocs.length,
+        serverLog: serverLog.slice(-2000),
+        got,
+        want,
       });
     }
   }

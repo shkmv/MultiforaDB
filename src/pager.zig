@@ -771,8 +771,20 @@ pub const Pager = struct {
 
         // Round up to a growth chunk, and to the system page size, so a
         // 16 KiB-page host never gets a partial mapping request.
+        //
+        // `alignForwardAnyAlign`, not `alignForward`: the chunk is a *proportion*
+        // of the current size once the file passes 64 MiB, and `mapped_pages / 8`
+        // is not a power of two. `alignForward` asserts that it is -- so this
+        // panicked in safe builds and, worse, in ReleaseFast (where the assert is
+        // compiled out) computed `(addr + align - 1) & ~(align - 1)` with a
+        // non-power-of-two mask, which can round *down*. A mapping longer than the
+        // file is the one thing this function exists to prevent: a store into a
+        // mapped page past end-of-file raises SIGBUS, which no error path catches.
+        //
+        // Never noticed because no unit test grew a pager past 64 MiB, which is
+        // where the chunk stops being `grow_chunk_pages`.
         const chunk = @max(grow_chunk_pages, self.mapped_pages / 8);
-        var new_pages = std.mem.alignForward(u32, want_pages, chunk);
+        var new_pages = std.mem.alignForwardAnyAlign(u32, want_pages, chunk);
         const sys_pages: u32 = @intCast(map_align / page_size);
         if (sys_pages > 1) new_pages = std.mem.alignForward(u32, new_pages, sys_pages);
 
