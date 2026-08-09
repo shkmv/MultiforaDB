@@ -1216,6 +1216,29 @@ pub const Pager = struct {
         try self.free_pending.append(self.gpa, .{ .first = first, .pages = pages });
     }
 
+    /// Whether any page of `[first, first+pages)` has been handed to the free
+    /// list. A consumer that still claims one is claiming a page the pager is
+    /// about to give to somebody else, and the symptom is a document quietly
+    /// overwritten rather than anything failing -- so this is the detector the
+    /// enlarged free list deserves, and it is why the free lists are readable
+    /// from outside at all.
+    ///
+    /// Walks three lists, so it is for assertions in test and Debug builds.
+    pub fn owns_freed(self: *Pager, first: u32, pages: u32) bool {
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        for ([_][]const Extent{
+            self.free_pending.items,
+            self.free_hold.items,
+            self.free_ready.items,
+        }) |list| {
+            for (list) |e| {
+                if (first < e.first + e.pages and e.first < first + pages) return true;
+            }
+        }
+        return false;
+    }
+
     /// Pages available for immediate reuse.
     pub fn free_ready_pages(self: *const Pager) u32 {
         var n: u32 = 0;
