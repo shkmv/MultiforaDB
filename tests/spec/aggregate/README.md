@@ -64,7 +64,7 @@ accumulators in:
 ```
 group-accumulators.json   19 pass    0 fail   0 skip
 expressions.json          27 pass    0 fail   0 skip
-document-stages.json       0 pass   24 fail   0 skip
+document-stages.json      21 pass    3 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -73,10 +73,11 @@ that counted documents rather than numbers would have passed every test
 anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
-1 pass / 26 fail against it; it is green now. `document-stages.json` is the
-next tier's spec, recorded and not implemented -- `$addFields`/`$set`,
-`$unset`, `$replaceRoot`, `$unwind` and `$project`'s computed fields, none of
-which this server has, so it starts at zero.
+1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at
+0 pass / 24 fail; `$addFields`/`$set`, `$unset`, `$replaceRoot` and `$unwind`
+took it to 21. The three left are `$project`'s computed fields, its renames and
+its nested inclusions, which want the shared `query.project` and are their own
+change.
 
 What recording *that* settled:
 
