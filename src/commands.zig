@@ -394,6 +394,24 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     const connections = try reply.arena_alloc().alloc(bson.Pair, 1);
     connections[0] = .{ .key = "current", .value = .{ .int32 = @intCast(ctx.connection_id) } };
     try reply.put("connections", .{ .doc = connections });
+
+    // Not a MongoDB section, and named so nobody mistakes it for one. It is
+    // what the churn gate reads: a steady-state size ratio can look healthy
+    // while reclamation does nothing at all -- the file grows, a rebuild
+    // periodically halves it, and the average comes out respectable.
+    // `reclaimedBytes` rising while `allocTail` stays put is the shape that
+    // says the free list is carrying the workload, and no ratio shows that.
+    const s = ctx.engine.slab_stats();
+    const mf = try reply.arena_alloc().alloc(bson.Pair, 8);
+    mf[0] = .{ .key = "liveBytes", .value = .{ .int64 = @intCast(s.live_bytes) } };
+    mf[1] = .{ .key = "deadBytes", .value = .{ .int64 = @intCast(s.dead_bytes) } };
+    mf[2] = .{ .key = "slabBytes", .value = .{ .int64 = @intCast(s.slab_bytes) } };
+    mf[3] = .{ .key = "reclaimedBytes", .value = .{ .int64 = @intCast(s.reclaimed_bytes) } };
+    mf[4] = .{ .key = "slabRuns", .value = .{ .int64 = @intCast(s.slab_runs) } };
+    mf[5] = .{ .key = "freeReadyPages", .value = .{ .int64 = @intCast(s.free_ready_pages) } };
+    mf[6] = .{ .key = "allocTail", .value = .{ .int64 = @intCast(s.alloc_tail) } };
+    mf[7] = .{ .key = "compactions", .value = .{ .int64 = @intCast(s.compactions) } };
+    try reply.put("multifora", .{ .doc = mf });
     try reply.put_ok();
 }
 
@@ -3006,6 +3024,47 @@ test "ping and hello replies parse" {
     const primary = bson.get_pair(reply2.pairs.items, "isWritablePrimary").?;
     try testing.expect(primary.bool);
     try testing.expectEqual(@as(i32, 9), bson.get_pair(reply2.pairs.items, "maxWireVersion").?.int32);
+}
+
+test "serverStatus reports what the slab is doing" {
+    // The churn gate reads these, and it needs them to be the collections' own
+    // figures rather than a second opinion about them -- a counter that drifts
+    // from what the catalog says would make the gate measure the drift.
+    //
+    // Mutation check: report the engine's running `live_bytes`/`dead_bytes`
+    // instead of summing the collections. Not red here, and that is the point:
+    // it is red in `checkpoint`, where the two are compared, which is why this
+    // reads the same side of that comparison.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try seed_docs(&tdb, io, "c", 60);
+
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    var msg = try parse_fake_msg("serverStatus", .{ .int32 = 1 }, &.{});
+    defer msg.deinit();
+    try dispatch(&ctx, &msg, &reply);
+
+    const mf = bson.get_pair(reply.pairs.items, "multifora").?.doc;
+    const live = bson.get_pair(mf, "liveBytes").?.int64;
+    const dead = bson.get_pair(mf, "deadBytes").?.int64;
+    const slab = bson.get_pair(mf, "slabBytes").?.int64;
+    try testing.expect(live > 0);
+    try testing.expectEqual(slab, live + dead);
+    // Nothing has died and nothing has been reclaimed yet.
+    try testing.expectEqual(@as(i64, 0), dead);
+    try testing.expectEqual(@as(i64, 0), bson.get_pair(mf, "reclaimedBytes").?.int64);
+    try testing.expectEqual(@as(i64, 0), bson.get_pair(mf, "compactions").?.int64);
+    try testing.expectEqual(@as(i64, 1), bson.get_pair(mf, "slabRuns").?.int64);
+    try testing.expect(bson.get_pair(mf, "allocTail").?.int64 > 0);
+    // Present even at zero: a gate that cannot tell "no pages ready" from
+    // "field missing" cannot be read at all.
+    try testing.expect(bson.get_pair(mf, "freeReadyPages") != null);
 }
 
 test "the wire version agrees with the version the server calls itself" {
