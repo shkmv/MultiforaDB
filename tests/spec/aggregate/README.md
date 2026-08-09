@@ -58,12 +58,15 @@ answer measures the version gap, not the engine.
 
 ## Where it stands
 
-Recorded against mongod 8.3.7, run against the M2 tip:
+Recorded against mongod 8.3.7. At the M2 tip it read 9 pass / 10 fail; with the
+accumulators in:
 
 ```
-group-accumulators.json    9 pass   10 fail   0 skip
+group-accumulators.json   18 pass    1 fail   0 skip
 ```
 
-The nine include the four refusals M2 added, which answer with mongod's own
-codes. The ten are M2.5's work: `$avg`, `$min`, `$max`, `$first`, `$last`,
-`$push`, `$addToSet`, `$count`, and a compound `_id`.
+The one that remains is the compound `_id`, which needs the expression
+evaluator and is the next tier. The corpus found its first real disagreement on
+the way there: `$avg` over a group with no numeric value is `null`, not `0`,
+and a divisor that counted documents rather than numbers would have passed
+every test anybody would think to write by hand.
