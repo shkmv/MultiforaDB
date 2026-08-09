@@ -1,7 +1,7 @@
 # MongoDB spec-test scorecard (PLAN D2) -- crud + aggregate, unified format
 # specs: mongodb/specifications @ 615e0f9 (pinned in tests/spec/fetch.sh)
 # driver: mongodb@7.5.0 (pinned in tests/e2e/package-lock.json)
-# server: MultiforaDB reporting version 4.4.0, maxWireVersion 8
+# server: MultiforaDB reporting version 4.4.0, maxWireVersion 9
 # reproduce: bash tests/spec/fetch.sh && node tests/spec/run.js --scorecard
 #
 # What SKIP means here, so the totals are not read as better than they are:
@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	173 pass	118 fail	196 skip	175 files	0 errored
+total	189 pass	102 fail	196 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -30,16 +30,16 @@ aggregate-out-readConcern.json	0	0	4
 aggregate-out.json	0	2	0
 aggregate-rawdata.json	1	0	1
 aggregate-write-readPreference.json	0	0	4
-aggregate.json	4	1	2
+aggregate.json	5	0	2
 bulkWrite-arrayFilters.json	0	3	0
 bulkWrite-collation.json	0	2	0
 bulkWrite-comment.json	2	0	1
 bulkWrite-delete-hint-serverError.json	0	0	2
 bulkWrite-delete-hint.json	2	0	0
-bulkWrite-deleteMany-hint-unacknowledged.json	0	2	2
+bulkWrite-deleteMany-hint-unacknowledged.json	2	0	2
 bulkWrite-deleteMany-let.json	0	1	1
 bulkWrite-deleteMany-rawdata.json	1	0	1
-bulkWrite-deleteOne-hint-unacknowledged.json	0	2	2
+bulkWrite-deleteOne-hint-unacknowledged.json	2	0	2
 bulkWrite-deleteOne-let.json	0	1	1
 bulkWrite-deleteOne-rawdata.json	1	0	1
 bulkWrite-errorResponse.json	0	0	1
@@ -93,7 +93,7 @@ db-aggregate.json	0	2	0
 deleteMany-collation.json	0	1	0
 deleteMany-comment.json	2	0	1
 deleteMany-hint-serverError.json	0	0	2
-deleteMany-hint-unacknowledged.json	0	2	2
+deleteMany-hint-unacknowledged.json	2	0	2
 deleteMany-hint.json	2	0	0
 deleteMany-let.json	0	1	1
 deleteMany-rawdata.json	1	0	1
@@ -102,7 +102,7 @@ deleteOne-collation.json	0	1	0
 deleteOne-comment.json	2	0	1
 deleteOne-errorResponse.json	0	0	1
 deleteOne-hint-serverError.json	0	0	2
-deleteOne-hint-unacknowledged.json	0	2	2
+deleteOne-hint-unacknowledged.json	2	0	2
 deleteOne-hint.json	2	0	0
 deleteOne-let.json	0	1	1
 deleteOne-rawdata.json	1	0	1
@@ -118,7 +118,7 @@ estimatedDocumentCount.json	2	1	3
 find-allowdiskuse-serverError.json	0	0	2
 find-allowdiskuse.json	3	0	0
 find-collation.json	0	1	0
-find-comment.json	0	3	2
+find-comment.json	1	2	2
 find-let.json	0	1	1
 find-rawdata.json	1	0	1
 find.json	5	0	0
@@ -126,7 +126,7 @@ findOne.json	1	1	0
 findOneAndDelete-collation.json	0	1	0
 findOneAndDelete-comment.json	2	0	1
 findOneAndDelete-hint-serverError.json	0	0	2
-findOneAndDelete-hint-unacknowledged.json	0	2	2
+findOneAndDelete-hint-unacknowledged.json	2	0	2
 findOneAndDelete-hint.json	2	0	0
 findOneAndDelete-let.json	0	1	1
 findOneAndDelete-rawdata.json	1	0	1
@@ -135,7 +135,7 @@ findOneAndReplace-collation.json	0	1	0
 findOneAndReplace-comment.json	2	0	1
 findOneAndReplace-dots_and_dollars.json	2	1	1
 findOneAndReplace-hint-serverError.json	0	0	2
-findOneAndReplace-hint-unacknowledged.json	0	2	2
+findOneAndReplace-hint-unacknowledged.json	2	0	2
 findOneAndReplace-hint.json	2	0	0
 findOneAndReplace-let.json	0	1	1
 findOneAndReplace-rawdata.json	1	0	1
@@ -147,7 +147,7 @@ findOneAndUpdate-comment.json	0	2	1
 findOneAndUpdate-dots_and_dollars.json	0	0	4
 findOneAndUpdate-errorResponse.json	0	1	1
 findOneAndUpdate-hint-serverError.json	0	0	2
-findOneAndUpdate-hint-unacknowledged.json	0	2	2
+findOneAndUpdate-hint-unacknowledged.json	2	0	2
 findOneAndUpdate-hint.json	2	0	0
 findOneAndUpdate-let.json	0	1	1
 findOneAndUpdate-pipeline.json	0	1	0
@@ -215,7 +215,6 @@ aggregate-out.json	FAIL	Aggregate with $out and batch size of 0	MongoServerError
 aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
 aggregate-write-readPreference.json	SKIP	*	needs topology replicaset/sharded/load-balanced
 aggregate.json	SKIP	aggregate with a document comment - pre 4.4	needs server <= 4.2.99
-aggregate.json	FAIL	aggregate with comment sets comment on getMore	events client0[1].command.comment: missing from actual
 aggregate.json	SKIP	aggregate with comment does not set comment on getMore - pre 4.4	needs server <= 4.3.99
 bulkWrite-arrayFilters.json	FAIL	BulkWrite updateOne with arrayFilters	outcome crud-tests.test[0].y: expected an array, got {"$[i]":{"b":2}}
 bulkWrite-arrayFilters.json	FAIL	BulkWrite updateMany with arrayFilters	outcome crud-tests.test[0].y: expected an array, got {"$[i]":{"b":2}}
@@ -226,15 +225,11 @@ bulkWrite-comment.json	SKIP	BulkWrite with comment - pre 4.4	needs server <= 4.2
 bulkWrite-delete-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 bulkWrite-deleteMany-hint-unacknowledged.json	SKIP	Unacknowledged deleteMany with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 bulkWrite-deleteMany-hint-unacknowledged.json	SKIP	Unacknowledged deleteMany with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
-bulkWrite-deleteMany-hint-unacknowledged.json	FAIL	Unacknowledged deleteMany with hint string on 4.4+ server	MongoBulkWriteError: hint for the delete command is only supported on MongoDB 4.4+
-bulkWrite-deleteMany-hint-unacknowledged.json	FAIL	Unacknowledged deleteMany with hint document on 4.4+ server	MongoBulkWriteError: hint for the delete command is only supported on MongoDB 4.4+
 bulkWrite-deleteMany-let.json	SKIP	BulkWrite deleteMany with let option	needs server >= 5.0
 bulkWrite-deleteMany-let.json	FAIL	BulkWrite deleteMany with let option unsupported (server-side error)	bulkWrite: expected an error, the operation succeeded
 bulkWrite-deleteMany-rawdata.json	SKIP	BulkWrite deleteMany with rawData option	needs server >= 8.2.0
 bulkWrite-deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 bulkWrite-deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
-bulkWrite-deleteOne-hint-unacknowledged.json	FAIL	Unacknowledged deleteOne with hint string on 4.4+ server	MongoBulkWriteError: hint for the delete command is only supported on MongoDB 4.4+
-bulkWrite-deleteOne-hint-unacknowledged.json	FAIL	Unacknowledged deleteOne with hint document on 4.4+ server	MongoBulkWriteError: hint for the delete command is only supported on MongoDB 4.4+
 bulkWrite-deleteOne-let.json	SKIP	BulkWrite deleteOne with let option	needs server >= 5.0
 bulkWrite-deleteOne-let.json	FAIL	BulkWrite deleteOne with let option unsupported (server-side error)	bulkWrite: expected an error, the operation succeeded
 bulkWrite-deleteOne-rawdata.json	SKIP	BulkWrite deleteOne with rawData option	needs server >= 8.2.0
@@ -320,8 +315,6 @@ deleteMany-comment.json	SKIP	deleteMany with comment - pre 4.4	needs server <= 4
 deleteMany-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 deleteMany-hint-unacknowledged.json	SKIP	Unacknowledged deleteMany with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 deleteMany-hint-unacknowledged.json	SKIP	Unacknowledged deleteMany with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
-deleteMany-hint-unacknowledged.json	FAIL	Unacknowledged deleteMany with hint string on 4.4+ server	MongoCompatibilityError: hint for the delete command is only supported on MongoDB 4.4+
-deleteMany-hint-unacknowledged.json	FAIL	Unacknowledged deleteMany with hint document on 4.4+ server	MongoCompatibilityError: hint for the delete command is only supported on MongoDB 4.4+
 deleteMany-let.json	SKIP	deleteMany with let option	needs server >= 5.0
 deleteMany-let.json	FAIL	deleteMany with let option unsupported (server-side error)	deleteMany: expected an error, the operation succeeded
 deleteMany-rawdata.json	SKIP	deleteMany with rawData option	needs server >= 8.2.0
@@ -331,8 +324,6 @@ deleteOne-errorResponse.json	SKIP	delete operations support errorResponse assert
 deleteOne-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
-deleteOne-hint-unacknowledged.json	FAIL	Unacknowledged deleteOne with hint string on 4.4+ server	MongoCompatibilityError: hint for the delete command is only supported on MongoDB 4.4+
-deleteOne-hint-unacknowledged.json	FAIL	Unacknowledged deleteOne with hint document on 4.4+ server	MongoCompatibilityError: hint for the delete command is only supported on MongoDB 4.4+
 deleteOne-let.json	SKIP	deleteOne with let option	needs server >= 5.0
 deleteOne-let.json	FAIL	deleteOne with let option unsupported (server-side error)	deleteOne: expected an error, the operation succeeded
 deleteOne-rawdata.json	SKIP	deleteOne with rawData option	needs server >= 8.2.0
@@ -356,7 +347,6 @@ find-collation.json	FAIL	Find with a collation	find: expected 1 elements, got 0
 find-comment.json	FAIL	find with string comment	find[0]: unexpected extra keys ["x"]
 find-comment.json	FAIL	find with document comment	find[0]: unexpected extra keys ["x"]
 find-comment.json	SKIP	find with document comment - pre 4.4	needs server <= 4.2.99
-find-comment.json	FAIL	find with comment sets comment on getMore	events client0[1].command.comment: missing from actual
 find-comment.json	SKIP	find with comment does not set comment on getMore - pre 4.4	needs server <= 4.3.99
 find-let.json	SKIP	Find with let option	needs server >= 5.0
 find-let.json	FAIL	Find with let option unsupported (server-side error)	find: expected an error, the operation succeeded
@@ -367,8 +357,6 @@ findOneAndDelete-comment.json	SKIP	findOneAndDelete with comment - pre 4.4	needs
 findOneAndDelete-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 findOneAndDelete-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndDelete with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 findOneAndDelete-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndDelete with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
-findOneAndDelete-hint-unacknowledged.json	FAIL	Unacknowledged findOneAndDelete with hint string on 4.4+ server	MongoCompatibilityError: hint for the findAndModify command is only supported on MongoDB 4.4+
-findOneAndDelete-hint-unacknowledged.json	FAIL	Unacknowledged findOneAndDelete with hint document on 4.4+ server	MongoCompatibilityError: hint for the findAndModify command is only supported on MongoDB 4.4+
 findOneAndDelete-let.json	SKIP	findOneAndDelete with let option	needs server >= 5.0
 findOneAndDelete-let.json	FAIL	findOneAndDelete with let option unsupported (server-side error)	findOneAndDelete: expected an error, the operation succeeded
 findOneAndDelete-rawdata.json	SKIP	findOneAndDelete with rawData option	needs server >= 8.2.0
@@ -379,8 +367,6 @@ findOneAndReplace-dots_and_dollars.json	FAIL	Replacing document with dollar-pref
 findOneAndReplace-hint-serverError.json	SKIP	*	needs server <= 4.3.0
 findOneAndReplace-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndReplace with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 findOneAndReplace-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndReplace with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
-findOneAndReplace-hint-unacknowledged.json	FAIL	Unacknowledged findOneAndReplace with hint string on 4.4+ server	MongoCompatibilityError: hint for the findAndModify command is only supported on MongoDB 4.4+
-findOneAndReplace-hint-unacknowledged.json	FAIL	Unacknowledged findOneAndReplace with hint document on 4.4+ server	MongoCompatibilityError: hint for the findAndModify command is only supported on MongoDB 4.4+
 findOneAndReplace-let.json	SKIP	findOneAndReplace with let option	needs server >= 5.0
 findOneAndReplace-let.json	FAIL	findOneAndReplace with let option unsupported (server-side error)	findOneAndReplace: expected an error, the operation succeeded
 findOneAndReplace-rawdata.json	SKIP	findOneAndReplace with rawData option	needs server >= 8.2.0
@@ -404,8 +390,6 @@ findOneAndUpdate-errorResponse.json	SKIP	findOneAndUpdate document validation er
 findOneAndUpdate-hint-serverError.json	SKIP	*	needs server <= 4.3.0
 findOneAndUpdate-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndUpdate with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 findOneAndUpdate-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndUpdate with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
-findOneAndUpdate-hint-unacknowledged.json	FAIL	Unacknowledged findOneAndUpdate with hint string on 4.4+ server	MongoCompatibilityError: hint for the findAndModify command is only supported on MongoDB 4.4+
-findOneAndUpdate-hint-unacknowledged.json	FAIL	Unacknowledged findOneAndUpdate with hint document on 4.4+ server	MongoCompatibilityError: hint for the findAndModify command is only supported on MongoDB 4.4+
 findOneAndUpdate-let.json	SKIP	findOneAndUpdate with let option	needs server >= 5.0
 findOneAndUpdate-let.json	FAIL	findOneAndUpdate with let option unsupported (server-side error)	findOneAndUpdate: expected an error, the operation succeeded
 findOneAndUpdate-pipeline.json	FAIL	FindOneAndUpdate using pipelines	MongoServerError: update must be a document
