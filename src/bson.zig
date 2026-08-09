@@ -74,6 +74,35 @@ pub const Value = union(enum) {
         };
     }
 
+    /// The name mongod uses for this type in a TypeMismatch message ("is the
+    /// wrong type 'int', expected type 'object'"). Its own names, not Zig's:
+    /// a driver that matches on the text is matching on these.
+    pub fn type_name(self: Value) []const u8 {
+        return switch (self) {
+            .double => "double",
+            .string => "string",
+            .doc => "object",
+            .array => "array",
+            .binary => "binData",
+            .object_id => "objectId",
+            .bool => "bool",
+            .datetime => "date",
+            .null => "null",
+            .regex => "regex",
+            .code => "javascript",
+            .symbol => "symbol",
+            .int32 => "int",
+            .timestamp => "timestamp",
+            .int64 => "long",
+            .decimal128 => "decimal",
+            .min_key => "minKey",
+            .max_key => "maxKey",
+            // An unparsed value keeps only its tag byte, and the tags this
+            // union does not name are the ones nothing here inspects.
+            .opaque_val => "unknown",
+        };
+    }
+
     pub fn is_number(self: Value) bool {
         return switch (self) {
             .double, .int32, .int64 => true,
