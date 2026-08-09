@@ -646,6 +646,21 @@ function matchEvent(expected, actual, entities, pathStr) {
     for (const [k, v] of Object.entries(body || {})) {
         switch (k) {
             case 'command':
+                // The one assertion this runner cannot make, and the only
+                // escape hatch in it. Every client entity carries CSOT
+                // `timeoutMS` (see OP_TIMEOUT_MS), and CSOT overwrites
+                // `maxTimeMS` on every command with what is left of that
+                // budget -- so the value on the wire is the harness's, not the
+                // test's. Dropping `timeoutMS` is not the alternative: it is
+                // what replaced the outer race that produced ~190 phantom
+                // timeout FAILs, and it would cost far more than one case.
+                // Refused unconditionally rather than only when the values
+                // differ, so this can never turn into a pass by coincidence.
+                if (isPlainDoc(v) && Object.prototype.hasOwnProperty.call(v, 'maxTimeMS')) {
+                    throw new Unsupported('maxTimeMS in an expected command (CSOT rewrites it)');
+                }
+                match(v, actual.ev[k], entities, `${pathStr}.${k}`, true);
+                break;
             case 'reply':
                 match(v, actual.ev[k], entities, `${pathStr}.${k}`, true);
                 break;
