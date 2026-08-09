@@ -3146,8 +3146,19 @@ test "a checkpoint runs alongside writers on several collections" {
                 var doc = make_doc(alloc, @intCast(i), "user") catch return error.Canceled;
                 defer doc.deinit();
                 {
-                    e.lock() catch return error.Canceled;
-                    defer e.unlock();
+                    // The server's discipline, not the legacy whole-engine
+                    // lock: catalog shared, then the target collection
+                    // exclusive (commands.zig dispatch). `write_catalog` takes
+                    // the same two in the same order, and that is the whole
+                    // reason its walk of a collection's counters and extents is
+                    // safe -- a writer that skipped the collection lock would
+                    // not be excluded by it, and the test would be checking
+                    // nothing.
+                    e.lock_catalog(false) catch return error.Canceled;
+                    defer e.unlock_catalog(false);
+                    const coll = (e.lock_collection("app", name, true, true) catch
+                        return error.Canceled) orelse return error.Canceled;
+                    defer e.unlock_collection(coll, true);
                     e.insert("app", name, &doc, undefined) catch return error.Canceled;
                 }
                 // As the dispatch epilogue does (commands.zig): the append bumps
