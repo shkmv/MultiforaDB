@@ -27,7 +27,6 @@ const DRIVER = path.join(__dirname, '..', 'e2e', 'node_modules', 'mongodb');
 const { MongoClient } = require(DRIVER);
 const { EJSON, Long, Int32, Double, Decimal128, ObjectId, Binary, Timestamp } = require(path.join(DRIVER, 'lib', 'bson.js'));
 
-const SUITE_DIR = path.join(__dirname, 'specifications', 'source', 'crud', 'tests', 'unified');
 const SCORECARD = path.join(__dirname, 'scorecard.txt');
 const REPO = path.join(__dirname, '..', '..');
 
@@ -44,8 +43,25 @@ function opt(name, dflt) {
     return v === undefined || v.startsWith('--') ? true : v;
 }
 const VERBOSE = !!opt('verbose', false);
+// The corpus. Defaults to the pinned crud suite; `--suite-dir` points the same
+// runner at another one, which is how `tests/spec/aggregate/` is run. Sharing
+// the runner rather than writing a second one is the point: the entity model,
+// the matchers, the skip accounting and `expectEvents` all come for free, and a
+// second runner would drift from this one exactly where it mattered.
+const CUSTOM_SUITE = opt('suite-dir', null);
+const SUITE_DIR = CUSTOM_SUITE
+    ? path.resolve(CUSTOM_SUITE)
+    : path.join(__dirname, 'specifications', 'source', 'crud', 'tests', 'unified');
 const ONLY_FILE = opt('file', null);
 const WRITE_SCORECARD = !!opt('scorecard', false);
+// `scorecard.txt` is the crud corpus's number and the milestones are compared
+// against it. Writing it from a run over some other corpus would silently
+// replace that record with an unrelated one, so the combination is refused
+// rather than made to mean something.
+if (WRITE_SCORECARD && CUSTOM_SUITE) {
+    console.error('--scorecard writes the crud corpus\'s record; it cannot be combined with --suite-dir');
+    process.exit(2);
+}
 const EXTERNAL_URL = opt('url', null);
 const PORT = parseInt(opt('port', '27222'), 10);
 const BIN = process.env.MFDB_BIN || path.join(REPO, 'zig-out', 'bin', 'multiforadb');
@@ -851,7 +867,9 @@ function checkError(exp, err, entities, where) {
 
 (async () => {
     if (!fs.existsSync(SUITE_DIR)) {
-        console.error(`missing ${SUITE_DIR}\nrun: bash tests/spec/fetch.sh`);
+        console.error(CUSTOM_SUITE
+            ? `missing ${SUITE_DIR}`
+            : `missing ${SUITE_DIR}\nrun: bash tests/spec/fetch.sh`);
         process.exit(2);
     }
     let files = fs.readdirSync(SUITE_DIR).filter((f) => f.endsWith('.json'))
