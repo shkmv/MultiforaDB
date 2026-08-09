@@ -233,7 +233,7 @@ function scalarEqual(expected, actual) {
 // one: only a root document may carry keys the expectation does not mention.
 function match(expected, actual, entities, pathStr = '', root = true) {
     const sk = specialKey(expected);
-    if (sk) return special(sk, expected[sk], actual, entities, pathStr, true);
+    if (sk) return special(sk, expected[sk], actual, entities, pathStr, true, root);
 
     if (isPlainDoc(expected)) {
         if (!isPlainDoc(actual)) fail(pathStr, `expected a document, got ${describe(actual)}`);
@@ -241,7 +241,7 @@ function match(expected, actual, entities, pathStr = '', root = true) {
             const kp = pathStr ? `${pathStr}.${k}` : k;
             const vsk = specialKey(v);
             if (vsk) {
-                const consumed = special(vsk, v[vsk], actual[k], entities, kp, Object.prototype.hasOwnProperty.call(actual, k));
+                const consumed = special(vsk, v[vsk], actual[k], entities, kp, Object.prototype.hasOwnProperty.call(actual, k), false);
                 if (!consumed) continue;
                 continue;
             }
@@ -268,7 +268,11 @@ function match(expected, actual, entities, pathStr = '', root = true) {
 }
 
 // Returns whether the actual value still has to be matched by the caller.
-function special(op, arg, actual, entities, pathStr, present) {
+// `root` is the root-ness of the value the operator stands in for: these
+// operators wrap a value, they do not reposition it. A `$$unsetOrMatches` at
+// the top of an `expectResult` still matches a root document, so the actual
+// document may carry fields the expectation does not mention.
+function special(op, arg, actual, entities, pathStr, present, root) {
     switch (op) {
         case '$$exists':
             if (arg && !present) fail(pathStr, 'expected the key to exist');
@@ -283,11 +287,11 @@ function special(op, arg, actual, entities, pathStr, present) {
         }
         case '$$unsetOrMatches':
             if (!present || actual === undefined) return false;
-            match(arg, actual, entities, pathStr, false);
+            match(arg, actual, entities, pathStr, root);
             return false;
         case '$$matchesEntity': {
             if (!(arg in entities.map)) fail(pathStr, `entity ${arg} not found`);
-            match(entities.map[arg], actual, entities, pathStr, false);
+            match(entities.map[arg], actual, entities, pathStr, root);
             return false;
         }
         case '$$matchesHexBytes':
