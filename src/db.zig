@@ -34,6 +34,16 @@ const assert_msg = @import("assert.zig").assert_msg;
 /// Slack is bounded by one extent per collection.
 const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
 
+/// Shortest run worth taking off the free list for a slab, 1 MiB. Below this
+/// the extent is exhausted after a few documents, and every exhaustion writes
+/// off whatever is left of the one before it.
+const slab_run_min_pages: u32 = slab_extent_pages / 8;
+
+/// Pages a slab allocation of `len` bytes needs at minimum.
+fn pages_for(len: usize) u32 {
+    return @intCast((len + pgr.page_size - 1) / pgr.page_size);
+}
+
 const LogKind = enum { upsert, delete, index_create, index_drop };
 
 /// Dead bytes in one `map_align` window. The window is the unit of reclamation
@@ -533,15 +543,22 @@ pub const Collection = struct {
         const skipped = self.note_skip(self.slab_end - self.slab_tail);
         // A document larger than the standard extent gets one of its own; BSON
         // reaches 16 MB and the extent is 8 MiB.
-        const want_pages: u32 = @intCast(@max(
-            slab_extent_pages,
-            (len + pgr.page_size - 1) / pgr.page_size,
-        ));
+        const want_pages: u32 = @max(slab_extent_pages, pages_for(len));
         try self.pager.reserve_pages(&self.hold, want_pages);
-        const first = self.pager.alloc_pages_assume_reserved(&self.hold, want_pages);
-        try self.insert_run(gpa, first, want_pages);
-        self.slab_tail = @as(u64, first) << pgr.page_shift;
-        self.slab_end = self.slab_tail + (@as(u64, want_pages) << pgr.page_shift);
+        // Off the free list first, or window reclamation is decorative: the
+        // pages come back, nothing asks for them in a shape they arrive in, and
+        // the file grows by the whole write volume anyway. A floor of 1 MiB,
+        // because a shorter extent is exhausted after a handful of documents
+        // and every exhaustion abandons what is left of it -- and because the
+        // floor is what makes trimming a larger run harmless.
+        const min_pages: u32 = @min(want_pages, @max(pages_for(len), slab_run_min_pages));
+        const run = self.pager.alloc_slab_run(&self.hold, min_pages, want_pages) orelse pgr.Extent{
+            .first = self.pager.alloc_pages_assume_reserved(&self.hold, want_pages),
+            .pages = want_pages,
+        };
+        try self.insert_run(gpa, run.first, run.pages);
+        self.slab_tail = @as(u64, run.first) << pgr.page_shift;
+        self.slab_end = self.slab_tail + (@as(u64, run.pages) << pgr.page_shift);
         return skipped;
     }
 
@@ -3668,6 +3685,71 @@ test "a reclaimed slab window is not reusable until two publishes later" {
     // The second publish is what makes it allocatable.
     try engine.checkpoint();
     try testing.expect(in_extents(engine.pager.free_ready.items, gone));
+}
+
+test "a churning collection reuses its slab instead of growing the file" {
+    // The one that decides whether any of this was worth doing. Reclamation can
+    // be working perfectly -- windows counted, pages handed back,
+    // `reclaimed_bytes` climbing -- and the file still grow by the whole write
+    // volume, because nothing asks for the pages in the shape they come back
+    // in. That is what `alloc_slab_run` is for, and this is what says so.
+    //
+    // Delete-and-refill in rounds, with checkpoints per round so reclamation
+    // gets to run and what it frees becomes allocatable. The first round has to
+    // grow the file; the ones after it must not.
+    //
+    // Measured here: 2068 pages after the first round, 2083 after three more of
+    // the same volume -- 15 pages of growth against 4800 pages written.
+    //
+    // Mutation check: raise `slab_run_min_pages` to a whole extent, so no
+    // reclaimed run is ever long enough to qualify and every extent request
+    // bumps the tail. Red -- which is also the measurement that says the floor
+    // has to stay well below an extent to be any use.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+    engine.compact_threshold = std.math.maxInt(u64); // reuse, not rebuild
+    try engine.lock();
+    defer engine.unlock();
+
+    // Documents a whole window wide, which is the case the design is built for
+    // -- see the note on small documents in the churn gate.
+    const doc_size = pgr.map_align;
+    const per_round = 400;
+    var round: i32 = 0;
+    var tail_after_first: u32 = 0;
+    while (round < 4) : (round += 1) {
+        var i: i32 = 0;
+        while (i < per_round) : (i += 1) {
+            var d = try make_padded(gpa, round * per_round + i, doc_size);
+            defer d.deinit();
+            try engine.insert("app", "c", &d, &env.gen);
+        }
+        try engine.commit();
+        i = 0;
+        while (i < per_round) : (i += 1) {
+            _ = try engine.remove_by_id("app", "c", .{ .int32 = round * per_round + i });
+        }
+        try engine.commit();
+        // Two, so what this round freed is allocatable in the next one.
+        try engine.checkpoint();
+        try engine.checkpoint();
+        if (round == 0) tail_after_first = engine.pager.alloc_tail;
+    }
+
+    const coll = engine.get_collection("app", "c").?;
+    try testing.expect(coll.reclaimed_bytes > 0);
+    // Three more rounds of the same volume after the first. Anything left is
+    // fragmentation the windows could not cover, not the write volume.
+    const grew = engine.pager.alloc_tail - tail_after_first;
+    try testing.expect(grew < 3 * per_round * doc_size / pgr.page_size / 4);
 }
 
 test "a replace that changes nothing is not a write" {

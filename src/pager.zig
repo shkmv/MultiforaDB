@@ -704,6 +704,90 @@ pub const Pager = struct {
         return first;
     }
 
+    /// Take a run off the free list for a document slab: at least `min_pages`,
+    /// at most `max_pages`, starting and ending on a system-page boundary.
+    /// Returns null when nothing on the list qualifies, and the caller bumps the
+    /// tail instead.
+    ///
+    /// `take_free` cannot serve this, and that is the whole reason this exists.
+    /// It is deliberately best fit -- smallest sufficient run -- so that the
+    /// thousands of single-page copy-on-write requests per generation cannot
+    /// dismantle the large runs. A slab extent asks for 2048 pages, and window
+    /// reclamation gives back runs a few pages at a time, so with an exact-size
+    /// rule the free list could fill up with reclaimed slab that no slab request
+    /// would ever take: the pages come back, the file keeps growing, the ratio
+    /// does not move. That is the failure this whole milestone is measured
+    /// against.
+    ///
+    /// So this one takes a partial run when it cannot get a whole one, and is
+    /// allowed to trim a larger one. There is no cannibalisation to fear here:
+    /// the request is itself large (the caller's floor is 1 MiB), so what it
+    /// leaves behind is still a usable run rather than a hole. The one-page
+    /// requests still go through `take_free` unchanged, and its pinned mutation
+    /// test is untouched.
+    ///
+    /// The alignment is not cosmetic. `map_align` is the granularity writeback
+    /// works at and the granularity reclamation gives back at, so a run that
+    /// starts mid-system-page both wastes its first window and shares a kernel
+    /// page with whatever occupies the rest of it -- which for a page still in
+    /// the published image is the tearing `mark_appendable` refuses to risk.
+    pub fn alloc_slab_run(self: *Pager, hold: *Reservation, min_pages: u32, max_pages: u32) ?Extent {
+        assert(min_pages > 0);
+        assert(min_pages <= max_pages);
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        assert_msg(max_pages <= hold.pages, "a slab run request overran reserve_pages' promise");
+        // A split can leave a piece at each end, so one entry may become two.
+        // Out of memory before anything is disturbed: the caller falls back to
+        // bumping the tail, which is what it would have done anyway.
+        self.free_ready.ensureUnusedCapacity(self.gpa, 1) catch return null;
+
+        const spp: u32 = if (map_align >= page_size) @intCast(map_align / page_size) else 1;
+        var best: ?usize = null;
+        var best_first: u32 = 0;
+        var best_take: u32 = 0;
+        for (self.free_ready.items, 0..) |e, i| {
+            const from = std.mem.alignForward(u32, e.first, spp);
+            const to = std.mem.alignBackward(u32, e.first + e.pages, spp);
+            if (to <= from) continue;
+            const usable = to - from;
+            if (usable < min_pages) continue;
+            const take = @min(usable, max_pages);
+            // The longest run available, so the collection switches extents as
+            // rarely as possible -- every switch abandons what is left of the
+            // one before it. Ties go to the smallest source run, which leaves
+            // the big ones as whole as it can.
+            const better = if (best) |b|
+                take > best_take or
+                    (take == best_take and e.pages < self.free_ready.items[b].pages)
+            else
+                true;
+            if (better) {
+                best = i;
+                best_first = from;
+                best_take = take;
+            }
+        }
+        const i = best orelse return null;
+        const e = self.free_ready.items[i];
+        const head = best_first - e.first;
+        const tail_first = best_first + best_take;
+        const tail = (e.first + e.pages) - tail_first;
+        if (head > 0) {
+            self.free_ready.items[i] = .{ .first = e.first, .pages = head };
+            if (tail > 0) self.free_ready.appendAssumeCapacity(.{ .first = tail_first, .pages = tail });
+        } else if (tail > 0) {
+            self.free_ready.items[i] = .{ .first = tail_first, .pages = tail };
+        } else {
+            _ = self.free_ready.swapRemove(i);
+        }
+        self.reserved_pages -= best_take;
+        hold.pages -= best_take;
+        self.unprotect(best_first, best_take);
+        self.mark_unpublished(best_first, best_take);
+        return .{ .first = best_first, .pages = best_take };
+    }
+
     /// Merge runs that touch, so the holes single-page frees leave behind can add
     /// up to an extent again. Without it the free list only ever fragments: every
     /// generation returns thousands of one-page copy-on-write victims, and an
@@ -1969,6 +2053,65 @@ test "one-page requests do not carve up the runs the extents need" {
     const reused = try pg.alloc_pages(64);
     try testing.expectEqual(run, reused);
     try testing.expectEqual(tail_before, pg.alloc_tail);
+}
+
+test "a slab run comes off the free list aligned, or not at all" {
+    // `alloc_slab_run` is a second allocation policy in the same allocator, so
+    // what it must not do is as important as what it must:
+    //
+    //  - what it hands out starts and ends on a system-page boundary, because
+    //    that is the granularity writeback tears at and the granularity
+    //    reclamation gives back at;
+    //  - a run too short to be worth an extent is left alone;
+    //  - the pieces it trims off stay on the free list rather than leaking.
+    //
+    // Mutation checks: drop the `alignForward`/`alignBackward` and the first
+    // assertion goes red on the odd-page run; drop the `usable < min_pages`
+    // test and the short run is handed out.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tp = try TmpPager.init(io, 64 << 20);
+    defer tp.deinit();
+    const pg = tp.pg();
+    const spp: u32 = @intCast(map_align / page_size);
+
+    // A long run deliberately starting one 4 KiB page past a boundary, and a
+    // short one, kept apart so coalescing cannot merge them.
+    _ = try pg.alloc_pages(std.mem.alignForward(u32, pg.alloc_tail, spp) - pg.alloc_tail + 1);
+    const long = try pg.alloc_pages(400);
+    _ = try pg.alloc_pages(1); // separator, never freed
+    const short = try pg.alloc_pages(8);
+    _ = try pg.alloc_pages(1); // separator, never freed
+    try testing.expect(long % spp != 0);
+    try pg.publish(.{ .seq = 1 });
+    try pg.free_pages(long, 400);
+    try pg.free_pages(short, 8);
+    try pg.publish(.{ .seq = 2 });
+    try pg.publish(.{ .seq = 3 });
+    const ready_before = pg.free_ready_pages();
+
+    var hold: Reservation = .{};
+    try pg.reserve_pages(&hold, 256);
+    const run = pg.alloc_slab_run(&hold, 64, 256) orelse return error.TestUnexpectedResult;
+    pg.release_reservation(&hold);
+    try testing.expectEqual(@as(u32, 0), run.first % spp);
+    try testing.expectEqual(@as(u32, 0), run.pages % spp);
+    try testing.expectEqual(@as(u32, 256), run.pages);
+    // It came out of the long run, not the short one, and past its unaligned
+    // first page.
+    try testing.expect(run.first > long);
+    try testing.expect(run.first < long + 400);
+    // Everything not handed out is still on the list.
+    try testing.expectEqual(ready_before - 256, pg.free_ready_pages());
+
+    // The short run is below the floor and stays where it is, whatever is asked
+    // of it; nothing else is left long enough either.
+    var hold2: Reservation = .{};
+    try pg.reserve_pages(&hold2, 256);
+    try testing.expect(pg.alloc_slab_run(&hold2, 200, 256) == null);
+    pg.release_reservation(&hold2);
+    try testing.expectEqual(ready_before - 256, pg.free_ready_pages());
 }
 
 test "a quiet checkpoint stops growing the file" {
