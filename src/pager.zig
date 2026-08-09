@@ -241,6 +241,21 @@ pub const Pager = struct {
     /// the log append -- that is what per-consumer reservations buy.
     alloc_lock: std.Io.Mutex,
 
+    /// Separates a publish from the appends that are mid-flight.
+    ///
+    /// An appender asks `is_unpublished_at` whether its cursor is still
+    /// writable, and copies bytes there afterwards. `publish` clears the whole
+    /// unpublished set and mprotects the image between those two steps, so the
+    /// answer was stale by the time it was used and the copy landed in the
+    /// published image: SIGBUS where the protection is compiled in, a silent
+    /// store into the durable image in ReleaseFast, where it is not.
+    ///
+    /// Shared by appenders so writers on different collections still run
+    /// concurrently -- the decomposition ROADMAP item 5 measured is not given
+    /// back. Exclusive only for the tail of a publish, which happens once per
+    /// checkpoint.
+    append_lock: std.Io.RwLock,
+
     /// True when this file was created by this open (no checkpoint to load).
     fresh: bool,
 
@@ -358,6 +373,7 @@ pub const Pager = struct {
             .alloc_tail = page_first_data,
             .reserved_pages = 0,
             .alloc_lock = .init,
+            .append_lock = .init,
             .fresh = created,
             .loaded = .{},
             .generation = 0,
@@ -527,6 +543,18 @@ pub const Pager = struct {
     /// recycled extent).
     pub inline fn is_unpublished_at(self: *const Pager, off: u64) bool {
         return self.is_unpublished(@intCast(off >> page_shift));
+    }
+
+    /// Hold off the next publish while an append decides where to put its bytes
+    /// and puts them there. Uncancelable and infallible: the append runs after
+    /// the log record is durable, where there is nowhere to report a failure.
+    /// See `append_lock`.
+    pub fn lock_append(self: *Pager) void {
+        self.append_lock.lockSharedUncancelable(self.io);
+    }
+
+    pub fn unlock_append(self: *Pager) void {
+        self.append_lock.unlockShared(self.io);
     }
 
     /// The one page a write may legitimately land on below the stable mark: a
@@ -1037,6 +1065,15 @@ pub const Pager = struct {
 
         // 6. only now is the new image current: advance the stable mark and
         //    rotate the free lists by one generation.
+        //
+        //    Exclusive against the appenders for this step alone. Freezing the
+        //    image while one of them is between "is my cursor still writable"
+        //    and the copy that relies on the answer is what put documents into
+        //    the durable image; holding them off here is what makes the answer
+        //    still true when it is used. Taken before `alloc_lock`, the order
+        //    `mark_appendable` uses on the appender's side.
+        self.append_lock.lockUncancelable(self.io);
+        defer self.append_lock.unlock(self.io);
         self.generation = wm.generation;
         self.loaded = wm;
         // The free lists and the unpublished set are allocator state, so the
