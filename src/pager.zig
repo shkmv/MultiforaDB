@@ -27,7 +27,8 @@
 //!     [56..64)    u64 freelist_len
 //!     [64..72)    u64 prev_generation -- kept intact for fallback
 //!     [72..80)    u64 live_docs    -- cached hint
-//!     [80..88)    u64 dead_bytes   -- cached, drives the rebuild trigger
+//!     [80..88)    u64 dead_bytes   -- cached hint; the engine recomputes it
+//!                                     from the catalog on open
 //!     [88..4088)  reserved (zero)
 //!     [4088..4096) u64 xxhash3 over [0..4088)
 //!   pages 3..     data, handed out by a tail-bump extent allocator
