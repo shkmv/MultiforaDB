@@ -1,0 +1,112 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "The stages that rewrite a document rather than select or reorder one:",
+    "$addFields/$set, $unset, $replaceRoot, $unwind, and $project's computed",
+    "fields. A $sort at the end wherever the order is not already fixed."
+  ],
+  "documents": [
+    { "_id": 1, "a": 1, "n": { "x": 10, "y": 20 }, "t": [1, 2, 3] },
+    { "_id": 2, "a": 2, "n": { "x": 30 }, "t": [] },
+    { "_id": 3, "a": 3, "t": "not an array" },
+    { "_id": 4, "a": 4, "n": { "x": 40, "y": 50 } }
+  ],
+  "cases": [
+    {
+      "description": "$addFields adds a computed field",
+      "pipeline": [{ "$addFields": { "b": { "$multiply": ["$a", 10] } } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$addFields overwrites an existing field in place",
+      "pipeline": [{ "$addFields": { "a": { "$add": ["$a", 100] } } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$addFields with a field whose expression is missing",
+      "pipeline": [{ "$addFields": { "b": "$nope" } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$addFields on a dotted path",
+      "pipeline": [{ "$addFields": { "n.z": 1 } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$set is $addFields",
+      "pipeline": [{ "$set": { "b": { "$add": ["$a", 1] } } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$unset a top-level field",
+      "pipeline": [{ "$unset": "a" }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$unset several fields",
+      "pipeline": [{ "$unset": ["a", "t"] }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$unset a nested path",
+      "pipeline": [{ "$unset": "n.y" }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$replaceRoot with a subdocument",
+      "pipeline": [{ "$match": { "n": { "$exists": true } } }, { "$replaceRoot": { "newRoot": "$n" } }, { "$sort": { "x": 1 } }]
+    },
+    {
+      "description": "$replaceRoot with a built document",
+      "pipeline": [{ "$replaceRoot": { "newRoot": { "id": "$_id", "double": { "$multiply": ["$a", 2] } } } }, { "$sort": { "id": 1 } }]
+    },
+    {
+      "description": "$replaceRoot with a missing path is an error",
+      "pipeline": [{ "$replaceRoot": { "newRoot": "$n" } }]
+    },
+    {
+      "description": "$replaceRoot with a non-document is an error",
+      "pipeline": [{ "$replaceRoot": { "newRoot": "$a" } }]
+    },
+    {
+      "description": "$unwind an array field",
+      "pipeline": [{ "$match": { "_id": 1 } }, { "$unwind": "$t" }]
+    },
+    {
+      "description": "$unwind drops empty arrays and missing fields",
+      "pipeline": [{ "$unwind": "$t" }, { "$sort": { "_id": 1, "t": 1 } }]
+    },
+    {
+      "description": "$unwind a field that is not an array keeps it whole",
+      "pipeline": [{ "$match": { "_id": 3 } }, { "$unwind": "$t" }]
+    },
+    {
+      "description": "$unwind in its document form",
+      "pipeline": [{ "$unwind": { "path": "$t" } }, { "$sort": { "_id": 1, "t": 1 } }]
+    },
+    {
+      "description": "$unwind preserving null and empty arrays",
+      "pipeline": [{ "$unwind": { "path": "$t", "preserveNullAndEmptyArrays": true } }, { "$sort": { "_id": 1, "t": 1 } }]
+    },
+    {
+      "description": "$unwind with an index field",
+      "pipeline": [{ "$match": { "_id": 1 } }, { "$unwind": { "path": "$t", "includeArrayIndex": "i" } }]
+    },
+    {
+      "description": "$unwind of a path without a $ is an error",
+      "pipeline": [{ "$unwind": "t" }]
+    },
+    {
+      "description": "$project computes a field",
+      "pipeline": [{ "$project": { "b": { "$add": ["$a", 1] } } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$project renames with a path",
+      "pipeline": [{ "$project": { "value": "$a" } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$project a nested inclusion",
+      "pipeline": [{ "$project": { "n": { "x": 1 } } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$addFields then $match sees the new field",
+      "pipeline": [{ "$addFields": { "b": { "$multiply": ["$a", 10] } } }, { "$match": { "b": { "$gt": 20 } } }, { "$sort": { "_id": 1 } }]
+    },
+    {
+      "description": "$unwind then $group counts the elements",
+      "pipeline": [{ "$unwind": "$t" }, { "$group": { "_id": null, "n": { "$sum": 1 } } }]
+    }
+  ]
+}

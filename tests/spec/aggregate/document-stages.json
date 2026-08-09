@@ -1,0 +1,1245 @@
+{
+  "description": "document-stages",
+  "schemaVersion": "1.4",
+  "createEntities": [
+    {
+      "client": {
+        "id": "client0"
+      }
+    },
+    {
+      "database": {
+        "id": "database0",
+        "client": "client0",
+        "databaseName": "aggregate-corpus"
+      }
+    },
+    {
+      "collection": {
+        "id": "collection0",
+        "database": "database0",
+        "collectionName": "coll"
+      }
+    }
+  ],
+  "initialData": [
+    {
+      "collectionName": "coll",
+      "databaseName": "aggregate-corpus",
+      "documents": [
+        {
+          "_id": 1,
+          "a": 1,
+          "n": {
+            "x": 10,
+            "y": 20
+          },
+          "t": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "_id": 2,
+          "a": 2,
+          "n": {
+            "x": 30
+          },
+          "t": []
+        },
+        {
+          "_id": 3,
+          "a": 3,
+          "t": "not an array"
+        },
+        {
+          "_id": 4,
+          "a": 4,
+          "n": {
+            "x": 40,
+            "y": 50
+          }
+        }
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "description": "$addFields adds a computed field",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$addFields": {
+                  "b": {
+                    "$multiply": [
+                      "$a",
+                      10
+                    ]
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": [
+                1,
+                2,
+                3
+              ],
+              "b": 10
+            },
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30
+              },
+              "t": [],
+              "b": 20
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array",
+              "b": 30
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              },
+              "b": 40
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$addFields overwrites an existing field in place",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$addFields": {
+                  "a": {
+                    "$add": [
+                      "$a",
+                      100
+                    ]
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 101,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": [
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "_id": 2,
+              "a": 102,
+              "n": {
+                "x": 30
+              },
+              "t": []
+            },
+            {
+              "_id": 3,
+              "a": 103,
+              "t": "not an array"
+            },
+            {
+              "_id": 4,
+              "a": 104,
+              "n": {
+                "x": 40,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$addFields with a field whose expression is missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$addFields": {
+                  "b": "$nope"
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": [
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30
+              },
+              "t": []
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$addFields on a dotted path",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$addFields": {
+                  "n.z": 1
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20,
+                "z": 1
+              },
+              "t": [
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30,
+                "z": 1
+              },
+              "t": []
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array",
+              "n": {
+                "z": 1
+              }
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50,
+                "z": 1
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$set is $addFields",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$set": {
+                  "b": {
+                    "$add": [
+                      "$a",
+                      1
+                    ]
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": [
+                1,
+                2,
+                3
+              ],
+              "b": 2
+            },
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30
+              },
+              "t": [],
+              "b": 3
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array",
+              "b": 4
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              },
+              "b": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unset a top-level field",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unset": "a"
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": [
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "_id": 2,
+              "n": {
+                "x": 30
+              },
+              "t": []
+            },
+            {
+              "_id": 3,
+              "t": "not an array"
+            },
+            {
+              "_id": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unset several fields",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unset": [
+                  "a",
+                  "t"
+                ]
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              }
+            },
+            {
+              "_id": 2,
+              "n": {
+                "x": 30
+              }
+            },
+            {
+              "_id": 3
+            },
+            {
+              "_id": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unset a nested path",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unset": "n.y"
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10
+              },
+              "t": [
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30
+              },
+              "t": []
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$replaceRoot with a subdocument",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$match": {
+                  "n": {
+                    "$exists": true
+                  }
+                }
+              },
+              {
+                "$replaceRoot": {
+                  "newRoot": "$n"
+                }
+              },
+              {
+                "$sort": {
+                  "x": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "x": 10,
+              "y": 20
+            },
+            {
+              "x": 30
+            },
+            {
+              "x": 40,
+              "y": 50
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$replaceRoot with a built document",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$replaceRoot": {
+                  "newRoot": {
+                    "id": "$_id",
+                    "double": {
+                      "$multiply": [
+                        "$a",
+                        2
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "id": 1,
+              "double": 2
+            },
+            {
+              "id": 2,
+              "double": 4
+            },
+            {
+              "id": 3,
+              "double": 6
+            },
+            {
+              "id": 4,
+              "double": 8
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$replaceRoot with a missing path is an error",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$replaceRoot": {
+                  "newRoot": "$n"
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40228
+          }
+        }
+      ]
+    },
+    {
+      "description": "$replaceRoot with a non-document is an error",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$replaceRoot": {
+                  "newRoot": "$a"
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40228
+          }
+        }
+      ]
+    },
+    {
+      "description": "$unwind an array field",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$match": {
+                  "_id": 1
+                }
+              },
+              {
+                "$unwind": "$t"
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 1
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 2
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unwind drops empty arrays and missing fields",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unwind": "$t"
+              },
+              {
+                "$sort": {
+                  "_id": 1,
+                  "t": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 1
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 2
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 3
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unwind a field that is not an array keeps it whole",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$match": {
+                  "_id": 3
+                }
+              },
+              {
+                "$unwind": "$t"
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unwind in its document form",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unwind": {
+                  "path": "$t"
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1,
+                  "t": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 1
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 2
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 3
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unwind preserving null and empty arrays",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unwind": {
+                  "path": "$t",
+                  "preserveNullAndEmptyArrays": true
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1,
+                  "t": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 1
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 2
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 3
+            },
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30
+              }
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unwind with an index field",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$match": {
+                  "_id": 1
+                }
+              },
+              {
+                "$unwind": {
+                  "path": "$t",
+                  "includeArrayIndex": "i"
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 1,
+              "i": 0
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 2,
+              "i": 1
+            },
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": 3,
+              "i": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unwind of a path without a $ is an error",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unwind": "t"
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28818
+          }
+        }
+      ]
+    },
+    {
+      "description": "$project computes a field",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "b": {
+                    "$add": [
+                      "$a",
+                      1
+                    ]
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "b": 2
+            },
+            {
+              "_id": 2,
+              "b": 3
+            },
+            {
+              "_id": 3,
+              "b": 4
+            },
+            {
+              "_id": 4,
+              "b": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$project renames with a path",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "value": "$a"
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "value": 1
+            },
+            {
+              "_id": 2,
+              "value": 2
+            },
+            {
+              "_id": 3,
+              "value": 3
+            },
+            {
+              "_id": 4,
+              "value": 4
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$project a nested inclusion",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "n": {
+                    "x": 1
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "n": {
+                "x": 10
+              }
+            },
+            {
+              "_id": 2,
+              "n": {
+                "x": 30
+              }
+            },
+            {
+              "_id": 3
+            },
+            {
+              "_id": 4,
+              "n": {
+                "x": 40
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$addFields then $match sees the new field",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$addFields": {
+                  "b": {
+                    "$multiply": [
+                      "$a",
+                      10
+                    ]
+                  }
+                }
+              },
+              {
+                "$match": {
+                  "b": {
+                    "$gt": 20
+                  }
+                }
+              },
+              {
+                "$sort": {
+                  "_id": 1
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array",
+              "b": 30
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              },
+              "b": 40
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unwind then $group counts the elements",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$unwind": "$t"
+              },
+              {
+                "$group": {
+                  "_id": null,
+                  "n": {
+                    "$sum": 1
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": null,
+              "n": 4
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
