@@ -606,6 +606,59 @@ async function buildEntities(url, createEntities, clients, events) {
     return { map, clients, events };
 }
 
+// Two rules decide how much of the corpus this assertion can reach, and both
+// come from the spec rather than from taste:
+//
+//   - `command` and `reply` are matched as *root* documents
+//     (unified-test-format.md:1020-1022 and :1037-1039). The driver puts
+//     `lsid`, `$db` and `$readPreference` on nearly everything it sends;
+//     matched as nested documents, almost every case in the corpus would fail
+//     on keys its expectation was never written to mention.
+//   - the event list is exact in number and order, not a prefix
+//     (unified-test-format.md:3088-3091). 23 cases here expect an empty list,
+//     and a prefix rule would pass every one of them without looking.
+function verifyEvents(expectEvents, entities) {
+    if (!expectEvents) return;
+    for (const spec of expectEvents) {
+        const type = spec.eventType || 'command';
+        if (type !== 'command') throw new Unsupported(`${type} events`);
+        if (spec.ignoreExtraEvents) throw new Unsupported('ignoreExtraEvents');
+        const buf = entities.events.get(spec.client);
+        // Not treated as an empty list: a client that never subscribed and a
+        // client that saw nothing are the same thing to a comparison and very
+        // different things to a runner, and the second one is a runner bug
+        // that would quietly pass the 23 empty-list cases.
+        if (!buf) fail(`events ${spec.client}`, 'the client entity is not observing command events');
+        const expected = spec.events || [];
+        if (expected.length !== buf.length) {
+            fail(`events ${spec.client}`, `expected ${expected.length} events, observed ${buf.length}` +
+                ` [${buf.map((e) => `${e.kind}:${e.ev.commandName}`).join(', ')}]`);
+        }
+        expected.forEach((e, i) => matchEvent(e, buf[i], entities, `events ${spec.client}[${i}]`));
+    }
+}
+
+function matchEvent(expected, actual, entities, pathStr) {
+    const [name, body] = Object.entries(expected)[0];
+    if (!(name in COMMAND_EVENTS)) throw new Unsupported(`event ${name}`);
+    const kind = name.replace(/Event$/, '');
+    if (actual.kind !== kind) fail(pathStr, `expected ${kind}, got ${actual.kind} of ${actual.ev.commandName}`);
+    for (const [k, v] of Object.entries(body || {})) {
+        switch (k) {
+            case 'command':
+            case 'reply':
+                match(v, actual.ev[k], entities, `${pathStr}.${k}`, true);
+                break;
+            case 'commandName':
+            case 'databaseName':
+                match(v, actual.ev[k], entities, `${pathStr}.${k}`, false);
+                break;
+            default:
+                throw new Unsupported(`event assertion ${name}.${k}`);
+        }
+    }
+}
+
 async function verifyOutcome(outcome, entities) {
     if (!outcome) return;
     for (const spec of outcome) {
@@ -649,6 +702,7 @@ async function runFile(file, url, server) {
                 const entities = await buildEntities(url, doc.createEntities, clients, events);
                 for (const op of test.operations) await runOne(op, entities);
                 disableEvents(events);
+                verifyEvents(test.expectEvents, entities);
                 await verifyOutcome(test.outcome, entities);
             }, CASE_TIMEOUT_MS, `case exceeded ${CASE_TIMEOUT_MS} ms`);
             out.pass++;
