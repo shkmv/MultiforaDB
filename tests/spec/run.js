@@ -542,6 +542,32 @@ function disableEvents(events) {
     for (const buf of events.values()) buf.enabled = false;
 }
 
+// `collectionOrDatabaseOptions` (unified-test-format.md, entity definitions).
+// Anything outside this set is refused rather than silently ignored -- that is
+// the whole lesson of the bug this function exists to fix.
+const ENTITY_OPTIONS = new Set(['readConcern', 'readPreference', 'writeConcern']);
+
+// These documents are parsed with `relaxed: false` like everything else in the
+// file, so a plain JSON `0` arrives as a BSON Int32 -- and the driver gates
+// `writeConcern.w` on `typeof w === 'number'`, which is exactly the trap
+// NUMERIC_OPTIONS documents for operation options. Unwrapping wholesale is safe
+// here in a way it is not there: these are settings the driver consumes, not
+// values any assertion ever compares.
+function plainOptions(spec, what) {
+    for (const k of Object.keys(spec || {})) {
+        if (!ENTITY_OPTIONS.has(k)) throw new Unsupported(`${what} ${k}`);
+    }
+    const walk = (v) => {
+        if (Array.isArray(v)) return v.map(walk);
+        if (typeof v === 'object' && v !== null && numeric(v) !== null) return numeric(v);
+        if (!isPlainDoc(v)) return v;
+        const out = {};
+        for (const [k, x] of Object.entries(v)) out[k] = walk(x);
+        return out;
+    };
+    return walk(spec || {});
+}
+
 // `clients` is supplied by the caller so that entities created before a
 // failure are still closed: returning them only on success is what leaked.
 // `events` is supplied for the same reason -- a case that dies partway still
@@ -596,8 +622,12 @@ async function buildEntities(url, createEntities, clients, events) {
                 map[def.id] = c;
                 break;
             }
-            case 'database': map[def.id] = map[def.client].db(def.databaseName); break;
-            case 'collection': map[def.id] = map[def.database].collection(def.collectionName); break;
+            case 'database':
+                map[def.id] = map[def.client].db(def.databaseName, plainOptions(def.databaseOptions, 'databaseOptions'));
+                break;
+            case 'collection':
+                map[def.id] = map[def.database].collection(def.collectionName, plainOptions(def.collectionOptions, 'collectionOptions'));
+                break;
             case 'session': throw new Unsupported('session entities (M4)');
             case 'bucket': throw new Unsupported('gridfs bucket entities');
             case 'clientEncryption': throw new Unsupported('client-side encryption');
