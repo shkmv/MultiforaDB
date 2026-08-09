@@ -219,7 +219,23 @@ out of scope.
 
 ---
 
-## 5. Recommendation
+## 5. Decision
+
+**Taken: the command surface first (Option A as M2), the engine second (M2.5),
+with Tier 0 folded into M2.** Recorded as PLAN amendment A6; the §3 rows are
+rewritten and §6's deferred entry now points here.
+
+The cost of that order is on the record: the engine is what gives wrong answers
+today, and this leaves them alive for a further milestone. Tier 0 is what makes
+the trade acceptable rather than merely convenient — every unimplemented
+construct stops answering `0` and starts answering an error, so the wrong
+answers become visible bug reports instead of quiet ones while the command
+surface is built. It is not optional under this sequencing.
+
+The recommendation the review arrived at independently is kept below, since a
+decision is easier to revisit when the argument it overrode is still legible.
+
+## 5.1 Recommendation as written before the decision
 
 **Tier 0 first, alone, before any scoping decision is final** — the same
 argument that put `expectEvents` before the free list in M1. Six silent wrong
