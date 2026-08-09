@@ -18,16 +18,16 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	194 pass	97 fail	196 skip	175 files	0 errored
+total	201 pass	90 fail	196 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
 aggregate-collation.json	0	1	0
 aggregate-let.json	0	2	2
 aggregate-merge-errorResponse.json	0	0	1
-aggregate-merge.json	0	5	0
+aggregate-merge.json	5	0	0
 aggregate-out-readConcern.json	0	0	4
-aggregate-out.json	0	2	0
+aggregate-out.json	2	0	0
 aggregate-rawdata.json	1	0	1
 aggregate-write-readPreference.json	0	0	4
 aggregate.json	5	0	2
@@ -202,16 +202,9 @@ aggregate-collation.json	FAIL	Aggregate with collation	aggregate: expected 1 ele
 aggregate-let.json	SKIP	Aggregate with let option	needs server >= 5.0
 aggregate-let.json	FAIL	Aggregate with let option unsupported (server-side error)	aggregate: expected an error, the operation succeeded
 aggregate-let.json	SKIP	Aggregate to collection with let option	needs server >= 5.0
-aggregate-let.json	FAIL	Aggregate to collection with let option unsupported (server-side error)	aggregate: error message "Unrecognized pipeline stage name: '$out'" does not contain "unrecognized field 'let'"
+aggregate-let.json	FAIL	Aggregate to collection with let option unsupported (server-side error)	aggregate: expected an error, the operation succeeded
 aggregate-merge-errorResponse.json	SKIP	aggregate $merge DuplicateKey error is accessible	needs server >= 5.1
-aggregate-merge.json	FAIL	Aggregate with $merge	MongoServerError: Unrecognized pipeline stage name: '$merge'
-aggregate-merge.json	FAIL	Aggregate with $merge and batch size of 0	MongoServerError: Unrecognized pipeline stage name: '$merge'
-aggregate-merge.json	FAIL	Aggregate with $merge and majority readConcern	MongoServerError: Unrecognized pipeline stage name: '$merge'
-aggregate-merge.json	FAIL	Aggregate with $merge and local readConcern	MongoServerError: Unrecognized pipeline stage name: '$merge'
-aggregate-merge.json	FAIL	Aggregate with $merge and available readConcern	MongoServerError: Unrecognized pipeline stage name: '$merge'
 aggregate-out-readConcern.json	SKIP	*	needs topology replicaset/sharded
-aggregate-out.json	FAIL	Aggregate with $out	MongoServerError: Unrecognized pipeline stage name: '$out'
-aggregate-out.json	FAIL	Aggregate with $out and batch size of 0	MongoServerError: Unrecognized pipeline stage name: '$out'
 aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
 aggregate-write-readPreference.json	SKIP	*	needs topology replicaset/sharded/load-balanced
 aggregate.json	SKIP	aggregate with a document comment - pre 4.4	needs server <= 4.2.99
@@ -261,7 +254,7 @@ bulkWrite-updateOne-pipeline.json	FAIL	UpdateOne in bulk write using pipelines	M
 bulkWrite-updateOne-rawdata.json	SKIP	BulkWrite updateOne with rawData option	needs server >= 8.2.0
 bulkWrite-updateOne-rawdata.json	FAIL	BulkWrite updateOne with rawData option on less than 8.2.0 - ignore argument	MongoBulkWriteError: update spec requires u
 bulkWrite-updateOne-sort.json	SKIP	BulkWrite updateOne with sort option	needs server >= 8.0
-bypassDocumentValidation.json	FAIL	Aggregate with $out passes bypassDocumentValidation: false	MongoServerError: Unrecognized pipeline stage name: '$out'
+bypassDocumentValidation.json	FAIL	Aggregate with $out passes bypassDocumentValidation: false	events client0[0].command.bypassDocumentValidation: missing from actual
 bypassDocumentValidation.json	FAIL	BulkWrite passes bypassDocumentValidation: false	events client0[0].command.bypassDocumentValidation: missing from actual
 bypassDocumentValidation.json	FAIL	FindOneAndReplace passes bypassDocumentValidation: false	events client0[0].command.bypassDocumentValidation: missing from actual
 bypassDocumentValidation.json	FAIL	FindOneAndUpdate passes bypassDocumentValidation: false	events client0[0].command.bypassDocumentValidation: missing from actual

@@ -339,5 +339,21 @@ chosen: mongod's `$out` replaces the target collection *atomically*, and this
 engine has no cross-collection atomicity. A pipeline that fails after writing
 half its output must not leave the target half-replaced.
 
-**Nothing is implemented past Tier 0 until that is decided.**
+**Decision: (b), the epilogue.** Taken after the options were set out. The
+handler computes the output under the locks it already holds and leaves it in
+`Context.pending_write`; the epilogue applies it once every lock is released,
+beside the commit and the checkpoint that already live there. The
+`.read`/`.write` contract's comment was amended to say so and why.
+
+Measured after: `aggregate-*.json` went 9 pass / 13 fail to 16 pass / 6 fail,
+and the whole corpus 194/97/196 to 201/90/196. The seven that moved are exactly
+the seven priced as reachable above, and the six that remain are exactly the
+six attributed to M2.5, M4 and M8.
+
+**The durability question is answered honestly rather than solved.** `$out` is
+*not* atomic here: it drops the target and inserts, so a crash in between
+leaves part of the new output where mongod would leave the whole of the old.
+The shape that fixes it is write-to-temp-and-rename, and this server has no
+rename command. Recorded in `apply_pending_write`'s own comment as well, since
+that is where somebody will be standing when it matters.
 
