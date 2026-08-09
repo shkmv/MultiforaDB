@@ -62,8 +62,8 @@ Recorded against mongod 8.3.7. At the M2 tip it read 9 pass / 10 fail; with the
 accumulators in:
 
 ```
-group-accumulators.json   18 pass    1 fail   0 skip
-expressions.json           1 pass   26 fail   0 skip
+group-accumulators.json   19 pass    0 fail   0 skip
+expressions.json          27 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -71,11 +71,10 @@ expressions.json           1 pass   26 fail   0 skip
 that counted documents rather than numbers would have passed every test
 anybody would think to write by hand.
 
-`expressions.json` is the next tier's spec, recorded and not yet implemented --
-its one pass is the unknown-operator refusal M2 already answers correctly.
-Expressions are exercised through `$group`, because `_id` and the accumulator
-arguments are the only expression positions that exist until `$addFields` and
-`$project`'s computed fields land.
+`expressions.json` was recorded before the evaluator was written and read
+1 pass / 26 fail against it; it is green now. Expressions are exercised through
+`$group`, because `_id` and the accumulator arguments are the only expression
+positions that exist until `$addFields` and `$project`'s computed fields land.
 
 What recording it settled, none of which is guessable:
 
