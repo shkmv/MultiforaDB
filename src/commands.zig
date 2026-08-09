@@ -408,8 +408,8 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     mf[2] = .{ .key = "slabBytes", .value = .{ .int64 = @intCast(s.slab_bytes) } };
     mf[3] = .{ .key = "reclaimedBytes", .value = .{ .int64 = @intCast(s.reclaimed_bytes) } };
     mf[4] = .{ .key = "slabRuns", .value = .{ .int64 = @intCast(s.slab_runs) } };
-    mf[5] = .{ .key = "freeReadyPages", .value = .{ .int64 = @intCast(s.free_ready_pages) } };
-    mf[6] = .{ .key = "allocTail", .value = .{ .int64 = @intCast(s.alloc_tail) } };
+    mf[5] = .{ .key = "freeReadyBytes", .value = .{ .int64 = @intCast(s.free_ready_bytes) } };
+    mf[6] = .{ .key = "allocTailBytes", .value = .{ .int64 = @intCast(s.alloc_tail_bytes) } };
     mf[7] = .{ .key = "compactions", .value = .{ .int64 = @intCast(s.compactions) } };
     try reply.put("multifora", .{ .doc = mf });
     try reply.put_ok();
@@ -3061,10 +3061,10 @@ test "serverStatus reports what the slab is doing" {
     try testing.expectEqual(@as(i64, 0), bson.get_pair(mf, "reclaimedBytes").?.int64);
     try testing.expectEqual(@as(i64, 0), bson.get_pair(mf, "compactions").?.int64);
     try testing.expectEqual(@as(i64, 1), bson.get_pair(mf, "slabRuns").?.int64);
-    try testing.expect(bson.get_pair(mf, "allocTail").?.int64 > 0);
-    // Present even at zero: a gate that cannot tell "no pages ready" from
+    try testing.expect(bson.get_pair(mf, "allocTailBytes").?.int64 > 0);
+    // Present even at zero: a gate that cannot tell "nothing ready" from
     // "field missing" cannot be read at all.
-    try testing.expect(bson.get_pair(mf, "freeReadyPages") != null);
+    try testing.expect(bson.get_pair(mf, "freeReadyBytes") != null);
 }
 
 test "the wire version agrees with the version the server calls itself" {

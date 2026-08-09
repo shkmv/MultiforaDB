@@ -32,7 +32,8 @@
 //   --doc-size <n[k|m]> payload bytes per document (default 16k)
 //   --index             create one secondary index over a churned field
 //   --mode <m>          delete-refill (default) | update
-//   --rounds <n>        delete-refill rounds (default 6)
+//   --rounds <n>        rounds in each mode; update mode splits its writes
+//                       across them (default 6)
 //   --multiple <n>      update mode: total writes as a multiple of --docs
 //   --target <x>        fail unless the steady-state ratio is at or under x
 //   --port <n>          listen port (default 27320)
@@ -100,7 +101,13 @@ const pick = (n) => Math.floor(rnd() * n);
 
 let server = null;
 let serverDead = false;
+// Bounded: the listeners below run for the life of the process and only the
+// last few lines are ever read, so an unbounded string would hold a rope
+// proportional to everything the server ever said.
 let serverLog = '';
+const noteServerLog = (d) => {
+  serverLog = (serverLog + d).slice(-65536);
+};
 
 function cleanup() {
   if (server && !serverDead) {
@@ -119,14 +126,14 @@ function startServer() {
     server = spawn(BIN, ['--port', String(opt.port), '--db', DBFILE], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    server.stdout.on('data', (d) => (serverLog += d));
-    server.stderr.on('data', (d) => (serverLog += d));
+    server.stdout.on('data', noteServerLog);
+    server.stderr.on('data', noteServerLog);
     server.on('error', (e) => reject(new Error(`cannot start ${BIN}: ${e.message}`)));
     server.on('exit', (code, sig) => {
       // A child that dies must fail the start, or the poll below would find a
       // *stale* server on the same port and measure the wrong database.
       serverDead = true;
-      if (code !== null && sig === null) serverLog += `\n[child exited rc=${code}]`;
+      if (code !== null && sig === null) noteServerLog(`\n[child exited rc=${code}]`);
     });
     const deadline = Date.now() + 15000;
     (async () => {
@@ -135,6 +142,10 @@ function startServer() {
           reject(new Error(`server child exited during start (port ${opt.port} busy?)\n${serverLog}`));
           return;
         }
+        // A fresh client per attempt, deliberately: a MongoClient whose first
+        // connect fails tears its topology down and every later command on it
+        // fails the same way, so reusing one turns "not up yet" into "never
+        // comes up".
         const c = new MongoClient(URL, { serverSelectionTimeoutMS: 1000 });
         try {
           await c.connect();
@@ -177,23 +188,21 @@ const MB = (n) => (n / (1 << 20)).toFixed(1);
 // a run against an older build comparable.
 let docBytes = 0;
 
-async function stats(client, coll) {
+async function stats(client, count) {
   const s = await client.db('admin').command({ serverStatus: 1 });
   const m = s.multifora || null;
-  const num = (v) => Number(v);
-  const count = await coll.countDocuments({});
   return {
     live: count * docBytes,
     count,
     file: dataFileBytes(),
     m: m && {
-      live: num(m.liveBytes),
-      dead: num(m.deadBytes),
-      reclaimed: num(m.reclaimedBytes),
-      runs: num(m.slabRuns),
-      freeReady: num(m.freeReadyPages),
-      allocTail: num(m.allocTail),
-      compactions: num(m.compactions),
+      live: Number(m.liveBytes),
+      dead: Number(m.deadBytes),
+      reclaimed: Number(m.reclaimedBytes),
+      runs: Number(m.slabRuns),
+      freeReady: Number(m.freeReadyBytes),
+      allocTail: Number(m.allocTailBytes),
+      compactions: Number(m.compactions),
     },
   };
 }
@@ -206,10 +215,10 @@ function report(label, s) {
     // had to occupy. The file never shrinks, so `ratio` is a high-water mark
     // and cannot come down however well reclamation works; `inUse` is the
     // number that moves when it does.
-    const inUse = (s.m.allocTail - s.m.freeReady) * 4096;
+    const inUse = s.m.allocTail - s.m.freeReady;
     line += `  inUse ${(inUse / s.live).toFixed(2)}x` +
       `  dead ${MB(s.m.dead)}MB  reclaimed ${MB(s.m.reclaimed)}MB` +
-      `  allocTail ${MB(s.m.allocTail * 4096)}MB  freeReady ${MB(s.m.freeReady * 4096)}MB` +
+      `  allocTail ${MB(s.m.allocTail)}MB  freeReady ${MB(s.m.freeReady)}MB` +
       `  runs ${s.m.runs}  compactions ${s.m.compactions}`;
   } else {
     line += '  (no multifora section: counters n/a)';
@@ -260,7 +269,7 @@ async function main() {
   docBytes = require('mongodb').BSON.serialize(makeDoc(0)).length;
   await insertRange(coll, 0, opt.docs);
   if (opt.index) await coll.createIndex({ k: 1 });
-  const base = await stats(client, coll);
+  const base = await stats(client, opt.docs);
   report('loaded', base);
 
   const ratios = [];
@@ -283,14 +292,26 @@ async function main() {
         live[at] = live[live.length - 1];
         live.pop();
       }
+      // One delete spec per id, not one `$in` over thousands of them. The
+      // server's planner refuses to use an index for an `$in` wider than
+      // `index.max_combos` (100), so a 5000-element one falls back to a full
+      // collection scan that re-filters every document against every member --
+      // quadratic in `--docs`, and it was the whole of this harness's runtime:
+      // the documented 40k x 16 KiB gate took 62 s and takes 11 s now, and the
+      // 150k x 200 B line went from ~480 s to 3 s. Reported ratios are
+      // unchanged, which is the point: this was the instrument's cost, not the
+      // database's.
       const bs = 5000;
       for (let i = 0; i < ids.length; i += bs) {
-        await coll.deleteMany({ _id: { $in: ids.slice(i, i + bs) } });
+        await coll.bulkWrite(
+          ids.slice(i, i + bs).map((id) => ({ deleteOne: { filter: { _id: id } } })),
+          { ordered: false },
+        );
       }
       await insertRange(coll, nextId, nextId + ids.length);
       for (let i = 0; i < ids.length; i++) live.push(nextId + i);
       nextId += ids.length;
-      ratios.push(report(`round ${r + 1}`, await stats(client, coll)));
+      ratios.push(report(`round ${r + 1}`, await stats(client, opt.docs)));
     }
   } else {
     // The same documents rewritten over and over: every rewrite leaves the old
@@ -309,12 +330,13 @@ async function main() {
         await coll.bulkWrite(ops, { ordered: false });
         done += ops.length;
       }
-      ratios.push(report(`round ${r + 1}`, await stats(client, coll)));
+      ratios.push(report(`round ${r + 1}`, await stats(client, opt.docs)));
     }
   }
 
-  const final = await stats(client, coll);
-  const count = final.count;
+  // The one real count in the run, and the only one the check below needs.
+  const count = await coll.countDocuments({});
+  const final = await stats(client, count);
   const elapsed = ((Date.now() - t0) / 1000).toFixed(0);
   console.log(`churn: ${count} documents live at the end, ${elapsed}s`);
 

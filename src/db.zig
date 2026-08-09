@@ -39,11 +39,6 @@ const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
 /// off whatever is left of the one before it.
 const slab_run_min_pages: u32 = slab_extent_pages / 8;
 
-/// Pages a slab allocation of `len` bytes needs at minimum.
-fn pages_for(len: usize) u32 {
-    return @intCast((len + pgr.page_size - 1) / pgr.page_size);
-}
-
 const LogKind = enum { upsert, delete, index_create, index_drop };
 
 /// Dead bytes in one `map_align` window. The window is the unit of reclamation
@@ -71,14 +66,15 @@ const WindowDead = if (pgr.map_align <= std.math.maxInt(u16)) u16 else u32;
 const SlabRun = struct {
     first: u32,
     pages: u32,
-    /// The run's start, rounded up to `map_align`: the first offset that begins
-    /// a whole window. `alloc_pages` works in 4 KiB pages, so a run need not
-    /// start on a system page.
-    window_first: u64,
     /// Dead bytes per window, `dead[i]` covering
-    /// `[window_first + i*map_align, +map_align)`. `map_align` means the window
-    /// holds nothing live and can be handed back.
+    /// `[window_first() + i*map_align, +map_align)`. `map_align` means the
+    /// window holds nothing live and can be handed back.
     dead: []WindowDead,
+    /// How many of those have reached `map_align`, so a reclamation scan can
+    /// skip a run with nothing to give without touching its counters. Always
+    /// zero in a run that survived a reclamation, because every full window is
+    /// taken.
+    full: u32,
 
     /// Windows wholly inside the pages `[first, first+pages)`. The bytes
     /// outside them -- below `window_first`, and the tail after the last whole
@@ -97,13 +93,21 @@ const SlabRun = struct {
         return @as(u64, self.first) << pgr.page_shift;
     }
 
+    /// The run's start, rounded up to `map_align`: the first offset that begins
+    /// a whole window. `alloc_pages` works in 4 KiB pages, so a run need not
+    /// start on a system page. Derived rather than stored, so it cannot
+    /// disagree with `first`.
+    fn window_first(self: SlabRun) u64 {
+        return std.mem.alignForward(u64, self.start(), pgr.map_align);
+    }
+
     fn end(self: SlabRun) u64 {
         return (@as(u64, self.first) + self.pages) << pgr.page_shift;
     }
 
     /// One past the last byte covered by a window counter.
     fn window_end(self: SlabRun) u64 {
-        return self.window_first + self.dead.len * pgr.map_align;
+        return self.window_first() + self.dead.len * pgr.map_align;
     }
 };
 
@@ -165,6 +169,13 @@ pub const Collection = struct {
     /// update. What it costs is only that garbage from before a restart is not
     /// reclaimed window-wise; it still arms compaction like any other.
     dead_unlocated: u64,
+    /// The other half of it: garbage that *is* in a window, i.e. the sum of
+    /// every run's counters. Maintained rather than summed, so the identity
+    /// above is an O(1) check on a path that runs in every build -- summing it
+    /// walked every window of the slab, doubling the scan the reclamation was
+    /// about to make anyway (1.38M counters at the 21 GB the gate targets).
+    /// The scan cross-checks it while it is there.
+    dead_located: u64,
     /// Windows whose counter has reached `map_align`, i.e. how much there is
     /// for the next checkpoint to give back.
     ///
@@ -174,11 +185,6 @@ pub const Collection = struct {
     /// help, small documents on large system pages, is exactly the one that
     /// would pay that for no return.
     full_windows: u32,
-    /// Slab handed back to the pager by window reclamation, cumulative for the
-    /// life of the process. Purely an observation: it is what distinguishes
-    /// "the ratio improved because reclamation worked" from "the ratio improved
-    /// for some other reason", which is the only way to read the churn gate.
-    reclaimed_bytes: u64,
     /// Secondary indexes (persisted through the log). Heap-allocated, so an
     /// `*Index` handed out by `find_index` or `create_index` stays valid when
     /// a sibling index is dropped. Held by value, `orderedRemove` memmoved the
@@ -229,8 +235,8 @@ pub const Collection = struct {
             .slab_used = 0,
             .live_bytes = 0,
             .dead_unlocated = 0,
+            .dead_located = 0,
             .full_windows = 0,
-            .reclaimed_bytes = 0,
             .hold = .{},
             .indexes = .empty,
             .id_index = undefined,
@@ -263,8 +269,7 @@ pub const Collection = struct {
         const dead = try gpa.alloc(WindowDead, SlabRun.window_count(first, pages));
         errdefer gpa.free(dead);
         @memset(dead, 0);
-        var at: usize = 0;
-        while (at < self.slab_runs.items.len and self.slab_runs.items[at].first < first) at += 1;
+        const at = self.run_lower_bound(first);
         // A recycled run must not overlap one this collection already owns:
         // that would be the pager handing out pages twice, and the symptom
         // would be a document quietly overwritten rather than anything failing.
@@ -278,30 +283,39 @@ pub const Collection = struct {
         try self.slab_runs.insert(gpa, at, .{
             .first = first,
             .pages = pages,
-            .window_first = std.mem.alignForward(u64, @as(u64, first) << pgr.page_shift, pgr.map_align),
             .dead = dead,
+            .full = 0,
         });
     }
 
-    /// The run holding `off`, or null if no run does. Binary search, which the
-    /// sorted list is for: `mark_dead` runs once per evicted document, and a
-    /// collection with a fragmented slab can own thousands of runs.
-    fn run_of(self: *const Collection, off: u64) ?usize {
-        const page: u32 = @intCast(off >> pgr.page_shift);
+    /// The first run at or past `page`. The one search over the sorted list:
+    /// `run_of` adds a range test to it and `insert_run` uses it as the
+    /// insertion point, so the ordering is interpreted in one place.
+    ///
+    /// Binary rather than linear, which matters at both ends: `mark_dead` runs
+    /// once per evicted document, and `read_catalog` inserts every run of a
+    /// fragmented collection at open.
+    fn run_lower_bound(self: *const Collection, page: u32) usize {
         var lo: usize = 0;
         var hi: usize = self.slab_runs.items.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const r = self.slab_runs.items[mid];
-            if (page < r.first) {
-                hi = mid;
-            } else if (page >= r.first + r.pages) {
-                lo = mid + 1;
-            } else {
-                return mid;
-            }
+            if (self.slab_runs.items[mid].first < page) lo = mid + 1 else hi = mid;
         }
-        return null;
+        return lo;
+    }
+
+    /// The run holding `off`, or null if no run does.
+    fn run_of(self: *const Collection, off: u64) ?usize {
+        const page: u32 = @intCast(off >> pgr.page_shift);
+        // `lower_bound` lands on the run starting at `page` if there is one,
+        // otherwise on the one after it -- so the candidate is that one or its
+        // predecessor, and only the predecessor can contain an interior page.
+        const at = self.run_lower_bound(page);
+        if (at < self.slab_runs.items.len and self.slab_runs.items[at].first == page) return at;
+        if (at == 0) return null;
+        const prev = &self.slab_runs.items[at - 1];
+        return if (page < prev.first + prev.pages) at - 1 else null;
     }
 
     /// Record that `[off, off+len)` of slab is garbage.
@@ -328,46 +342,50 @@ pub const Collection = struct {
         // layout -- a stale index entry, which is the failure the layout epoch
         // exists to prevent.
         assert_msg(stop <= r.end(), "a dead slab range crosses the end of the run holding it");
+        const window_first = r.window_first();
         var pos = off;
-        if (pos < r.window_first) {
-            const n = @min(stop, r.window_first) - pos;
+        if (pos < window_first) {
+            const n = @min(stop, window_first) - pos;
             self.dead_unlocated += n;
             pos += n;
         }
         const win_end = r.window_end();
         while (pos < stop and pos < win_end) {
-            const w: usize = @intCast((pos - r.window_first) / pgr.map_align);
-            const w_end = r.window_first + (w + 1) * pgr.map_align;
+            const w: usize = @intCast((pos - window_first) / pgr.map_align);
+            const w_end = window_first + (w + 1) * pgr.map_align;
             const n = @min(stop, w_end) - pos;
             // A window cannot hold more dead bytes than it has bytes. Tripping
             // this means the same range was marked twice -- a double eviction,
             // or a recycled offset marked against the previous owner's map.
             assert_msg(r.dead[w] + n <= pgr.map_align, "a slab window holds more dead bytes than it has");
-            const was_full = r.dead[w] == pgr.map_align;
             r.dead[w] += @intCast(n);
-            if (!was_full and r.dead[w] == pgr.map_align) self.full_windows += 1;
+            if (r.dead[w] == pgr.map_align and n > 0) {
+                // Just filled: `n > 0` and the bound above mean this cannot be
+                // a window that was already full.
+                r.full += 1;
+                self.full_windows += 1;
+            }
+            self.dead_located += n;
             pos += n;
         }
         if (pos < stop) self.dead_unlocated += stop - pos;
     }
 
-    /// Garbage this collection has placed in windows. Walks every window, so it
-    /// belongs to the reclamation scan and to tests, not to a hot path.
-    fn dead_located(self: *const Collection) u64 {
-        var sum: u64 = 0;
-        for (self.slab_runs.items) |r| {
-            for (r.dead) |d| sum += d;
-        }
-        return sum;
-    }
-
-    /// Drop the window maps and the run list. The pages themselves are the
-    /// caller's business -- a drop hands them to the pager, a rebuild has
-    /// already done so.
+    /// Drop the window maps and the run list, and forget where the garbage was.
+    /// The pages themselves are the caller's business -- a drop hands them to
+    /// the pager, a rebuild has already done so.
     fn free_runs(self: *Collection, gpa: std.mem.Allocator) void {
-        for (self.slab_runs.items) |r| gpa.free(r.dead);
+        free_window_maps(gpa, self.slab_runs.items);
         self.slab_runs.clearRetainingCapacity();
         self.full_windows = 0;
+        self.dead_located = 0;
+    }
+
+    /// Release the window map of every run in `runs`. The one place a map is
+    /// freed, because there are four callers and missing one is a leak nothing
+    /// would notice.
+    fn free_window_maps(gpa: std.mem.Allocator, runs: []const SlabRun) void {
+        for (runs) |r| gpa.free(r.dead);
     }
 
     /// One piece of a run that survives reclamation, with a window map of its
@@ -385,17 +403,18 @@ pub const Collection = struct {
         p0: u32,
         p1: u32,
     ) !void {
-        const wf = std.mem.alignForward(u64, @as(u64, p0) << pgr.page_shift, pgr.map_align);
-        const we = std.mem.alignBackward(u64, @as(u64, p1) << pgr.page_shift, pgr.map_align);
-        const count: usize = if (we > wf) @intCast((we - wf) / pgr.map_align) else 0;
+        const piece: SlabRun = .{ .first = p0, .pages = p1 - p0, .dead = &.{}, .full = 0 };
+        const count = SlabRun.window_count(p0, p1 - p0);
         const dead = try gpa.alloc(WindowDead, count);
         errdefer gpa.free(dead);
         // A piece boundary is either the run's own start/end or a window
         // boundary, so the piece's windows line up with a contiguous stretch of
         // the original's and the counters can be copied rather than rebuilt.
-        const base: usize = @intCast((wf - r.window_first) / pgr.map_align);
+        const base: usize = @intCast((piece.window_first() - r.window_first()) / pgr.map_align);
         @memcpy(dead, r.dead[base..][0..count]);
-        try out.append(gpa, .{ .first = p0, .pages = p1 - p0, .window_first = wf, .dead = dead });
+        // `full` stays zero: every full window is taken, so what survives has
+        // none. Asserted by the caller, which knows the whole run's count.
+        try out.append(gpa, .{ .first = p0, .pages = p1 - p0, .dead = dead, .full = 0 });
     }
 
     /// Give back every window with nothing live left in it, splitting the runs
@@ -415,58 +434,41 @@ pub const Collection = struct {
             self.slab_used >= self.live_bytes,
             "a collection cannot hold more live bytes than it ever appended",
         );
-        // The identity, checked where every window is being walked anyway.
+        // The identity the window map rests on. O(1), because both halves are
+        // maintained by `mark_dead`; the scan below cross-checks the located
+        // half against the counters themselves.
         assert_msg(
-            self.dead_located() + self.dead_unlocated == self.slab_used - self.live_bytes,
+            self.dead_located + self.dead_unlocated == self.slab_used - self.live_bytes,
             "the collection's placed and unplaced garbage must add up to its garbage",
         );
         var out: std.ArrayListUnmanaged(SlabRun) = .empty;
         errdefer {
-            for (out.items) |p| gpa.free(p.dead);
+            free_window_maps(gpa, out.items);
             out.deinit(gpa);
         }
         var give: std.ArrayListUnmanaged(pgr.Extent) = .empty;
         defer give.deinit(gpa);
 
         var freed: u64 = 0;
+        var full_seen: u32 = 0;
         for (self.slab_runs.items) |r| {
-            var keep_from = r.first;
-            var i: usize = 0;
-            while (i < r.dead.len) {
-                if (r.dead[i] != pgr.map_align) {
-                    i += 1;
-                    continue;
-                }
-                var j = i + 1;
-                while (j < r.dead.len and r.dead[j] == pgr.map_align) j += 1;
-                const from = r.window_first + i * pgr.map_align;
-                const to = r.window_first + j * pgr.map_align;
-                // The appender's own extent is off limits, and not by
-                // filtering: bytes above the cursor have never been written, so
-                // no window covering them can have reached `map_align` dead.
-                // Tripping this means a range was marked dead twice.
-                assert_msg(
-                    to <= self.slab_tail or from >= self.slab_end,
-                    "reclaiming a slab window the append cursor is still walking",
-                );
-                const p_from: u32 = @intCast(from >> pgr.page_shift);
-                const p_to: u32 = @intCast(to >> pgr.page_shift);
-                if (p_from > keep_from) try keep_piece(&out, gpa, r, keep_from, p_from);
-                try give.append(gpa, .{ .first = p_from, .pages = p_to - p_from });
-                freed += to - from;
-                keep_from = p_to;
-                i = j;
+            full_seen += r.full;
+            // The common case, and what `full` is for: a run with nothing to
+            // give is copied without its counters being looked at.
+            if (r.full == 0) {
+                try keep_piece(&out, gpa, r, r.first, r.first + r.pages);
+                continue;
             }
-            if (keep_from < r.first + r.pages) {
-                try keep_piece(&out, gpa, r, keep_from, r.first + r.pages);
-            }
+            freed += try self.reclaim_run(gpa, r, &out, &give);
         }
+        // `full_windows` is the gate that decides whether a collection is
+        // scanned at all, so a drift low silently stops reclaiming it -- and the
+        // symptom would be "the ratio did not move", which is the one conclusion
+        // this milestone had to work hardest to tell apart from a real result.
+        assert_msg(full_seen == self.full_windows, "the collection's full-window count disagrees with its runs");
         if (freed == 0) {
-            for (out.items) |p| gpa.free(p.dead);
+            free_window_maps(gpa, out.items);
             out.deinit(gpa);
-            // Every full window was given back or there were none, so nothing
-            // is left for the next checkpoint to find.
-            self.full_windows = 0;
             return 0;
         }
 
@@ -474,14 +476,58 @@ pub const Collection = struct {
         // over. A `free_pages` that fails here leaks the run -- it is no longer
         // the collection's and not yet the pager's -- which costs space and
         // nothing else. The other order would leave the same pages owned twice.
-        for (self.slab_runs.items) |r| gpa.free(r.dead);
+        free_window_maps(gpa, self.slab_runs.items);
         self.slab_runs.deinit(gpa);
         self.slab_runs = out;
+        // Every full window was given back, so nothing is left for the next
+        // checkpoint to find.
         self.full_windows = 0;
         for (give.items) |e| self.pager.free_pages(e.first, e.pages) catch {};
         assert_msg(self.slab_used >= self.live_bytes + freed, "reclaiming more slab than the collection has");
         self.slab_used -= freed;
-        self.reclaimed_bytes += freed;
+        self.dead_located -= freed;
+        return freed;
+    }
+
+    /// The full-window stretches of one run: `give` collects the extents handed
+    /// back, `out` the pieces that survive around them. Returns the bytes freed.
+    fn reclaim_run(
+        self: *const Collection,
+        gpa: std.mem.Allocator,
+        r: SlabRun,
+        out: *std.ArrayListUnmanaged(SlabRun),
+        give: *std.ArrayListUnmanaged(pgr.Extent),
+    ) !u64 {
+        const window_first = r.window_first();
+        var freed: u64 = 0;
+        var keep_from = r.first;
+        var i: usize = 0;
+        while (i < r.dead.len) {
+            if (r.dead[i] != pgr.map_align) {
+                i += 1;
+                continue;
+            }
+            var j = i + 1;
+            while (j < r.dead.len and r.dead[j] == pgr.map_align) j += 1;
+            const from = window_first + i * pgr.map_align;
+            const to = window_first + j * pgr.map_align;
+            // The appender's own extent is off limits, and not by filtering:
+            // bytes above the cursor have never been written, so no window
+            // covering them can have reached `map_align` dead. Tripping this
+            // means a range was marked dead twice.
+            assert_msg(
+                to <= self.slab_tail or from >= self.slab_end,
+                "reclaiming a slab window the append cursor is still walking",
+            );
+            const p_from: u32 = @intCast(from >> pgr.page_shift);
+            const p_to: u32 = @intCast(to >> pgr.page_shift);
+            if (p_from > keep_from) try keep_piece(out, gpa, r, keep_from, p_from);
+            try give.append(gpa, .{ .first = p_from, .pages = p_to - p_from });
+            freed += to - from;
+            keep_from = p_to;
+            i = j;
+        }
+        if (keep_from < r.first + r.pages) try keep_piece(out, gpa, r, keep_from, r.first + r.pages);
         return freed;
     }
 
@@ -543,7 +589,7 @@ pub const Collection = struct {
         const skipped = self.note_skip(self.slab_end - self.slab_tail);
         // A document larger than the standard extent gets one of its own; BSON
         // reaches 16 MB and the extent is 8 MiB.
-        const want_pages: u32 = @max(slab_extent_pages, pages_for(len));
+        const want_pages: u32 = @max(slab_extent_pages, pgr.pages_for(len));
         try self.pager.reserve_pages(&self.hold, want_pages);
         // Off the free list first, or window reclamation is decorative: the
         // pages come back, nothing asks for them in a shape they arrive in, and
@@ -551,7 +597,7 @@ pub const Collection = struct {
         // because a shorter extent is exhausted after a handful of documents
         // and every exhaustion abandons what is left of it -- and because the
         // floor is what makes trimming a larger run harmless.
-        const min_pages: u32 = @min(want_pages, @max(pages_for(len), slab_run_min_pages));
+        const min_pages: u32 = @min(want_pages, @max(pgr.pages_for(len), slab_run_min_pages));
         const run = self.pager.alloc_slab_run(&self.hold, min_pages, want_pages) orelse pgr.Extent{
             .first = self.pager.alloc_pages_assume_reserved(&self.hold, want_pages),
             .pages = want_pages,
@@ -705,12 +751,25 @@ pub const Engine = struct {
     /// Set while a compaction runs, so only one runs at a time. Compactions
     /// share one tmp path and each ends in a rename onto the log, so two at
     /// once would publish one compaction's half-written file as the database.
+    ///
+    /// A loser here *skips*, where a loser on `checkpoint_lock` waits, and the
+    /// difference is what the caller is owed. A compaction is idempotent and
+    /// its garbage keeps, so the winner's pass covers the loser's reason for
+    /// asking. A checkpoint is a postcondition its caller depends on -- most of
+    /// all `compact`, which needs reclamation to have run before it copies --
+    /// so skipping one would silently break that.
     compacting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Collections rewritten by a rebuild since the process started. Reported by
-    /// `serverStatus`, because "the ratio improved" and "the ratio improved
-    /// because reclamation worked rather than because a rebuild ran" are
-    /// different results and no ratio distinguishes them. Under `counter_lock`.
+    /// Collections rewritten by a rebuild since the process started, and slab
+    /// handed back by window reclamation. Reported by `serverStatus`, because
+    /// "the ratio improved" and "the ratio improved because reclamation worked
+    /// rather than because a rebuild ran" are different results and no ratio
+    /// distinguishes them. Both under `counter_lock`.
+    ///
+    /// On the engine rather than per collection, which is how they are read and
+    /// also the only place they can be honest: a dropped collection's share of
+    /// a life-of-the-process total must not vanish with it.
     compactions: u64 = 0,
+    reclaimed_bytes: u64 = 0,
     log: storage.Log,
     /// The data file: documents live here, and the B+tree arenas follow.
     ///
@@ -939,7 +998,14 @@ pub const Engine = struct {
     /// about a *relation* -- the compaction trigger about the ratio of two of
     /// them, the checkpoint about how they compare to the sum over collections
     /// -- so reading them one at a time would be comparing two moments.
-    const Counters = struct { live_docs: u64, dead_docs: u64, live_bytes: u64, dead_bytes: u64 };
+    const Counters = struct {
+        live_docs: u64,
+        dead_docs: u64,
+        live_bytes: u64,
+        dead_bytes: u64,
+        compactions: u64,
+        reclaimed_bytes: u64,
+    };
 
     fn counters(self: *Engine) Counters {
         self.counter_lock.lockUncancelable(self.io);
@@ -949,6 +1015,8 @@ pub const Engine = struct {
             .dead_docs = self.dead_docs,
             .live_bytes = self.live_bytes,
             .dead_bytes = self.dead_bytes,
+            .compactions = self.compactions,
+            .reclaimed_bytes = self.reclaimed_bytes,
         };
     }
 
@@ -1501,6 +1569,13 @@ pub const Engine = struct {
         // Deletes grow the log too. Without this a delete-heavy workload
         // never compacts, because only upsert and ttl_sweep used to check.
         self.note_compact();
+        // And the same omission a second time, found by the churn harness: a
+        // checkpoint is what reclaims empty slab windows, and only `upsert`
+        // armed one. So deleting half a collection reclaimed nothing until the
+        // *rebuild* trigger fired, and the rebuild then reset the window map it
+        // would have used -- six rounds of delete-and-refill, six rebuilds, 1 MB
+        // reclaimed. Armed where the garbage is made, it is 256 MB.
+        self.note_checkpoint();
         return true;
     }
 
@@ -1649,9 +1724,13 @@ pub const Engine = struct {
                 deleted += try self.ttl_sweep_coll(coll, now_ms, db_entry.key_ptr.*, coll_entry.key_ptr.*);
             }
         }
-        // A TTL-only workload never reaches the threshold check in `upsert`,
-        // so the log would otherwise grow without bound.
-        if (deleted > 0) self.note_compact();
+        // A TTL-only workload never reaches the threshold checks in `upsert`,
+        // so the log would otherwise grow without bound and nothing would ever
+        // reclaim the slab the expired documents left behind.
+        if (deleted > 0) {
+            self.note_compact();
+            self.note_checkpoint();
+        }
         return deleted;
     }
 
@@ -1852,12 +1931,9 @@ pub const Engine = struct {
         // Absolute volume first: a rewrite costs a full copy of the live data,
         // so it is not worth doing for a few kilobytes however bad the ratio.
         if (c.dead_bytes < self.compact_threshold) return;
-        // Then the share, dead / (live + dead), firing at ~20%: the file stays
-        // near 1.25x the live data and each rebuild is paid for by the space it
-        // reclaims. Bytes rather than document counts, because a rewrite copies
-        // bytes -- 100k evicted 40 B documents are not worth the same rebuild as
-        // 100k evicted 16 KiB ones.
-        if (c.dead_bytes * 4 < c.live_bytes) return;
+        // Then the share: the file stays near 1.25x the live data and each
+        // rebuild is paid for by the space it reclaims.
+        if (!worth_rewriting(c.dead_bytes, c.live_bytes)) return;
         self.compact_pending.store(true, .release);
     }
 
@@ -1917,12 +1993,12 @@ pub const Engine = struct {
         // takes, the per-collection gate below no longer sees, so a collection
         // whose garbage was all in empty windows is not rewritten at all.
         //
-        // This is not a refinement, it is what makes reclamation reachable
-        // under a delete-heavy workload. A checkpoint is otherwise armed by log
-        // volume, and a delete logs only an `_id` -- so deleting half a 190 MB
-        // collection moves the log by a couple of megabytes and no checkpoint
-        // runs, while the garbage sails past the rebuild threshold. Measured
-        // with the churn harness: six rounds, six rebuilds, 1 MB reclaimed.
+        // Belt and braces rather than the mechanism: `remove` and the TTL sweep
+        // arm a checkpoint of their own, so reclamation runs on the cadence of
+        // garbage production rather than waiting for the rebuild trigger. What
+        // this guarantees is only the local ordering -- that whatever the
+        // collections are about to be judged on has already had the cheap half
+        // applied to it.
         try self.checkpoint();
 
         try self.catalog_lock.lockShared(self.io);
@@ -1991,9 +2067,19 @@ pub const Engine = struct {
             coll.slab_used >= coll.live_bytes,
             "a collection cannot hold more live bytes than it ever appended",
         );
-        const dead = coll.slab_used - coll.live_bytes;
-        if (dead == 0) return false;
-        return dead * 4 >= coll.live_bytes;
+        return worth_rewriting(coll.slab_used - coll.live_bytes, coll.live_bytes);
+    }
+
+    /// dead / (live + dead) at or above ~20%. The one share both the engine's
+    /// trigger and the per-collection gate apply, written once so the argument
+    /// above -- that a compaction which runs always rebuilds something -- is
+    /// enforced by construction rather than by two literals agreeing.
+    ///
+    /// Bytes rather than document counts, because a rewrite copies bytes: 100k
+    /// evicted 40 B documents are not worth the same rebuild as 100k evicted
+    /// 16 KiB ones.
+    fn worth_rewriting(dead: u64, live: u64) bool {
+        return dead > 0 and dead * 4 >= live;
     }
 
     /// Copy one collection's live documents into fresh extents and rebuild every
@@ -2077,8 +2163,11 @@ pub const Engine = struct {
         slab_bytes: u64 = 0,
         reclaimed_bytes: u64 = 0,
         slab_runs: u64 = 0,
-        free_ready_pages: u32 = 0,
-        alloc_tail: u32 = 0,
+        /// Bytes, like every other figure here. Pages would make a reader
+        /// outside the process supply `page_size` from somewhere, and the
+        /// harness that reads this is a Node script.
+        free_ready_bytes: u64 = 0,
+        alloc_tail_bytes: u64 = 0,
         compactions: u64 = 0,
     };
 
@@ -2094,7 +2183,6 @@ pub const Engine = struct {
                 defer coll.lock.unlockShared(self.io);
                 out.live_bytes += coll.live_bytes;
                 out.slab_bytes += coll.slab_used;
-                out.reclaimed_bytes += coll.reclaimed_bytes;
                 out.slab_runs += coll.slab_runs.items.len;
             }
         }
@@ -2104,11 +2192,11 @@ pub const Engine = struct {
         // second opinion about it.
         assert_msg(out.slab_bytes >= out.live_bytes, "the slab cannot hold more live bytes than it has");
         out.dead_bytes = out.slab_bytes - out.live_bytes;
-        out.free_ready_pages = self.pager.free_ready_pages();
-        out.alloc_tail = self.pager.alloc_tail;
-        self.counter_lock.lockUncancelable(self.io);
-        out.compactions = self.compactions;
-        self.counter_lock.unlock(self.io);
+        out.free_ready_bytes = @as(u64, self.pager.free_ready_pages()) << pgr.page_shift;
+        out.alloc_tail_bytes = self.pager.allocated_bytes();
+        const c = self.counters();
+        out.compactions = c.compactions;
+        out.reclaimed_bytes = c.reclaimed_bytes;
         return out;
     }
 
@@ -2363,7 +2451,10 @@ pub const Engine = struct {
                     // reads a document that is no longer there. Nothing else
                     // notices. Checked where every run is walked anyway, in the
                     // builds that can afford three list scans.
-                    if (builtin.is_test or builtin.mode == .Debug) assert_msg(
+                    // Off in ReleaseFast only, the same line `protect_stable`
+                    // draws: the check is O(runs x free list) and the builds
+                    // that do the checking are the ones that pay for it.
+                    if (builtin.mode != .ReleaseFast) assert_msg(
                         !self.pager.owns_freed(r.first, r.pages),
                         "the catalog claims a slab run that is already on the free list",
                     );
@@ -2638,6 +2729,7 @@ pub const Engine = struct {
         self.counter_lock.lockUncancelable(self.io);
         assert_msg(self.dead_bytes >= freed, "reclaiming more slab than the engine counts as dead");
         self.dead_bytes -= freed;
+        self.reclaimed_bytes += freed;
         self.counter_lock.unlock(self.io);
         // A cursor holding slab offsets is now holding some that name pages
         // this collection no longer owns -- and reading them would succeed,
@@ -3414,7 +3506,7 @@ fn make_padded(gpa: std.mem.Allocator, id: i32, size: usize) !bson.Document {
 
 /// Every dead byte the collection knows about, placed or not.
 fn dead_total(coll: *const Collection) u64 {
-    return coll.dead_located() + coll.dead_unlocated;
+    return coll.dead_located + coll.dead_unlocated;
 }
 
 test "every dead slab byte is counted in exactly one place" {
@@ -3480,7 +3572,7 @@ test "every dead slab byte is counted in exactly one place" {
     try testing.expectEqual(coll.slab_used - coll.live_bytes, dead_total(coll));
     // And the evicted bytes are mostly placeable: 6000-byte documents are far
     // smaller than a window, so they fall inside one rather than off its edge.
-    try testing.expect(coll.dead_located() > coll.dead_unlocated);
+    try testing.expect(coll.dead_located > coll.dead_unlocated);
 }
 
 test "dead bytes outside a whole window are counted but not placed" {
@@ -3527,18 +3619,18 @@ test "dead bytes outside a whole window are counted but not placed" {
     const ri = coll.run_of(@as(u64, aligned + 1) << pgr.page_shift).?;
     const r = coll.slab_runs.items[ri];
     try testing.expectEqual(@as(usize, 2), r.dead.len);
-    try testing.expect(r.window_first > r.start());
+    try testing.expect(r.window_first() > r.start());
     try testing.expect(r.window_end() < r.end());
 
     const before = coll.dead_unlocated;
     // The head, one whole window, and the tail.
-    coll.mark_dead(r.start(), r.window_first - r.start());
-    coll.mark_dead(r.window_first, pgr.map_align);
+    coll.mark_dead(r.start(), r.window_first() - r.start());
+    coll.mark_dead(r.window_first(), pgr.map_align);
     coll.mark_dead(r.window_end(), r.end() - r.window_end());
 
-    try testing.expectEqual(@as(u64, pgr.map_align), coll.dead_located());
+    try testing.expectEqual(@as(u64, pgr.map_align), coll.dead_located);
     try testing.expectEqual(
-        before + (r.window_first - r.start()) + (r.end() - r.window_end()),
+        before + (r.window_first() - r.start()) + (r.end() - r.window_end()),
         coll.dead_unlocated,
     );
     // The whole window is full and the one beside it untouched: the head and
@@ -3675,7 +3767,7 @@ test "a restart forgets where the garbage is, not that there is any" {
         }
         try engine.commit();
         const coll = engine.get_collection("app", "c").?;
-        try testing.expect(coll.dead_located() > 0);
+        try testing.expect(coll.dead_located > 0);
         dead_before = coll.slab_used - coll.live_bytes;
         try engine.checkpoint();
     }
@@ -3684,7 +3776,7 @@ test "a restart forgets where the garbage is, not that there is any" {
     defer engine2.deinit();
     const coll = engine2.get_collection("app", "c").?;
     try testing.expectEqual(dead_before, coll.slab_used - coll.live_bytes);
-    try testing.expectEqual(@as(u64, 0), coll.dead_located());
+    try testing.expectEqual(@as(u64, 0), coll.dead_located);
     try testing.expectEqual(dead_before, coll.dead_unlocated);
     try testing.expectEqual(dead_before, dead_total(coll));
     // The runs came back too, and in a shape `run_of` can use.
@@ -3748,7 +3840,7 @@ test "a slab window with one live document in it is never given back" {
 
     try engine.checkpoint();
     // Most of the slab went back...
-    try testing.expect(coll.reclaimed_bytes > 100 * 2000);
+    try testing.expect(engine.reclaimed_bytes > 100 * 2000);
     // ...but not the window the survivor is in, and it still reads.
     try testing.expect(coll.run_of(survivor) != null);
     try testing.expect(std.mem.indexOf(u8, coll.doc_bytes(survivor), "xxxx") != null);
@@ -3756,7 +3848,7 @@ test "a slab window with one live document in it is never given back" {
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
     try testing.expectEqual(
         coll.slab_used - coll.live_bytes,
-        coll.dead_located() + coll.dead_unlocated,
+        coll.dead_located + coll.dead_unlocated,
     );
 
     // And once the survivor is gone, its window goes too.
@@ -3803,11 +3895,11 @@ test "a reclaimed slab window is not reusable until two publishes later" {
     while (i < 200) : (i += 1) _ = try engine.remove_by_id("app", "c", .{ .int32 = i });
     try engine.commit();
     try engine.checkpoint();
-    try testing.expect(coll.reclaimed_bytes > 0);
+    try testing.expect(engine.reclaimed_bytes > 0);
 
     // A page from the first window given back: the run's first window is all
     // dead now, so its first page is no longer the collection's.
-    const gone = @as(u32, @intCast(owned_before.window_first >> pgr.page_shift));
+    const gone = @as(u32, @intCast(owned_before.window_first() >> pgr.page_shift));
     try testing.expect(coll.run_of(@as(u64, gone) << pgr.page_shift) == null);
     try testing.expect(gone >= owned_before.first);
 
@@ -3877,8 +3969,7 @@ test "a churning collection reuses its slab instead of growing the file" {
         if (round == 0) tail_after_first = engine.pager.alloc_tail;
     }
 
-    const coll = engine.get_collection("app", "c").?;
-    try testing.expect(coll.reclaimed_bytes > 0);
+    try testing.expect(engine.reclaimed_bytes > 0);
     // Three more rounds of the same volume after the first. Anything left is
     // fragmentation the windows could not cover, not the write volume.
     const grew = engine.pager.alloc_tail - tail_after_first;
@@ -4256,8 +4347,8 @@ test "the slab counts what the appender skips" {
     // the live documents below it, and the bytes of the run outside any whole
     // window.
     try engine.checkpoint();
-    try testing.expect(coll.reclaimed_bytes > 4 * 1024 * 1024);
-    try testing.expectEqual(gap + abandoned - coll.reclaimed_bytes, engine.dead_bytes);
+    try testing.expect(engine.reclaimed_bytes > 4 * 1024 * 1024);
+    try testing.expectEqual(gap + abandoned - engine.reclaimed_bytes, engine.dead_bytes);
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
     try testing.expect(engine.dead_bytes < gap + 2 * pgr.map_align);
 }
@@ -4314,7 +4405,7 @@ test "a rebuild leaves behind what its own copying skipped" {
     // assert but the same statement: the counter is *not* zeroed, and it equals
     // what the collection actually has.
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
-    try testing.expect(coll.reclaimed_bytes > 2 * 1024 * 1024);
+    try testing.expect(engine.reclaimed_bytes > 2 * 1024 * 1024);
     try testing.expect(engine.dead_bytes > 0);
     try testing.expect(engine.dead_bytes < 4 * pgr.map_align);
 }
@@ -4691,7 +4782,7 @@ test "checkpoints reclaim under concurrent writers without losing a page" {
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
     try testing.expectEqual(
         coll.slab_used - coll.live_bytes,
-        coll.dead_located() + coll.dead_unlocated,
+        coll.dead_located + coll.dead_unlocated,
     );
 }
 
@@ -5832,7 +5923,7 @@ test "the epochs that invalidate a cursor move exactly when they must" {
     try engine.commit();
     try engine.checkpoint();
     const after_reclaim = engine.get_collection("app", "c").?.layout_epoch;
-    try testing.expect(engine.get_collection("app", "c").?.reclaimed_bytes > 0);
+    try testing.expect(engine.reclaimed_bytes > 0);
     try testing.expect(after_reclaim != quiet_before);
 
     // And the index-level token, which guards the position hint.

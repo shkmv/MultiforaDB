@@ -491,7 +491,7 @@ pub const Index = struct {
         // 16 MB).
         const want_pages: u32 = @intCast(@max(
             ovf_extent_pages,
-            (overflow_bytes + pgr.page_size - 1) / pgr.page_size,
+            pgr.pages_for(overflow_bytes),
         ));
         try self.pager.reserve_pages(&self.hold, want_pages);
         const first = self.pager.alloc_pages_assume_reserved(&self.hold, want_pages);

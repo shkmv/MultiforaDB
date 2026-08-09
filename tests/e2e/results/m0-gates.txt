@@ -175,7 +175,8 @@
              which has no reclamation and no `multifora` section.
 
   The harness is committed this time (`tests/e2e/churn.js`), which is half the
-  point of the block: D7.4's numbers were real and unrepeatable.
+  point of the block: D7.4's numbers were real and unrepeatable. Each line
+  above runs in 6-10 s.
 
                                   Stage 2      M1        target
   delete half and refill, 6x      1.94x        1.94x     <= 1.45x   NOT MET
@@ -232,7 +233,7 @@
 
 [M1.2] churn gate — 200-byte documents
   reproduce: node tests/e2e/churn.js --docs 150000 --doc-size 200 --index \
-               --mode delete-refill --rounds 4
+               --mode delete-refill --rounds 4        (3 s)
   Predicted in advance, in the plan, as a pass rather than a fault:
 
     reclaimed 0.0 MB over four rounds, exactly as forecast.
