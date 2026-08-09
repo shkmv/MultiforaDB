@@ -434,6 +434,19 @@ the unevaluated expression, `$literal` is echoed back, and a `$match` after a
 answer `ok: 1` with a wrong result; only `$addFields` fails honestly. Doing the
 command surface first leaves those alive for a further milestone.
 
+*Measured after Tier 0 landed, and it corrects this amendment:* pricing the 13
+failures one by one shows **6 of them cannot turn green in M2 at all** — three
+need `$listLocalSessions` (M4) *and* `$addFields` (M2.5), two need the
+expression engine, one needs a collation. The gate reads "0 fail among the
+seven reachable", not "0 fail". And the seven that remain, `$out` and `$merge`,
+need a lock-model decision this amendment did not anticipate: they write to a
+collection the pipeline is not reading, which the dispatch contract, the static
+lock table and `Collection.lock`'s one-at-a-time invariant all stand against.
+It is the same objection that kept `$lookup` out of M2.5's first cut, and the
+review failed to apply it to the write stages. Both options are set out in
+`docs/M2_DESIGN_REVIEW.md` §7; nothing past Tier 0 is implemented until one is
+chosen.
+
 **Which is why M2 carries the refusals.** Every construct the engine does not
 implement stops answering `0` and starts answering an error, with the code
 measured against mongod: unknown accumulators, non-path expressions where a
@@ -452,7 +465,7 @@ answers, and the trade is only acceptable because the lie is removed first.
 |---|---|---|---|
 | M0 | **mmap + WAL foundation** | data file format, page/extent allocator, mmap slab + B+tree arena, copy-on-write + page free list (A1/A2), watermark/replay, checkpoint (= compaction repurposed), leaf payload → slab offset (A3), drop docs hashmap, churn measurement | D7 (6 items) |
 | M1 | **Cursors + wire polish** | getMore / killCursors / batchSize; server-side cursor state with idle timeout; sessions plumbing (lsid accepted) as drivers send it; hello advertisement updates; **`moreToCome` on requests** (see the bug below); command-monitoring assertions in the spec runner | crud spec suite green; e2e green |
-| M2 | **The `aggregate` command surface** | `$out`, `$merge`, `db.aggregate()` (`{aggregate: 1}`), collation, `let`; plus refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6) | `aggregate-*.json` in the crud corpus: 0 fail |
+| M2 | **The `aggregate` command surface** | `$out` and `$merge` (7 of the 13 failures), and refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6). The other 6 failures are blocked on M2.5, M4 and M8 — see `docs/M2_DESIGN_REVIEW.md` §7 | `aggregate-*.json`: 0 fail among the 7 reachable cases |
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
 | M3 | **Update operators + index types** | $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate, pipeline updates; partial + hashed indexes | remaining crud coverage; e2e3/e2e4 green |
 | M4 | **Sessions + transactions** | logical sessions, snapshot isolation on the mmap engine, write concern at commit | sessions + transactions spec suites green |
