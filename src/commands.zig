@@ -4291,7 +4291,9 @@ test "a rebuild kills an offsets cursor and spares a streaming one" {
     //
     // A rebuild is triggered directly rather than through churn, because whether
     // churn crosses the compaction threshold is not something a test should have
-    // to guess at.
+    // to guess at. The garbage below is still needed: `compact` now skips a
+    // collection with nothing to reclaim, so a clean one is not rewritten at
+    // all and there would be no rebuild to observe.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -4314,6 +4316,25 @@ test "a rebuild kills an offsets cursor and spares a streaming one" {
     // Both still work before the rebuild, so the difference below is the rebuild.
     try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", walk.id));
     try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", narrowed.id));
+
+    // Rewrite every document, so the collection has as many dead bytes as live
+    // ones and is worth rebuilding. A replace rather than a delete: the count
+    // stays at 60, which is what the drain below checks.
+    try ctx.engine.lock();
+    var again: i32 = 1;
+    while (again <= 60) : (again += 1) {
+        const pairs = try testing.allocator.alloc(bson.Pair, 3);
+        defer testing.allocator.free(pairs);
+        pairs[0] = .{ .key = "_id", .value = .{ .int32 = again } };
+        // A different value: an identical replace is deliberately not a write.
+        pairs[1] = .{ .key = "a", .value = .{ .int32 = @mod(again, 5) + 100 } };
+        pairs[2] = .{ .key = "pad", .value = .{ .string = seed_pad } };
+        var doc: bson.Document = .{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .pairs = pairs };
+        defer doc.arena.deinit();
+        _ = try ctx.engine.replace("test", "c", &doc, ctx.oid_gen);
+    }
+    try ctx.engine.commit();
+    ctx.engine.unlock();
 
     try ctx.engine.compact();
 
