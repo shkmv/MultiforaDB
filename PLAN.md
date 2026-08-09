@@ -403,8 +403,9 @@ inside `crud` and test the aggregate *command* — cursor and `batchSize`,
 `readConcern` routing, the write semantics of `$out`/`$merge`, `collation`,
 `let`. They touch stages barely and expressions not at all; `$lookup`,
 `$unwind`, `$facet`, `$addFields` and `$replaceRoot` appear nowhere in the
-pinned corpus. A literal "green" is unreachable besides, since 10 of the skips
-are version- or topology-gated and cannot pass on a standalone.
+pinned corpus. A literal "green" is unreachable besides: all 19 skips are
+version- or topology-gated and none can pass on a standalone, so the gate is
+stated as *0 fail* rather than *all pass*.
 
 So one milestone name was covering two milestones, and they are split.
 
