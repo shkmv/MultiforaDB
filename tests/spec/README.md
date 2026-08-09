@@ -41,19 +41,33 @@ result is a real pass:
 
 Supported: `client`/`database`/`collection` entities, `initialData`,
 `outcome`, `expectError` (code, codeName, contains, labels, errorResponse),
-`saveResultAsEntity`, `runOnRequirements` gating, and the `$$type`,
-`$$exists`, `$$unsetOrMatches`, `$$matchesEntity`, `$$matchesHexBytes`
-operators.
+`expectEvents`, `saveResultAsEntity`, `runOnRequirements` gating, and the
+`$$type`, `$$exists`, `$$unsetOrMatches`, `$$matchesEntity`,
+`$$matchesHexBytes` operators.
 
-**Not asserted yet: `expectEvents`** (command monitoring). Those assertions are
-about the command shape the driver emits rather than result semantics. Ignoring
-them lets some cases pass that a complete runner would fail, so **treat `pass`
-as an upper bound** until M1 wires events up. This is stated again at the top of
-`scorecard.txt` so the number is never read out of context.
+`expectEvents` compares the commands the driver actually sent against the
+expectation, **exact in number and in order**, with `command` and `reply`
+matched as root documents so the driver's own additions (`lsid`, `$db`) are
+allowed. It is what makes a pass mean the engine answered correctly *and* was
+asked the right question — 354 of the 487 cases declare events, and before this
+was asserted a case could send the wrong command and still be counted a pass.
+**Scorecards recorded before it landed are not comparable**; there, `pass` was
+an upper bound by construction.
+
+Still unasserted within events, each reported as SKIP at the point of
+assertion: `cmap` and `sdam` event types, `ignoreExtraEvents`, `hasServiceId`,
+`hasServerConnectionId`, and `maxTimeMS` in an expected command — the runner
+puts CSOT `timeoutMS` on every client, and CSOT overwrites `maxTimeMS` with
+what is left of that budget, so the value on the wire is the harness's. That is
+the only assertion this runner declines to make; one case in the corpus is
+affected.
 
 Not supported, each reported as SKIP with a reason and never as PASS: session
 and bucket entities (M4 / GridFS), `failPoint`, client-side encryption,
 `testRunner` operations, and any operation or matcher the runner does not know.
+
+`MFDB_DUMP_EVENTS=1` prints each case's observed command stream, which is the
+fastest way to tell a wrong answer from a command the driver never sent.
 
 ## Reading the scorecard
 
@@ -61,9 +75,9 @@ and bucket entities (M4 / GridFS), `failPoint`, client-side encryption,
 non-passing case with its reason. The distinction that matters:
 
 - **FAIL** — the engine answered, and answered differently from the spec. Real
-  work. An operation that never answered inside `--op-timeout-ms` (default 3 s,
-  enforced by the driver itself via CSOT `timeoutMS`) is also a FAIL, because
-  "no answer" is a result. There is a second, much longer `--case-timeout-ms`
+  work. An operation that never answered inside `--op-timeout-ms` (default
+  10 s, enforced by the driver itself via CSOT `timeoutMS`) is also a FAIL,
+  because "no answer" is a result. There is a second, much longer `--case-timeout-ms`
   backstop for a hang the driver cannot see; if it ever fires, treat the run
   with suspicion — see the trap below.
 - **SKIP** — nobody claims anything. Either the suite needs a feature whose

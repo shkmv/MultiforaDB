@@ -8,10 +8,15 @@
 #   - the suite needs a feature whose milestone has not landed (sessions M4,
 #     auth M7, failPoints, gridfs) -- counted as skip, never as pass;
 #   - or the runner itself does not implement the operation/matcher yet.
-# Deliberately NOT asserted yet: expectEvents (command monitoring). Those
-# assertions are about driver-visible command shape rather than result
-# semantics; ignoring them makes some cases pass that a full runner would
-# fail, so treat `pass` as an upper bound until M1 wires events up.
+# expectEvents IS asserted: the commands the driver sent are compared to the
+# expectation exactly, in number and in order, with `command` and `reply`
+# matched as root documents. A pass therefore means the engine answered
+# correctly *and* was asked the right question. Not comparable to any
+# scorecard recorded before that landed, where `pass` was an upper bound.
+# Still unasserted, each reported as skip where it is asserted, never as
+# pass: cmap and sdam events, ignoreExtraEvents, hasServiceId,
+# hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
+# it -- the only assertion this runner declines to make).
 
 total	159 pass	132 fail	196 skip	175 files	0 errored
 
