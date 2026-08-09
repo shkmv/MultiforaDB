@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	189 pass	102 fail	196 skip	175 files	0 errored
+total	194 pass	97 fail	196 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -48,7 +48,7 @@ bulkWrite-replaceOne-dots_and_dollars.json	2	1	1
 bulkWrite-replaceOne-hint-unacknowledged.json	2	0	0
 bulkWrite-replaceOne-let.json	0	1	1
 bulkWrite-replaceOne-rawdata.json	1	0	1
-bulkWrite-replaceOne-sort.json	0	1	1
+bulkWrite-replaceOne-sort.json	1	0	1
 bulkWrite-update-hint.json	3	0	0
 bulkWrite-update-validation.json	3	0	0
 bulkWrite-updateMany-dots_and_dollars.json	0	0	4
@@ -61,7 +61,7 @@ bulkWrite-updateOne-hint-unacknowledged.json	2	0	0
 bulkWrite-updateOne-let.json	0	1	1
 bulkWrite-updateOne-pipeline.json	0	1	0
 bulkWrite-updateOne-rawdata.json	0	1	1
-bulkWrite-updateOne-sort.json	0	1	1
+bulkWrite-updateOne-sort.json	1	0	1
 bulkWrite.json	10	0	0
 bypassDocumentValidation.json	4	5	0
 client-bulkWrite-delete-options.json	0	0	2
@@ -122,7 +122,7 @@ find-comment.json	1	2	2
 find-let.json	0	1	1
 find-rawdata.json	1	0	1
 find.json	5	0	0
-findOne.json	1	1	0
+findOne.json	2	0	0
 findOneAndDelete-collation.json	0	1	0
 findOneAndDelete-comment.json	2	0	1
 findOneAndDelete-hint-serverError.json	0	0	2
@@ -169,7 +169,7 @@ replaceOne-hint-unacknowledged.json	2	0	0
 replaceOne-hint.json	2	0	0
 replaceOne-let.json	0	1	1
 replaceOne-rawdata.json	1	0	1
-replaceOne-sort.json	0	1	1
+replaceOne-sort.json	1	0	1
 replaceOne-validation.json	1	0	0
 replaceOne.json	5	0	0
 updateMany-arrayFilters.json	0	3	0
@@ -193,7 +193,7 @@ updateOne-hint.json	2	0	0
 updateOne-let.json	0	1	1
 updateOne-pipeline.json	0	1	0
 updateOne-rawdata.json	1	0	1
-updateOne-sort.json	0	1	1
+updateOne-sort.json	1	0	1
 updateOne-validation.json	1	0	0
 updateOne.json	4	0	0
 
@@ -242,7 +242,6 @@ bulkWrite-replaceOne-let.json	SKIP	BulkWrite replaceOne with let option	needs se
 bulkWrite-replaceOne-let.json	FAIL	BulkWrite replaceOne with let option unsupported (server-side error)	bulkWrite: expected an error, the operation succeeded
 bulkWrite-replaceOne-rawdata.json	SKIP	BulkWrite replaceOne with rawData option	needs server >= 8.2.0
 bulkWrite-replaceOne-sort.json	SKIP	BulkWrite replaceOne with sort option	needs server >= 8.0
-bulkWrite-replaceOne-sort.json	FAIL	BulkWrite replaceOne with sort option unsupported (server-side error)	events client0[0].command.updates[0].sort._id: missing from actual
 bulkWrite-updateMany-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
 bulkWrite-updateMany-dots_and_dollars.json	SKIP	Updating document to set top-level dotted key on 5.0+ server	needs server >= 5.0
 bulkWrite-updateMany-dots_and_dollars.json	SKIP	Updating document to set dollar-prefixed key in embedded doc on 5.0+ server	needs server >= 5.0
@@ -262,7 +261,6 @@ bulkWrite-updateOne-pipeline.json	FAIL	UpdateOne in bulk write using pipelines	M
 bulkWrite-updateOne-rawdata.json	SKIP	BulkWrite updateOne with rawData option	needs server >= 8.2.0
 bulkWrite-updateOne-rawdata.json	FAIL	BulkWrite updateOne with rawData option on less than 8.2.0 - ignore argument	MongoBulkWriteError: update spec requires u
 bulkWrite-updateOne-sort.json	SKIP	BulkWrite updateOne with sort option	needs server >= 8.0
-bulkWrite-updateOne-sort.json	FAIL	BulkWrite updateOne with sort option unsupported (server-side error)	events client0[0].command.updates[0].sort._id: missing from actual
 bypassDocumentValidation.json	FAIL	Aggregate with $out passes bypassDocumentValidation: false	MongoServerError: Unrecognized pipeline stage name: '$out'
 bypassDocumentValidation.json	FAIL	BulkWrite passes bypassDocumentValidation: false	events client0[0].command.bypassDocumentValidation: missing from actual
 bypassDocumentValidation.json	FAIL	FindOneAndReplace passes bypassDocumentValidation: false	events client0[0].command.bypassDocumentValidation: missing from actual
@@ -351,7 +349,6 @@ find-comment.json	SKIP	find with comment does not set comment on getMore - pre 4
 find-let.json	SKIP	Find with let option	needs server >= 5.0
 find-let.json	FAIL	Find with let option unsupported (server-side error)	find: expected an error, the operation succeeded
 find-rawdata.json	SKIP	Find with rawData option	needs server >= 8.2.0
-findOne.json	FAIL	FindOne with filter, sort, and skip	events client0[0].command.sort._id: missing from actual
 findOneAndDelete-collation.json	FAIL	FindOneAndDelete when one document matches with collation	findOneAndDelete: expected a document, got null
 findOneAndDelete-comment.json	SKIP	findOneAndDelete with comment - pre 4.4	needs server <= 4.2.99
 findOneAndDelete-hint-serverError.json	SKIP	*	needs server <= 4.3.3
@@ -416,7 +413,6 @@ replaceOne-let.json	SKIP	ReplaceOne with let option	needs server >= 5.0
 replaceOne-let.json	FAIL	ReplaceOne with let option unsupported (server-side error)	replaceOne: expected an error, the operation succeeded
 replaceOne-rawdata.json	SKIP	ReplaceOne with rawData option	needs server >= 8.2.0
 replaceOne-sort.json	SKIP	ReplaceOne with sort option	needs server >= 8.0
-replaceOne-sort.json	FAIL	replaceOne with sort option unsupported (server-side error)	events client0[0].command.updates[0].sort._id: missing from actual
 updateMany-arrayFilters.json	FAIL	UpdateMany when no documents match arrayFilters	updateMany.modifiedCount: expected 0, got 2
 updateMany-arrayFilters.json	FAIL	UpdateMany when one document matches arrayFilters	updateMany.modifiedCount: expected 1, got 2
 updateMany-arrayFilters.json	FAIL	UpdateMany when multiple documents match arrayFilters	outcome crud-v1.coll[0].y: expected an array, got {"$[i]":{"b":2}}
@@ -447,4 +443,3 @@ updateOne-let.json	FAIL	UpdateOne with let option unsupported (server-side error
 updateOne-pipeline.json	FAIL	UpdateOne using pipelines	MongoServerError: update spec requires u
 updateOne-rawdata.json	SKIP	UpdateOne with rawData option	needs server >= 8.2.0
 updateOne-sort.json	SKIP	UpdateOne with sort option	needs server >= 8.0
-updateOne-sort.json	FAIL	updateOne with sort option unsupported (server-side error)	events client0[0].command.updates[0].sort._id: missing from actual
