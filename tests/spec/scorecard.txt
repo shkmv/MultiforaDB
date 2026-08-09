@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	201 pass	90 fail	196 skip	175 files	0 errored
+total	204 pass	87 fail	196 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -110,8 +110,8 @@ deleteOne.json	3	0	0
 distinct-collation.json	0	1	0
 distinct-comment.json	1	1	1
 distinct-hint.json	0	0	2
-distinct-rawdata.json	0	1	1
-distinct.json	0	2	0
+distinct-rawdata.json	1	0	1
+distinct.json	2	0	0
 estimatedDocumentCount-comment.json	1	1	1
 estimatedDocumentCount-rawdata.json	1	0	1
 estimatedDocumentCount.json	2	1	3
@@ -318,14 +318,11 @@ deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint docum
 deleteOne-let.json	SKIP	deleteOne with let option	needs server >= 5.0
 deleteOne-let.json	FAIL	deleteOne with let option unsupported (server-side error)	deleteOne: expected an error, the operation succeeded
 deleteOne-rawdata.json	SKIP	deleteOne with rawData option	needs server >= 8.2.0
-distinct-collation.json	FAIL	Distinct with a collation	MongoServerError: no such command: 'distinct'
+distinct-collation.json	FAIL	Distinct with a collation	distinct: expected 1 elements, got 2
 distinct-comment.json	SKIP	distinct with document comment	needs server >= 4.4.14
-distinct-comment.json	FAIL	distinct with string comment	MongoServerError: no such command: 'distinct'
+distinct-comment.json	FAIL	distinct with document comment - pre 4.4, server error	distinct: expected an error, the operation succeeded
 distinct-hint.json	SKIP	*	needs server >= 7.1.0
 distinct-rawdata.json	SKIP	distinct with rawData option	needs server >= 8.2.0
-distinct-rawdata.json	FAIL	distinct with rawData option on less than 8.2.0 - ignore argument	MongoServerError: no such command: 'distinct'
-distinct.json	FAIL	Distinct without a filter	MongoServerError: no such command: 'distinct'
-distinct.json	FAIL	Distinct with a filter	MongoServerError: no such command: 'distinct'
 estimatedDocumentCount-comment.json	SKIP	estimatedDocumentCount with document comment	needs server >= 4.4.14
 estimatedDocumentCount-comment.json	FAIL	estimatedDocumentCount with document comment - pre 4.4.14, server error	estimatedDocumentCount: expected an error, the operation succeeded
 estimatedDocumentCount-rawdata.json	SKIP	Estimated document count with rawData option	needs server >= 8.2.0
