@@ -467,7 +467,7 @@ answers, and the trade is only acceptable because the lie is removed first.
 | M1 | **Cursors + wire polish** | getMore / killCursors / batchSize; server-side cursor state with idle timeout; sessions plumbing (lsid accepted) as drivers send it; hello advertisement updates; **`moreToCome` on requests** (see the bug below); command-monitoring assertions in the spec runner | crud spec suite green; e2e green |
 | M2 | **The `aggregate` command surface** | `$out` and `$merge` (7 of the 13 failures), and refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6). The other 6 failures are blocked on M2.5, M4 and M8 — see `docs/M2_DESIGN_REVIEW.md` §7 | `aggregate-*.json`: 0 fail among the 7 reachable cases |
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
-| M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters` (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers (**done**); pipeline-style updates (**done**); then partial + hashed indexes | `tests/spec/positional/` 0 fail (51 cases) and `tests/spec/operators/` 0 fail (125 cases), both recorded from mongod — **green**; the named gate could not see either, see below; remaining crud coverage; e2e3/e2e4 green |
+| M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters` (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); then the implication test that lets a partial index serve a read | `tests/spec/positional/` 0 fail (51), `tests/spec/operators/` 0 fail (125) and `tests/spec/indexes/` 0 fail (42), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
 | M4 | **Sessions + transactions** | logical sessions, snapshot isolation on the mmap engine, write concern at commit | sessions + transactions spec suites green |
 | M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
 | M6 | **Admin/ops commands** | dbStats, collStats, serverStatus, ping, buildInfo, listDatabases filters, dropDatabase durability (log it) | mongosh UX smoke; e2e green |
@@ -1151,7 +1151,35 @@ has to be its own commit with its own re-recorded scorecard.
   to read from a partial index**: it holds a subset, so answering a query from
   it is only correct when the query implies the filter, and that implication
   test is the last step of the row. Too few documents is worse than no index.
-  Left open with it: `hashed.json` is still 0/18.
+
+  **Hashed indexes landed**; `hashed.json` is 18/18, so `tests/spec/indexes/`
+  is 42/42. A hashed component stores a tag byte and a 64-bit hash of the
+  value's *ordinary encoded* bytes — hashing the encoding rather than the
+  value is what makes `{a: 5}` and `{a: 5.0}` one entry for free, because
+  `bson.encode_key` already normalizes numerics through f128 so that the tree
+  can be a memcmp. Collisions are harmless under this file's governing
+  invariant (an index generates candidates; the full filter is re-applied to
+  every one); the single place that would not survive one is uniqueness, which
+  is why `unique` is refused rather than approximated. The planner is the
+  mirror of the partial rule: equality only, because a range or a sort would
+  read a band of leaves ordered by hash, which is an arbitrary set of values.
+
+  **The review's catalog guess was wrong and cost nothing.** It proposed a
+  sixth flags bit for "this key is hashed". Hashed is a property of a *key
+  component*, not of an index — a compound index may hold one hashed
+  component beside range ones — and the per-component direction byte has
+  always been written and has only ever held 0 or 1. A third value costs no
+  format change and `catalog_version` stays 1.
+
+  Recording corrected three more assumptions. `{a: "bogus"}` is 67 with
+  codeName `CannotCreateIndex`, while the two hashed-specific refusals are
+  bare location numbers (31303, 16764) whose codeName is `Location<n>`. An
+  array at a hashed path is 16766 as a per-document **writeError beside
+  `ok: 1`** on an insert or update, and a command error only from
+  `createIndexes` over data that already holds one. And it is refused for a
+  *one-element* array through the path too, which is the case a value count
+  cannot tell apart from a plain subdocument — so the check walks the path
+  rather than counting what it yields.
 
   **`tests/spec/indexes/` is the gate**, recorded red at 3/39 across 42 cases.
   A case there is a *sequence* -- create, insert, read, list -- because an
@@ -1166,6 +1194,41 @@ has to be its own commit with its own re-recorded scorecard.
   answer a query whose predicates *imply* its filter, so until that test
   exists the safe rule is to maintain the index and never read from it. Too
   few documents is the one failure worse than no index at all.
+
+- **What the index corpus caught that was not about indexes: `{a: null}` did
+  not match a missing field.** `find({a: null})` has to match a document with
+  no `a` as well as one holding an explicit null. This server matched only the
+  explicit one — with or without an index — and `{"a.b": null}` matched
+  nothing at all. Two layers already believed otherwise and only the matcher
+  did not: `index.build_entries` stores a missing field as null under a
+  non-sparse index, and `evaluate_index`'s sparse guard exists specifically to
+  stop this query reading an index that skipped those documents, so the guard
+  was defending a behaviour that did not exist. Fixed narrowly, for
+  `$eq`/`$in` and their negations only — a missing field is not null to
+  `$lt`, `$exists` or `$type`. The pinned crud+aggregate scorecard did not
+  move (228/63/196): it does not cover the question.
+
+  Three neighbours were measured at the same time and left alone, each its own
+  item:
+  - **Comparison operators are not type-bracketed.** mongod's `$lt`/`$gt`
+    family only matches values in the same type bracket as the operand; this
+    server compares across the whole BSON order. So `{a: {$lt: 5}}` matches
+    `{a: null}` here and not there, `{a: {$lte: null}}` misses the documents
+    it should match, and `{a: {$not: {$gt: 5}}}` excludes `{a: []}` and
+    `{a: {b: 1}}`. One root cause, four visible divergences, and it is in the
+    shared query path so it is one fix for every command.
+  - **A dotted path through an empty array is treated as absent.**
+    `{"a.b": null}` now matches `{a: []}` here and does not on mongod: an
+    array traversed with no elements yields no values, which mongod does not
+    read as a missing field. Distinguishing the two needs the collector to
+    report that it stepped through an array — the same question
+    `index.array_on_path` answers for hashed components.
+  - **A key-pattern direction may be any non-zero, non-NaN number.** mongod
+    accepts `{a: 2}` and `{a: -0.5}`, takes the sign as the direction and
+    echoes the value back verbatim from `listIndexes`; `{a: 0}` and `{a: NaN}`
+    are 67. This server accepts only ±1 and answers 2 for the rest. Echoing
+    the value back means `IndexKey` would have to carry the raw number, which
+    is why this is not folded into the hashed commit.
 
 - **M3's second corpus is `tests/spec/operators/`.** The eight operators PLAN
   §3 names all answered `bad update` with code 2, one message for every

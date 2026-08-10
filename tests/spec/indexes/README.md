@@ -35,13 +35,21 @@ every case is about which indexes exist, so the recorder drops the collection
 between cases and walks each case's operations in order — stopping at the
 first that throws, which is what a client would see.
 
+Sources are plain JSON, not EJSON, and that costs something worth stating: a
+source cannot name a BSON type the JSON grammar has no syntax for, so `5.0`
+reaches the driver as an int32. Reading them as EJSON was tried and reverted —
+EJSON's wrapper namespace collides with the query operators these sources are
+made of. `{"$regex": "x"}` parses to a `BSONRegExp`, `structuredClone`
+flattens it to `{pattern, options}`, and "a filter using $regex is refused"
+silently became a filter mongod accepts.
+
 ## Where it stands
 
-Recorded against mongod 8.3.7 at 3/39 -- red by construction -- and partial
-indexes have since been driven green:
+Recorded against mongod 8.3.7 at 3/39 -- red by construction -- and both
+halves have since been driven green:
 
 ```
-hashed.json     0 pass   18 fail   0 skip
+hashed.json    18 pass    0 fail   0 skip
 partial.json   24 pass    0 fail   0 skip
 ```
 
@@ -49,6 +57,11 @@ The three that passed at the start were the reads a partial index does not
 change: this server indexed every document, so a query still found
 everything, which is the whole reason the review called the partial gap
 smaller than the `arrayFilters` one.
+
+The last one to go green was not about indexes at all. `find({a: null})` has
+to match a document with no `a`, and this server matched only an explicit
+null — with or without an index. No other test in the repository asks, and
+the pinned crud+aggregate scorecard did not move when it was fixed.
 
 ## What recording it settled
 
@@ -78,3 +91,17 @@ And what it confirmed:
 | a key direction that is not 1, -1 or `"hashed"` | 67 |
 | a hashed index beside an ascending one on the same field | both exist |
 | a range query or a sort over a hashed field | still correct — the planner declines the index rather than misusing it |
+
+And what implementing hashed then measured, none of which the review had:
+
+| | mongod |
+|---|---|
+| `codeName` for 31303 and 16764 | `Location31303` / `Location16764` — bare location numbers with no name |
+| `codeName` for `{a: "bogus"}` | `CannotCreateIndex`, the named 67 |
+| 16766 on an insert or update | a per-document **writeError beside `ok: 1`**, so the rest of the batch lands |
+| 16766 from `createIndexes` | a command error, over data that already holds an array |
+| a *one-element* array through the path | refused too — the case a value count cannot tell apart from a plain subdocument |
+| an empty array at the path | refused |
+| an array *inside* a subdocument at the path | fine — only the path itself matters |
+| `hashed` with `expireAfterSeconds`, or with a partial filter | both allowed |
+| a direction that is any non-zero, non-NaN number | allowed, sign taken as the direction, value echoed verbatim — this server takes only ±1 (PLAN §6) |

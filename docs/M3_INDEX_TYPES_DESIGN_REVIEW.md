@@ -152,6 +152,32 @@ sixth "this key is hashed" — old files never set them and read back
 identically, so `catalog_version` stays 1. That is the same argument the free
 list used for its own format change and it holds here for the same reason.
 
+## Outcome
+
+Steps 1–4 landed in that order. `tests/spec/indexes/` is 42/42.
+
+Three things this review got wrong, kept here because the point of writing it
+before the code was to find out which parts would not survive contact:
+
+1. **`$in` in a partial filter is allowed.** §4 listed it with `$ne` and
+   `$regex`. Recording it said otherwise.
+2. **The same key with a different filter is IndexKeySpecsConflict (86)**, not
+   the 67 §4 implied — the filter is part of *which documents* the index is
+   over, not of how it behaves, and mongod splits the two codes on exactly
+   that line.
+3. **Hashed needs no flags bit.** §5 proposed a sixth one. Hashed belongs to a
+   key *component*, not to an index, and the per-component direction byte the
+   catalog has always written has only ever held 0 or 1 — so a third value
+   costs no format change and `catalog_version` stays 1, which is the same
+   conclusion by a better route.
+
+And one thing the corpus found that this review had no reason to look for:
+`find({a: null})` did not match a document with no `a`, index or no index. See
+PLAN §6.
+
+Step 5, the implication test, is still open. Until it exists a partial index
+is maintained, enforces `unique`, and is never read from.
+
 ## 6. Not covered
 
 Neither `$or` in a partial filter beyond accepting it, nor `2dsphere`, `text`,
