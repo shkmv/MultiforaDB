@@ -10,6 +10,14 @@ Everything below was measured on 2026-08-10 against mongod 8.3.7 on
 `:27099` and this server at `5942f5e` on `:27020`, running the identical
 probe against both.
 
+**Outcome.** All of it landed, in the order §6 recommended: the refusal
+(`f04e712`), the corpus (`e5a84c0`), then the implementation in two commits.
+The corpus is 51/51 and the pinned crud scorecard moved 204 → 218. Two of the
+review's own guesses were wrong and the corpus caught both — a reused
+identifier is accepted, and `$[]` in first position answers the array-filter
+message rather than the `$` one. The divergences that remain are listed in
+PLAN §6 under the M3 gate; this document is not the place to track them.
+
 ---
 
 ## 1. The plan names a feature; the measurement found data loss
