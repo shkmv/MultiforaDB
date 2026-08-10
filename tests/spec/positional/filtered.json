@@ -1,0 +1,2000 @@
+{
+  "description": "filtered",
+  "schemaVersion": "1.4",
+  "createEntities": [
+    {
+      "client": {
+        "id": "client0"
+      }
+    },
+    {
+      "database": {
+        "id": "database0",
+        "client": "client0",
+        "databaseName": "positional-corpus"
+      }
+    },
+    {
+      "collection": {
+        "id": "collection0",
+        "database": "database0",
+        "collectionName": "coll"
+      }
+    }
+  ],
+  "initialData": [
+    {
+      "collectionName": "coll",
+      "databaseName": "positional-corpus",
+      "documents": [
+        {
+          "_id": 1,
+          "y": [
+            {
+              "b": 3
+            },
+            {
+              "b": 1
+            }
+          ]
+        },
+        {
+          "_id": 2,
+          "y": [
+            {
+              "b": 0
+            },
+            {
+              "b": 1
+            }
+          ]
+        },
+        {
+          "_id": 3,
+          "y": [
+            {
+              "b": 5,
+              "c": [
+                {
+                  "d": 2
+                },
+                {
+                  "d": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "description": "one element matches the filter",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 2
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "no element matches the filter",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 4
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 0,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "every element of the array matches",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": {
+                  "$gte": 0
+                }
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 2
+                },
+                {
+                  "b": 2
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "updateMany where no document has a matching element",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateMany",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 4
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 3,
+            "modifiedCount": 0,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "updateMany where one document has a matching element",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateMany",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 3,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 2
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "updateMany where several documents match",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateMany",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 1
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 3,
+            "modifiedCount": 2,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 2
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 2
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "two identifiers down a nested path",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {
+              "_id": 3
+            },
+            "update": {
+              "$set": {
+                "y.$[i].c.$[j].d": 0
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 5
+              },
+              {
+                "j.d": 2
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 0
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "the outer identifier matches nothing, so the inner never runs",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {
+              "_id": 3
+            },
+            "update": {
+              "$set": {
+                "y.$[i].c.$[j].d": 0
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 99
+              },
+              {
+                "j.d": 2
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 0,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "findOneAndUpdate returns the document and reports the array",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "findOneAndUpdate",
+          "arguments": {
+            "filter": {
+              "_id": 1
+            },
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ],
+            "returnDocument": "after"
+          },
+          "expectResult": {
+            "_id": 1,
+            "y": [
+              {
+                "b": 2
+              },
+              {
+                "b": 1
+              }
+            ]
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 2
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$inc through an identifier adds to the element",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {
+              "_id": 1
+            },
+            "update": {
+              "$inc": {
+                "y.$[i].b": 10
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 13
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$unset through an identifier removes the element's field",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "deleteMany",
+          "arguments": {
+            "filter": {}
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "insertMany",
+          "arguments": {
+            "documents": [
+              {
+                "_id": 1,
+                "y": [
+                  {
+                    "b": 3,
+                    "e": 9
+                  },
+                  {
+                    "b": 1
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$unset": {
+                "y.$[i].e": ""
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an identifier as the leaf replaces the whole element",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {
+              "_id": 1
+            },
+            "update": {
+              "$set": {
+                "y.$[i]": {
+                  "replaced": true
+                }
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "replaced": true
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "a filter reaching a nested field of the element",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "deleteMany",
+          "arguments": {
+            "filter": {}
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "insertMany",
+          "arguments": {
+            "documents": [
+              {
+                "_id": 1,
+                "y": [
+                  {
+                    "b": {
+                      "q": 1
+                    }
+                  },
+                  {
+                    "b": {
+                      "q": 2
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b.q": 0
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b.q": 2
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": {
+                    "q": 1
+                  }
+                },
+                {
+                  "b": {
+                    "q": 0
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an array of scalars, filtered on the identifier itself",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "deleteMany",
+          "arguments": {
+            "filter": {}
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "insertMany",
+          "arguments": {
+            "documents": [
+              {
+                "_id": 1,
+                "y": [
+                  1,
+                  2,
+                  3,
+                  2
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i]": 9
+              }
+            },
+            "arrayFilters": [
+              {
+                "i": 2
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                1,
+                9,
+                3,
+                9
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an identifier used twice in one path",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "deleteMany",
+          "arguments": {
+            "filter": {}
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "insertMany",
+          "arguments": {
+            "documents": [
+              {
+                "_id": 1,
+                "y": [
+                  {
+                    "c": [
+                      {
+                        "d": 1
+                      },
+                      {
+                        "d": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].c.$[i].d": 0
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.d": 1
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 0,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "c": [
+                    {
+                      "d": 1
+                    },
+                    {
+                      "d": 2
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an identifier naming no array filter is refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[k].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 2
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an identifier with no arrayFilters at all is refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            }
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 2
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an array filter the update never uses is refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "two array filters with the same identifier are refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              },
+              {
+                "i.b": 1
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an array filter with no top-level field is refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {}
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an array filter with two top-level fields is refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3,
+                "j.b": 1
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an identifier that is not a lowercase alphanumeric name is refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[1x].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "1x.b": 3
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 2
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an identifier in first position is refused",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "$[i]": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i": 1
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 2
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": [
+                {
+                  "b": 3
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "the path's array does not exist",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "deleteMany",
+          "arguments": {
+            "filter": {}
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "insertMany",
+          "arguments": {
+            "documents": [
+              {
+                "_id": 1,
+                "z": 1
+              }
+            ]
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 2
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "z": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "the path names something that is not an array",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "deleteMany",
+          "arguments": {
+            "filter": {}
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "insertMany",
+          "arguments": {
+            "documents": [
+              {
+                "_id": 1,
+                "y": 5
+              }
+            ]
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {},
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 2
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "y": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "an upsert gets no special case",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "deleteMany",
+          "arguments": {
+            "filter": {}
+          }
+        },
+        {
+          "object": "collection0",
+          "name": "updateOne",
+          "arguments": {
+            "filter": {
+              "k": 1
+            },
+            "update": {
+              "$set": {
+                "y.$[i].b": 2
+              }
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ],
+            "upsert": true
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 2
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": []
+        }
+      ]
+    },
+    {
+      "description": "arrayFilters alongside a replacement",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "replaceOne",
+          "arguments": {
+            "filter": {
+              "_id": 1
+            },
+            "replacement": {
+              "z": 1
+            },
+            "arrayFilters": [
+              {
+                "i.b": 3
+              }
+            ]
+          },
+          "expectResult": {
+            "matchedCount": 1,
+            "modifiedCount": 1,
+            "upsertedCount": 0
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "collectionName": "coll",
+          "databaseName": "positional-corpus",
+          "documents": [
+            {
+              "_id": 1,
+              "z": 1
+            },
+            {
+              "_id": 2,
+              "y": [
+                {
+                  "b": 0
+                },
+                {
+                  "b": 1
+                }
+              ]
+            },
+            {
+              "_id": 3,
+              "y": [
+                {
+                  "b": 5,
+                  "c": [
+                    {
+                      "d": 2
+                    },
+                    {
+                      "d": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
