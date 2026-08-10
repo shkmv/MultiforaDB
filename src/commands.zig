@@ -4308,6 +4308,11 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "TypeMismatch",
             "The argument to $each in $addToSet must be an array",
         ) else return bad_value(reply, "The argument to $each in $push must be an array"),
+        error.BadPushModifier => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Unrecognized or invalid $push modifier '{s}' at field '{s}'",
+            .{ diag.segment, diag.path },
+        )),
         error.PathNotViable => return reply.put_error(
             @intFromEnum(ErrorCode.path_not_viable),
             "PathNotViable",
