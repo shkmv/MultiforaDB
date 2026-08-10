@@ -1123,6 +1123,32 @@ has to be its own commit with its own re-recorded scorecard.
     agrees. Worth one commit, and it needs its own measurements first: the
     padding case (`y.3.b` past the end) is a *legal* creation on mongod, so
     the fix is not "refuse a non-document element".
+- **`partialFilterExpression` was accepted and ignored**, and that made
+  `unique` mean the wrong thing. An index built over every document instead of
+  the filtered subset still answers reads correctly -- it holds a superset,
+  never a subset -- but a *unique* one then rejects inserts mongod accepts:
+
+  ```js
+  createIndex({a: 1}, {unique: true, partialFilterExpression: {t: true}})
+  insertMany([{a: 1, t: false}, {a: 1, t: false}])
+  // mongod: accepted, neither document is in the index
+  // ours:   E11000 duplicate key error
+  ```
+
+  Unique-within-a-subset is the whole point of the option, so every use of it
+  was a legal insert refused. Refused at creation now, on the same judgement
+  `cmd_update` already makes about an update spec's `sort`. Nothing in the
+  repository covered this row: the pinned suite is crud and aggregate, and
+  neither `e2e5.js` nor `e2e6.js` writes a partial or hashed spec. Hashed, by
+  contrast, was honestly missing -- refused, with the wrong code (2 where
+  mongod says 67) but the right answer.
+
+  `docs/M3_INDEX_TYPES_DESIGN_REVIEW.md` measures both features' rules and
+  argues the planner rule that decides the design: a partial index may only
+  answer a query whose predicates *imply* its filter, so until that test
+  exists the safe rule is to maintain the index and never read from it. Too
+  few documents is the one failure worse than no index at all.
+
 - **M3's second corpus is `tests/spec/operators/`.** The eight operators PLAN
   §3 names all answered `bad update` with code 2, one message for every
   question — and `$push`'s `$slice`, `$position` and `$sort` were parsed,
