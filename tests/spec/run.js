@@ -44,9 +44,9 @@ function opt(name, dflt) {
 }
 const VERBOSE = !!opt('verbose', false);
 // The corpus. Defaults to the pinned crud suite; `--suite-dir` points the same
-// runner at another one, which is how `tests/spec/aggregate/` and
-// `tests/spec/positional/` are run -- both exist because the pinned suite has
-// a hole where a whole feature should be. Sharing
+// runner at another one, which is how `tests/spec/aggregate/`,
+// `tests/spec/positional/` and `tests/spec/operators/` are run -- each exists
+// because the pinned suite has a hole where a whole feature should be. Sharing
 // the runner rather than writing a second one is the point: the entity model,
 // the matchers, the skip accounting and `expectEvents` all come for free, and a
 // second runner would drift from this one exactly where it mattered.
