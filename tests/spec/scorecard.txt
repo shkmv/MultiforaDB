@@ -209,9 +209,9 @@ aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
 aggregate-write-readPreference.json	SKIP	*	needs topology replicaset/sharded/load-balanced
 aggregate.json	SKIP	aggregate with a document comment - pre 4.4	needs server <= 4.2.99
 aggregate.json	SKIP	aggregate with comment does not set comment on getMore - pre 4.4	needs server <= 4.3.99
-bulkWrite-arrayFilters.json	FAIL	BulkWrite updateOne with arrayFilters	outcome crud-tests.test[0].y: expected an array, got {"$[i]":{"b":2}}
-bulkWrite-arrayFilters.json	FAIL	BulkWrite updateMany with arrayFilters	outcome crud-tests.test[0].y: expected an array, got {"$[i]":{"b":2}}
-bulkWrite-arrayFilters.json	FAIL	BulkWrite with arrayFilters	bulkWrite.modifiedCount: expected 3, got 2
+bulkWrite-arrayFilters.json	FAIL	BulkWrite updateOne with arrayFilters	MongoBulkWriteError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+bulkWrite-arrayFilters.json	FAIL	BulkWrite updateMany with arrayFilters	MongoBulkWriteError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+bulkWrite-arrayFilters.json	FAIL	BulkWrite with arrayFilters	MongoBulkWriteError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
 bulkWrite-collation.json	FAIL	BulkWrite with delete operations and collation	bulkWrite.deletedCount: expected 4, got 0
 bulkWrite-collation.json	FAIL	BulkWrite with update operations and collation	bulkWrite.matchedCount: expected 6, got 2
 bulkWrite-comment.json	SKIP	BulkWrite with comment - pre 4.4	needs server <= 4.2.99
@@ -361,9 +361,9 @@ findOneAndReplace-upsert.json	FAIL	FindOneAndReplace when no documents match wit
 findOneAndReplace-upsert.json	FAIL	FindOneAndReplace when no documents match with id specified with upsert returning the document after modification	findOneAndReplace: expected a document, got null
 findOneAndReplace.json	FAIL	FindOneAndReplace when many documents match returning the document after modification	findOneAndReplace.x: expected 32, got 22
 findOneAndReplace.json	FAIL	FindOneAndReplace when one document matches returning the document after modification	findOneAndReplace.x: expected 32, got 22
-findOneAndUpdate-arrayFilters.json	FAIL	FindOneAndUpdate when no document matches arrayFilters	outcome crud-v1.coll[0].y: expected an array, got {"$[i]":{"b":2}}
-findOneAndUpdate-arrayFilters.json	FAIL	FindOneAndUpdate when one document matches arrayFilters	outcome crud-v1.coll[0].y: expected an array, got {"$[i]":{"b":2}}
-findOneAndUpdate-arrayFilters.json	FAIL	FindOneAndUpdate when multiple documents match arrayFilters	outcome crud-v1.coll[0].y: expected an array, got {"$[i]":{"b":2}}
+findOneAndUpdate-arrayFilters.json	FAIL	FindOneAndUpdate when no document matches arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+findOneAndUpdate-arrayFilters.json	FAIL	FindOneAndUpdate when one document matches arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+findOneAndUpdate-arrayFilters.json	FAIL	FindOneAndUpdate when multiple documents match arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
 findOneAndUpdate-collation.json	FAIL	FindOneAndUpdate when many documents match with collation returning the document before modification	findOneAndUpdate: expected a document, got null
 findOneAndUpdate-comment.json	FAIL	findOneAndUpdate with string comment	MongoServerError: update must be a document
 findOneAndUpdate-comment.json	FAIL	findOneAndUpdate with document comment	MongoServerError: update must be a document
@@ -403,9 +403,9 @@ replaceOne-let.json	SKIP	ReplaceOne with let option	needs server >= 5.0
 replaceOne-let.json	FAIL	ReplaceOne with let option unsupported (server-side error)	replaceOne: expected an error, the operation succeeded
 replaceOne-rawdata.json	SKIP	ReplaceOne with rawData option	needs server >= 8.2.0
 replaceOne-sort.json	SKIP	ReplaceOne with sort option	needs server >= 8.0
-updateMany-arrayFilters.json	FAIL	UpdateMany when no documents match arrayFilters	updateMany.modifiedCount: expected 0, got 2
-updateMany-arrayFilters.json	FAIL	UpdateMany when one document matches arrayFilters	updateMany.modifiedCount: expected 1, got 2
-updateMany-arrayFilters.json	FAIL	UpdateMany when multiple documents match arrayFilters	outcome crud-v1.coll[0].y: expected an array, got {"$[i]":{"b":2}}
+updateMany-arrayFilters.json	FAIL	UpdateMany when no documents match arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+updateMany-arrayFilters.json	FAIL	UpdateMany when one document matches arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+updateMany-arrayFilters.json	FAIL	UpdateMany when multiple documents match arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
 updateMany-collation.json	FAIL	UpdateMany when many documents match with collation	updateMany.matchedCount: expected 2, got 1
 updateMany-comment.json	SKIP	UpdateMany with comment - pre 4.4	needs server <= 4.2.99
 updateMany-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
@@ -416,11 +416,11 @@ updateMany-let.json	SKIP	updateMany with let option	needs server >= 5.0
 updateMany-let.json	FAIL	updateMany with let option unsupported (server-side error)	updateMany: error message "update spec requires u" does not contain "'update.let' is an unknown field"
 updateMany-pipeline.json	FAIL	UpdateMany using pipelines	MongoServerError: update spec requires u
 updateMany-rawdata.json	SKIP	updateMany with rawData option	needs server >= 8.2.0
-updateOne-arrayFilters.json	FAIL	UpdateOne when no document matches arrayFilters	updateOne.modifiedCount: expected 0, got 1
-updateOne-arrayFilters.json	FAIL	UpdateOne when one document matches arrayFilters	outcome crud-v1.coll[0].y: expected an array, got {"$[i]":{"b":2}}
-updateOne-arrayFilters.json	FAIL	UpdateOne when multiple documents match arrayFilters	outcome crud-v1.coll[0].y: expected an array, got {"$[i]":{"b":2}}
-updateOne-arrayFilters.json	FAIL	UpdateOne when no documents match multiple arrayFilters	updateOne.modifiedCount: expected 0, got 1
-updateOne-arrayFilters.json	FAIL	UpdateOne when one document matches multiple arrayFilters	outcome crud-v1.coll[2].y: expected an array, got {"$[i]":{"c":{"$[j]":{"d":0}}}}
+updateOne-arrayFilters.json	FAIL	UpdateOne when no document matches arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+updateOne-arrayFilters.json	FAIL	UpdateOne when one document matches arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+updateOne-arrayFilters.json	FAIL	UpdateOne when multiple documents match arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].b' is not implemented by this server
+updateOne-arrayFilters.json	FAIL	UpdateOne when no documents match multiple arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].c.$[j].d' is not implemented by this server
+updateOne-arrayFilters.json	FAIL	UpdateOne when one document matches multiple arrayFilters	MongoServerError: the positional operator '$[i]' in path 'y.$[i].c.$[j].d' is not implemented by this server
 updateOne-collation.json	FAIL	UpdateOne when one document matches with collation	updateOne.matchedCount: expected 1, got 0
 updateOne-comment.json	SKIP	UpdateOne with comment - pre 4.4	needs server <= 4.2.99
 updateOne-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
