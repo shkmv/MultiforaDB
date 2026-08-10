@@ -4272,6 +4272,42 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 .{ if (std.mem.eql(u8, diag.segment, "$inc")) "increment" else "multiply", diag.path },
             ),
         ),
+        error.NotAnArrayField => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Cannot apply {s} to non-array field. Field named '{s}' has non-array type",
+            .{ diag.segment, diag.path },
+        )),
+        error.NotAnArrayPathElement => return reply.put_error(
+            @intFromEnum(ErrorCode.type_mismatch),
+            "TypeMismatch",
+            try std.fmt.allocPrint(
+                arena,
+                "Path '{s}' contains an element of non-array type",
+                .{diag.path},
+            ),
+        ),
+        // mongod has two sentences here -- "$pop expects 1 or -1, found: 2"
+        // and "Expected a number in: t: \"x\"" -- both code 9, and both about
+        // an argument that is not one of the two values `$pop` takes. One
+        // sentence covering both says the same thing without rendering the
+        // operand, which no formatter here does.
+        error.BadPopArgument => return failed_to_parse(reply, try std.fmt.allocPrint(
+            arena,
+            "$pop expects 1 or -1, at field '{s}'",
+            .{diag.path},
+        )),
+        error.PullAllNeedsArray => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "$pullAll requires an array argument but was given a {s}",
+            .{diag.other},
+        )),
+        // `$push` and `$addToSet` disagree about the code for the identical
+        // mistake: 2 and 14. Measured on both, and not derivable from either.
+        error.BadEach => if (std.mem.eql(u8, diag.segment, "$addToSet")) return reply.put_error(
+            @intFromEnum(ErrorCode.type_mismatch),
+            "TypeMismatch",
+            "The argument to $each in $addToSet must be an array",
+        ) else return bad_value(reply, "The argument to $each in $push must be an array"),
         error.PathNotViable => return reply.put_error(
             @intFromEnum(ErrorCode.path_not_viable),
             "PathNotViable",
