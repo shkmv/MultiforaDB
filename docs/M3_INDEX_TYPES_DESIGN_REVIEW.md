@@ -154,7 +154,8 @@ list used for its own format change and it holds here for the same reason.
 
 ## Outcome
 
-Steps 1–4 landed in that order. `tests/spec/indexes/` is 42/42.
+All five steps landed in that order, which closes M3's row.
+`tests/spec/indexes/` is 48/48.
 
 Three things this review got wrong, kept here because the point of writing it
 before the code was to find out which parts would not survive contact:
@@ -175,8 +176,22 @@ And one thing the corpus found that this review had no reason to look for:
 `find({a: null})` did not match a document with no `a`, index or no index. See
 PLAN §6.
 
-Step 5, the implication test, is still open. Until it exists a partial index
-is maintained, enforces `unique`, and is never read from.
+And one thing §4 asserted without saying how: the implication test itself. It
+turned out not to need a comparison of its own. Every operator
+`check_partial_filter` admits is *existential* — "some value at this path
+satisfies it" — so when the query pins a value, running the real matcher
+against a stand-in document holding it settles `$eq`, `$in`, `$type`,
+`$exists` and the bounds together. Only two shapes escape that argument (an
+array value, whose elements a real document need not have; and null, which
+also matches a document with no such field), and only ranges need reasoning
+of their own.
+
+The unnoticed half was the gates. A corpus recorded from mongod can see an
+implication test that says *yes* too readily — the answer loses documents —
+but not one that never says yes at all, because no client can observe which
+index a read used. Measured: forcing the test true takes `partial.json` to
+23/7; forcing it false leaves it 30/30. The unit test on `plan()` is the only
+thing that sees the feature work.
 
 ## 6. Not covered
 

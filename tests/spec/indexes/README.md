@@ -50,7 +50,7 @@ halves have since been driven green:
 
 ```
 hashed.json    18 pass    0 fail   0 skip
-partial.json   24 pass    0 fail   0 skip
+partial.json   30 pass    0 fail   0 skip
 ```
 
 The three that passed at the start were the reads a partial index does not
@@ -62,6 +62,24 @@ The last one to go green was not about indexes at all. `find({a: null})` has
 to match a document with no `a`, and this server matched only an explicit
 null — with or without an index. No other test in the repository asks, and
 the pinned crud+aggregate scorecard did not move when it was fixed.
+
+## What this corpus cannot see
+
+Six of `partial.json`'s cases exist for the implication test — the rule that
+lets a partial index answer a read — and it is worth being exact about what
+they guard, because it is only half of it.
+
+A partial index holds a subset, so reading from one the query does not imply
+returns **too few** documents, and that is an answer a result comparison
+catches. It was measured: forcing the implication test to always say yes takes
+this file to 23 pass / 7 fail, every failure reading "expected N, got N-1".
+
+The other direction is invisible here. Forcing it to always say *no* — the
+behaviour before the test existed, where a partial index was maintained and
+never read — leaves this file at **30 pass / 0 fail**. No client can observe
+which index a read used, and this server has no `explain`. So the corpus
+guards soundness and a unit test on `plan()` is the only thing that sees the
+feature work at all.
 
 ## What recording it settled
 
