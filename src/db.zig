@@ -1650,7 +1650,16 @@ pub const Engine = struct {
 
         if (coll.find_index(ix.name)) |existing| {
             if (index.Index.spec_equal(existing, ix)) return existing;
-            return error.IndexOptionsConflict;
+            // mongod splits the two, measured: a differing option under the
+            // same name is IndexOptionsConflict (85), and a differing
+            // *filter* is IndexKeySpecsConflict (86) -- the filter is part of
+            // which documents the index is over, not of how it behaves.
+            const filter_differs = (existing.partial == null) != (ix.partial == null) or
+                (existing.partial != null and bson.compare(
+                    .{ .doc = existing.partial.?.pairs },
+                    .{ .doc = ix.partial.?.pairs },
+                ) != .eq);
+            return if (filter_differs) error.IndexKeySpecsConflict else error.IndexOptionsConflict;
         }
 
         // Build entries over the existing documents (the index is not
@@ -2297,10 +2306,17 @@ pub const Engine = struct {
                         ix.dbg_root();
                         @panic("unreachable index entries");
                     }
-                    if (ix.sparse or ix.multikey) continue;
+                    // Three shapes hold fewer entries than there are
+                    // documents, by design: a sparse index skips a missing
+                    // path, a multikey one has no fixed ratio at all, and a
+                    // partial one holds only what its filter selects. Every
+                    // other index covers the collection, and an open that
+                    // produced less than that has lost entries.
+                    if (ix.sparse or ix.multikey or ix.partial != null) continue;
                     assert_msg(
                         ix.count() >= coll.doc_count,
-                        "a non-sparse index must cover every document after an open",
+                        "an index that is not sparse, multikey or partial must cover every " ++
+                            "document after an open",
                     );
                 }
             }
@@ -2486,8 +2502,19 @@ pub const Engine = struct {
         if (ix.sparse) flags |= 2;
         if (ix.multikey) flags |= 4;
         if (ix.ttl != null) flags |= 8;
+        // A fifth bit, and the format stays version 1: a file written before
+        // partial indexes existed never sets it, so it reads back exactly as
+        // it did. Same argument the free list used for its own change.
+        if (ix.partial != null) flags |= 16;
         try out.append(gpa, flags);
         try put_u64(gpa, out, @bitCast(ix.ttl orelse 0));
+        if (ix.partial) |d| {
+            const bytes = try bson.serialize_value(gpa, .{ .doc = d.pairs });
+            defer gpa.free(bytes);
+            // `serialize_value` prefixes the element type tag; the document
+            // body is what `Document.parse` reads back.
+            try put_bytes(gpa, out, bytes[1..]);
+        }
         try put_u32(gpa, out, ix.root);
         try put_u32(gpa, out, ix.first_leaf);
         try put_u32(gpa, out, ix.leaf_count);
@@ -2605,6 +2632,16 @@ pub const Engine = struct {
         }
         const flags = try r.read_byte();
         const ttl_raw: i64 = @bitCast(try r.read_u64());
+        // Read in the same order it was written, and *before* the identity
+        // swap below: a corrupt filter has to fail with the index untouched.
+        var partial_doc: ?bson.Document = null;
+        errdefer if (partial_doc) |*d| d.deinit();
+        var partial_pairs: ?[]const bson.Pair = null;
+        if (flags & 16 != 0) {
+            partial_doc = try bson.Document.parse(gpa, try r.read_bytes());
+            partial_pairs = partial_doc.?.pairs;
+        }
+        defer if (partial_doc) |*d| d.deinit();
 
         const new_name = try gpa.dupe(u8, name);
         errdefer gpa.free(new_name);
@@ -2619,6 +2656,7 @@ pub const Engine = struct {
         ix.sparse = flags & 2 != 0;
         ix.multikey = flags & 4 != 0;
         ix.ttl = if (flags & 8 != 0) ttl_raw else null;
+        if (flags & 16 != 0) try ix.set_partial(gpa, partial_pairs.?);
         ix.root = try r.read_u32();
         ix.first_leaf = try r.read_u32();
         ix.leaf_count = try r.read_u32();
@@ -5932,4 +5970,125 @@ test "the epochs that invalidate a cursor move exactly when they must" {
     try coll.id_index.reset_tree(gpa);
     try testing.expect(coll.id_index.epoch != index_before);
     engine.unlock();
+}
+
+/// An index spec with a `partialFilterExpression`, which `index_spec` has no
+/// parameter for -- the filter is the only option that is a document.
+fn partial_index_spec(
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    name: []const u8,
+    unique: bool,
+    filter_key: []const u8,
+    filter_value: bson.Value,
+) !bson.Document {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const key = try a.alloc(bson.Pair, 1);
+    key[0] = .{ .key = try a.dupe(u8, path), .value = .{ .int32 = 1 } };
+    const filter = try a.alloc(bson.Pair, 1);
+    filter[0] = .{ .key = try a.dupe(u8, filter_key), .value = filter_value };
+    const pairs = try a.alloc(bson.Pair, 4);
+    pairs[0] = .{ .key = try a.dupe(u8, "key"), .value = .{ .doc = key } };
+    pairs[1] = .{ .key = try a.dupe(u8, "name"), .value = .{ .string = try a.dupe(u8, name) } };
+    pairs[2] = .{ .key = try a.dupe(u8, "unique"), .value = .{ .bool = unique } };
+    pairs[3] = .{ .key = try a.dupe(u8, "partialFilterExpression"), .value = .{ .doc = filter } };
+    return .{ .arena = arena, .pairs = pairs };
+}
+
+fn doc_at(gpa: std.mem.Allocator, id: i32, a_val: i32, t: bool) !bson.Document {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const al = arena.allocator();
+    const pairs = try al.alloc(bson.Pair, 3);
+    pairs[0] = .{ .key = try al.dupe(u8, "_id"), .value = .{ .int32 = id } };
+    pairs[1] = .{ .key = try al.dupe(u8, "a"), .value = .{ .int32 = a_val } };
+    pairs[2] = .{ .key = try al.dupe(u8, "t"), .value = .{ .bool = t } };
+    return .{ .arena = arena, .pairs = pairs };
+}
+
+test "a unique partial index constrains only the documents its filter selects" {
+    // The row the whole feature exists for, and the one this server used to
+    // get wrong in the direction that refuses legal writes.
+    //
+    // Mutation check: delete the `self.partial` block in `build_entries` and
+    // the first insert pair goes red with E11000 -- which is exactly the
+    // answer this server gave before the filter was honoured.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        var spec = try partial_index_spec(gpa, "a", "a_1", true, "t", .{ .bool = true });
+        defer spec.deinit();
+        try engine.lock();
+        defer engine.unlock();
+        _ = try engine.create_index("app", "acct", &spec);
+
+        // Two documents with the same `a`, both outside the filter: accepted,
+        // because neither is in the index at all.
+        for ([_]i32{ 1, 2 }) |id| {
+            var doc = try doc_at(gpa, id, 7, false);
+            defer doc.deinit();
+            try engine.insert("app", "acct", &doc, &env.gen);
+        }
+        const coll = engine.get_collection("app", "acct").?;
+        try testing.expectEqual(@as(usize, 2), coll.id_index.count());
+        try testing.expectEqual(@as(usize, 0), coll.indexes.items[0].count());
+
+        // The same value inside the filter: the first is indexed, the second
+        // collides.
+        var inside = try doc_at(gpa, 3, 9, true);
+        defer inside.deinit();
+        try engine.insert("app", "acct", &inside, &env.gen);
+        try testing.expectEqual(@as(usize, 1), coll.indexes.items[0].count());
+        var dup = try doc_at(gpa, 4, 9, true);
+        defer dup.deinit();
+        try testing.expectError(error.DuplicateKeyIndex, engine.insert("app", "acct", &dup, &env.gen));
+
+        // A document leaving the filter frees the value it held. This is the
+        // half that needs the insert and the remove path to agree about which
+        // documents the index holds -- they do, because both go through
+        // `build_entries`.
+        var left = try doc_at(gpa, 3, 9, false);
+        defer left.deinit();
+        _ = try engine.replace("app", "acct", &left, &env.gen);
+        try testing.expectEqual(@as(usize, 0), coll.indexes.items[0].count());
+        var retake = try doc_at(gpa, 5, 9, true);
+        defer retake.deinit();
+        try engine.insert("app", "acct", &retake, &env.gen);
+        try testing.expectEqual(@as(usize, 1), coll.indexes.items[0].count());
+
+        try engine.checkpoint();
+    }
+
+    // The filter is part of the index, so it has to come back with it: a
+    // reopen that forgot it would index every document and start refusing the
+    // writes above. Mutation check: drop the flag bit in
+    // `write_index_catalog` and this reopen sees an index over 4 documents.
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        const coll = engine.get_collection("app", "acct").?;
+        try testing.expectEqual(@as(usize, 1), coll.indexes.items.len);
+        const ix = coll.indexes.items[0];
+        try testing.expect(ix.partial != null);
+        try testing.expectEqual(@as(usize, 1), ix.count());
+
+        try engine.lock();
+        defer engine.unlock();
+        var dup = try doc_at(gpa, 6, 9, true);
+        defer dup.deinit();
+        try testing.expectError(error.DuplicateKeyIndex, engine.insert("app", "acct", &dup, &env.gen));
+        var outside = try doc_at(gpa, 7, 9, false);
+        defer outside.deinit();
+        try engine.insert("app", "acct", &outside, &env.gen);
+    }
 }

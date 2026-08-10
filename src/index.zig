@@ -194,6 +194,14 @@ pub const Index = struct {
     /// carries the setting. Always within
     /// [0, max_expire_after_seconds] — parse_spec is the only producer.
     ttl: ?i64,
+    /// The `partialFilterExpression` this index was created with, or null.
+    /// Owns its arena.
+    ///
+    /// Consulted in exactly one place -- `build_entries` -- which is what
+    /// keeps the insert and the remove path from ever disagreeing about which
+    /// documents this index holds. A filter applied on one side and not the
+    /// other would leave entries pointing at documents that are gone.
+    partial: ?bson.Document,
     multikey: bool,
 
     // -- the tree ----------------------------------------------------------
@@ -270,6 +278,7 @@ pub const Index = struct {
             .unique = unique,
             .sparse = sparse,
             .ttl = ttl,
+            .partial = null,
             .multikey = false,
             .pager = pager,
             .node_pages = .empty,
@@ -321,6 +330,21 @@ pub const Index = struct {
         for (self.keys) |k| gpa.free(k.path);
         gpa.free(self.keys);
         gpa.free(self.name);
+        if (self.partial) |*d| d.deinit();
+    }
+
+    /// Attach a partial filter after construction.
+    ///
+    /// A separate call rather than an `init` parameter because `init` has nine
+    /// call sites and eight of them are harnesses that will never want one --
+    /// and because the two that do (`parse_spec` and the catalog reader) both
+    /// already build the index first and settle its identity afterwards.
+    pub fn set_partial(self: *Index, gpa: std.mem.Allocator, pairs: []const bson.Pair) !void {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const owned = try bson.copy_pairs(arena.allocator(), pairs);
+        if (self.partial) |*old| old.deinit();
+        self.partial = .{ .arena = arena, .pairs = owned };
     }
 
     pub fn count(self: *const Index) usize {
@@ -347,6 +371,17 @@ pub const Index = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
+
+        // A partial index holds only the documents its filter selects. This is
+        // the *only* place that is decided, so an insert and the matching
+        // remove always agree -- the alternative, filtering at each call site,
+        // is how an index ends up with entries pointing at documents that no
+        // longer exist.
+        if (self.partial) |filter| {
+            if (!try query.matches_bytes(a, filter.pairs, doc)) {
+                return .{ .entries = .empty, .multikey = false };
+            }
+        }
 
         var per_path: std.ArrayListUnmanaged(std.ArrayListUnmanaged(bson.Value)) = .empty;
         var multikey = false;
@@ -1155,6 +1190,10 @@ pub const Index = struct {
         try out.append(arena, .{ .key = "name", .value = .{ .string = self.name } });
         if (self.unique) try out.append(arena, .{ .key = "unique", .value = .{ .bool = true } });
         if (self.sparse) try out.append(arena, .{ .key = "sparse", .value = .{ .bool = true } });
+        // Before the expiry, which is the order mongod reports them in.
+        if (self.partial) |d| {
+            try out.append(arena, .{ .key = "partialFilterExpression", .value = .{ .doc = d.pairs } });
+        }
         // int32 like MongoDB: parse_spec caps the value at
         // max_expire_after_seconds, so the cast always fits.
         if (self.ttl) |secs| try out.append(arena, .{ .key = "expireAfterSeconds", .value = .{ .int32 = @intCast(secs) } });
@@ -1164,6 +1203,11 @@ pub const Index = struct {
         if (!std.mem.eql(u8, a.name, b.name)) return false;
         if (a.unique != b.unique or a.sparse != b.sparse) return false;
         if (!std.meta.eql(a.ttl, b.ttl)) return false;
+        if ((a.partial == null) != (b.partial == null)) return false;
+        if (a.partial) |pa| {
+            const pb = b.partial.?;
+            if (bson.compare(.{ .doc = pa.pairs }, .{ .doc = pb.pairs }) != .eq) return false;
+        }
         if (a.keys.len != b.keys.len) return false;
         for (a.keys, b.keys) |ka, kb| {
             if (!std.mem.eql(u8, ka.path, kb.path)) return false;
@@ -2061,16 +2105,77 @@ pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.D
         // would leave it ambiguous which component dates the document.
         if (key_pairs.len != 1) return error.TtlOnCompoundIndex;
     }
-    const name_value = bson.get_pair(spec.pairs, "name") orelse {
+    var partial: ?[]const bson.Pair = null;
+    if (bson.get_pair(spec.pairs, "partialFilterExpression")) |v| {
+        partial = switch (v) {
+            .doc => |d| d,
+            else => return error.PartialFilterNotDocument,
+        };
+        try check_partial_filter(partial.?);
+        // Measured: mongod refuses the combination outright rather than
+        // picking one. They overlap -- a sparse index is a partial one whose
+        // filter is `{path: {$exists: true}}` -- and a document satisfying one
+        // and not the other has no defined answer.
+        if (sparse) return error.PartialAndSparse;
+    }
+
+    const name_value = bson.get_pair(spec.pairs, "name");
+    var ix = if (name_value) |nv| blk: {
+        const name = switch (nv) {
+            .string => |s| s,
+            else => return error.InvalidIndexSpec,
+        };
+        break :blk try Index.init(gpa, pager, name, keys[0..key_pairs.len], unique, sparse, ttl);
+    } else blk: {
         const nm = try default_name(gpa, key_pairs);
         defer gpa.free(nm);
-        return Index.init(gpa, pager, nm, keys[0..key_pairs.len], unique, sparse, ttl);
+        break :blk try Index.init(gpa, pager, nm, keys[0..key_pairs.len], unique, sparse, ttl);
     };
-    const name = switch (name_value) {
-        .string => |s| s,
-        else => return error.InvalidIndexSpec,
-    };
-    return Index.init(gpa, pager, name, keys[0..key_pairs.len], unique, sparse, ttl);
+    errdefer ix.deinit(gpa);
+    if (partial) |pf| try ix.set_partial(gpa, pf);
+    return ix;
+}
+
+/// Which predicates a `partialFilterExpression` may hold.
+///
+/// mongod restricts it, and the restriction is what makes a future
+/// implication test possible: every operator here narrows a set in a way that
+/// another predicate can be checked against. `$ne` and `$regex` do not, and
+/// are refused -- both measured on 8.3.7, along with `$in`, which is
+/// *allowed* and which this server would otherwise have grouped with them.
+fn check_partial_filter(filter: []const bson.Pair) !void {
+    for (filter) |p| {
+        if (std.mem.eql(u8, p.key, "$and") or std.mem.eql(u8, p.key, "$or")) {
+            const branches = switch (p.value) {
+                .array => |a| a,
+                else => return error.PartialFilterUnsupported,
+            };
+            for (branches) |b| switch (b) {
+                .doc => |sub| try check_partial_filter(sub),
+                else => return error.PartialFilterUnsupported,
+            };
+            continue;
+        }
+        if (p.key.len > 0 and p.key[0] == '$') return error.PartialFilterUnsupported;
+        // A plain value is an equality, which is always allowed -- except a
+        // regex, which a driver sends as a BSON value rather than as
+        // `{$regex: ...}` and which mongod refuses either way.
+        const ops = switch (p.value) {
+            .doc => |d| d,
+            .regex => return error.PartialFilterUnsupported,
+            else => continue,
+        };
+        if (!query.all_operator_keys(ops)) continue;
+        for (ops) |op| {
+            if (!partial_filter_operator(op.key)) return error.PartialFilterUnsupported;
+        }
+    }
+}
+
+fn partial_filter_operator(name: []const u8) bool {
+    const allowed = [_][]const u8{ "$eq", "$gt", "$gte", "$lt", "$lte", "$in", "$exists", "$type" };
+    for (allowed) |a| if (std.mem.eql(u8, name, a)) return true;
+    return false;
 }
 
 /// MongoDB's bound on expireAfterSeconds. Keeping it means a TTL always
@@ -2434,6 +2539,13 @@ pub fn plan(
         }
     }
     for (indexes) |ix| {
+        // A partial index holds a *subset* of the collection, so answering a
+        // query from it is only correct when the query's predicates imply its
+        // filter. That implication test does not exist yet, and reading from
+        // the index without it returns too few documents -- the one failure
+        // worse than having no index at all. So it is maintained, it enforces
+        // `unique`, and reads scan. PLAN §6.
+        if (ix.partial != null) continue;
         var cand = (try evaluate_index(gpa, ix, clauses.items, sort)) orelse continue;
         if (best) |b| {
             if (plan_better(&cand, &b)) {
