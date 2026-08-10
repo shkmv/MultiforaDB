@@ -198,7 +198,19 @@ const command_table = [_]Command{
     // Writes: the target collection exclusively; create/drop take the
     // catalog exclusively (they mutate the maps).
     .{ .name = "create", .kind = .write, .locks = .{ .catalog = .exclusive, .coll = .exclusive }, .handler = cmd_create },
-    .{ .name = "drop", .kind = .write, .locks = .{ .catalog = .exclusive, .coll = .exclusive }, .handler = cmd_drop },
+    // `drop` takes the catalog exclusively and **no collection lock**: it frees
+    // the very Collection a lock would live in, and dispatch then unlocked the
+    // freed memory. That was a use-after-free on an `Io.RwLock`, and under
+    // testing.allocator it is a hard SIGSEGV on the first insert-then-drop.
+    //
+    // Nothing is lost by dropping the lock, because the catalog lock is what
+    // actually excludes here: every collection lock in this engine -- dispatch,
+    // the TTL sweep, `compact`'s rebuild, `write_catalog`, `slab_stats`,
+    // reclamation -- is taken while holding the catalog at least shared, so
+    // holding it exclusively already keeps every one of them out. The
+    // collection lock was buying exclusion that was already there, and paying
+    // for it by locking an object about to cease existing.
+    .{ .name = "drop", .kind = .write, .locks = .{ .catalog = .exclusive }, .handler = cmd_drop },
     .{ .name = "dropDatabase", .kind = .write, .locks = .{ .catalog = .exclusive }, .handler = cmd_drop_database },
     .{ .name = "createIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_create_indexes },
     .{ .name = "dropIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_drop_indexes },
@@ -313,7 +325,15 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         };
         try ctx.engine.commit();
     }
-    if (cmd.locks.coll == .exclusive) {
+    // Keyed on what the command *is*, not on which lock it happened to take.
+    // These two agreed for every command until `drop` gave up its collection
+    // lock, at which point the old `locks.coll == .exclusive` would have
+    // silently stopped committing and checkpointing after a drop. It was
+    // already wrong for `dropDatabase`, the one write that never held a
+    // collection lock: it has been skipping this epilogue all along, so a
+    // dropped database waited for some later write to trigger a checkpoint
+    // before the catalog recording it was written.
+    if (cmd.kind == .write) {
         // Durability (seal + fsync) coalesces across concurrent writers. A
         // commit error deliberately wins over the handler's captured `result`:
         // whether the write reached disk matters more to the client than why
@@ -5531,6 +5551,67 @@ test "distinct applies its filter before collecting" {
     try testing.expectEqual(@as(usize, 2), values.len);
     try testing.expectEqual(@as(i32, 22), values[0].int32);
     try testing.expectEqual(@as(i32, 33), values[1].int32);
+}
+
+test "drop does not unlock the collection it just freed" {
+    // Regression test for a use-after-free: dispatch held `drop`'s collection
+    // lock across the handler, the handler freed the Collection the lock lives
+    // in, and dispatch then ran `unlock_collection` on freed memory. One
+    // insert and one drop was enough -- SIGSEGV inside `Io.RwLock.unlock`.
+    //
+    // Two things kept it hidden. `drop` had no unit test at all: before this
+    // one, every `parse_fake_msg("drop", ...)` in the tree was inside a test
+    // written to hunt it. And over the wire it did not fault -- 25
+    // insert/drop cycles against a live server pass -- because the general
+    // allocator leaves the freed page mapped, so the atomic write lands
+    // somewhere harmless. testing.allocator is what makes it visible, which
+    // is exactly why this test belongs here rather than in an e2e script.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "arr", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
+    });
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "drop", .{ .string = "arr" }, &.{}));
+    try testing.expect(ctx.engine.get_collection("test", "arr") == null);
+
+    // The namespace is reusable afterwards, and dropping it again is
+    // NamespaceNotFound rather than a second free.
+    try dispatch_insert(&tdb, io, "arr", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
+    });
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "arr"));
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "drop", .{ .string = "arr" }, &.{}));
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.namespace_not_found)),
+        try run_for_code(&ctx, "drop", .{ .string = "arr" }, &.{}),
+    );
+}
+
+test "dropDatabase frees its collections without unlocking them" {
+    // The same shape one level up, and the reason the epilogue is now keyed on
+    // `kind == .write`: dropDatabase is the one write that never held a
+    // collection lock, so it never reached the commit/checkpoint epilogue.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "one", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
+    });
+    try dispatch_insert(&tdb, io, "two", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
+    });
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "dropDatabase", .{ .int32 = 1 }, &.{}));
+    try testing.expect(ctx.engine.get_collection("test", "one") == null);
+    try testing.expect(ctx.engine.get_collection("test", "two") == null);
 }
 
 test "a positional update is refused on the wire and stores nothing" {
