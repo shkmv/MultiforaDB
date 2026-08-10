@@ -1977,6 +1977,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 "update.updates.arrayFilters",
             ) orelse return,
             .query = q,
+            .now_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds(),
             .diag = &diag,
         };
         // Before the scan, not after: an update naming an identifier nothing
@@ -2102,6 +2103,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
             "findAndModify.arrayFilters",
         ) orelse return,
         .query = q,
+        .now_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds(),
         .diag = &diag,
     };
     if (doc_arg(msg.body.get("update"))) |u| {
@@ -4313,6 +4315,17 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "Unrecognized or invalid $push modifier '{s}' at field '{s}'",
             .{ diag.segment, diag.path },
         )),
+        error.BadCurrentDateType => return bad_value(
+            reply,
+            "The '$type' string field is required to be 'date' or 'timestamp': " ++
+                "{$currentDate: {field : {$type: 'date'}}}",
+        ),
+        error.BadCurrentDateOperand => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "{s} is not valid type for $currentDate. Please use a boolean ('true') or a " ++
+                "$type expression ({{$type: 'timestamp/date'}}).",
+            .{diag.other},
+        )),
         error.PathNotViable => return reply.put_error(
             @intFromEnum(ErrorCode.path_not_viable),
             "PathNotViable",
@@ -4410,7 +4423,11 @@ fn build_upsert_doc(
     const owned = try arena.create(bson.Document);
     owned.* = bson.Document{ .arena = std.heap.ArenaAllocator.init(arena), .pairs = try pairs.toOwnedSlice(arena) };
     // Apply update operators to build the final doc; _id handled by insert.
-    try update.apply(owned, &.{ .arena = undefined, .pairs = u_doc }, opts);
+    // `inserting` is what `$setOnInsert` asks about, and this is the only
+    // caller that answers yes.
+    var insert_opts = opts;
+    insert_opts.inserting = true;
+    try update.apply(owned, &.{ .arena = undefined, .pairs = u_doc }, insert_opts);
     return owned;
 }
 
