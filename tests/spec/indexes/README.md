@@ -37,16 +37,17 @@ first that throws, which is what a client would see.
 
 ## Where it stands
 
-Recorded against mongod 8.3.7, run before any of it was implemented:
+Recorded against mongod 8.3.7 at 3/39 -- red by construction -- and partial
+indexes have since been driven green:
 
 ```
 hashed.json     0 pass   18 fail   0 skip
-partial.json    3 pass   21 fail   0 skip
+partial.json   24 pass    0 fail   0 skip
 ```
 
-Red by construction. The three that pass are the reads a partial index does
-not change: this server builds an index over every document, so a query still
-finds everything, which is the whole reason the review called the partial gap
+The three that passed at the start were the reads a partial index does not
+change: this server indexed every document, so a query still found
+everything, which is the whole reason the review called the partial gap
 smaller than the `arrayFilters` one.
 
 ## What recording it settled
