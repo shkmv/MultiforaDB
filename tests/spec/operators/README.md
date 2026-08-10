@@ -1,8 +1,9 @@
 # The update-operator corpus
 
-PLAN §3 lists eight update operators for M3 — `$setOnInsert`, `$addToSet`,
-`$mul`, `$min`, `$max`, `$pop`, `$pullAll`, `$currentDate` — and the pinned
-crud corpus says almost nothing about any of them. A probe running the
+What an update *document* may be, measured. PLAN §3 lists eight operators for
+M3 — `$setOnInsert`, `$addToSet`, `$mul`, `$min`, `$max`, `$pop`, `$pullAll`,
+`$currentDate` — and pipeline-style updates beside them; the pinned crud
+corpus says almost nothing about any of it. A probe running the
 identical update against mongod 8.3.7 and this server found:
 
 - all eight answering `bad update`, code 2, one message for every question;
@@ -62,6 +63,7 @@ Recorded against mongod 8.3.7. Green:
 
 ```
 array-ops.json         26 pass   0 fail   0 skip
+pipeline.json          23 pass   0 fail   0 skip
 current-date.json      11 pass   0 fail   0 skip
 modifiers.json         14 pass   0 fail   0 skip
 numeric.json           21 pass   0 fail   0 skip
@@ -103,7 +105,13 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `$currentDate` with anything but a bool or `{$type: date\|timestamp}` | BadValue (2) |
 | `$setOnInsert` writing `_id` on an insert | **allowed**, unlike `$set` |
 | an unknown modifier | FailedToParse (9), not BadValue |
+| a pipeline update's `_id` | **always survives**, through `$replaceRoot` and through `$project: {_id: 0}` |
+| a stage changing `_id` to something else | ImmutableField (66) |
+| `$match`, `$group`, `$sort`, `$unwind` in an update | InvalidOptions (72) — real stages, refused *here* |
+| a name that is no stage at all | 40324; two stages in one array element, 40323 |
+| `arrayFilters` beside a pipeline | FailedToParse (9) |
 
-One case was authored and then removed: `{b: 1, $set: {c: 1}}` is rejected by
-the driver before it reaches a server, so there is no server answer to record
-and the case would have asserted nothing.
+Three cases were authored and then removed, all for the same reason: the
+driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline
+holding a non-document before any of them reaches a server, so there is no
+server answer to record and the cases would have asserted nothing.
