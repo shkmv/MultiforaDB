@@ -80,6 +80,85 @@
       ]
     },
     {
+      "_comment": [
+        "The reads below exist for the implication test: a partial index may",
+        "only answer a query that cannot match a document its filter left",
+        "out. Each pairs a query that implies the filter with one that does",
+        "not and touches the same field, so an implication test that says yes",
+        "too readily loses the documents outside the filter -- which is a",
+        "wrong answer a result comparison can see, unlike the index being",
+        "used at all, which no client can observe."
+      ],
+      "description": "a query that leaves the filter's field out still sees past it",
+      "documents": [
+        { "_id": 1, "a": 1, "t": true },
+        { "_id": 2, "a": 1, "t": false },
+        { "_id": 3, "a": 2, "t": true }
+      ],
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 }, "partialFilterExpression": { "t": true } } },
+        { "name": "find", "arguments": { "filter": { "a": 1 }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": 1, "t": true }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": 1, "t": false }, "sort": { "_id": 1 } } }
+      ]
+    },
+    {
+      "description": "an $in straddling the filter still answers every match",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 }, "partialFilterExpression": { "a": { "$gte": 5 } } } },
+        { "name": "find", "arguments": { "filter": { "a": { "$in": [1, 5] } }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": { "$in": [5, 9] } }, "sort": { "_id": 1 } } }
+      ]
+    },
+    {
+      "description": "a query for null does not belong to an index that requires the field",
+      "documents": [
+        { "_id": 1, "a": 1 },
+        { "_id": 2 },
+        { "_id": 3, "a": null }
+      ],
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 }, "partialFilterExpression": { "a": { "$exists": true } } } },
+        { "name": "find", "arguments": { "filter": { "a": null }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": 1 }, "sort": { "_id": 1 } } }
+      ]
+    },
+    {
+      "description": "an equality inside the filter's range, and one outside it",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 }, "partialFilterExpression": { "a": { "$gt": 3 } } } },
+        { "name": "find", "arguments": { "filter": { "a": 5 }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": 1 }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": { "$gt": 4 } }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": { "$gt": 0 } }, "sort": { "_id": 1 } } }
+      ]
+    },
+    {
+      "description": "a sort a partial index could serve",
+      "documents": [
+        { "_id": 1, "a": 3, "t": true },
+        { "_id": 2, "a": 1, "t": false },
+        { "_id": 3, "a": 2, "t": true }
+      ],
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 }, "partialFilterExpression": { "t": true } } },
+        { "name": "find", "arguments": { "filter": { "t": true }, "sort": { "a": 1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1 } } }
+      ]
+    },
+    {
+      "description": "a unique partial index answers the read it constrains",
+      "documents": [
+        { "_id": 1, "a": 9, "t": true },
+        { "_id": 2, "a": 9, "t": false }
+      ],
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 }, "unique": true, "partialFilterExpression": { "t": true } } },
+        { "name": "find", "arguments": { "filter": { "a": 9, "t": true }, "sort": { "_id": 1 } } },
+        { "name": "find", "arguments": { "filter": { "a": 9 }, "sort": { "_id": 1 } } }
+      ]
+    },
+    {
       "description": "a filter on $exists",
       "ops": [
         { "name": "createIndex", "arguments": { "keys": { "a": 1 }, "partialFilterExpression": { "a": { "$exists": true } } } },
