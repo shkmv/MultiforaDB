@@ -56,10 +56,31 @@ pub const max_index_keys: usize = 32;
 /// planner falls back to a scan.
 const max_combos: u64 = 100;
 
+/// How one key component is stored.
+///
+/// The enum values *are* the on-disk encoding: `write_index_catalog` has
+/// always written one byte per component, and that byte has only ever held 0
+/// or 1. A third value costs no format change and no `catalog_version` bump,
+/// which is why hashed lives here rather than in the index-wide flags byte
+/// the design review guessed at -- hashed is a property of a component, and
+/// a compound index may hold one hashed component beside range ones.
+pub const KeyKind = enum(u8) {
+    ascending = 0,
+    descending = 1,
+    /// The tree holds a hash of the value rather than the value. Ordered by
+    /// that hash, which is to say not usefully ordered at all: such a
+    /// component answers equality and nothing else.
+    hashed = 2,
+};
+
 /// One key in an index spec. `path` is owned by the Index.
 pub const IndexKey = struct {
     path: []const u8,
-    descending: bool,
+    kind: KeyKind = .ascending,
+
+    pub fn descending(self: IndexKey) bool {
+        return self.kind == .descending;
+    }
 };
 
 /// One index entry: the gpa-owned encoded form of a document's values for the
@@ -183,6 +204,74 @@ pub const EntryRef = struct {
 /// unchanged by the switch away from id bytes.
 const off_len: u32 = @sizeOf(u64);
 
+/// The stored form of a hashed component: a tag byte and a 64-bit hash, big
+/// endian for the same reason datetimes are -- every other fixed-width column
+/// in an encoded key reads that way, even where the order is meaningless.
+///
+/// The hash is taken over the value's *ordinary* encoded bytes, not over the
+/// value, and that is what makes `{a: 5}` and `{a: 5.0}` land on the same
+/// entry for free: `bson.encode_key` already normalizes every numeric type
+/// through f128, because two values that compare `.eq` have to encode
+/// identically for the tree to be a memcmp.
+///
+/// Collisions are harmless. This file's governing invariant is that an index
+/// only generates candidates and the full filter is re-applied to every one,
+/// so two values sharing a hash cost a rejected candidate and nothing else.
+/// The single place that would *not* survive a collision is uniqueness, which
+/// is why `unique` on a hashed index is refused outright.
+const hashed_tag: u8 = 0xff;
+const hashed_width: usize = 1 + @sizeOf(u64);
+
+/// Whether an array appears anywhere along `path` in the document `bytes` --
+/// at the end of the path or stepped through on the way to it.
+///
+/// The one question a hashed component asks of a document, and it has its own
+/// walker rather than a flag on `query.collect_values_bytes` for two reasons:
+/// that function is on every filter's hot path, and an array *through* a path
+/// is invisible in its output anyway. `{a: [{b: 1}]}` and `{a: {b: 1}}` both
+/// yield exactly one value for `a.b`, and mongod refuses the first -- measured
+/// on 8.3.7, which reports "Found array at path: a" for a one-element array
+/// just as it does for a longer one.
+fn array_on_path(bytes: []const u8, path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '.');
+    const first = it.next() orelse return false;
+    const rest = it.rest();
+
+    var idx: usize = 4; // skip the document length prefix
+    while (idx + 1 < bytes.len and bytes[idx] != 0) {
+        const tag = bytes[idx];
+        idx += 1;
+        const key = bson.element_key(bytes, &idx) orelse return false;
+        if (!std.mem.eql(u8, key, first)) {
+            bson.skip_value(bytes, &idx, tag) catch return false;
+            continue;
+        }
+        if (tag == 0x04) return true; // array
+        if (rest.len == 0) return false;
+        if (tag != 0x03) return false; // not a document: the path stops here
+        return array_on_path(bytes[idx..], rest);
+    }
+    return false;
+}
+
+fn hashed_components(keys: []const IndexKey) usize {
+    var n: usize = 0;
+    for (keys) |k| {
+        if (k.kind == .hashed) n += 1;
+    }
+    return n;
+}
+
+fn encode_hashed(v: bson.Value, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
+    var plain: std.ArrayListUnmanaged(u8) = .empty;
+    defer plain.deinit(gpa);
+    try bson.encode_key(v, gpa, &plain);
+    var buf: [hashed_width]u8 = undefined;
+    buf[0] = hashed_tag;
+    std.mem.writeInt(u64, buf[1..][0..8], std.hash.XxHash3.hash(0, plain.items), .big);
+    try out.appendSlice(gpa, &buf);
+}
+
 pub const Index = struct {
     name: []const u8,
     keys: []const IndexKey,
@@ -305,9 +394,17 @@ pub const Index = struct {
             gpa.free(self.name);
         }
         while (n < keys.len) : (n += 1) {
-            owned_keys[n] = .{ .path = try gpa.dupe(u8, keys[n].path), .descending = keys[n].descending };
+            owned_keys[n] = .{ .path = try gpa.dupe(u8, keys[n].path), .kind = keys[n].kind };
         }
         self.keys = owned_keys;
+        assert_msg(hashed_components(owned_keys) <= 1, "an index has at most one hashed component");
+        // A hash is not evidence that two values differ, so a hashed tree
+        // cannot tell a duplicate from a collision. mongod refuses the
+        // combination for the same reason (16764) and `parse_spec` reports it.
+        assert_msg(
+            !(unique and hashed_components(owned_keys) > 0),
+            "a hashed index cannot enforce uniqueness",
+        );
         // Slot 0 is a dummy (0 is the null node id); the root is one empty
         // leaf, so a fresh index is always a valid tree.
         try self.node_pages.ensureUnusedCapacity(gpa, 2);
@@ -353,6 +450,23 @@ pub const Index = struct {
 
     // -- entry generation ---------------------------------------------------
 
+    /// Encode component `i` of a key the way *this* index stores it.
+    ///
+    /// The single definition, shared by entry generation and by both lookup
+    /// paths. A hashed component that were hashed on the way in and not on
+    /// the way out would simply never find anything, which is the kind of
+    /// bug a search silently returns zero rows for.
+    fn encode_component(
+        self: *const Index,
+        i: usize,
+        v: bson.Value,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(u8),
+    ) !void {
+        if (self.keys[i].kind == .hashed) return encode_hashed(v, gpa, out);
+        try bson.encode_key(v, gpa, out);
+    }
+
     /// Build the entries one document contributes. Mirrors field_matches
     /// (src/query.zig): the value at each path plus the elements of any
     /// array there, so both `{tags: "a"}` element queries and whole-array
@@ -392,6 +506,12 @@ pub const Index = struct {
             try query.collect_values_bytes(a, doc, k.path, &values, 0);
             // Index the array itself and each element, like field_matches.
             const direct = values.items.len;
+            // Except under a hashed component, where mongod refuses the
+            // document instead -- at *insert* time, not at creation (16766).
+            // A hash of an array and a hash of its elements are unrelated
+            // values, so there is no reading of "multikey" a hashed tree
+            // could answer equality from.
+            if (k.kind == .hashed and array_on_path(doc, k.path)) return error.HashedArray;
             var i: usize = 0;
             while (i < direct) : (i += 1) {
                 if (values.items[i] == .array) {
@@ -425,7 +545,7 @@ pub const Index = struct {
         var enc: std.ArrayListUnmanaged(u8) = .empty;
         while (true) {
             enc.clearRetainingCapacity();
-            for (0..nkeys) |ci| try bson.encode_key(per_path.items[ci].items[choice[ci]], a, &enc);
+            for (0..nkeys) |ci| try self.encode_component(ci, per_path.items[ci].items[choice[ci]], a, &enc);
             const key = try gpa.dupe(u8, enc.items);
             errdefer gpa.free(key);
             try out.append(gpa, .{ .key = key });
@@ -761,7 +881,7 @@ pub const Index = struct {
     ) !void {
         var enc: std.ArrayListUnmanaged(u8) = .empty;
         defer enc.deinit(gpa);
-        for (key) |v| try bson.encode_key(v, gpa, &enc);
+        for (key, 0..) |v, i| try self.encode_component(i, v, gpa, &enc);
         var it = self.seek(enc.items);
         while (it.next()) |e| {
             if (cmp_prefix(enc.items, e.key) != .eq) break;
@@ -791,11 +911,19 @@ pub const Index = struct {
         var enc_b: std.ArrayListUnmanaged(u8) = .empty;
         defer enc_a.deinit(gpa);
         defer enc_b.deinit(gpa);
-        for (prefix) |v| try bson.encode_key(v, gpa, &enc_a);
+        // The bounds land on the component after the prefix, and that
+        // component is never hashed: a hash orders nothing, so `evaluate_index`
+        // refuses to put a range on one. Asserted rather than handled --
+        // encoding a bound as a hash would silently return the wrong rows.
+        assert_msg(
+            (lo == null and hi == null) or self.keys[prefix.len].kind != .hashed,
+            "a range bound on a hashed component",
+        );
+        for (prefix, 0..) |v, i| try self.encode_component(i, v, gpa, &enc_a);
         const prefix_len = enc_a.items.len;
         if (lo) |l| try bson.encode_key(l, gpa, &enc_a);
         if (hi) |h| {
-            for (prefix) |v| try bson.encode_key(v, gpa, &enc_b);
+            for (prefix, 0..) |v, i| try self.encode_component(i, v, gpa, &enc_b);
             try bson.encode_key(h, gpa, &enc_b);
         }
         const prefix_key = enc_a.items[0..prefix_len];
@@ -1184,7 +1312,13 @@ pub const Index = struct {
         try out.append(arena, .{ .key = "v", .value = .{ .int32 = 2 } });
         const key_pairs = try arena.alloc(bson.Pair, self.keys.len);
         for (self.keys, 0..) |k, i| {
-            key_pairs[i] = .{ .key = k.path, .value = if (k.descending) .{ .int32 = -1 } else .{ .int32 = 1 } };
+            key_pairs[i] = .{ .key = k.path, .value = switch (k.kind) {
+                .ascending => .{ .int32 = 1 },
+                .descending => .{ .int32 = -1 },
+                // A client is told the plugin's name, never the hash -- which
+                // is what leaves the encoding a private choice.
+                .hashed => .{ .string = "hashed" },
+            } };
         }
         try out.append(arena, .{ .key = "key", .value = .{ .doc = key_pairs } });
         try out.append(arena, .{ .key = "name", .value = .{ .string = self.name } });
@@ -1211,7 +1345,7 @@ pub const Index = struct {
         if (a.keys.len != b.keys.len) return false;
         for (a.keys, b.keys) |ka, kb| {
             if (!std.mem.eql(u8, ka.path, kb.path)) return false;
-            if (ka.descending != kb.descending) return false;
+            if (ka.kind != kb.kind) return false;
         }
         return true;
     }
@@ -2060,7 +2194,14 @@ pub fn find_by_key_pattern(indexes: []const *Index, key_pairs: []const bson.Pair
         if (ix.keys.len != key_pairs.len) continue;
         var match = true;
         for (ix.keys, key_pairs) |k, kp| {
-            if (!std.mem.eql(u8, k.path, kp.key) or k.descending != descending(kp.value)) {
+            // A pattern component this server cannot name at all matches
+            // nothing, which is what an unknown plugin should do here: the
+            // caller is naming an index it could not have created.
+            const kind = key_kind(kp.value) catch {
+                match = false;
+                break;
+            };
+            if (!std.mem.eql(u8, k.path, kp.key) or k.kind != kind) {
                 match = false;
                 break;
             }
@@ -2084,20 +2225,18 @@ pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.D
     };
     if (key_pairs.len == 0 or key_pairs.len > max_index_keys) return error.InvalidIndexSpec;
     var keys: [max_index_keys]IndexKey = undefined;
-    for (key_pairs, 0..) |p, i| {
-        const ok_mag = switch (p.value) {
-            .int32 => |n| n == 1 or n == -1,
-            .int64 => |n| n == 1 or n == -1,
-            .double => |n| n == 1.0 or n == -1.0,
-            else => false,
-        };
-        if (!ok_mag) return error.InvalidIndexSpec;
-        keys[i] = .{ .path = p.key, .descending = descending(p.value) };
-    }
+    for (key_pairs, 0..) |p, i| keys[i] = .{ .path = p.key, .kind = try key_kind(p.value) };
+    // Measured: 31303. Two hashed components would each need their own
+    // equality predicate to be usable at all, and their product orders
+    // nothing, so mongod caps it at one and so does this.
+    if (hashed_components(keys[0..key_pairs.len]) > 1) return error.TwoHashedComponents;
     var unique = false;
     var sparse = false;
     if (bson.get_pair(spec.pairs, "unique")) |v| unique = query.truthy(v);
     if (bson.get_pair(spec.pairs, "sparse")) |v| sparse = query.truthy(v);
+    // Measured: 16764. A hash is not evidence that two values differ, so the
+    // tree cannot tell a duplicate from a collision.
+    if (unique and hashed_components(keys[0..key_pairs.len]) > 0) return error.UniqueHashed;
     var ttl: ?i64 = null;
     if (bson.get_pair(spec.pairs, "expireAfterSeconds")) |v| {
         ttl = try expire_after_seconds(v);
@@ -2203,19 +2342,30 @@ fn expire_after_seconds(v: bson.Value) error{InvalidExpireAfterSeconds}!i64 {
     return secs;
 }
 
-/// Whether a key-pattern direction value means descending. The single
-/// definition of what -1 means in a key pattern, shared with dropIndexes'
-/// key-pattern matching.
-pub fn descending(v: bson.Value) bool {
-    return switch (v) {
-        .int32 => |n| n < 0,
-        .int64 => |n| n < 0,
-        .double => |n| n < 0,
-        else => false,
+/// What one key-pattern value asks for. The single definition of what 1, -1
+/// and `"hashed"` mean in a key pattern, shared with dropIndexes' key-pattern
+/// matching.
+///
+/// A string names an index type, so an unrecognised one is `UnknownIndexPlugin`
+/// (67) rather than a malformed spec -- measured, and the distinction matters
+/// to a client that is probing for a capability.
+pub fn key_kind(v: bson.Value) error{ InvalidIndexSpec, UnknownIndexPlugin }!KeyKind {
+    const magnitude: f64 = switch (v) {
+        .int32 => |n| @floatFromInt(n),
+        .int64 => |n| @floatFromInt(n),
+        .double => |n| n,
+        .string => |s| {
+            if (std.mem.eql(u8, s, "hashed")) return .hashed;
+            return error.UnknownIndexPlugin;
+        },
+        else => return error.InvalidIndexSpec,
     };
+    if (magnitude == 1.0) return .ascending;
+    if (magnitude == -1.0) return .descending;
+    return error.InvalidIndexSpec;
 }
 
-/// MongoDB's default index name: a_1_b_-1.
+/// MongoDB's default index name: a_1_b_-1, and a_hashed for the plugin.
 fn default_name(gpa: std.mem.Allocator, key_pairs: []const bson.Pair) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -2223,10 +2373,11 @@ fn default_name(gpa: std.mem.Allocator, key_pairs: []const bson.Pair) ![]u8 {
         if (i > 0) try out.append(gpa, '_');
         try out.appendSlice(gpa, p.key);
         try out.append(gpa, '_');
-        if (descending(p.value)) {
-            try out.append(gpa, '-');
+        switch (try key_kind(p.value)) {
+            .ascending => try out.append(gpa, '1'),
+            .descending => try out.appendSlice(gpa, "-1"),
+            .hashed => try out.appendSlice(gpa, "hashed"),
         }
-        try out.append(gpa, '1');
     }
     return out.toOwnedSlice(gpa);
 }
@@ -2586,11 +2737,18 @@ fn index_provides_sort(ix: *const Index, run: usize, sort: []const query.SortKey
     if (sort.len == 0 or ix.multikey) return null;
     if (run + sort.len > ix.keys.len) return null;
 
-    const backward = sort[0].descending != ix.keys[run].descending;
+    // A hashed component orders by hash, so reading the leaves in order is
+    // not reading the values in order. Never providing a sort from one is
+    // exactly why `find({}, {sort: {a: 1}})` over a hashed index still comes
+    // back correct.
+    for (0..sort.len) |i| {
+        if (ix.keys[run + i].kind == .hashed) return null;
+    }
+    const backward = sort[0].descending != ix.keys[run].descending();
     for (sort, 0..) |sk, i| {
         const k = ix.keys[run + i];
         if (!std.mem.eql(u8, sk.path, k.path)) return null;
-        if ((sk.descending != k.descending) != backward) return null;
+        if ((sk.descending != k.descending()) != backward) return null;
     }
     return backward;
 }
@@ -2618,7 +2776,11 @@ fn evaluate_index(
     var lo_incl = false;
     var hi: ?bson.Value = null;
     var hi_incl = false;
-    if (run < n) {
+    // A hashed component is ordered by its hash, so a range over it selects
+    // an arbitrary set of values -- correct answers are not a contiguous band
+    // of leaves. Equality survives the hash and nothing else does, which is
+    // the whole of what a hashed index can be read for.
+    if (run < n and ix.keys[run].kind != .hashed) {
         lo = infos[run].lo;
         lo_incl = infos[run].lo_incl;
         hi = infos[run].hi;
@@ -2755,7 +2917,7 @@ fn simple_index(
     sparse: bool,
 ) !Index {
     var keys: [max_index_keys]IndexKey = undefined;
-    for (paths, 0..) |p, i| keys[i] = .{ .path = p, .descending = false };
+    for (paths, 0..) |p, i| keys[i] = .{ .path = p };
     return Index.init(gpa, pager, "test", keys[0..paths.len], unique, sparse, null);
 }
 
@@ -3680,6 +3842,179 @@ test "TTL spec round-trips through write_spec and compares in spec_equal" {
     var plain_doc = try bson.Document.parse(gpa, bytes.items);
     defer plain_doc.deinit();
     try testing.expect(plain_doc.get("expireAfterSeconds") == null);
+}
+
+test "a hashed spec names the plugin and refuses what it cannot honour" {
+    const gpa = testing.allocator;
+    const spec = doc_of(&.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
+    });
+    var ix = try parse_spec(gpa, test_pager(), &spec);
+    defer ix.deinit(gpa);
+    try testing.expectEqualStrings("a_hashed", ix.name);
+    try testing.expectEqual(KeyKind.hashed, ix.keys[0].kind);
+
+    // What a client is told: the plugin's name, never the hash. That is what
+    // leaves the encoding a private choice, so it round-trips through the log.
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try ix.write_spec(gpa, &bytes);
+    var reparsed = try bson.Document.parse(gpa, bytes.items);
+    defer reparsed.deinit();
+    try testing.expectEqualStrings("hashed", reparsed.get("key").?.doc[0].value.string);
+    var ix2 = try parse_spec(gpa, test_pager(), &reparsed);
+    defer ix2.deinit(gpa);
+    try testing.expect(Index.spec_equal(&ix, &ix2));
+
+    // Same path, different kind: not the same index. mongod keeps both, and
+    // `spec_equal` returning true here is what would silently drop one.
+    const asc = doc_of(&.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "name", .value = .{ .string = "a_hashed" } },
+    });
+    var ix3 = try parse_spec(gpa, test_pager(), &asc);
+    defer ix3.deinit(gpa);
+    try testing.expect(!Index.spec_equal(&ix, &ix3));
+
+    // One hashed component beside a range one is allowed, and named for both.
+    const compound = doc_of(&.{
+        .{ .key = "key", .value = .{ .doc = &.{
+            .{ .key = "a", .value = .{ .string = "hashed" } },
+            .{ .key = "s", .value = .{ .int32 = -1 } },
+        } } },
+    });
+    var ix4 = try parse_spec(gpa, test_pager(), &compound);
+    defer ix4.deinit(gpa);
+    try testing.expectEqualStrings("a_hashed_s_-1", ix4.name);
+
+    // The three refusals, each measured on mongod 8.3.7.
+    const two = doc_of(&.{.{ .key = "key", .value = .{ .doc = &.{
+        .{ .key = "a", .value = .{ .string = "hashed" } },
+        .{ .key = "s", .value = .{ .string = "hashed" } },
+    } } }});
+    try testing.expectError(error.TwoHashedComponents, parse_spec(gpa, test_pager(), &two));
+
+    const uniq = doc_of(&.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
+        .{ .key = "unique", .value = .{ .bool = true } },
+    });
+    try testing.expectError(error.UniqueHashed, parse_spec(gpa, test_pager(), &uniq));
+
+    const bogus = doc_of(&.{.{ .key = "key", .value = .{ .doc = &.{
+        .{ .key = "a", .value = .{ .string = "bogus" } },
+    } } }});
+    try testing.expectError(error.UnknownIndexPlugin, parse_spec(gpa, test_pager(), &bogus));
+}
+
+test "a hashed component answers equality across numeric types and nothing else" {
+    const gpa = testing.allocator;
+    const spec = doc_of(&.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
+    });
+    var ix = try parse_spec(gpa, test_pager(), &spec);
+    defer ix.deinit(gpa);
+
+    const d5 = try bytes_of(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "a", .value = .{ .int32 = 5 } },
+    });
+    defer gpa.free(d5);
+    _ = try ix.add_doc(gpa, d5, 10, true);
+    // A document with no `a` at all: a non-sparse index stores it as null,
+    // and the hash of null is a value like any other.
+    const dnone = try bytes_of(gpa, &.{.{ .key = "_id", .value = .{ .int32 = 2 } }});
+    defer gpa.free(dnone);
+    _ = try ix.add_doc(gpa, dnone, 20, true);
+
+    // The load-bearing property: the hash is taken over `encode_key`'s
+    // output, which normalizes every numeric type through f128. Stored as an
+    // int32, found as a double. Mutation: hash the serialized value instead
+    // and this line finds nothing.
+    try expect_offs(gpa, &ix, &.{.{ .double = 5.0 }}, &.{10});
+    try expect_offs(gpa, &ix, &.{.{ .int64 = 5 }}, &.{10});
+    try expect_offs(gpa, &ix, &.{.null}, &.{20});
+    try expect_offs(gpa, &ix, &.{.{ .int32 = 6 }}, &.{});
+
+    // Equality plans; a range and a sort do not. Both would read a band of
+    // leaves ordered by hash, which is an arbitrary set of values -- the one
+    // failure worse than not using an index. Mutation: drop either guard and
+    // the corresponding case here starts producing a plan.
+    {
+        const f = [_]bson.Pair{.{ .key = "a", .value = .{ .int32 = 5 } }};
+        var p = (try plan(gpa, null, &.{&ix}, &f, &.{})).?;
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), p.key_len());
+        try testing.expect(p.lo == null and p.hi == null);
+    }
+    {
+        const f = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{
+            .{ .key = "$gte", .value = .{ .int32 = 5 } },
+        } } }};
+        try testing.expect((try plan(gpa, null, &.{&ix}, &f, &.{})) == null);
+    }
+    {
+        const sort = [_]query.SortKey{.{ .path = "a", .descending = false }};
+        try testing.expect((try plan(gpa, null, &.{&ix}, &.{}, &sort)) == null);
+    }
+}
+
+test "an array anywhere along a hashed path has no single hash" {
+    const gpa = testing.allocator;
+    const spec = doc_of(&.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a.b", .value = .{ .string = "hashed" } }} } },
+    });
+    var ix = try parse_spec(gpa, test_pager(), &spec);
+    defer ix.deinit(gpa);
+
+    // An array *through* the path, with a single element. Measured: mongod
+    // refuses this exactly as it refuses a longer one, and one element is the
+    // case a value count cannot tell apart from `{a: {b: 1}}` -- which is why
+    // `array_on_path` walks rather than counting.
+    const one = try bytes_of(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "a", .value = .{ .array = &.{.{ .doc = &.{
+            .{ .key = "b", .value = .{ .int32 = 1 } },
+        } }} } },
+    });
+    defer gpa.free(one);
+    try testing.expectError(error.HashedArray, ix.add_doc(gpa, one, 1, true));
+
+    // The same document without the array is indexed.
+    const plain = try bytes_of(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 2 } },
+        .{ .key = "a", .value = .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} } },
+    });
+    defer gpa.free(plain);
+    _ = try ix.add_doc(gpa, plain, 2, true);
+    try testing.expectEqual(@as(usize, 1), ix.count());
+
+    // An array at the end of the path, including an empty one.
+    var end = try parse_spec(gpa, test_pager(), &doc_of(&.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
+    }));
+    defer end.deinit(gpa);
+    const arr = try bytes_of(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 3 } },
+        .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
+    });
+    defer gpa.free(arr);
+    try testing.expectError(error.HashedArray, end.add_doc(gpa, arr, 3, true));
+    const empty = try bytes_of(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 4 } },
+        .{ .key = "a", .value = .{ .array = &.{} } },
+    });
+    defer gpa.free(empty);
+    try testing.expectError(error.HashedArray, end.add_doc(gpa, empty, 4, true));
+
+    // An array *beside* the path is nothing to do with it.
+    const beside = try bytes_of(gpa, &.{
+        .{ .key = "_id", .value = .{ .int32 = 5 } },
+        .{ .key = "a", .value = .{ .int32 = 1 } },
+        .{ .key = "z", .value = .{ .array = &.{.{ .int32 = 1 }} } },
+    });
+    defer gpa.free(beside);
+    _ = try end.add_doc(gpa, beside, 5, true);
+    try testing.expectEqual(@as(usize, 1), end.count());
 }
 
 test "TTL spec rejects compound keys and bad expireAfterSeconds" {

@@ -32,7 +32,7 @@ pub fn main() !void {
     var prng = std.Random.DefaultPrng.init(0x1234_5678);
     const rand = prng.random();
 
-    var keys = [_]index.IndexKey{.{ .path = "tag", .descending = false }};
+    var keys = [_]index.IndexKey{.{ .path = "tag" }};
     var ix = try index.Index.init(gpa, try harness_pager(gpa, "spill"), "tag", &keys, false, false, null);
 
     // Keys straddling the spill threshold: inline, exactly at the limit,

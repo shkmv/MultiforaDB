@@ -30,7 +30,7 @@ fn harness_pager(gpa: std.mem.Allocator, name: []const u8) !*pgr.Pager {
 pub fn main() !void {
     const gpa = std.heap.page_allocator;
 
-    var keys = [_]index.IndexKey{.{ .path = "tag", .descending = false }};
+    var keys = [_]index.IndexKey{.{ .path = "tag" }};
     var ix = try index.Index.init(gpa, try harness_pager(gpa, "spill2"), "tag", &keys, false, false, null);
 
     // 5000 docs, each with a 2 KiB key: spills on every record, forcing

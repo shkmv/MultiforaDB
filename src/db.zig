@@ -242,7 +242,7 @@ pub const Collection = struct {
             .id_index = undefined,
             .layout_epoch = layout_epoch,
         };
-        const keys = [_]index.IndexKey{.{ .path = "_id", .descending = false }};
+        const keys = [_]index.IndexKey{.{ .path = "_id" }};
         // unique: the tree, not the docs map, is what enforces _id uniqueness
         // now (PLAN A3/A4). It is keyed on bson.encode_key, which is canonical
         // where serialize_value is not, so int32 1 / int64 1 / double 1.0
@@ -2247,7 +2247,12 @@ pub const Engine = struct {
         ix.reset_tree(self.gpa) catch |err| return err;
         for (moved) |m| {
             ix.append_doc_entries(self.gpa, doc_bytes_in(self.pager, m.off), m.off) catch |err| switch (err) {
-                error.ParallelArrays => continue,
+                // Neither is reachable: an insert and a createIndex both
+                // refuse the document that would produce it. Skipped rather
+                // than propagated for the reason `rebuild_index` states --
+                // a maintenance task must not be able to take the database
+                // down over one document it cannot index.
+                error.ParallelArrays, error.HashedArray => continue,
                 else => return err,
             };
         }
@@ -2350,7 +2355,7 @@ pub const Engine = struct {
         var doc_it = coll.id_index.iter();
         while (doc_it.next()) |entry| {
             ix.append_doc_entries(self.gpa, coll.doc_bytes(entry.off), entry.off) catch |err| switch (err) {
-                error.ParallelArrays => {
+                error.ParallelArrays, error.HashedArray => {
                     std.debug.print(
                         "multiforadb: WARNING: index '{s}' cannot index an existing " ++
                             "document; entry skipped\n",
@@ -2495,7 +2500,13 @@ pub const Engine = struct {
         try put_u32(gpa, out, @intCast(ix.keys.len));
         for (ix.keys) |k| {
             try put_bytes(gpa, out, k.path);
-            try out.append(gpa, @intFromBool(k.descending));
+            // The per-component byte that used to be a bare `descending`
+            // flag. It has only ever held 0 or 1, so a third value costs no
+            // format change: an older file reads back exactly as it did, and
+            // `catalog_version` stays 1. That is also why hashed is *not* a
+            // sixth bit in the flags byte below -- hashed belongs to a
+            // component, and a compound index may hold one beside range ones.
+            try out.append(gpa, @intFromEnum(k.kind));
         }
         var flags: u8 = 0;
         if (ix.unique) flags |= 1;
@@ -2626,11 +2637,22 @@ pub const Engine = struct {
             for (keys[0..built]) |k| gpa.free(k.path);
             gpa.free(keys);
         }
+        var hashed: usize = 0;
         while (built < nkeys) : (built += 1) {
             const path = try r.read_bytes();
-            keys[built] = .{ .path = try gpa.dupe(u8, path), .descending = (try r.read_byte()) != 0 };
+            const kind_byte = try r.read_byte();
+            if (kind_byte > @intFromEnum(index.KeyKind.hashed)) return error.CorruptCatalog;
+            const kind: index.KeyKind = @enumFromInt(kind_byte);
+            if (kind == .hashed) hashed += 1;
+            keys[built] = .{ .path = try gpa.dupe(u8, path), .kind = kind };
         }
+        // The two rules `parse_spec` enforces, restated against the file:
+        // `Index.init` asserts both, and this reader swaps its keys in behind
+        // init's back, so a file claiming otherwise has to be rejected here or
+        // it would trip an assertion in a build that has them on.
+        if (hashed > 1) return error.CorruptCatalog;
         const flags = try r.read_byte();
+        if (hashed > 0 and flags & 1 != 0) return error.CorruptCatalog;
         const ttl_raw: i64 = @bitCast(try r.read_u64());
         // Read in the same order it was written, and *before* the identity
         // swap below: a corrupt filter has to fail with the index untouched.
@@ -6090,5 +6112,63 @@ test "a unique partial index constrains only the documents its filter selects" {
         var outside = try doc_at(gpa, 7, 9, false);
         defer outside.deinit();
         try engine.insert("app", "acct", &outside, &env.gen);
+    }
+}
+
+test "a hashed key survives a checkpoint as a hash, not as a direction" {
+    // The per-component byte the catalog has always written held 0 or 1 and
+    // now holds 2. Reading it back as a bool would leave an index whose
+    // entries are hashes and whose lookups are not -- a tree that answers
+    // nothing and reports no error.
+    //
+    // Mutation check: write `@intFromBool(k.kind == .descending)` in
+    // `write_index_catalog` and the lookup after the reopen returns 0 rows.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    const spec = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
+    } };
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        try engine.lock();
+        defer engine.unlock();
+        const ix = try engine.create_index("app", "acct", &spec);
+        try testing.expectEqualStrings("a_hashed", ix.name);
+
+        for ([_]i32{ 1, 2, 3 }) |id| {
+            var doc = try doc_at(gpa, id, id * 10, true);
+            defer doc.deinit();
+            try engine.insert("app", "acct", &doc, &env.gen);
+        }
+        try engine.checkpoint();
+    }
+
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        const coll = engine.get_collection("app", "acct").?;
+        const ix = coll.indexes.items[0];
+        try testing.expectEqual(index.KeyKind.hashed, ix.keys[0].kind);
+        try testing.expectEqual(@as(usize, 3), ix.count());
+
+        // Found through the reopened tree, and through a numeric type the
+        // document was not stored with -- the two halves of the encoding
+        // agreeing across a restart.
+        var offs: std.ArrayListUnmanaged(u64) = .empty;
+        defer offs.deinit(gpa);
+        try ix.lookup_eq(gpa, &.{.{ .double = 20.0 }}, &offs);
+        try testing.expectEqual(@as(usize, 1), offs.items.len);
+
+        // And uniqueness is still off, which is what makes a collision
+        // harmless: `unique` was refused at creation, so nothing here depends
+        // on two distinct values having distinct hashes.
+        try testing.expect(!ix.unique);
     }
 }

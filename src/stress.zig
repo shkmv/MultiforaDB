@@ -74,7 +74,7 @@ pub fn main() !void {
     var pairs: [2]bson.Pair = undefined;
 
     // 1. Bulk build an index over N docs.
-    var keys = [_]index.IndexKey{ .{ .path = "a", .descending = false }, .{ .path = "b", .descending = false } };
+    var keys = [_]index.IndexKey{ .{ .path = "a" }, .{ .path = "b" } };
     var ix = try index.Index.init(gpa, try harness_pager(gpa, "stress"), "ab", &keys, false, false, null);
     for (0..N) |i| {
         const id: u64 = @intCast(i + 1);

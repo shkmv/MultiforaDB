@@ -59,7 +59,7 @@ fn run(seed: u64, ops: usize, max_len: usize) !void {
         pg.deinit();
         gpa.destroy(pg);
     }
-    var ix = try index.Index.init(gpa, pg, "s_1", &.{.{ .path = "s", .descending = false }}, false, false, null);
+    var ix = try index.Index.init(gpa, pg, "s_1", &.{.{ .path = "s" }}, false, false, null);
     defer ix.deinit(gpa);
 
     var docs: std.ArrayListUnmanaged(Doc) = .empty;

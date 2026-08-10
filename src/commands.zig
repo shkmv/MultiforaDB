@@ -88,6 +88,12 @@ pub const ErrorCode = enum(i32) {
     index_key_specs_conflict = 86,
     cannot_create_index = 67,
     invalid_index_specification_option = 197,
+    /// The three hashed-index codes, measured on mongod 8.3.7. They are bare
+    /// location numbers with no name in `error_codes.yml`, so the reply's
+    /// `codeName` is the generic one -- which is what mongod itself sends.
+    hashed_unique = 16764,
+    hashed_array_value = 16766,
+    hashed_two_components = 31303,
     // Cursor codes. Taken from MongoDB's own error_codes.js rather than
     // recalled -- CursorInUse in particular is 143, not the 12051 that turns up
     // in older notes.
@@ -951,6 +957,21 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                 "CannotCreateIndex",
                 "unsupported expression in partialFilterExpression",
             ),
+            error.UnknownIndexPlugin => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                "Unknown index plugin",
+            ),
+            error.TwoHashedComponents => return reply.put_error(
+                @intFromEnum(ErrorCode.hashed_two_components),
+                "Location31303",
+                "A maximum of one index field is allowed to be hashed",
+            ),
+            error.UniqueHashed => return reply.put_error(
+                @intFromEnum(ErrorCode.hashed_unique),
+                "Location16764",
+                "Currently hashed indexes cannot guarantee uniqueness. Use a regular index.",
+            ),
             error.PartialFilterNotDocument => return reply.put_error(
                 @intFromEnum(ErrorCode.type_mismatch),
                 "TypeMismatch",
@@ -986,6 +1007,9 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                 return reply.put_error(@intFromEnum(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
             },
             error.ParallelArrays => return bad_value(reply, "cannot index parallel arrays"),
+            // Reachable here as well as on insert: a collection can already
+            // hold the array the new index cannot hash.
+            error.HashedArray => return hashed_array_error(reply),
             else => return err,
         };
     }
@@ -1137,6 +1161,12 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, doc) } };
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
                 },
+                // Measured: a per-document writeError with `ok: 1`, not a
+                // command error -- the rest of the batch still goes in.
+                error.HashedArray => try write_errors.append(
+                    reply.arena_alloc(),
+                    try hashed_array_write_error(reply, i),
+                ),
                 else => return err,
             }
         }
@@ -2052,6 +2082,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 const new_doc = (try build_upsert_doc(reply, ctx, q, u_doc, u_pipeline, opts, &diag)) orelse return;
                 ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
                     error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
+                    error.HashedArray => return hashed_array_error(reply),
                     else => return err,
                 };
                 const id = new_doc.get("_id") orelse bson.Value.null;
@@ -2085,6 +2116,13 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, copy) } };
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
+                    continue;
+                },
+                error.HashedArray => {
+                    try write_errors.append(
+                        reply.arena_alloc(),
+                        try hashed_array_write_error(reply, si),
+                    );
                     continue;
                 },
                 else => return err,
@@ -2208,6 +2246,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         const new_doc = (try build_upsert_doc(reply, ctx, q, u_doc, u_pipeline, opts, &diag)) orelse return;
         ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
             error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
+            error.HashedArray => return hashed_array_error(reply),
             else => return err,
         };
         n = 1;
@@ -2230,7 +2269,12 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         };
         // findAndModify reports `n` (matched) and `updatedExisting`, neither of
         // which distinguishes a no-op, so whether it wrote is not needed here.
-        _ = try ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen);
+        // It has no writeErrors array either, so a document a hashed index
+        // cannot take is a command error here rather than a per-write one.
+        _ = ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
+            error.HashedArray => return hashed_array_error(reply),
+            else => return err,
+        };
         n = 1;
         updated_existing = true;
         value = if (ret_new) try project_doc(reply, copy, proj_pairs) else .{ .doc = before };
@@ -4781,6 +4825,31 @@ fn bad_value(reply: *wire.Reply, msg: []const u8) !void {
     return reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", msg);
 }
 
+/// What a hashed index answers for a document holding an array at its path.
+/// Measured on mongod 8.3.7: refused when the *document* arrives rather than
+/// when the index is created, because there is no single hash for an array.
+const hashed_array_message = "hashed indexes do not currently support array values";
+
+/// The createIndexes shape: a command error, because the index does not come
+/// into existence at all. Measured, `codeName` included.
+fn hashed_array_error(reply: *wire.Reply) !void {
+    return reply.put_error(
+        @intFromEnum(ErrorCode.hashed_array_value),
+        "Location16766",
+        hashed_array_message,
+    );
+}
+
+/// The write shape: one entry in `writeErrors` beside `ok: 1`, so the rest of
+/// a batch still lands. A writeError carries no `codeName`, measured.
+fn hashed_array_write_error(reply: *wire.Reply, i: usize) !bson.Value {
+    const e = try reply.arena_alloc().alloc(bson.Pair, 3);
+    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
+    e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.hashed_array_value) } };
+    e[2] = .{ .key = "errmsg", .value = .{ .string = hashed_array_message } };
+    return .{ .doc = e };
+}
+
 fn failed_to_parse(reply: *wire.Reply, msg: []const u8) !void {
     return reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", msg);
 }
@@ -5706,6 +5775,24 @@ test "TTL index round-trips through createIndexes/listIndexes; bad specs give 67
                 .{ .key = "t", .value = .{ .bool = true } },
             } } },
         } } },
+        // The three hashed refusals. Each code is a bare location number
+        // measured on mongod 8.3.7, and each is a different kind of no: two
+        // hashed components order nothing, a unique hashed index cannot tell
+        // a duplicate from a collision, and an unrecognised string names an
+        // index type this server does not have.
+        .{ .code = 31303, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{
+                .{ .key = "a", .value = .{ .string = "hashed" } },
+                .{ .key = "b", .value = .{ .string = "hashed" } },
+            } } },
+        } } },
+        .{ .code = 16764, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
+            .{ .key = "unique", .value = .{ .bool = true } },
+        } } },
+        .{ .code = 67, .spec = .{ .doc = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "bogus" } }} } },
+        } } },
     };
     for (bad) |case| {
         var ctx = tdb.ctx(io);
@@ -5775,6 +5862,65 @@ test "unique index constraint returns 11000 through insert and update" {
     const up_errs = bson.get_pair(reply2.pairs.items, "writeErrors").?.array;
     try testing.expectEqual(@as(usize, 1), up_errs.len);
     try testing.expectEqual(@as(i64, 11000), bson.get_pair(up_errs[0].doc, "code").?.int32);
+}
+
+test "an array under a hashed index fails its own document and no other" {
+    // Measured on mongod 8.3.7: `ok: 1` with one writeError, not a command
+    // error -- so the rest of the batch still lands. Getting this wrong the
+    // other way would turn one bad document into a whole failed insert.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+
+    try dispatch_create_index(&tdb, io, "evt", .{ .doc = &.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
+    } });
+
+    const docs = [_]bson.Value{
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "a", .value = .{ .int32 = 7 } } } },
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 2 } }, .{ .key = "a", .value = .{ .array = &.{
+            .{ .int32 = 1 },
+            .{ .int32 = 2 },
+        } } } } },
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "a", .value = .{ .int32 = 8 } } } },
+    };
+    var ctx = tdb.ctx(io);
+    var msg = try parse_fake_msg("insert", .{ .string = "evt" }, &.{
+        .{ .key = "documents", .value = .{ .array = &docs } },
+    });
+    defer msg.deinit();
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    try dispatch(&ctx, &msg, &reply);
+    try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
+    try testing.expectEqual(@as(i64, 2), bson.get_pair(reply.pairs.items, "n").?.int32);
+    const errors = bson.get_pair(reply.pairs.items, "writeErrors").?.array;
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqual(@as(i64, 1), bson.get_pair(errors[0].doc, "index").?.int32);
+    try testing.expectEqual(@as(i64, 16766), bson.get_pair(errors[0].doc, "code").?.int32);
+
+    // The same value arriving through an update is the same answer, and the
+    // document is left as it was. Mutation: return the error instead of
+    // appending a writeError and `ok` goes to 0 here.
+    const updates = [_]bson.Value{.{ .doc = &.{
+        .{ .key = "q", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 3 } }} } },
+        .{ .key = "u", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{.{ .int32 = 1 }} } },
+        } } }} } },
+    } }};
+    var msg2 = try parse_fake_msg("update", .{ .string = "evt" }, &.{
+        .{ .key = "updates", .value = .{ .array = &updates } },
+    });
+    defer msg2.deinit();
+    var reply2 = wire.Reply.init(testing.allocator);
+    defer reply2.deinit();
+    try dispatch(&ctx, &msg2, &reply2);
+    try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply2.pairs.items, "ok").?.double);
+    try testing.expectEqual(@as(i64, 0), bson.get_pair(reply2.pairs.items, "nModified").?.int32);
+    const up_errs = bson.get_pair(reply2.pairs.items, "writeErrors").?.array;
+    try testing.expectEqual(@as(i64, 16766), bson.get_pair(up_errs[0].doc, "code").?.int32);
 }
 
 /// Free a list of serialized ids (each element is gpa-owned).
