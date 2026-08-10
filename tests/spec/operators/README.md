@@ -71,8 +71,8 @@ push-modifiers.json    21 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
-It was recorded red — 18 pass / 84 fail against a server with none of these
-operators — and driven green by seven commits. The 18 that passed then were
+It was recorded red — 18 pass / 84 fail for the operators, 0 / 23 for the
+pipeline file — and driven green by eight commits. The 18 that passed then were
 the shapes this server already answered mongod's way, mostly refusals that
 happened to agree.
 
