@@ -4253,6 +4253,25 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 "name, found '{s}' and '{s}'",
             .{ diag.segment, diag.other },
         )),
+        error.NotNumericField => return reply.put_error(
+            @intFromEnum(ErrorCode.type_mismatch),
+            "TypeMismatch",
+            try std.fmt.allocPrint(
+                arena,
+                "Cannot apply {s} to a value of non-numeric type. The field '{s}' is of " ++
+                    "non-numeric type {s}",
+                .{ diag.segment, diag.path, diag.other },
+            ),
+        ),
+        error.NotNumericOperand => return reply.put_error(
+            @intFromEnum(ErrorCode.type_mismatch),
+            "TypeMismatch",
+            try std.fmt.allocPrint(
+                arena,
+                "Cannot {s} with non-numeric argument at field '{s}'",
+                .{ if (std.mem.eql(u8, diag.segment, "$inc")) "increment" else "multiply", diag.path },
+            ),
+        ),
         error.PathNotViable => return reply.put_error(
             @intFromEnum(ErrorCode.path_not_viable),
             "PathNotViable",
