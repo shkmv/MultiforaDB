@@ -71,15 +71,50 @@ pub const KeyKind = enum(u8) {
     /// that hash, which is to say not usefully ordered at all: such a
     /// component answers equality and nothing else.
     hashed = 2,
+    /// A direction that is not exactly 1 or -1. The byte is followed by the
+    /// number itself; the *sign* is the direction and the value is kept only
+    /// so `listIndexes` can hand it back. A fourth value, and still no format
+    /// change: no file written before this could hold it, and one written
+    /// after only does when a client asks for something unusual.
+    unusual = 3,
 };
 
 /// One key in an index spec. `path` is owned by the Index.
+///
+/// `direction` is the number the client wrote. mongod takes **any** non-zero,
+/// non-NaN number as a direction -- `{a: 2}` and `{a: -0.5}` are both legal
+/// index specs -- reads the sign, and echoes the value back verbatim from
+/// `listIndexes`. Two indexes differing only in it are two indexes, so it is
+/// part of what a key pattern *is* rather than a decoration on one; that is
+/// why it is here and not dropped at parse time, which is what this file did.
 pub const IndexKey = struct {
     path: []const u8,
     kind: KeyKind = .ascending,
+    direction: f64 = 1,
 
     pub fn descending(self: IndexKey) bool {
         return self.kind == .descending;
+    }
+
+    /// This component as a key-pattern value: what `listIndexes` echoes and
+    /// what a duplicate-key reply names the index by. One definition, because
+    /// a client comparing the two would notice them disagreeing.
+    pub fn pattern_value(self: IndexKey) bson.Value {
+        // A client is told the plugin's name, never the hash -- which is what
+        // leaves the encoding a private choice.
+        if (self.kind == .hashed) return .{ .string = "hashed" };
+        // The number the client wrote, handed back. mongod echoes the key
+        // pattern verbatim, so `{a: 2}` reads back as 2 and not as the 1 its
+        // sign means.
+        return direction_value(self.direction);
+    }
+
+    /// What the catalog writes for this component: `unusual` when the number
+    /// is not one the three plain values can say by themselves.
+    pub fn stored_kind(self: IndexKey) KeyKind {
+        if (self.kind == .hashed) return .hashed;
+        if (self.direction == 1 or self.direction == -1) return self.kind;
+        return .unusual;
     }
 };
 
@@ -394,7 +429,11 @@ pub const Index = struct {
             gpa.free(self.name);
         }
         while (n < keys.len) : (n += 1) {
-            owned_keys[n] = .{ .path = try gpa.dupe(u8, keys[n].path), .kind = keys[n].kind };
+            owned_keys[n] = .{
+                .path = try gpa.dupe(u8, keys[n].path),
+                .kind = keys[n].kind,
+                .direction = keys[n].direction,
+            };
         }
         self.keys = owned_keys;
         assert_msg(hashed_components(owned_keys) <= 1, "an index has at most one hashed component");
@@ -1312,16 +1351,7 @@ pub const Index = struct {
         try out.append(arena, .{ .key = "v", .value = .{ .int32 = 2 } });
         const key_pairs = try arena.alloc(bson.Pair, self.keys.len);
         for (self.keys, 0..) |k, i| {
-            key_pairs[i] = .{
-                .key = k.path,
-                .value = switch (k.kind) {
-                    .ascending => .{ .int32 = 1 },
-                    .descending => .{ .int32 = -1 },
-                    // A client is told the plugin's name, never the hash -- which
-                    // is what leaves the encoding a private choice.
-                    .hashed => .{ .string = "hashed" },
-                },
-            };
+            key_pairs[i] = .{ .key = k.path, .value = k.pattern_value() };
         }
         try out.append(arena, .{ .key = "key", .value = .{ .doc = key_pairs } });
         try out.append(arena, .{ .key = "name", .value = .{ .string = self.name } });
@@ -2200,11 +2230,16 @@ pub fn find_by_key_pattern(indexes: []const *Index, key_pairs: []const bson.Pair
             // A pattern component this server cannot name at all matches
             // nothing, which is what an unknown plugin should do here: the
             // caller is naming an index it could not have created.
-            const kind = key_kind(kp.value) catch {
+            const want = key_component(kp.value) catch {
                 match = false;
                 break;
             };
-            if (!std.mem.eql(u8, k.path, kp.key) or k.kind != kind) {
+            // The raw direction is part of the pattern, not a decoration on
+            // it: mongod keeps `{a: 1}` and `{a: 2}` as two indexes, so a
+            // `dropIndexes` naming one must not find the other.
+            if (!std.mem.eql(u8, k.path, kp.key) or
+                k.kind != want.kind or k.direction != want.direction)
+            {
                 match = false;
                 break;
             }
@@ -2228,7 +2263,10 @@ pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.D
     };
     if (key_pairs.len == 0 or key_pairs.len > max_index_keys) return error.InvalidIndexSpec;
     var keys: [max_index_keys]IndexKey = undefined;
-    for (key_pairs, 0..) |p, i| keys[i] = .{ .path = p.key, .kind = try key_kind(p.value) };
+    for (key_pairs, 0..) |p, i| {
+        keys[i] = try key_component(p.value);
+        keys[i].path = p.key;
+    }
     // Measured: 31303. Two hashed components would each need their own
     // equality predicate to be usable at all, and their product orders
     // nothing, so mongod caps it at one and so does this.
@@ -2345,27 +2383,85 @@ fn expire_after_seconds(v: bson.Value) error{InvalidExpireAfterSeconds}!i64 {
     return secs;
 }
 
-/// What one key-pattern value asks for. The single definition of what 1, -1
-/// and `"hashed"` mean in a key pattern, shared with dropIndexes' key-pattern
-/// matching.
+pub const KeyPatternError = error{
+    InvalidIndexSpec,
+    UnknownIndexPlugin,
+    /// `{a: 0}`, and `-0.0` with it: a direction with no sign.
+    ZeroKeyDirection,
+    /// `{a: NaN}`. Its own sentence on mongod, and its own error here for the
+    /// same reason -- it is the one number that is neither positive nor
+    /// negative nor zero.
+    NaNKeyDirection,
+    /// `{a: true}`, `{a: null}`, `{a: {}}`, `{a: []}`: only numbers and
+    /// strings may be key-pattern values at all.
+    KeyTypeNotAllowed,
+};
+
+/// What one key-pattern value asks for: which way the component is ordered,
+/// and the number the client wrote for it.
 ///
-/// A string names an index type, so an unrecognised one is `UnknownIndexPlugin`
-/// (67) rather than a malformed spec -- measured, and the distinction matters
-/// to a client that is probing for a capability.
-pub fn key_kind(v: bson.Value) error{ InvalidIndexSpec, UnknownIndexPlugin }!KeyKind {
-    const magnitude: f64 = switch (v) {
+/// **Any non-zero, non-NaN number is a direction.** `{a: 2}` and `{a: -0.5}`
+/// are accepted by mongod, `{a: 1e300}` and `{a: -Infinity}` with them; only
+/// the sign is read. This file took ±1 and refused the rest, which is a legal
+/// index spec refused -- and it is the one place a number's *magnitude* is not
+/// a rounding question, because `listIndexes` hands it back.
+pub fn key_component(v: bson.Value) KeyPatternError!IndexKey {
+    const direction: f64 = switch (v) {
         .int32 => |n| @floatFromInt(n),
         .int64 => |n| @floatFromInt(n),
         .double => |n| n,
         .string => |s| {
-            if (std.mem.eql(u8, s, "hashed")) return .hashed;
+            if (std.mem.eql(u8, s, "hashed")) return .{ .path = "", .kind = .hashed };
             return error.UnknownIndexPlugin;
         },
-        else => return error.InvalidIndexSpec,
+        else => return error.KeyTypeNotAllowed,
     };
-    if (magnitude == 1.0) return .ascending;
-    if (magnitude == -1.0) return .descending;
-    return error.InvalidIndexSpec;
+    if (std.math.isNan(direction)) return error.NaNKeyDirection;
+    if (direction == 0) return error.ZeroKeyDirection;
+    return .{
+        .path = "",
+        .kind = if (direction < 0) .descending else .ascending,
+        .direction = direction,
+    };
+}
+
+/// The single definition of what 1, -1 and `"hashed"` mean in a key pattern,
+/// shared with dropIndexes' key-pattern matching.
+///
+/// A string names an index type, so an unrecognised one is `UnknownIndexPlugin`
+/// (67) rather than a malformed spec -- measured, and the distinction matters
+/// to a client that is probing for a capability.
+pub fn key_kind(v: bson.Value) KeyPatternError!KeyKind {
+    return (try key_component(v)).kind;
+}
+
+/// A stored direction, as a value a reply can carry. Integral and inside int32
+/// goes back as an int32, which is what the overwhelming majority of specs are
+/// (`1` and `-1`); anything else is a double.
+///
+/// mongod keeps the client's *BSON type* rather than its value, so a `long` 3
+/// comes back a long there and an int here. Measured, and recorded rather than
+/// chased: carrying the type would mean the catalog storing a type tag per
+/// component for a case no driver produces.
+fn direction_value(direction: f64) bson.Value {
+    if (direction == @trunc(direction) and
+        direction >= std.math.minInt(i32) and direction <= std.math.maxInt(i32))
+    {
+        return .{ .int32 = @intFromFloat(direction) };
+    }
+    return .{ .double = direction };
+}
+
+/// The direction as it goes into a default index name: `1`, `-1`, `2`, `-0.5`.
+fn render_direction(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    direction: f64,
+) !void {
+    switch (direction_value(direction)) {
+        .int32 => |n| try out.print(gpa, "{d}", .{n}),
+        else => try out.print(gpa, "{d}", .{direction}),
+    }
 }
 
 /// MongoDB's default index name: a_1_b_-1, and a_hashed for the plugin.
@@ -2376,10 +2472,15 @@ fn default_name(gpa: std.mem.Allocator, key_pairs: []const bson.Pair) ![]u8 {
         if (i > 0) try out.append(gpa, '_');
         try out.appendSlice(gpa, p.key);
         try out.append(gpa, '_');
-        switch (try key_kind(p.value)) {
-            .ascending => try out.append(gpa, '1'),
-            .descending => try out.appendSlice(gpa, "-1"),
+        const k = try key_component(p.value);
+        switch (k.kind) {
             .hashed => try out.appendSlice(gpa, "hashed"),
+            // Rendered the way the number was written, so `{a: 2}` names
+            // itself `a_2`. Every official driver sends a name of its own --
+            // mongod *requires* one in a raw `createIndexes` -- so this is the
+            // fallback for a client that does not, and it agrees with what the
+            // drivers generate.
+            else => try render_direction(gpa, &out, k.direction),
         }
     }
     return out.toOwnedSlice(gpa);

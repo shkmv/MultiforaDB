@@ -2114,6 +2114,17 @@ fn cmd_drop_database(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
 // Indexes
 // ---------------------------------------------------------------------------
 
+/// The type name mongod's refusal carries: the first key-pattern value that is
+/// neither a number nor a string. Re-derived here rather than threaded out of
+/// `key_component`, which answers about one value and has no room to say which.
+fn bad_key_type(key_pairs: []const bson.Pair) []const u8 {
+    for (key_pairs) |p| switch (p.value) {
+        .int32, .int64, .double, .string => {},
+        else => return p.value.type_name(),
+    };
+    return "unknown";
+}
+
 fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "createIndexes requires $db");
     const coll_name = str_arg(msg.body.get("createIndexes")) orelse return bad_value(reply, "createIndexes requires a collection name");
@@ -2172,6 +2183,32 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         const spec_doc = bson.Document{ .arena = undefined, .pairs = spec };
         _ = ctx.engine.create_index(db_name, coll_name, &spec_doc) catch |err| switch (err) {
             error.InvalidIndexSpec => return bad_value(reply, "invalid index spec"),
+            // The three ways a key-pattern *value* can be wrong, all
+            // CannotCreateIndex (67) where this server used to answer 2.
+            // mongod prefixes each with the whole spec rendered back
+            // ("Error in specification { name: ..., key: ... } :: caused by
+            // :: ..."); nothing here formats a BSON document as shell text,
+            // so the sentence is the half that says what was wrong.
+            error.ZeroKeyDirection => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                "Values in the index key pattern cannot be 0.",
+            ),
+            error.NaNKeyDirection => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                "Values in the index key pattern cannot be NaN.",
+            ),
+            error.KeyTypeNotAllowed => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Values in v:2 index key pattern cannot be of type {s}. " ++
+                        "Only numbers > 0, numbers < 0, and strings are allowed.",
+                    .{bad_key_type(key_pairs)},
+                ),
+            ),
             // A filter mongod would not accept either. It restricts the
             // operators because every one of them narrows a set in a way
             // another predicate can be checked against -- which is what a
@@ -6432,11 +6469,7 @@ fn dup_key_fields(
     const pattern = try arena.alloc(bson.Pair, ix.keys.len);
     const value = try arena.alloc(bson.Pair, ix.keys.len);
     for (ix.keys, 0..) |k, i| {
-        pattern[i] = .{ .key = k.path, .value = switch (k.kind) {
-            .ascending => .{ .int32 = 1 },
-            .descending => .{ .int32 = -1 },
-            .hashed => .{ .string = "hashed" },
-        } };
+        pattern[i] = .{ .key = k.path, .value = k.pattern_value() };
         // A path the document does not have reads as `null`, which is also the
         // value the index stored for it -- measured, and the reason a second
         // document missing the same paths collides with the first.

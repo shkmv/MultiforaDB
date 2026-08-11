@@ -52,6 +52,7 @@ halves have since been driven green:
 hashed.json    18 pass    0 fail   0 skip
 partial.json   30 pass    0 fail   0 skip
 sorting.json   14 pass    0 fail   0 skip
+directions.json 16 pass  0 fail   0 skip
 ```
 
 The three that passed at the start were the reads a partial index does not
@@ -117,7 +118,7 @@ And what it confirmed:
 | two hashed components | 31303 |
 | `unique` on a hashed index | 16764 |
 | an array at a hashed path | 16766, **at insert time**, not at creation |
-| a key direction that is not 1, -1 or `"hashed"` | 67 |
+| a key direction that is not 1, -1 or `"hashed"` | 67 — but see below: most *numbers* are directions |
 | a hashed index beside an ascending one on the same field | both exist |
 | a range query or a sort over a hashed field | still correct — the planner declines the index rather than misusing it |
 
@@ -133,4 +134,16 @@ And what implementing hashed then measured, none of which the review had:
 | an empty array at the path | refused |
 | an array *inside* a subdocument at the path | fine — only the path itself matters |
 | `hashed` with `expireAfterSeconds`, or with a partial filter | both allowed |
-| a direction that is any non-zero, non-NaN number | allowed, sign taken as the direction, value echoed verbatim — this server takes only ±1 (PLAN §6) |
+
+And what `directions.json` measured, which contradicts the row above at the
+one point that matters:
+
+| | mongod |
+|---|---|
+| **any** non-zero, non-NaN number as a direction | accepted — `{a: 2}`, `{a: -0.5}`, `{a: 1e300}`, `{a: -Infinity}` |
+| what `listIndexes` echoes | the number **verbatim**, not the ±1 its sign means |
+| `{a: 1}` and `{a: 2}` on one path | **two indexes** — the raw number is part of the key pattern |
+| `{a: 0}` and `-0.0` | 67, "Values in the index key pattern cannot be 0." |
+| `{a: NaN}` | 67, its own sentence |
+| a bool, null, document or array | 67, "cannot be of type `<t>`. Only numbers > 0, numbers < 0, and strings are allowed." |
+| the index *name* | the **driver** generates it — a raw `createIndexes` with no `name` is refused outright |

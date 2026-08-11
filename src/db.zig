@@ -2658,7 +2658,15 @@ pub const Engine = struct {
             // `catalog_version` stays 1. That is also why hashed is *not* a
             // sixth bit in the flags byte below -- hashed belongs to a
             // component, and a compound index may hold one beside range ones.
-            try out.append(gpa, @intFromEnum(k.kind));
+            const stored = k.stored_kind();
+            try out.append(gpa, @intFromEnum(stored));
+            // A fourth value, and the format stays version 1 by the same
+            // argument the third used: no file written before this could hold
+            // it, and one written after only does when a client asked for a
+            // direction that is not +/-1. The eight bytes are the number
+            // itself -- the sign is the direction, and the value exists so
+            // `listIndexes` can hand back what was written.
+            if (stored == .unusual) try put_u64(gpa, out, @bitCast(k.direction));
         }
         var flags: u8 = 0;
         if (ix.unique) flags |= 1;
@@ -2877,10 +2885,27 @@ pub const Engine = struct {
         while (built < nkeys) : (built += 1) {
             const path = try r.read_bytes();
             const kind_byte = try r.read_byte();
-            if (kind_byte > @intFromEnum(index.KeyKind.hashed)) return error.CorruptCatalog;
-            const kind: index.KeyKind = @enumFromInt(kind_byte);
-            if (kind == .hashed) hashed += 1;
-            keys[built] = .{ .path = try gpa.dupe(u8, path), .kind = kind };
+            if (kind_byte > @intFromEnum(index.KeyKind.unusual)) return error.CorruptCatalog;
+            const stored: index.KeyKind = @enumFromInt(kind_byte);
+            if (stored == .hashed) hashed += 1;
+            const direction: f64 = switch (stored) {
+                .descending => -1,
+                .unusual => @bitCast(try r.read_u64()),
+                else => 1,
+            };
+            // A stored direction of zero or NaN never left `key_component`, so
+            // a file holding one is damaged rather than old.
+            if (stored == .unusual and (direction == 0 or std.math.isNan(direction))) {
+                return error.CorruptCatalog;
+            }
+            keys[built] = .{
+                .path = try gpa.dupe(u8, path),
+                .kind = if (stored == .unusual)
+                    (if (direction < 0) .descending else .ascending)
+                else
+                    stored,
+                .direction = direction,
+            };
         }
         // The two rules `parse_spec` enforces, restated against the file:
         // `Index.init` asserts both, and this reader swaps its keys in behind
@@ -3738,6 +3763,59 @@ test "an index created after the checkpoint indexes the documents that predate i
         seen[idx] = true;
     }
     try testing.expect(seen[0] and seen[1] and seen[2]);
+}
+
+test "an index direction that is not 1 or -1 survives the catalog" {
+    // `{a: 2}` is a legal index spec on mongod, which echoes the 2 back from
+    // `listIndexes`. Keeping it means the catalog storing the number, and it
+    // does that behind a fourth value of the per-component kind byte -- so a
+    // file written before this reads back exactly as it did, and
+    // `catalog_version` stays 1.
+    //
+    // A checkpoint on purpose: without one the reopen replays the log, which
+    // carries the spec document itself and would prove nothing about the
+    // catalog. Mutation check: write `@intFromEnum(k.kind)` as this used to
+    // and the direction comes back 1, red on the last two expectations.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        try engine.lock();
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer bytes.deinit(gpa);
+        try bson.write_doc(&.{
+            .{ .key = "key", .value = .{ .doc = &.{
+                .{ .key = "k", .value = .{ .double = -2.5 } },
+            } } },
+            .{ .key = "name", .value = .{ .string = "k_2" } },
+        }, gpa, &bytes);
+        var spec = try bson.Document.parse(gpa, bytes.items);
+        defer spec.deinit();
+        _ = try engine.create_index("app", "c", &spec);
+        var d = try make_doc(gpa, 1, "x");
+        defer d.deinit();
+        try engine.insert("app", "c", &d, &env.gen);
+        try engine.commit();
+        try engine.checkpoint();
+        engine.unlock();
+    }
+
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+    const coll = engine.get_collection("app", "c").?;
+    const ix = coll.find_index("k_2").?;
+    try testing.expectEqual(@as(f64, -2.5), ix.keys[0].direction);
+    // The sign is still what orders the component, and the value is what a
+    // client is told.
+    try testing.expect(ix.keys[0].descending());
+    try testing.expectEqual(@as(f64, -2.5), ix.keys[0].pattern_value().double);
 }
 
 test "reopening without a checkpoint reuses the data file instead of appending to it" {

@@ -1,0 +1,121 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "What may be written as a key-pattern *value*. mongod takes any non-zero,",
+    "non-NaN number as a direction, reads its sign, and hands the number back",
+    "verbatim from listIndexes; this server took 1 and -1 and refused the rest",
+    "with `invalid index spec`, code 2, where mongod answers 67.",
+    "",
+    "The driver names the index, so these cases exercise mongod's *acceptance*",
+    "rule rather than its naming -- a raw createIndexes without a name is",
+    "refused outright, which is why the server-side default name is a fallback",
+    "no driver reaches."
+  ],
+  "documents": [
+    { "_id": 1, "a": 3, "b": 10 },
+    { "_id": 2, "a": 1, "b": 30 },
+    { "_id": 3, "a": 2, "b": 20 }
+  ],
+  "cases": [
+    {
+      "description": "a direction of 2 is accepted and echoed back as 2",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 2 } } },
+        { "name": "listIndexes", "arguments": {} }
+      ]
+    },
+    {
+      "description": "a fractional negative direction",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -0.5 } } },
+        { "name": "listIndexes", "arguments": {} }
+      ]
+    },
+    {
+      "description": "a compound key of two unusual directions",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 2, "b": -0.5 } } },
+        { "name": "listIndexes", "arguments": {} }
+      ]
+    },
+    {
+      "description": "an unusual direction beside a hashed component",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 2, "b": "hashed" } } },
+        { "name": "listIndexes", "arguments": {} }
+      ]
+    },
+    {
+      "description": "a large direction",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1000000 } } },
+        { "name": "listIndexes", "arguments": {} }
+      ]
+    },
+    {
+      "_comment": ["Only the sign is read, so this orders like any -1 index."],
+      "description": "an unusual negative direction answers an ascending sort",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -0.5 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1 } } }
+      ]
+    },
+    {
+      "description": "an unusual positive direction answers a descending sort",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 2 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": -1 } } }
+      ]
+    },
+    {
+      "description": "an unusual direction answers an equality read",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 2 } } },
+        { "name": "find", "arguments": { "filter": { "a": 2 }, "sort": { "_id": 1 } } }
+      ]
+    },
+    {
+      "description": "an unusual direction still enforces uniqueness",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 2 }, "unique": true } },
+        { "name": "insertMany", "arguments": { "documents": [{ "_id": 4, "a": 3 }] } }
+      ]
+    },
+    {
+      "_comment": [
+        "Different key patterns, so both indexes exist -- which is why the",
+        "raw number is part of what a key pattern is rather than a decoration."
+      ],
+      "description": "a 1 index and a 2 index over the same path are two indexes",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 } } },
+        { "name": "createIndex", "arguments": { "keys": { "a": 2 } } },
+        { "name": "listIndexes", "arguments": {} }
+      ]
+    },
+    {
+      "description": "a direction of zero",
+      "ops": [{ "name": "createIndex", "arguments": { "keys": { "a": 0 } } }]
+    },
+    {
+      "description": "a bool direction",
+      "ops": [{ "name": "createIndex", "arguments": { "keys": { "a": true } } }]
+    },
+    {
+      "description": "a null direction",
+      "ops": [{ "name": "createIndex", "arguments": { "keys": { "a": null } } }]
+    },
+    {
+      "description": "a document direction",
+      "ops": [{ "name": "createIndex", "arguments": { "keys": { "a": { "b": 1 } } } }]
+    },
+    {
+      "description": "an array direction",
+      "ops": [{ "name": "createIndex", "arguments": { "keys": { "a": [1] } } }]
+    },
+    {
+      "description": "a string that names no index plugin",
+      "ops": [{ "name": "createIndex", "arguments": { "keys": { "a": "bogus" } } }]
+    }
+  ]
+}
