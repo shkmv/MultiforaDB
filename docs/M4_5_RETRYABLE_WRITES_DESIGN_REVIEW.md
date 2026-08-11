@@ -194,7 +194,49 @@ recorded red from the replica set, exactly as `tests/spec/concerns/` was.
 Steps 1–4 are honest work with no observable effect; step 5 is what turns them
 on. That is an uncomfortable shape and it is the one §1 forces.
 
-## 8. Not covered
+## 8. What step 2 had to measure that this review did not
+
+Added on 2026-08-11, before writing `src/session.zig`. §3 measured what the
+server must *remember*; it did not measure what happens at the edges of
+remembering, and all three edges turned out to decide the data structure.
+
+| | measured |
+|---|---|
+| the table is full | **TooManyLogicalSessions (261)** for the newcomer; sessions already admitted go on replaying |
+| a session aged out, then a retry | **runs again**, no error, a second document |
+| two sockets, one key, at once | the second **waits**, then replays — no error code exists for it |
+
+The cap row is the one that matters most, and it is the opposite of what this
+repository's nearest neighbour does. `cursor.Store` evicts its least recently
+used when full, which is safe because the victim's client gets a
+`CursorNotFound` every driver already handles. A session has no such answer:
+evicting one costs its client a second copy of a write, and nothing anywhere
+reports it. mongod with `maxSessions=5` refuses rather than evicts, and so does
+this table. (It admitted only three client sessions at that setting — internal
+sessions take slots too.)
+
+The ageing row reframes the 30-minute reap. It is not a safety margin, it is a
+**silent double-apply cliff, in mongod as much as here**: with the timeout cut
+to a minute, the record went between 60 s and 90 s and the retry after it simply
+ran a second time. So refusing at the cap is a *stronger* promise than mongod
+makes, not a weaker one, and that is what settles the argument against
+evicting — the only thing worse than a refusal the client can see is a
+duplicate it cannot.
+
+The concurrency row removes a question rather than answering one. There is no
+error code for a collision on a busy session because mongod does not treat it
+as a collision: the second command blocked and came back 13 ms later with
+`retriedStmtIds` covering all 60000 statements. So the table blocks too, and the
+descent is session → collection → log.
+
+One consequence for §4's shape-2 persistence, worth stating before it is built:
+a table that refuses rather than evicts must be able to *say so before the write
+runs*. That is why `reserve` exists and `record` is infallible — a statement
+that executes and then cannot be remembered is exactly the double-apply the
+whole feature is against, and out-of-memory would deliver it at the worst
+possible moment.
+
+## 9. Not covered
 
 The cluster clock (`$clusterTime`, `operationTime`), which the advertisement
 also obliges and which has its own review to come; `bulkWrite`, which accepts a

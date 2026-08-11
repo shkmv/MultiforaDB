@@ -11,6 +11,7 @@ pub const query = @import("query.zig");
 pub const update = @import("update.zig");
 pub const index = @import("index.zig");
 pub const cursor = @import("cursor.zig");
+pub const session = @import("session.zig");
 pub const pager = @import("pager.zig");
 
 test {
@@ -25,5 +26,6 @@ test {
     _ = @import("update.zig");
     _ = @import("index.zig");
     _ = @import("cursor.zig");
+    _ = @import("session.zig");
     _ = @import("pager.zig");
 }

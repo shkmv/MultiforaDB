@@ -11,6 +11,7 @@ const query = @import("query.zig");
 const update = @import("update.zig");
 const index = @import("index.zig");
 const cursor = @import("cursor.zig");
+const session = @import("session.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
@@ -565,7 +566,10 @@ fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("maxWriteBatchSize", .{ .int32 = 100000 });
     const now = std.Io.Timestamp.now(ctx.io, .real);
     try reply.put("localTime", .{ .datetime = now.toMilliseconds() });
-    try reply.put("logicalSessionTimeoutMinutes", .{ .int32 = 30 });
+    // The number the session table actually reaps at, not a second copy of it:
+    // this is a promise about how long a retryable write stays deduplicated,
+    // and a promise that outlived the behaviour would be worse than none.
+    try reply.put("logicalSessionTimeoutMinutes", .{ .int32 = session.timeout_minutes });
     try reply.put("connectionId", .{ .int32 = @intCast(ctx.connection_id) });
     try reply.put("minWireVersion", .{ .int32 = 0 });
     // 9, because this server calls itself 4.4.0 in `buildInfo` and 4.4 is

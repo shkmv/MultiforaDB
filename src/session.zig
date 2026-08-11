@@ -1,0 +1,661 @@
+//! Retryable-write session state: what the server has to remember so that the
+//! same `(lsid, txnNumber, stmtId)` arriving twice writes once.
+//!
+//! Pure, in the sense `cursor.zig` next door is pure: it owns state and policy
+//! and never executes anything, so it imports neither `db.zig` nor
+//! `commands.zig`, and every rule below is testable with no engine, no socket
+//! and no allocator beyond its own. What a recorded outcome *means* is the
+//! caller's business -- this module only promises that the same key gets the
+//! same answer back, and that it cannot forget one silently.
+//!
+//! ## The four things that decided this shape
+//!
+//! All measured against mongod 8.3.7 in a single-node replica set over raw
+//! OP_MSG on 2026-08-11, the way `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md`
+//! measured the rest of the feature. None of them is a guess.
+//!
+//!   - **One live transaction number per session.** A number below the highest
+//!     seen answers TransactionTooOld (225) whether or not it was ever used, so
+//!     the table holds one row per session rather than one per `(session,
+//!     number)`, and a higher number discards the statements under the one
+//!     before it.
+//!   - **A full table refuses the newcomer and never evicts.** mongod started
+//!     with `maxSessions=5` answered every session past the cap with
+//!     TooManyLogicalSessions (261), and went on replaying the retries of the
+//!     sessions it had already admitted. That is the opposite of what
+//!     `cursor.Store` does, and the difference is what the victim loses: an
+//!     evicted cursor costs its client a `CursorNotFound` every driver already
+//!     handles, an evicted session costs it a second copy of a write that
+//!     nothing detects.
+//!   - **Ageing out is a silent double-apply in mongod too.** With the session
+//!     timeout cut to a minute, the record was reaped somewhere between 60 s and
+//!     90 s, and the retry that followed simply ran again: no error, a second
+//!     document. So the guarantee has a cliff at the timeout *by design*, and
+//!     refusing at the cap is a stronger promise than mongod makes rather than a
+//!     weaker one.
+//!   - **A second command on a busy session waits.** Two sockets sent the same
+//!     key at once; the second answered 13 ms after the first with
+//!     `retriedStmtIds` covering all 60000 statements, and the collection held
+//!     60000 documents. There is no error code for the collision because there
+//!     is no collision -- the loser blocks, then replays.
+//!
+//! ## Why `reserve` exists
+//!
+//! A statement must not be able to execute and then fail to be remembered:
+//! that is precisely the double-apply this module is here to prevent, and it
+//! would arrive as an out-of-memory at the worst possible moment. So room is
+//! taken before the write runs and `record` is infallible, with the assertion to
+//! say so. Every refusal this module can make happens before anything is
+//! written.
+
+const std = @import("std");
+// Always active, including in the default ReleaseFast build -- see assert.zig.
+const assert = @import("assert.zig").assert;
+const assert_msg = @import("assert.zig").assert_msg;
+
+/// A logical session id: the 16 bytes of the UUID in the command's `lsid`.
+/// Structurally `wire.SessionId`, which is where one comes from; kept separate
+/// so this module owes the wire format nothing.
+pub const Id = [16]u8;
+
+/// Minutes a session survives untouched. MongoDB's
+/// `localLogicalSessionTimeoutMinutes`, and also the number `hello` advertises
+/// as `logicalSessionTimeoutMinutes` -- `commands.zig` reads it from here, so
+/// the promise on the wire and the reap behind it cannot drift apart.
+pub const timeout_minutes: i32 = 30;
+
+pub const default_idle_timeout_ms: i64 = @as(i64, timeout_minutes) * 60 * 1000;
+
+/// Sessions held at once. The same 4096 as the cursor registry, and for the
+/// same reason -- it is a client-driven count, not a data-driven one.
+pub const default_capacity: u32 = 4096;
+
+/// Recorded statements held across every session, in bytes.
+///
+/// The second bound, and the one that actually binds: a session is a row, but a
+/// row may carry a statement per document in a batch, and mongod accepts 100000
+/// documents in one `insert`. At `@sizeOf(Statement)` that is ~2 MB for a single
+/// command, so capacity alone would bound this table at gigabytes. 64 MiB is
+/// ~30 such batches live at once, which is far past what a client that is
+/// actually retrying does.
+pub const default_budget_bytes: u64 = 64 * 1024 * 1024;
+
+/// What one statement did, in the shape a reply needs it back.
+///
+/// `n`/`n_modified` rather than opaque bytes because they are what every one of
+/// the four retryable commands reports and what makes the memory bound
+/// provable. `doc` is for the two places a value has to come back whole -- an
+/// upsert's generated `_id`, and `findAndModify`'s image -- and is empty in the
+/// common case.
+pub const Outcome = struct {
+    n: u32 = 0,
+    n_modified: u32 = 0,
+    /// Canonical BSON bytes, owned by the table and valid only while the
+    /// session is checked out.
+    doc: []const u8 = &.{},
+};
+
+/// A recorded statement. Offsets into the session's `docs` rather than a slice,
+/// so appending to it cannot invalidate what is already stored.
+const Statement = struct {
+    stmt_id: i32,
+    n: u32,
+    n_modified: u32,
+    doc_off: u32,
+    doc_len: u32,
+};
+
+pub const Session = struct {
+    id: Id,
+    /// The highest transaction number this session has been seen at. Anything
+    /// below it is TransactionTooOld; anything above it forgets the statements
+    /// recorded here.
+    txn_number: i64,
+    last_use_ms: i64,
+    /// A command holds this session right now. A second one waits rather than
+    /// failing, which is what mongod does.
+    busy: bool = false,
+    /// Commands blocked on `busy`. A session with waiters must survive the
+    /// reaper: the waiter is holding a pointer to it across the wait, and the
+    /// mutex is dropped while it sleeps.
+    waiters: u32 = 0,
+    /// Sorted by `stmt_id`, so a lookup is a binary search and the sortedness
+    /// itself is an assertion. Usually appended to in order; a client naming its
+    /// own `stmtIds` may not.
+    statements: std.ArrayListUnmanaged(Statement) = .empty,
+    docs: std.ArrayListUnmanaged(u8) = .empty,
+    /// What this session is charged against the table's budget: the capacity of
+    /// both lists, not their length, because capacity is what is actually held.
+    charged: u64 = 0,
+
+    fn deinit(self: *Session, gpa: std.mem.Allocator) void {
+        self.statements.deinit(gpa);
+        self.docs.deinit(gpa);
+    }
+
+    fn footprint(self: *const Session) u64 {
+        return self.statements.capacity * @sizeOf(Statement) + self.docs.capacity;
+    }
+
+    /// Where `stmt_id` sits, or where it would be inserted.
+    fn seek(self: *const Session, stmt_id: i32) struct { at: usize, found: bool } {
+        var lo: usize = 0;
+        var hi: usize = self.statements.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const here = self.statements.items[mid].stmt_id;
+            if (here == stmt_id) return .{ .at = mid, .found = true };
+            if (here < stmt_id) lo = mid + 1 else hi = mid;
+        }
+        return .{ .at = lo, .found = false };
+    }
+
+    /// What this statement did last time, or null if it has not run. Valid only
+    /// while the session is checked out, which is what makes the `doc` slice
+    /// safe to hand back without copying.
+    pub fn recorded(self: *const Session, stmt_id: i32) ?Outcome {
+        assert_msg(self.busy, "a session was read without being checked out");
+        const hit = self.seek(stmt_id);
+        if (!hit.found) return null;
+        const st = self.statements.items[hit.at];
+        return .{
+            .n = st.n,
+            .n_modified = st.n_modified,
+            .doc = self.docs.items[st.doc_off..][0..st.doc_len],
+        };
+    }
+
+    /// Forget everything recorded, which is what a higher transaction number
+    /// does. Capacity is kept, so the charge against the budget does not move.
+    fn forget(self: *Session) void {
+        self.statements.clearRetainingCapacity();
+        self.docs.clearRetainingCapacity();
+    }
+};
+
+pub const CheckoutError = error{
+    /// A transaction number below the highest this session has seen. mongod's
+    /// TransactionTooOld (225).
+    TransactionTooOld,
+    /// The table is full, of sessions or of recorded statements. mongod's
+    /// TooManyLogicalSessions (261) -- one error for both bounds because mongod
+    /// only has the one, and both mean the same thing to a client.
+    TooManySessions,
+    OutOfMemory,
+    Canceled,
+};
+
+pub const ReserveError = error{ TooManySessions, OutOfMemory, Canceled };
+
+pub const Table = struct {
+    /// Guards every field below, and `Session.busy`/`waiters`. A **leaf**: no
+    /// catalog, collection or log lock is ever taken while it is held.
+    ///
+    /// It is *not* held while a checked-out session's command runs -- `busy` is
+    /// what excludes the second command, and it is set and cleared under this
+    /// mutex. So the descent is session -> collection -> log, and it cannot
+    /// cycle: a command holds at most one session, and a session at most one
+    /// command.
+    mutex: std.Io.Mutex = .init,
+    /// Woken when a session is checked back in.
+    idle: std.Io.Condition = std.Io.Condition.init,
+    /// Boxed for the same reason cursors are: a checked-out session is held
+    /// across a write, and the map may rehash under a concurrent checkout.
+    ///
+    /// An array map rather than a plain one so `sweep` can remove as it walks:
+    /// the reap is the only operation that touches every row, and the ordering
+    /// a swap-remove destroys is ordering this table never had.
+    map: std.AutoArrayHashMapUnmanaged(Id, *Session) = .empty,
+    capacity: u32 = default_capacity,
+    budget_bytes: u64 = default_budget_bytes,
+    used_bytes: u64 = 0,
+    idle_timeout_ms: i64 = default_idle_timeout_ms,
+    gpa: std.mem.Allocator,
+
+    pub fn init(gpa: std.mem.Allocator, capacity: u32, budget_bytes: u64) Table {
+        assert(capacity > 0);
+        return .{ .gpa = gpa, .capacity = capacity, .budget_bytes = budget_bytes };
+    }
+
+    pub fn deinit(self: *Table) void {
+        for (self.map.values()) |s| {
+            s.deinit(self.gpa);
+            self.gpa.destroy(s);
+        }
+        self.map.deinit(self.gpa);
+        self.used_bytes = 0;
+    }
+
+    /// Claim a session for one command, establishing it if this is its first
+    /// write and advancing it if the transaction number moved up.
+    ///
+    /// Blocks while another command holds the same session. Every failure it
+    /// can report happens before the caller writes anything.
+    pub fn checkout(
+        self: *Table,
+        io: std.Io,
+        id: Id,
+        txn: i64,
+        now_ms: i64,
+    ) CheckoutError!*Session {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+
+        const s = try self.entry(id, txn, now_ms);
+        // The wait drops the mutex, so the session must be pinned against the
+        // reaper for its duration -- `busy` is not set yet and cannot be, since
+        // the point of waiting is that someone else holds it.
+        while (s.busy) {
+            s.waiters += 1;
+            defer s.waiters -= 1;
+            try self.idle.wait(io, &self.mutex);
+        }
+        // Re-read rather than trust what `entry` saw: whoever we waited for may
+        // have moved the transaction number on.
+        if (txn < s.txn_number) return error.TransactionTooOld;
+        if (txn > s.txn_number) {
+            s.forget();
+            s.txn_number = txn;
+        }
+        s.busy = true;
+        s.last_use_ms = now_ms;
+        return s;
+    }
+
+    /// Hand a session back and wake anything waiting on it.
+    pub fn checkin(self: *Table, io: std.Io, s: *Session, now_ms: i64) void {
+        self.mutex.lock(io) catch {
+            // Cancelled while returning a session would otherwise leave it busy
+            // forever: unreachable, un-reapable, and blocking every later write
+            // on it. Clearing without the mutex is the lesser evil -- the field
+            // is only ever written by the one command that holds it.
+            s.busy = false;
+            return;
+        };
+        defer self.mutex.unlock(io);
+        assert_msg(s.busy, "a session was checked in that was not checked out");
+        s.busy = false;
+        s.last_use_ms = now_ms;
+        self.idle.broadcast(io);
+    }
+
+    /// Make room for `count` more statements carrying `doc_bytes` between them.
+    ///
+    /// Called before the statements execute, so that `record` cannot fail after
+    /// the write. An over-estimate is fine and costs only budget.
+    pub fn reserve(
+        self: *Table,
+        io: std.Io,
+        s: *Session,
+        count: u32,
+        doc_bytes: usize,
+    ) ReserveError!void {
+        assert_msg(s.busy, "a session was reserved against without being checked out");
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+
+        assert(s.footprint() == s.charged);
+        const statements_need = s.statements.items.len + count;
+        const docs_need = s.docs.items.len + doc_bytes;
+        const after = statements_need * @sizeOf(Statement) + docs_need;
+
+        // Judged before anything grows, so a refusal costs nothing and needs no
+        // rollback -- and a rollback here could only shrink the session below
+        // room it had already been granted.
+        if (after > s.charged and self.used_bytes - s.charged + after > self.budget_bytes) {
+            return error.TooManySessions;
+        }
+        // Precise rather than amortised: a doubling allocator would put the
+        // table over its budget by the growth factor, which turns the bound
+        // from a fact into an estimate. One command reserves once, so the
+        // repeated-growth cost this gives up is not paid on any real path.
+        errdefer self.recharge(s);
+        try s.statements.ensureTotalCapacityPrecise(self.gpa, statements_need);
+        try s.docs.ensureTotalCapacityPrecise(self.gpa, docs_need);
+        self.recharge(s);
+        assert(self.used_bytes <= self.budget_bytes);
+    }
+
+    /// Remember what a statement did. Infallible by construction: `reserve` has
+    /// already taken the room, and the assertions below are what say so.
+    pub fn record(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
+        assert_msg(s.busy, "a statement was recorded without checking the session out");
+        const hit = s.seek(stmt_id);
+        assert_msg(!hit.found, "a statement was recorded twice under one transaction number");
+        assert_msg(
+            s.statements.items.len < s.statements.capacity,
+            "a statement was recorded past what reserve took room for",
+        );
+        assert_msg(
+            s.docs.items.len + outcome.doc.len <= s.docs.capacity,
+            "a statement's document was recorded past what reserve took room for",
+        );
+        const off: u32 = @intCast(s.docs.items.len);
+        s.docs.appendSliceAssumeCapacity(outcome.doc);
+        s.statements.insertAssumeCapacity(hit.at, .{
+            .stmt_id = stmt_id,
+            .n = outcome.n,
+            .n_modified = outcome.n_modified,
+            .doc_off = off,
+            .doc_len = @intCast(outcome.doc.len),
+        });
+        // Capacity cannot have moved -- both appends were assume-capacity -- so
+        // the budget the table thinks this session holds is still the truth.
+        assert(s.footprint() == s.charged);
+        assert(self.used_bytes >= s.charged);
+    }
+
+    /// Reap sessions idle past the timeout. Returns how many went.
+    ///
+    /// This is the double-apply cliff, and it is mongod's too: a retry arriving
+    /// after its session is reaped runs a second time, with no error to say so.
+    pub fn sweep(self: *Table, io: std.Io, now_ms: i64) u32 {
+        self.mutex.lock(io) catch return 0;
+        defer self.mutex.unlock(io);
+        var reaped: u32 = 0;
+        // Backwards, because a swap-remove moves the last row into the hole:
+        // walking forwards would step straight over it.
+        var i = self.map.count();
+        while (i > 0) {
+            i -= 1;
+            const s = self.map.values()[i];
+            if (!self.expired(s, now_ms)) continue;
+            self.destroy(s);
+            self.map.swapRemoveAt(i);
+            reaped += 1;
+        }
+        return reaped;
+    }
+
+    pub fn live(self: *Table, io: std.Io) u32 {
+        self.mutex.lock(io) catch return 0;
+        defer self.mutex.unlock(io);
+        return @intCast(self.map.count());
+    }
+
+    /// Find or establish the row for `id`. Caller holds the mutex.
+    fn entry(self: *Table, id: Id, txn: i64, now_ms: i64) CheckoutError!*Session {
+        if (self.map.get(id)) |s| {
+            if (!self.expired(s, now_ms)) return s;
+            // Expired but still here, because the sweep is periodic. Reaping it
+            // on the way past is what keeps the cap from being reached by
+            // sessions nobody is using.
+            self.destroy(s);
+            assert(self.map.swapRemove(id));
+        }
+        if (self.map.count() >= self.capacity) return error.TooManySessions;
+        const s = try self.gpa.create(Session);
+        errdefer self.gpa.destroy(s);
+        s.* = .{ .id = id, .txn_number = txn, .last_use_ms = now_ms };
+        try self.map.put(self.gpa, id, s);
+        return s;
+    }
+
+    /// Caller holds the mutex.
+    fn expired(self: *const Table, s: *const Session, now_ms: i64) bool {
+        if (s.busy or s.waiters > 0 or self.idle_timeout_ms <= 0) return false;
+        return now_ms -| s.last_use_ms >= self.idle_timeout_ms;
+    }
+
+    /// Free a session and return its charge. Does *not* remove it from the map;
+    /// the two callers differ in how they can. Caller holds the mutex.
+    fn destroy(self: *Table, s: *Session) void {
+        assert_msg(!s.busy, "a session was reaped under the command holding it");
+        assert_msg(s.waiters == 0, "a session was reaped under a command waiting for it");
+        assert(self.used_bytes >= s.charged);
+        self.used_bytes -= s.charged;
+        s.deinit(self.gpa);
+        self.gpa.destroy(s);
+    }
+
+    /// Re-price a session whose capacity moved outside `reserve`'s accounting.
+    /// Caller holds the mutex.
+    fn recharge(self: *Table, s: *Session) void {
+        assert(self.used_bytes >= s.charged);
+        self.used_bytes -= s.charged;
+        s.charged = s.footprint();
+        self.used_bytes += s.charged;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A Table with a threaded Io, so the mutex and the condition are real.
+const TestTable = struct {
+    threaded: std.Io.Threaded,
+    table: Table,
+
+    fn init(capacity: u32, budget_bytes: u64) TestTable {
+        var self: TestTable = undefined;
+        self.threaded = std.Io.Threaded.init(testing.allocator, .{});
+        self.table = Table.init(testing.allocator, capacity, budget_bytes);
+        return self;
+    }
+
+    fn io(self: *TestTable) std.Io {
+        return self.threaded.io();
+    }
+
+    fn deinit(self: *TestTable) void {
+        self.table.deinit();
+        self.threaded.deinit();
+    }
+
+    /// The whole shape of one retryable statement, so a test can say what it
+    /// means rather than how the table is driven.
+    fn run(self: *TestTable, id: Id, txn: i64, stmt: i32, now_ms: i64) !?Outcome {
+        const s = try self.table.checkout(self.io(), id, txn, now_ms);
+        defer self.table.checkin(self.io(), s, now_ms);
+        if (s.recorded(stmt)) |seen| return seen;
+        try self.table.reserve(self.io(), s, 1, 0);
+        self.table.record(s, stmt, .{ .n = 1 });
+        return null;
+    }
+};
+
+fn sid(n: u8) Id {
+    var id: Id = @splat(0);
+    id[0] = n;
+    return id;
+}
+
+test "the same key twice is recorded once and replayed" {
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    defer tt.deinit();
+
+    try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(1), 1, 0, 0));
+    const replay = (try tt.run(sid(1), 1, 0, 0)).?;
+    try testing.expectEqual(@as(u32, 1), replay.n);
+    // A different statement under the same number is a different key.
+    try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(1), 1, 1, 0));
+    // ...and so is the same statement under a different session.
+    try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(2), 1, 0, 0));
+}
+
+test "a higher transaction number forgets the one before it" {
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    defer tt.deinit();
+
+    try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(1), 1, 0, 0));
+    // Statement 0 exists again at number 2: the record is per transaction
+    // number, so it must not replay across one.
+    try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(1), 2, 0, 0));
+    try testing.expect((try tt.run(sid(1), 2, 0, 0)) != null);
+}
+
+test "a transaction number below the highest seen is refused, used or not" {
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    defer tt.deinit();
+
+    _ = try tt.run(sid(1), 5, 0, 0);
+    _ = try tt.run(sid(1), 6, 0, 0);
+    // 4 was never used and is still too old -- measured on mongod, and the
+    // reason the table keeps a floor rather than a set of numbers.
+    try testing.expectError(error.TransactionTooOld, tt.run(sid(1), 4, 0, 0));
+    try testing.expectError(error.TransactionTooOld, tt.run(sid(1), 5, 0, 0));
+    // The floor is per session; another session is untouched by it.
+    try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(2), 1, 0, 0));
+}
+
+test "a statement's document comes back whole" {
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    defer tt.deinit();
+    const image = "\x10\x00\x00\x00\x10v\x00\x07\x00\x00\x00\x00";
+
+    {
+        const s = try tt.table.checkout(tt.io(), sid(1), 1, 0);
+        defer tt.table.checkin(tt.io(), s, 0);
+        try tt.table.reserve(tt.io(), s, 2, image.len);
+        tt.table.record(s, 0, .{ .n = 1, .n_modified = 1, .doc = image });
+        tt.table.record(s, 1, .{ .n = 3 });
+    }
+    const s = try tt.table.checkout(tt.io(), sid(1), 1, 0);
+    defer tt.table.checkin(tt.io(), s, 0);
+    const first = s.recorded(0).?;
+    try testing.expectEqual(@as(u32, 1), first.n_modified);
+    try testing.expectEqualStrings(image, first.doc);
+    // The statement with no document must not borrow its neighbour's bytes,
+    // which is the failure an offset-and-length pair invites.
+    try testing.expectEqual(@as(usize, 0), s.recorded(1).?.doc.len);
+    try testing.expectEqual(@as(u32, 3), s.recorded(1).?.n);
+}
+
+test "statements named out of order stay searchable" {
+    // A client may supply its own `stmtIds`, and mongod honours them as the key.
+    // Nothing makes them arrive sorted, and the binary search needs them to be.
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    defer tt.deinit();
+
+    const s = try tt.table.checkout(tt.io(), sid(1), 1, 0);
+    defer tt.table.checkin(tt.io(), s, 0);
+    try tt.table.reserve(tt.io(), s, 5, 0);
+    for ([_]i32{ 20, 3, 11, 1, 7 }, 0..) |stmt, i| {
+        tt.table.record(s, stmt, .{ .n = @intCast(i) });
+    }
+    for ([_]i32{ 20, 3, 11, 1, 7 }, 0..) |stmt, i| {
+        try testing.expectEqual(@as(u32, @intCast(i)), s.recorded(stmt).?.n);
+    }
+    try testing.expectEqual(@as(?Outcome, null), s.recorded(0));
+    try testing.expectEqual(@as(?Outcome, null), s.recorded(21));
+    for (s.statements.items[1..], 0..) |st, i| {
+        try testing.expect(st.stmt_id > s.statements.items[i].stmt_id);
+    }
+}
+
+test "a full table refuses the newcomer and keeps replaying the sessions it has" {
+    // The measured behaviour, and the opposite of the cursor registry's. An
+    // evicted session is a write applied twice with nothing to report it, so a
+    // refusal the client can see is the only safe answer.
+    var tt = TestTable.init(2, default_budget_bytes);
+    defer tt.deinit();
+
+    _ = try tt.run(sid(1), 1, 0, 0);
+    _ = try tt.run(sid(2), 1, 0, 0);
+    try testing.expectError(error.TooManySessions, tt.run(sid(3), 1, 0, 0));
+    // Mutation guard: were this an eviction, session 1's statement would have
+    // gone with it and this would record afresh rather than replay.
+    try testing.expect((try tt.run(sid(1), 1, 0, 0)) != null);
+    try testing.expect((try tt.run(sid(2), 1, 0, 0)) != null);
+}
+
+test "the budget refuses before the write, and refusing costs nothing" {
+    var tt = TestTable.init(default_capacity, 4096);
+    defer tt.deinit();
+
+    const s = try tt.table.checkout(tt.io(), sid(1), 1, 0);
+    defer tt.table.checkin(tt.io(), s, 0);
+    try tt.table.reserve(tt.io(), s, 1, 0);
+    tt.table.record(s, 0, .{ .n = 1 });
+
+    const charged = tt.table.used_bytes;
+    try testing.expectError(error.TooManySessions, tt.table.reserve(tt.io(), s, 1, 1 << 20));
+    // The refusal must not leave the table paying for room it gave back, or the
+    // next caller is refused for a reason that no longer exists.
+    try testing.expectEqual(charged, tt.table.used_bytes);
+    try testing.expectEqual(tt.table.used_bytes, s.charged);
+    // And what was already recorded is still there.
+    try testing.expectEqual(@as(u32, 1), s.recorded(0).?.n);
+    try testing.expect(tt.table.used_bytes <= tt.table.budget_bytes);
+}
+
+test "a reaped session forgets, and the sweep spares one in use" {
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    tt.table.idle_timeout_ms = 1000;
+    defer tt.deinit();
+
+    _ = try tt.run(sid(1), 5, 0, 0);
+    try testing.expectError(error.TransactionTooOld, tt.run(sid(1), 1, 0, 0));
+    try testing.expectEqual(@as(u32, 0), tt.table.sweep(tt.io(), 999));
+    try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 1000));
+    try testing.expectEqual(@as(u32, 0), tt.table.live(tt.io()));
+
+    // The cliff, written down as a test rather than left to be discovered: the
+    // retry runs a second time, and the floor that refused number 1 a moment
+    // ago is gone with it. mongod does both -- see the module comment.
+    try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(1), 1, 0, 1000));
+
+    // Checked out, so the sweep must leave it alone however idle it looks.
+    const s = try tt.table.checkout(tt.io(), sid(2), 1, 1000);
+    try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 900_000));
+    try testing.expectEqual(@as(u32, 1), tt.table.live(tt.io()));
+    tt.table.checkin(tt.io(), s, 900_000);
+}
+
+test "reaping a session gives its budget back" {
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    tt.table.idle_timeout_ms = 1000;
+    defer tt.deinit();
+
+    {
+        const s = try tt.table.checkout(tt.io(), sid(1), 1, 0);
+        defer tt.table.checkin(tt.io(), s, 0);
+        try tt.table.reserve(tt.io(), s, 64, 4096);
+    }
+    try testing.expect(tt.table.used_bytes > 0);
+    try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 10_000));
+    // A leak here is invisible until the table refuses a write months later,
+    // which is why it is asserted rather than watched.
+    try testing.expectEqual(@as(u64, 0), tt.table.used_bytes);
+}
+
+test "a second command on a busy session waits for the first" {
+    // Measured: mongod blocks the loser and then replays it, rather than
+    // answering an error. Without the wait, both commands see an unrecorded
+    // statement and the write lands twice.
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    defer tt.deinit();
+
+    const Racer = struct {
+        tt: *TestTable,
+        replayed: bool = false,
+
+        fn go(self: *@This()) void {
+            const outcome = self.tt.run(sid(1), 1, 0, 0) catch return;
+            self.replayed = outcome != null;
+        }
+    };
+
+    const holder = try tt.table.checkout(tt.io(), sid(1), 1, 0);
+    try tt.table.reserve(tt.io(), holder, 1, 0);
+
+    var racer = Racer{ .tt = &tt };
+    const thread = try std.Thread.spawn(.{}, Racer.go, .{&racer});
+    // Park on `waiters` rather than on a sleep, so the test provably exercises
+    // the wait instead of racing the fast path on a slow machine.
+    while (true) {
+        try tt.table.mutex.lock(tt.io());
+        const parked = holder.waiters > 0;
+        tt.table.mutex.unlock(tt.io());
+        if (parked) break;
+        std.atomic.spinLoopHint();
+    }
+
+    tt.table.record(holder, 0, .{ .n = 1 });
+    tt.table.checkin(tt.io(), holder, 0);
+    thread.join();
+    try testing.expect(racer.replayed);
+}
