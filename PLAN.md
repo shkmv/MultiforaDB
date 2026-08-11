@@ -459,6 +459,64 @@ answers, and the trade is only acceptable because the lie is removed first.
 
 ---
 
+### Amendment A7 — M4 splits in two, and its gate cannot run (amends the M4 row)
+
+The M4 design review (`docs/M4_TRANSACTIONS_DESIGN_REVIEW.md`) measured three
+servers side by side — standalone mongod 8.3.7, a single-node replica set, and
+this server — and found the row is two milestones with different gates, the
+second of which is unreachable until the first is done.
+
+**A standalone mongod has no transactions.** Every transaction command answers
+IllegalOperation (20), "Transaction numbers are only allowed on a replica set
+member or mongos", and with retryable writes at their default the driver
+refuses client-side before the command is ever sent. So parity with what we
+advertise being, and transactions, are two different projects.
+
+**The gate cannot run, twice over.** The suites are not in `fetch.sh` — the
+third milestone in a row to discover its gate was never fetched — and fetching
+them would not help: of the 54 transaction files upstream, **zero** declare
+topology `single`, and `run.js:479` answers topology questions with a hardcoded
+`single`. The one sessions file written for a standalone requires server 5.0
+and we report 4.4, so it skips as well.
+
+**M4 is an honest standalone**, gated on a recorded `tests/spec/concerns/`
+corpus. `commitTransaction`/`abortTransaction` answer IllegalOperation instead
+of CommandNotFound; `startSession` and `refreshSessions` are implemented (§6
+below argued CommandNotFound was honest because no driver calls them — honest
+about us, wrong about mongod, which answers `{id, timeoutMinutes: 30, ok: 1}`);
+and `readConcern`/`writeConcern` stop being accepted and ignored. That last
+pair is the M2 class of lie and the larger half of the work: a client asking
+for `readConcern: snapshot` is currently told it got one, and a client asking
+for `w: 2` is told two nodes acknowledged. There is one node. Expect the pinned
+scorecard to move — 39 crud files mention `writeConcern` and 8 mention
+`readConcern`, all of them passing today partly because we ignore it.
+
+**M4.5 is the replica-set advertisement and transactions**, and its ordering is
+forced rather than chosen. Advertising `setName` makes the driver attach
+`txnNumber` to *every* write, because only the topology was holding retryable
+writes back — and `reject_bad_session_fields` refuses `txnNumber`, correctly.
+So the first consequence of the advertisement is that every write to this
+server fails. Retryable writes (a persisted `(lsid, txnNumber) → result` map,
+35 upstream files) must land first, then the cluster clock, then the
+advertisement, then transactions, then the suites plus a `--topology` option
+for the runner. 24 of the 44 transaction files (104 cases) need no failpoint
+and are the reachable target; the other 20 and 6 of the 10 convenient-api files
+need `configureFailPoint`, which this server does not have.
+
+**And the isolation on offer is not mongod's.** The COW in this engine is for
+the checkpoint, not for readers — `page_mut` rewrites the node's page id in
+place, so there is one live version of the tree and readers are excluded by the
+collection lock rather than by versioning. There is no MVCC to build snapshot
+isolation on. What a single-node engine can offer instead is *stronger and
+narrower*: serialise write transactions behind one mutex, buffer their writes,
+apply at commit. Conflicts then cannot occur, so WriteConflict and the
+`TransientTransactionError` retry loop are implemented and never needed. What
+it does not give is a stable read snapshot against concurrent
+non-transactional writers, which is measurably what mongod does give. Recorded
+as a divergence to be measured against `isolation.json`, not papered over.
+
+---
+
 ## 3. Milestones and gates
 
 | # | Milestone | Scope | Gate |
@@ -468,7 +526,8 @@ answers, and the trade is only acceptable because the lie is removed first.
 | M2 | **The `aggregate` command surface** | `$out` and `$merge` (7 of the 13 failures), and refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6). The other 6 failures are blocked on M2.5, M4 and M8 — see `docs/M2_DESIGN_REVIEW.md` §7 | `aggregate-*.json`: 0 fail among the 7 reachable cases |
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
 | M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters` (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (51), `tests/spec/operators/` 0 fail (125) and `tests/spec/indexes/` 0 fail (48), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
-| M4 | **Sessions + transactions** | logical sessions, snapshot isolation on the mmap engine, write concern at commit | sessions + transactions spec suites green |
+| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them, `startSession`/`refreshSessions` implemented, `readConcern` and `writeConcern` validated instead of accepted and ignored (amendment A7) | `tests/spec/concerns/`: 0 fail, recorded from mongod; scorecard delta explained |
+| M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7) | the 104 failpoint-free cases in `source/transactions/`, with the runner told its topology |
 | M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
 | M6 | **Admin/ops commands** | dbStats, collStats, serverStatus, ping, buildInfo, listDatabases filters, dropDatabase durability (log it) | mongosh UX smoke; e2e green |
 | M7 | **Auth** | SCRAM-SHA-1/256, user management commands | auth spec suite (subset) green |
@@ -1022,6 +1081,10 @@ has to be its own commit with its own re-recorded scorecard.
   - **`startSession` and `refreshSessions` are not implemented.** Both are real
     mongod commands, but a driver calls neither — it generates session ids
     locally — so CommandNotFound is the honest answer. Candidates for M4.
+    *Overtaken by amendment A7:* honest about us, wrong about mongod. Measured,
+    a standalone answers `{id: {id: UUID}, timeoutMinutes: 30, ok: 1}` and
+    `{ok: 1}`, from any database, and neither needs the registry refused above.
+    Both are in M4.
 
   Five divergences from mongod remain, all deliberate. Three share one cause:
   mongod keeps a per-command table of which commands accept `txnNumber` at all
@@ -1317,9 +1380,26 @@ has to be its own commit with its own re-recorded scorecard.
   already carries the identical standing failure, and emulating a bug fixed in
   4.4.14 for one command would make the two disagree. `distinct-collation`
   needs M8 and now fails with the honest "expected 1 elements, got 2".
-- **M4 transactions**: snapshot isolation over mmap (COW vs undo), read
-  concern snapshot, conflict → TransientTransactionError semantics,
-  retryable-writes interplay.
+- **M4 transactions** — *reviewed, see amendment A7 and
+  `docs/M4_TRANSACTIONS_DESIGN_REVIEW.md`.* The row split: M4 is the honest
+  standalone, M4.5 is the advertisement and the transactions. Three things the
+  review settled that were open here:
+  - **COW vs undo is not the choice.** The COW is for the checkpoint, not for
+    readers, so there is no MVCC either way. The choice is whether writes
+    buffer until commit or the log grows an abort record — a log-format
+    question, not a command-layer one, and the write path's stated order
+    (`db.zig:1510`: log and fsync, *then* publish) is what forces it.
+  - **Snapshot isolation is not on offer cheaply**; a serialised design gives
+    something stronger, minus a stable read snapshot against non-transactional
+    writers. Measured against mongod, which does hold one.
+  - **Retryable writes come first**, because advertising `setName` turns them
+    on for every write whether or not anyone asked.
+
+  Still open at M4.5: the collection-lock model. A transaction spanning two
+  collections needs two collection locks, against `Collection.lock`'s stated
+  one-at-a-time invariant (`db.zig:199`) — the same objection that kept
+  `$lookup` out of M2.5's first cut and that `$out`/`$merge` raised in A6.
+  Three milestones have now hit it; it is one decision, not three.
 - **M5 change streams**: resume-token design (log seq), live fan-out,
   durability of the resume point.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
