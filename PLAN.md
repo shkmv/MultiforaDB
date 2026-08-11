@@ -515,6 +515,59 @@ it does not give is a stable read snapshot against concurrent
 non-transactional writers, which is measurably what mongod does give. Recorded
 as a divergence to be measured against `isolation.json`, not papered over.
 
+### Amendment A8 — the pager grows a second backing, for a browser (amends D4, adds to the C API row)
+
+Not a milestone and not on the M5–M9 path. A demonstration surface: the engine
+compiled to `wasm32-wasi` and driven from a browser tab, with a tutorial over it
+(`web/`). Recorded here because D8 and D9 say a decision gets written down before
+it is relied on, and because it changed `src/pager.zig`, which D4 pins.
+
+**The engine needed one change, and its shape is the decision.** `src/pager.zig`
+now has two backings. `.mmap` is unchanged and remains the only supported
+deployment. `.buffer` stands one heap allocation in for the mapping and pwrites the
+range that `msync` would have published — for wasm32, which has neither mmap nor an
+MMU, because linear memory *is* the address space. Eight `std.posix`/`std.c` call
+sites went behind five seam functions; `default_reserve_bytes` drops from 64 GiB to
+256 MiB there, since under `.buffer` the reservation is a real allocation inside a
+4 GiB linear memory rather than free address space.
+
+**The substitution is exact rather than approximate, and that is why it was worth
+doing this way.** Nothing in the pager depends on writeback of a range it never
+flushed: `sync` flushes `[0, allocated_bytes)`, `publish` flushes the watermark slot
+explicitly, and recovery is `image + replay(seq > watermark)` under either backing.
+If anything `.buffer` is the stricter of the two — losing the process loses every
+page no `publish` covered, which is exactly the power-loss case `publish`'s ordering
+exists for and exactly the case a `kill -9` cannot produce.
+
+**One place they were not interchangeable, found by measurement.** Under `.mmap` a
+`MAP_SHARED` store is visible to anything that later reads the file with no `msync`
+at all, so the data file's header was legible from the moment it was written. Under
+`.buffer` it was not, and a database created and then killed before its first
+checkpoint reopened as `error.InvalidDataFile` — a direct breach of ground rule 4,
+the database must always open. `write_header` now flushes its one page. The guard
+lives in `web/tools/shim-test.js` rather than in `pager.zig`, because the test in
+`pager.zig` is mutation-checked *vacuous* on a native target: with the flush removed
+the native suite stays green, since under `.mmap` the header is in the file either
+way.
+
+**Two 32-bit portability bugs also surfaced**, latent because nothing had ever built
+this for a 32-bit target: `usize` is `u32` on wasm32, and `commands.zig` was adding a
+`u64` skip to a `u64` limit and assigning to a `usize`, and slicing by a `u64`. Both
+only type-checked because the two widths happened to be equal. Neither was a
+behavioural bug on a 64-bit target and neither is now.
+
+**The gate is byte-for-byte, not behavioural.** `web/tools/wire-diff.js` sends the
+same command documents to the wasm engine and to `zig-out/bin/multiforadb` over a
+socket and compares the reply *frames*, masking only `cursor.id` — the one field that
+must differ, since `cursor.Store.init`'s random nonce is what stops a stale `getMore`
+from reading a recycled slot — while asserting that it did differ. 24 commands,
+including the error replies, are identical.
+
+**Explicitly not a deployment.** The browser target is a demonstration surface and
+carries no durability guarantee; `.buffer` must never be cited as one. And
+`src/wasm.zig`'s export surface is a *preview* of the C API row at the end of §3,
+deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
+
 ---
 
 ## 3. Milestones and gates
