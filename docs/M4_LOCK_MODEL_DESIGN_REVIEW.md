@@ -173,11 +173,30 @@ With both fixed, of **258 cases in 44 files**:
 | 8 | topology `sharded`, `auth`, or a server newer than this one |
 | the rest | multi-reason lines, dominated by the same two |
 
-So the gate is not out of reach and it is not gated on transactions at all
-first: it is gated on the runner learning to create a session entity and thread
-it through operations. That is harness work of a known shape — the entity model
-already exists for clients, databases and collections — and it is what turns
-§5's refusal from an argument into a count.
+So the gate was not gated on transactions at all first: it was gated on the
+runner learning to create a session entity and thread it through operations.
+
+**That was done in the same commit as this review's follow-up, and the result is
+worth the whole exercise.** 0/0/258 became **8 pass, 75 fail, 175 skip** — 83
+cases reaching the server for the first time. And the 75 failures are *one
+thing*:
+
+| | |
+|---|---|
+| 60 | "This MongoDB deployment does not support retryable writes" |
+| 15 | "Transaction numbers are only allowed on a replica set member" |
+
+The first is the second. The Node driver substitutes that sentence for any
+`IllegalOperation` on a retryable write (`execute_operation.js:17`,
+`MMAPv1_RETRY_WRITES_ERROR_CODE`), so both groups are this server's single
+refusal of `autocommit: false` in `reject_txn_fields` — the exact seam §6 names.
+Nothing else in 83 cases is wrong.
+
+Of the 175 still skipping: **67 need a `failPoint`** and 20 need the runner's
+`createEntities` operation, which are harness rows of their own; 8 are sharding,
+auth or a newer server.
+
+So the implementation row has a real gate now, and a number to move: the 83.
 
 **Telling the truth about the topology also moved the crud scorecard**, which
 is worth recording as its own fact: 229/62/196 to 234/65/188. Eight cases

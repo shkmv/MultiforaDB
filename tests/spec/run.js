@@ -336,7 +336,7 @@ class Unsupported extends Error {}
 // ---------------------------------------------------------------------------
 
 // Argument keys the spec passes positionally rather than as driver options.
-const POSITIONAL = new Set(['filter', 'document', 'documents', 'update', 'replacement', 'pipeline', 'fieldName', 'models', 'requests', 'keys', 'name', 'indexes', 'command', 'session', 'entity', 'to']);
+const POSITIONAL = new Set(['filter', 'document', 'documents', 'update', 'replacement', 'pipeline', 'fieldName', 'models', 'requests', 'keys', 'name', 'indexes', 'command', 'entity', 'to']);
 
 // Driver options the driver only honours as a JavaScript number. The suites are
 // parsed with `EJSON.parse(text, {relaxed: false})` so that `$numberLong` and
@@ -374,18 +374,31 @@ function options(args, drop = []) {
     return Object.keys(o).length ? o : undefined;
 }
 
-function requireNoSession(args) {
-    if (args && args.session) throw new Unsupported('explicit sessions (M4)');
+/// `session: "session0"` names an entity; the driver wants the object. Resolved
+/// in place on a copy, so the operation's own arguments are left as the file
+/// wrote them.
+function withSession(args, entities) {
+    if (!args || typeof args.session !== 'string') return args;
+    const sess = entities.map[args.session];
+    if (sess === undefined) throw new Unsupported(`entity ${args.session}`);
+    return { ...args, session: sess };
 }
 
 async function runOperation(op, entities) {
-    const args = op.arguments || {};
-    requireNoSession(args);
+    const args = withSession(op.arguments || {}, entities);
     const target = entities.map[op.object];
     if (op.object === 'testRunner') throw new Unsupported(`testRunner operation ${op.name}`);
     if (target === undefined) throw new Unsupported(`entity ${op.object}`);
 
     switch (op.name) {
+        // -- sessions ------------------------------------------------------
+        // A transaction is three operations on the session entity, not on a
+        // collection: the driver holds the state and stamps `txnNumber`,
+        // `startTransaction` and `autocommit` onto whatever is sent with it.
+        case 'startTransaction': return target.startTransaction(plainOptions(args, 'transactionOptions'));
+        case 'commitTransaction': return await target.commitTransaction();
+        case 'abortTransaction': return await target.abortTransaction();
+        case 'endSession': return await target.endSession();
         // -- read ----------------------------------------------------------
         case 'find': return await target.find(args.filter || {}, options(args)).toArray();
         case 'findOne': return await target.findOne(args.filter || {}, options(args));
@@ -604,7 +617,7 @@ function plainOptions(spec, what) {
 // failure are still closed: returning them only on success is what leaked.
 // `events` is supplied for the same reason -- a case that dies partway still
 // has to be able to turn its listeners off.
-async function buildEntities(url, createEntities, clients, events) {
+async function buildEntities(url, createEntities, clients, events, sessions) {
     const map = {};
     for (const spec of createEntities || []) {
         const [kind, def] = Object.entries(spec)[0];
@@ -660,13 +673,26 @@ async function buildEntities(url, createEntities, clients, events) {
             case 'collection':
                 map[def.id] = map[def.database].collection(def.collectionName, plainOptions(def.collectionOptions, 'collectionOptions'));
                 break;
-            case 'session': throw new Unsupported('session entities (M4)');
+            case 'session': {
+                // `session` is the only entity that is not a handle onto the
+                // server: it is client-side state the driver attaches to every
+                // command it is passed to. Which is why it went unimplemented
+                // for four milestones and why 174 of the transaction suite's
+                // 258 cases were skipping on it -- nothing about it needs the
+                // engine, it needs the runner to thread an argument.
+                const sess = map[def.client].startSession(
+                    plainOptions(def.sessionOptions, 'sessionOptions'),
+                );
+                sessions.push(sess);
+                map[def.id] = sess;
+                break;
+            }
             case 'bucket': throw new Unsupported('gridfs bucket entities');
             case 'clientEncryption': throw new Unsupported('client-side encryption');
             default: throw new Unsupported(`entity type ${kind}`);
         }
     }
-    return { map, clients, events };
+    return { map, clients, events, sessions };
 }
 
 // Two rules decide how much of the corpus this assertion can reach, and both
@@ -795,10 +821,11 @@ async function runFile(file, url, server) {
         // still has every client it managed to open closed below.
         const clients = [];
         const events = new Map();
+        const sessions = [];
         try {
             await withTimeout(async () => {
                 await seedInitialData(doc.initialData);
-                const entities = await buildEntities(url, doc.createEntities, clients, events);
+                const entities = await buildEntities(url, doc.createEntities, clients, events, sessions);
                 for (const op of test.operations) await runOne(op, entities);
                 disableEvents(events);
                 verifyEvents(test.expectEvents, entities);
@@ -815,6 +842,11 @@ async function runFile(file, url, server) {
             // client, which buildEntities closes itself on seeing this.
             clients.abandoned = true;
             disableEvents(events);
+            // Sessions before their clients, and *after* `disableEvents`: a
+            // session that is still open when its client closes leaves the
+            // driver's pool waiting on it, and an `endSessions` emitted into a
+            // live buffer would be an event no expectation mentions.
+            for (const sess of sessions) await sess.endSession().catch(() => { });
             for (const c of clients) await c.close().catch(() => { });
         }
     }
