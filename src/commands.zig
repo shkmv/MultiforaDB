@@ -38,6 +38,17 @@ pub const Context = struct {
     /// Cleared at the top of every dispatch, so a request can never inherit the
     /// one before it.
     pending_write: ?PendingWrite = null,
+    /// The session this command's `txnNumber` claimed, when it carried one.
+    ///
+    /// On the context rather than passed down because its lifetime is the whole
+    /// of dispatch and not the handler's: the checkout happens before any lock
+    /// is taken, and the check-in only after the commit. Handing the session
+    /// back earlier would let a concurrent retry replay a result whose write had
+    /// not been synced yet, and answer `ok` for a document that a crash one
+    /// moment later would not have.
+    ///
+    /// Cleared at the top of every dispatch, like `pending_write`.
+    retry: ?Retry = null,
 };
 
 /// A write an aggregation pipeline asked the epilogue to perform.
@@ -54,6 +65,145 @@ pub const PendingWrite = struct {
         /// the only one this server implements.
         merge,
     },
+};
+
+/// One command's claim on a session, and the statement ids it answers for.
+///
+/// The whole of the retryable-write protocol a handler has to know about is the
+/// three calls below: `reserve` once before the batch runs, `replay` at the top
+/// of each statement, `record` at the bottom. Everything else -- the check-out,
+/// the transaction-number floor, the reap, the two bounds -- is `session.zig`'s
+/// and dispatch's.
+pub const Retry = struct {
+    table: *session.Table,
+    session: *session.Session,
+    /// Statement ids for this command's statements, in order. The client's
+    /// `stmtIds` when it supplied one, else `0..n`.
+    ids: []const i32,
+    /// Statements answered from the record rather than executed. Reported as
+    /// `retriedStmtIds`, which is the only part of this feature a client can
+    /// observe without losing an acknowledgement first -- so omitting it would
+    /// make the whole row unmeasurable from outside.
+    replayed: std.ArrayListUnmanaged(i32) = .empty,
+    arena: std.mem.Allocator,
+
+    fn id_of(self: *const Retry, i: usize) i32 {
+        return if (i < self.ids.len) self.ids[i] else @intCast(i);
+    }
+
+    /// Settle the statement ids for a batch of `count` and take room to record
+    /// all of them, both before any statement runs. Answers whether an error
+    /// reply was written, in which case the handler is done.
+    ///
+    /// The room is taken up front on purpose: see `session.Table.reserve`. A
+    /// statement that executes and then cannot be remembered is exactly the
+    /// double-apply this feature exists to prevent, and it would arrive as an
+    /// out-of-memory at the worst possible moment.
+    fn begin(
+        self: *Retry,
+        ctx: *Context,
+        reply: *wire.Reply,
+        msg: *wire.Message,
+        cmd: []const u8,
+        count: usize,
+        doc_bytes: usize,
+    ) !bool {
+        if (msg.body.get("stmtIds")) |v| {
+            const given = switch (v) {
+                .array => |a| a,
+                else => {
+                    const text = try std.fmt.allocPrint(
+                        reply.arena_alloc(),
+                        "BSON field '{s}.stmtIds' is the wrong type '{s}', expected type 'array'",
+                        .{ cmd, v.type_name() },
+                    );
+                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                    return true;
+                },
+            };
+            if (given.len != count) {
+                // Measured, and refused before anything runs: a batch whose ids
+                // do not line up with its entries has no key for at least one
+                // statement, so half of it could not be deduplicated at all.
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Number of statement ids must match the number of batch entries. " ++
+                        "Got {d} statement ids but {d} operations.",
+                    .{ given.len, count },
+                );
+                try reply.put_error(
+                    @intFromEnum(ErrorCode.invalid_length),
+                    "InvalidLength",
+                    text,
+                );
+                return true;
+            }
+            const ids = try self.arena.alloc(i32, given.len);
+            for (given, 0..) |v2, i| {
+                ids[i] = std.math.cast(i32, int_value(v2) orelse {
+                    const text = try std.fmt.allocPrint(
+                        reply.arena_alloc(),
+                        "BSON field '{s}.stmtIds.{d}' is the wrong type '{s}', expected type 'int'",
+                        .{ cmd, i, v2.type_name() },
+                    );
+                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                    return true;
+                }) orelse {
+                    try bad_value(reply, "statement id out of range");
+                    return true;
+                };
+            }
+            self.ids = ids;
+        }
+        return self.take_room(ctx, reply, @intCast(count), doc_bytes);
+    }
+
+    /// Extra room for a statement's stored image, taken at the point the image
+    /// is known and still before the write that produces it. `update`'s upsert
+    /// is the caller: an `_id` cannot be sized until it has been minted.
+    fn reserve_doc(self: *Retry, ctx: *Context, reply: *wire.Reply, bytes: usize) !bool {
+        return self.take_room(ctx, reply, 0, bytes);
+    }
+
+    fn take_room(self: *Retry, ctx: *Context, reply: *wire.Reply, count: u32, bytes: usize) !bool {
+        self.table.reserve(ctx.io, self.session, count, bytes) catch |err| switch (err) {
+            error.TooManySessions => {
+                try reply.put_error(
+                    @intFromEnum(ErrorCode.too_many_logical_sessions),
+                    "TooManyLogicalSessions",
+                    "cannot remember another retryable write on this session",
+                );
+                return true;
+            },
+            else => return err,
+        };
+        return false;
+    }
+
+    /// What statement `i` did last time, if it has already run under this
+    /// transaction number. Records the replay for the reply as it goes.
+    fn replay(self: *Retry, i: usize) !?session.Outcome {
+        const seen = self.session.recorded(self.id_of(i)) orelse return null;
+        try self.replayed.append(self.arena, self.id_of(i));
+        return seen;
+    }
+
+    fn record(self: *Retry, i: usize, outcome: session.Outcome) void {
+        self.table.record(self.session, self.id_of(i), outcome);
+    }
+
+    /// Add `retriedStmtIds` to the reply if anything was replayed. The singular
+    /// `retriedStmtId` is `findAndModify`'s, which carries one statement.
+    fn report(self: *Retry, reply: *wire.Reply, singular: bool) !void {
+        if (self.replayed.items.len == 0) return;
+        if (singular) {
+            assert(self.replayed.items.len == 1);
+            return reply.put("retriedStmtId", .{ .int32 = self.replayed.items[0] });
+        }
+        const arr = try self.arena.alloc(bson.Value, self.replayed.items.len);
+        for (self.replayed.items, 0..) |id, i| arr[i] = .{ .int32 = id };
+        try reply.put("retriedStmtIds", .{ .array = arr });
+    }
 };
 
 pub const ErrorCode = enum(i32) {
@@ -122,6 +272,21 @@ pub const ErrorCode = enum(i32) {
     invalid_uuid = 207,
     idl_failed_to_parse = 40414,
     idl_unknown_field = 40415,
+    // Retryable-write codes, measured the same way. The two four-digit-and-up
+    // ones look unlike the rest for the usual reason: they are what mongod's
+    // generated parsers answer rather than hand-written checks.
+    //
+    /// A `txnNumber` on a command that is not one of the four writes that may
+    /// be retried. Five digits and unnamed in older tables, but mongod does
+    /// send `NotARetryableWriteCommand` as the `codeName`.
+    not_a_retryable_write_command = 50768,
+    /// `stmtIds` that does not have one entry per batch entry.
+    invalid_length = 16,
+    /// A transaction number below the highest this session has been seen at.
+    transaction_too_old = 225,
+    /// The session table is full. See `session.zig` for why this is a refusal
+    /// rather than an eviction, and why that is measured rather than chosen.
+    too_many_logical_sessions = 261,
     // Aggregation codes, measured against mongod 8.3.7 rather than recalled --
     // the four-and-five-digit ones are `Location` codes, which mongod names
     // after the number rather than after a symbol.
@@ -221,6 +386,15 @@ const Command = struct {
     /// the same field on an `insert` is TypeMismatch, so `reject_txn_fields`
     /// skips its *shape* check too. Three consult sites, two policies.
     refuses_regardless: bool = false,
+    /// Whether this command may carry a `txnNumber` and be deduplicated by it.
+    ///
+    /// Closed and small, and measured rather than derived from `kind`: the four
+    /// below and nothing else, with every other command -- reads, DDL, even
+    /// `drop` -- answering NotARetryableWriteCommand (50768). A retryable write
+    /// must be idempotent by construction, which is also why two of the four
+    /// refuse *per statement* when the statement they were handed is not (see
+    /// `retry_refusal`).
+    retryable: bool = false,
     /// Body field naming the target collection, when it is not the command's
     /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
     coll_field: ?[]const u8 = null,
@@ -359,6 +533,7 @@ const command_table = [_]Command{
         .kind = .write,
         .locks = .{ .catalog = .shared, .coll = .exclusive },
         .write_concern = true,
+        .retryable = true,
         .handler = cmd_insert,
     },
     .{
@@ -366,6 +541,7 @@ const command_table = [_]Command{
         .kind = .write,
         .locks = .{ .catalog = .shared, .coll = .exclusive },
         .write_concern = true,
+        .retryable = true,
         .handler = cmd_update,
     },
     .{
@@ -373,6 +549,7 @@ const command_table = [_]Command{
         .kind = .write,
         .locks = .{ .catalog = .shared, .coll = .exclusive },
         .write_concern = true,
+        .retryable = true,
         .handler = cmd_delete,
     },
     .{
@@ -380,6 +557,10 @@ const command_table = [_]Command{
         .kind = .write,
         .locks = .{ .catalog = .shared, .coll = .exclusive },
         .write_concern = true,
+        // Retryable on mongod, and not here yet: it stores an image rather than
+        // a pair of counters, so it is its own commit. Until then it answers
+        // NotARetryableWriteCommand, which is a wrong answer deliberately left
+        // visible -- `tests/spec/retryable/` is red on that case and says so.
         .handler = cmd_find_and_modify,
     },
     .{ .name = "listIndexes", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_list_indexes },
@@ -451,6 +632,14 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // Nothing carries over: a handler that errors before it sets one must not
     // leave the previous command's write to be applied below.
     ctx.pending_write = null;
+
+    // A retryable write claims its session here, before any lock: the descent
+    // is session -> catalog -> collection -> log. The claim is also what makes
+    // two commands carrying one key serialize instead of both finding the
+    // statement unrecorded and both executing it.
+    ctx.retry = null;
+    if (try begin_retry(ctx, msg, reply, cmd)) return;
+    errdefer end_retry(ctx);
 
     var ns: ?struct { db: []const u8, coll: []const u8 } = null;
     if (cmd.locks.coll != .none) {
@@ -552,7 +741,92 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             };
         }
     }
+    // After the commit, never before it: a second command carrying the same key
+    // is waiting on this session, and letting it replay a result whose write was
+    // not yet synced would answer `ok` for a document a crash a moment later
+    // would not have.
+    end_retry(ctx);
     return result;
+}
+
+/// Claim the session a `txnNumber` names, or write the refusal. Answers whether
+/// dispatch is done.
+///
+/// Runs before any lock is taken. `reject_txn_fields` has already established
+/// that a `txnNumber` here is well formed, is accompanied by an `lsid`, and is
+/// on a command that may carry one, so the only judgements left are the two the
+/// table makes: the transaction-number floor, and its own bounds.
+fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
+    if (!cmd.retryable) return false;
+    const txn = switch (msg.body.get("txnNumber") orelse return false) {
+        .int64 => |n| n,
+        else => return false,
+    };
+    const id = (try msg.lsid()) orelse return false;
+    const claimed = ctx.engine.sessions.checkout(ctx.io, id, txn, now_ms(ctx)) catch |err| switch (err) {
+        error.TransactionTooOld => {
+            var uuid: [36]u8 = undefined;
+            write_uuid(&uuid, id);
+            // mongod's sentence, with one thing left out on purpose. It names
+            // the session as `<uuid> - <uid> -  - `, where the uid is a base64
+            // SHA-256 of the credentials that own the session; on a server with
+            // no authentication that is the hash of the empty string, and
+            // printing a constant hash of nothing would be reproducing the
+            // shape of the answer rather than its meaning.
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Retryable write with txnNumber {d} is prohibited on session {s} because a " ++
+                    "newer retryable write with txnNumber {d} has already started on this session.",
+                .{ txn, uuid, ctx.engine.sessions.floor(ctx.io, id) orelse txn },
+            );
+            try reply.put_error(
+                @intFromEnum(ErrorCode.transaction_too_old),
+                "TransactionTooOld",
+                text,
+            );
+            return true;
+        },
+        error.TooManySessions => {
+            try reply.put_error(
+                @intFromEnum(ErrorCode.too_many_logical_sessions),
+                "TooManyLogicalSessions",
+                "cannot add session into the cache",
+            );
+            return true;
+        },
+        else => return err,
+    };
+    ctx.retry = .{
+        .table = &ctx.engine.sessions,
+        .session = claimed,
+        .ids = &.{},
+        .arena = reply.arena_alloc(),
+    };
+    return false;
+}
+
+/// Hand the session back. Idempotent, because dispatch's error path and its
+/// success path both reach it.
+fn end_retry(ctx: *Context) void {
+    const r = ctx.retry orelse return;
+    ctx.retry = null;
+    r.table.checkin(ctx.io, r.session, now_ms(ctx));
+}
+
+/// A session id as mongod prints one: the canonical 8-4-4-4-12 UUID.
+fn write_uuid(out: *[36]u8, id: session.Id) void {
+    const hex = "0123456789abcdef";
+    var w: usize = 0;
+    for (id, 0..) |b, i| {
+        if (i == 4 or i == 6 or i == 8 or i == 10) {
+            out[w] = '-';
+            w += 1;
+        }
+        out[w] = hex[b >> 4];
+        out[w + 1] = hex[b & 0x0f];
+        w += 2;
+    }
+    assert(w == out.len);
 }
 
 // ---------------------------------------------------------------------------
@@ -862,12 +1136,7 @@ fn reject_bad_lsid(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !boo
 /// a transaction; it is not, it is already durable, and the first the client
 /// hears of it is a failing `commitTransaction`. The order of the checks and
 /// every message below are mongod 8.3.7's, measured.
-fn reject_txn_fields(
-    msg: *wire.Message,
-    reply: *wire.Reply,
-    cmd: []const u8,
-    refuses_regardless: bool,
-) !bool {
+fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
     // The two transaction commands answer IllegalOperation whatever they carry,
     // and their handler is where that lives. Measured: a `txnNumber: "7"` on
     // `commitTransaction` is IllegalOperation, where the same field on `insert`
@@ -875,7 +1144,7 @@ fn reject_txn_fields(
     // would give the wrong answer. The `lsid` checks above still apply, also
     // measured: a malformed session id on `commitTransaction` is answered as a
     // malformed session id, not as a missing replica set.
-    if (refuses_regardless) return false;
+    if (cmd.refuses_regardless) return false;
     const txn_number = msg.body.get("txnNumber");
     if (msg.body.get("startTransaction") != null and msg.body.get("autocommit") == null) {
         try invalid_arg(reply, "'startTransaction' field requires 'autocommit' field to also be specified");
@@ -897,7 +1166,7 @@ fn reject_txn_fields(
         const text = try std.fmt.allocPrint(
             reply.arena_alloc(),
             "BSON field '{s}.txnNumber' is the wrong type '{s}', expected type 'long'",
-            .{ cmd, n.type_name() },
+            .{ cmd.name, n.type_name() },
         );
         try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
         return true;
@@ -906,10 +1175,36 @@ fn reject_txn_fields(
         try invalid_arg(reply, "Transaction number requires a session ID to also be specified");
         return true;
     }
+    // `autocommit` beside a transaction number is a multi-document transaction,
+    // which this server still does not have -- M4 is the milestone that gets to
+    // change that. Refused before the retryable check below, or a transaction
+    // would be run as a plain write and answered `ok`, which is precisely the
+    // lie M4's review refused to ship.
+    if (msg.body.get("autocommit") != null) {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.illegal_operation),
+            "IllegalOperation",
+            not_a_replica_set_txn,
+        );
+        return true;
+    }
+    // A transaction number on one of the four writes is a retryable write, and
+    // this server now honours it -- dispatch checks the session out and the
+    // handler replays or records. Everything else keeps a refusal, and it is
+    // mongod's own rather than the standalone one: a `find` carrying a
+    // transaction number is wrong on every deployment, not just this one.
+    if (cmd.retryable) return false;
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "txnNumber may only be provided for multi-document transactions and retryable " ++
+            "write commands. autocommit:false was not provided, and {s} is not a retryable " ++
+            "write command.",
+        .{cmd.name},
+    );
     try reply.put_error(
-        @intFromEnum(ErrorCode.illegal_operation),
-        "IllegalOperation",
-        not_a_replica_set_txn,
+        @intFromEnum(ErrorCode.not_a_retryable_write_command),
+        "NotARetryableWriteCommand",
+        text,
     );
     return true;
 }
@@ -1218,7 +1513,7 @@ fn reject_bad_w(v: bson.Value, reply: *wire.Reply, acknowledgements: *?i64) !boo
 /// Answers whether an error reply was written, in which case dispatch is done.
 fn reject_bad_session_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
     if (try reject_bad_lsid(msg, reply, cmd.name)) return true;
-    return reject_txn_fields(msg, reply, cmd.name, cmd.refuses_regardless);
+    return reject_txn_fields(msg, reply, cmd);
 }
 
 /// Still a no-op -- there is nothing to end -- but no longer a blind `ok`.
@@ -1699,6 +1994,9 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const coll_name = str_arg(msg.body.get("insert")) orelse return bad_value(reply, "insert requires a collection name");
 
     const docs = try batch_arg(msg, reply, "insert", "documents") orelse return;
+    if (ctx.retry) |*r| {
+        if (try r.begin(ctx, reply, msg, "insert", docs.len, 0)) return;
+    }
 
     var inserted: i64 = 0;
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
@@ -1710,8 +2008,22 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // failed doc (writeErrors) or a hard error still syncs what was appended,
     // and does it after the collection lock is released.
     for (docs, 0..) |*doc, i| {
+        // A statement this session has already run under this transaction
+        // number answers from the record without touching the engine -- which
+        // is what keeps a retried insert from minting a second `_id` for a
+        // document that arrived without one.
+        if (ctx.retry) |*r| {
+            if (try r.replay(i)) |seen| {
+                inserted += seen.n;
+                continue;
+            }
+        }
         if (ctx.engine.insert(db_name, coll_name, doc, ctx.oid_gen)) |_| {
             inserted += 1;
+            // Only what succeeded: a statement that failed is not recorded, so
+            // the retry re-executes and fails again rather than replaying a
+            // success that never happened. Measured.
+            if (ctx.retry) |*r| r.record(i, .{ .n = 1 });
         } else |err| {
             switch (err) {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
@@ -1740,6 +2052,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         @memcpy(arr, write_errors.items);
         try reply.put("writeErrors", .{ .array = arr });
     }
+    if (ctx.retry) |*r| try r.report(reply, false);
     try reply.put_ok();
 }
 
@@ -2568,6 +2881,9 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const coll_name = str_arg(msg.body.get("update")) orelse return bad_value(reply, "update requires a collection name");
 
     const specs = try batch_arg(msg, reply, "update", "updates") orelse return;
+    if (ctx.retry) |*r| {
+        if (try r.begin(ctx, reply, msg, "update", specs.len, 0)) return;
+    }
 
     var n_matched: i64 = 0;
     var n_modified: i64 = 0;
@@ -2579,6 +2895,34 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // Group commit for multi-document updates: one fsync per command, issued
     // by the dispatch epilogue once the collection lock is released.
     for (specs, 0..) |*spec, si| {
+        // Everything this statement contributes is measured as a delta across
+        // the block below, so one recording covers all four of its exits.
+        const was_matched = n_matched;
+        const was_modified = n_modified;
+        const was_errors = write_errors.items.len;
+        if (ctx.retry) |*r| {
+            if (try r.replay(si)) |seen| {
+                n_matched += seen.n;
+                n_modified += seen.n_modified;
+                // A replayed upsert has to name the same `_id` it minted the
+                // first time, or the client would take the retry for a second
+                // document. The index is this batch position's, not the
+                // recorded one's -- `upserted` indexes into *this* command.
+                if (seen.doc.len > 0) {
+                    var stored = try bson.Document.parse(reply.arena_alloc(), seen.doc);
+                    const u = try reply.arena_alloc().alloc(bson.Pair, 2);
+                    u[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
+                    u[1] = .{ .key = "_id", .value = stored.get("_id") orelse bson.Value.null };
+                    try upserted.append(reply.arena_alloc(), .{ .key = "u", .value = .{ .doc = u } });
+                }
+                continue;
+            }
+            // A multi update is not idempotent, so it may not be retried.
+            if (bool_arg(spec.get("multi")) orelse false) {
+                try write_errors.append(reply.arena_alloc(), try retry_refusal(reply, si, "multi=true"));
+                continue;
+            }
+        }
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
         // `u` is a document of operators, a replacement document, or an array
         // of aggregation stages. The third is a different machine from the
@@ -2640,6 +2984,17 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (matched.items.len == 0) {
             if (upsert) {
                 const new_doc = (try build_upsert_doc(reply, ctx, q, u_doc, u_pipeline, opts, &diag)) orelse return;
+                // The `_id` is minted here and taken room for *before* the
+                // insert that stores it: an upsert whose result could not be
+                // remembered would mint a second document on the retry, which
+                // is the one outcome this feature exists to make impossible.
+                const id_bytes = if (ctx.retry == null)
+                    ""
+                else
+                    try upserted_id_bytes(reply, new_doc);
+                if (ctx.retry) |*r| {
+                    if (try r.reserve_doc(ctx, reply, id_bytes.len)) return;
+                }
                 ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
                     error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
                     error.HashedArray => return hashed_array_error(reply),
@@ -2651,6 +3006,12 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 u[1] = .{ .key = "_id", .value = try bson.copy_value(reply.arena_alloc(), id) };
                 try upserted.append(reply.arena_alloc(), .{ .key = "u", .value = .{ .doc = u } });
                 n_matched += 1;
+                if (ctx.retry) |*r| r.record(si, .{ .n = 1, .doc = id_bytes });
+            } else if (ctx.retry) |*r| {
+                // Matching nothing is still having run. Without this the retry
+                // would scan again, and a document inserted in between would be
+                // updated by a statement that had already reported no match.
+                r.record(si, .{});
             }
             continue;
         }
@@ -2692,6 +3053,15 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             // neither logged nor counted here.
             if (written == .modified) n_modified += 1;
         }
+        // Only if nothing in this statement failed: a duplicate key leaves a
+        // writeError behind and must re-execute on the retry rather than
+        // replay a success that did not happen.
+        if (ctx.retry) |*r| {
+            if (write_errors.items.len == was_errors) r.record(si, .{
+                .n = @intCast(n_matched - was_matched),
+                .n_modified = @intCast(n_modified - was_modified),
+            });
+        }
     }
 
     try reply.put("n", .{ .int32 = @intCast(n_matched) });
@@ -2706,7 +3076,19 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         for (upserted.items, 0..) |u, i| arr[i] = u.value;
         try reply.put("upserted", .{ .array = arr });
     }
+    if (ctx.retry) |*r| try r.report(reply, false);
     try reply.put_ok();
+}
+
+/// The `_id` an upsert minted, as a one-field document, so the session table
+/// can hold it as opaque bytes and a replay can name the same one.
+fn upserted_id_bytes(reply: *wire.Reply, doc: *const bson.Document) ![]const u8 {
+    const arena = reply.arena_alloc();
+    const pairs = try arena.alloc(bson.Pair, 1);
+    pairs[0] = .{ .key = "_id", .value = doc.get("_id") orelse bson.Value.null };
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try bson.write_doc(pairs, arena, &out);
+    return out.items;
 }
 
 fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
@@ -2714,29 +3096,76 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const coll_name = str_arg(msg.body.get("delete")) orelse return bad_value(reply, "delete requires a collection name");
 
     const specs = try batch_arg(msg, reply, "delete", "deletes") orelse return;
+    if (ctx.retry) |*r| {
+        if (try r.begin(ctx, reply, msg, "delete", specs.len, 0)) return;
+    }
 
     var n_deleted: i64 = 0;
+    var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
+    defer write_errors.deinit(reply.arena_alloc());
     // Group commit for multi-document deletes: one fsync per command, issued
     // by the dispatch epilogue once the collection lock is released.
-    for (specs) |*spec| {
+    for (specs, 0..) |*spec, si| {
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
         const limit = int_value(spec.get("limit")) orelse 1;
+
+        if (ctx.retry) |*r| {
+            if (try r.replay(si)) |seen| {
+                n_deleted += seen.n;
+                continue;
+            }
+            // A delete of everything is not idempotent, so it may not be
+            // retried, and mongod refuses it *per statement* beside `ok: 1`
+            // rather than failing the command -- the rest of the batch lands.
+            if (limit == 0) {
+                try write_errors.append(reply.arena_alloc(), try retry_refusal(reply, si, "limit=0"));
+                continue;
+            }
+        }
 
         var matched: std.ArrayListUnmanaged(u64) = .empty;
         defer matched.deinit(ctx.gpa);
         _ = try scan_matching(ctx, db_name, coll_name, q, if (limit == 1) 1 else 0, &matched);
+        var removed: u32 = 0;
         if (ctx.engine.get_collection(db_name, coll_name)) |coll| {
             var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
             defer id_arena.deinit();
             for (matched.items) |off| {
                 const id = (try bson.get_at(id_arena.allocator(), coll.doc_bytes(off), "_id")) orelse continue;
-                if (try ctx.engine.remove_by_id(db_name, coll_name, id)) n_deleted += 1;
+                if (try ctx.engine.remove_by_id(db_name, coll_name, id)) removed += 1;
             }
         }
+        n_deleted += removed;
+        if (ctx.retry) |*r| r.record(si, .{ .n = removed });
     }
 
     try reply.put("n", .{ .int32 = @intCast(n_deleted) });
+    if (write_errors.items.len > 0) {
+        const arr = try reply.arena_alloc().alloc(bson.Value, write_errors.items.len);
+        @memcpy(arr, write_errors.items);
+        try reply.put("writeErrors", .{ .array = arr });
+    }
+    if (ctx.retry) |*r| try r.report(reply, false);
     try reply.put_ok();
+}
+
+/// The per-statement refusal a non-idempotent write gets when it carries a
+/// transaction number: `multi=true` on an update, `limit=0` on a delete.
+///
+/// A writeError beside `ok: 1` rather than a command error, measured: the legal
+/// statements in the same batch still land. Same shape this file already uses
+/// for a hashed index meeting an array.
+fn retry_refusal(reply: *wire.Reply, at: usize, what: []const u8) !bson.Value {
+    const arena = reply.arena_alloc();
+    const e = try arena.alloc(bson.Pair, 3);
+    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(at) } };
+    e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.invalid_options) } };
+    e[2] = .{ .key = "errmsg", .value = .{ .string = try std.fmt.allocPrint(
+        arena,
+        "Cannot use (or request) retryable writes with {s}",
+        .{what},
+    ) } };
+    return .{ .doc = e };
 }
 
 fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
@@ -5940,6 +6369,69 @@ test "a transactional write is refused rather than applied" {
         .{ .key = "startTransaction", .value = .{ .bool = true } },
     })).?);
     try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+}
+
+test "a retryable write the table cannot remember is refused, not applied" {
+    // The one part of this feature no corpus can reach, and the part with the
+    // most riding on it: both bounds have to refuse *before* the write, or the
+    // client is told a write is deduplicated when the server has already
+    // forgotten how to deduplicate it.
+    //
+    // The count is the assertion, as it is for the transactional write above.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const docs = bson.Value{ .array = &.{.{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} }} };
+    // A local array, not `&.{...}` returned from a helper: an anonymous struct
+    // literal holding a runtime value is a temporary in the *helper's* frame,
+    // and handing one to something that outlives it segfaults rather than
+    // failing. `data` points at `uuid`, so bumping a byte of it below is what
+    // makes each of these a different session.
+    var uuid: [16]u8 = @splat(0);
+    var id_pair = [_]bson.Pair{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+    };
+    const session_pair = bson.Value{ .doc = &id_pair };
+
+    ctx.engine.sessions.capacity = 1;
+    uuid[0] = 1;
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "cap" }, &.{
+        .{ .key = "documents", .value = docs },
+        .{ .key = "lsid", .value = session_pair },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+    }));
+    uuid[0] = 2;
+    try testing.expectEqual(@as(i32, 261), (try run_for_code(&ctx, "insert", .{ .string = "cap" }, &.{
+        .{ .key = "documents", .value = docs },
+        .{ .key = "lsid", .value = session_pair },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+    })).?);
+    // Mutation: evict instead of refusing in `session.Table.entry`, and this
+    // becomes 2 -- the refused write applied, deduplicated by nothing.
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "cap"));
+
+    // The other bound. Room for the statement is taken before the batch runs,
+    // so a batch too large to remember writes none of its documents.
+    ctx.engine.sessions.capacity = session.default_capacity;
+    ctx.engine.sessions.budget_bytes = ctx.engine.sessions.used_bytes;
+    uuid[0] = 3;
+    try testing.expectEqual(@as(i32, 261), (try run_for_code(&ctx, "insert", .{ .string = "cap" }, &.{
+        .{ .key = "documents", .value = docs },
+        .{ .key = "lsid", .value = session_pair },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+    })).?);
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "cap"));
+
+    // And a write carrying no transaction number is untouched by either bound:
+    // it was never deduplicated, so there is nothing to refuse it for.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "cap" }, &.{
+        .{ .key = "documents", .value = docs },
+    }));
+    try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "cap"));
 }
 
 test "committing and aborting are refused as a standalone refuses them" {

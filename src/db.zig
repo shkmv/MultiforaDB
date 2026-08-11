@@ -23,6 +23,7 @@ const storage = @import("storage.zig");
 const index = @import("index.zig");
 const pgr = @import("pager.zig");
 const cursor = @import("cursor.zig");
+const session = @import("session.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -799,6 +800,14 @@ pub const Engine = struct {
     /// build an Engine with no server at all. Its mutex is a leaf: see
     /// `cursor.Store`.
     cursors: cursor.Store,
+    /// Retryable-write session state: what a `(lsid, txnNumber, stmtId)` did
+    /// last time, so the same key arriving twice writes once.
+    ///
+    /// Beside `cursors` and for the same reasons -- the unit tests build an
+    /// Engine with no server at all, and the C API seam owns neither. Its mutex
+    /// is a leaf and is taken before any catalog or collection lock, never
+    /// after: see `session.Table`.
+    sessions: session.Table,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -901,9 +910,11 @@ pub const Engine = struct {
             .seq = 0,
             .compact_threshold = 16 * 1024 * 1024,
             .cursors = try default_cursor_store(gpa, io),
+            .sessions = session.Table.init(gpa, session.default_capacity, session.default_budget_bytes),
         };
         errdefer {
             engine.cursors.deinit();
+            engine.sessions.deinit();
             engine.pager.deinit();
             engine.dbs.deinit(gpa);
         }
@@ -977,6 +988,7 @@ pub const Engine = struct {
         // reversed, which is the only order that stays obviously correct as
         // cursors grow to hold more.
         self.cursors.deinit();
+        self.sessions.deinit();
         self.pager.deinit();
         self.gpa.destroy(self.pager);
         self.log.close();

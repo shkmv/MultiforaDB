@@ -1002,6 +1002,23 @@ has to be its own commit with its own re-recorded scorecard.
 
 ## 6. Deferred designs (grill each at its milestone)
 
+- **A duplicate-key `writeError` names neither the index nor the value.** Ours
+  is `{index, code, errmsg}`; mongod's is `{index, code, keyPattern, keyValue,
+  errmsg}`. Found by `tests/spec/retryable/`, which is the first harness in the
+  repository to compare replies *whole* — the four driver-based corpora match
+  through the driver's own error object and never see the extra fields. Not a
+  retryable-write matter at all, and not fixed in the commit that found it. The
+  two fields are what lets a client tell *which* unique index rejected a write
+  without parsing English.
+- **Two refusal messages are deliberately shorter than mongod's.**
+  `InvalidLength` on a mismatched `stmtIds` quotes the whole command back,
+  including defaults the client never sent (`bypassDocumentValidation`,
+  `ordered`); `TransactionTooOld` names the session as `<uuid> - <uid> -  - `,
+  where the uid is a base64 SHA-256 of the credentials — on a server with no
+  authentication, the hash of the empty string. Both are reproduced up to the
+  part that carries meaning. No corpus compares them: `strip` drops `errmsg`
+  precisely because it quotes a session id that varies per run.
+
 - **M1 cursors** — *settled and implemented.* The design lives in
   `src/cursor.zig`'s module comment; the decisions it records, and how each
   was reached:
@@ -1452,6 +1469,13 @@ has to be its own commit with its own re-recorded scorecard.
     in a sequence; measured, a standalone refuses `txnNumber`, so the client
     that could exercise them is the client the handshake already told not to
     try. They are one change with the `hello` change, not two.
+    *Half-retracted while building it:* the constraint holds one way only.
+    Advertising `setName` makes every driver attach a transaction number to
+    every write, so the advertisement cannot precede the feature. But the
+    feature can precede the advertisement, and be measured doing it — the
+    raw-wire corpus the review asked for in §5 is precisely the client the
+    handshake has not spoken to. §5's answer dissolved §1's conclusion and the
+    review did not notice.
   - **The key is `(lsid, txnNumber, stmtId)` and the command's content is no
     part of it.** The same pair carrying a *different command* — a `delete`
     where the first was an `insert` — replays the insert's result. A retry is

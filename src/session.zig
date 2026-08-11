@@ -367,6 +367,18 @@ pub const Table = struct {
         return reaped;
     }
 
+    /// The highest transaction number a session has been seen at, which the
+    /// TransactionTooOld message has to quote. Only ever read on that error
+    /// path, so a second acquisition of the mutex is the right trade for not
+    /// threading an out-parameter through the success path -- the same trade
+    /// `cursor.Store.ns_of` makes next door.
+    pub fn floor(self: *Table, io: std.Io, id: Id) ?i64 {
+        self.mutex.lock(io) catch return null;
+        defer self.mutex.unlock(io);
+        const s = self.map.get(id) orelse return null;
+        return s.txn_number;
+    }
+
     pub fn live(self: *Table, io: std.Io) u32 {
         self.mutex.lock(io) catch return 0;
         defer self.mutex.unlock(io);

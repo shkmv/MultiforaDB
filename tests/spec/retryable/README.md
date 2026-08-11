@@ -1,7 +1,7 @@
 # The retryable-write corpus
 
-**This corpus is red on purpose, and will stay red for several commits.** See
-"Where it stands" below for exactly what turns it green. Nothing is broken.
+**This corpus is red on purpose.** See "Where it stands" below for exactly what
+turns it green. Nothing is broken.
 
 M4.5's first row. `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` measured what a
 retryable write is and found that this repository can neither run the upstream
@@ -66,30 +66,36 @@ deployment is, not what a retry did.
 ## Where it stands
 
 ```
-retryable-writes.json    2 pass   20 fail
+retryable-writes.json    19 pass   3 fail
 ```
 
-Recorded against mongod 8.3.7 in a single-node replica set. The two that pass
-are the two cases with no transaction number to honour: one sends `txnNumber`
-with no `lsid` (InvalidOptions 72, which this server already answers), and one
-sends a session with no transaction number at all.
+Recorded against mongod 8.3.7 in a single-node replica set.
 
-Every other failure is the same line — `expected ok:1, got ok:0 (20
-IllegalOperation)` — because this server is a standalone and a standalone
-refuses transaction numbers. **That is the correct answer today.** It stops
-being correct at step 5 below, and not before:
-
-1. this corpus, recorded red ← *you are here*
-2. the session table, in memory
-3. the four commands recording and replaying
+1. ~~this corpus, recorded red~~ — 2/22
+2. ~~the session table, in memory~~ — `src/session.zig`, still 2/22
+3. `insert`, `update` and `delete` recording and replaying ← *you are here*,
+   **19/22**; `findAndModify` is the next commit
 4. persistence across a restart
-5. **the replica-set advertisement**, which is what makes 1–4 reachable
+5. the replica-set advertisement
 
-Steps 2–4 will not move this file, because a standalone refuses the command
-before any of that code runs. It goes from 2 to 22 in one step, at step 5.
-That shape is forced: advertising `setName` makes the driver attach a
-transaction number to *every* write, so the advertisement cannot land before
-the feature — and the feature cannot be observed before the advertisement.
+**This file was expected to stay at 2 until step 5, and that was wrong.** The
+design review's §1 argued that a retryable write cannot be observed before the
+advertisement, because a client that could exercise one is a client the
+handshake has already told not to try. That is true of a *driver*. It is not
+true of this corpus, which is the very thing built to get around it — §5's
+answer to §1's problem, which nobody noticed also dissolved §1's conclusion.
+
+So the ordering constraint that survives is only the one-directional half: the
+advertisement cannot land before the feature, because `setName` makes every
+driver attach a transaction number to every write. The feature can land, and be
+measured, well before the advertisement. Steps 3 and 4 move this file; step 5
+moves `hello` and every assertion in the repository that reads it.
+
+The three still red are two cases carrying a `findAndModify`, deliberately, and
+one that is not about this feature at all: a duplicate-key `writeError` here
+carries `{index, code, errmsg}` where mongod's carries `keyPattern` and
+`keyValue` as well. This corpus compares replies whole, so it is the first
+thing in the repository to notice. `PLAN.md` §6 records it.
 
 ## What recording it settled
 
