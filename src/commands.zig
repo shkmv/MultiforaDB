@@ -719,7 +719,14 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !b
         return true;
     }
     const n = txn_number orelse return false;
-    if (n != .int64 and n != .int32) {
+    // A long, and only a long. This accepted `.int32` as well until the
+    // concerns corpus sent one by accident -- plain JSON has no syntax for a
+    // long, so `txnNumber: 5` reached the driver as an int32 and mongod
+    // answered TypeMismatch where this answered IllegalOperation. Measured
+    // since: int32, double and non-integral double are all TypeMismatch, and
+    // only an int64 gets as far as the standalone refusal. M1 checked this
+    // with a long and never with anything else.
+    if (n != .int64) {
         const text = try std.fmt.allocPrint(
             reply.arena_alloc(),
             "BSON field '{s}.txnNumber' is the wrong type '{s}', expected type 'long'",
@@ -5398,11 +5405,21 @@ test "a transactional write is refused rather than applied" {
         .{ .key = "documents", .value = docs },
         .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
     })).?);
-    try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "insert", .{ .string = "txn" }, &.{
-        .{ .key = "documents", .value = docs },
-        .{ .key = "lsid", .value = lsid },
-        .{ .key = "txnNumber", .value = .{ .string = "nope" } },
-    })).?);
+    // A long, and only a long -- the type check used to admit an int32, and
+    // the concerns corpus caught it by sending one. Mutation: put `.int32`
+    // back beside `.int64` and the first two rows here answer 20.
+    for ([_]bson.Value{
+        .{ .string = "nope" },
+        .{ .int32 = 1 },
+        .{ .double = 1.0 },
+        .{ .double = 1.5 },
+    }) |bad| {
+        try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "insert", .{ .string = "txn" }, &.{
+            .{ .key = "documents", .value = docs },
+            .{ .key = "lsid", .value = lsid },
+            .{ .key = "txnNumber", .value = bad },
+        })).?);
+    }
     try testing.expectEqual(@as(i32, 72), (try run_for_code(&ctx, "insert", .{ .string = "txn" }, &.{
         .{ .key = "documents", .value = docs },
         .{ .key = "lsid", .value = lsid },
