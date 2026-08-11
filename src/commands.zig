@@ -2068,10 +2068,11 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         } else |err| {
             switch (err) {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
-                    const e = try reply.arena_alloc().alloc(bson.Pair, 3);
+                    const e = try reply.arena_alloc().alloc(bson.Pair, 5);
                     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
                     e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, doc) } };
+                    put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, doc));
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
                 },
                 // Measured: a per-document writeError with `ok: 1`, not a
@@ -3073,10 +3074,11 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             };
             const written = ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
-                    const e = try reply.arena_alloc().alloc(bson.Pair, 3);
+                    const e = try reply.arena_alloc().alloc(bson.Pair, 5);
                     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
                     e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, copy) } };
+                    put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, copy));
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
                     continue;
                 },
@@ -5958,6 +5960,74 @@ fn failed_to_parse(reply: *wire.Reply, msg: []const u8) !void {
 /// dup_index (set by a rejected unique-index write) when the conflict came
 /// from a secondary index; otherwise it is the _id_ index. Per-collection
 /// so concurrent writers on other collections cannot clobber it.
+/// The index a duplicate key violated, as the two documents mongod sends
+/// beside every 11000: `keyPattern` is the index's key spec with its directions
+/// intact, `keyValue` is the offending document's values for those paths.
+///
+/// They are the only part of that answer a client can read without parsing
+/// English -- *which* unique index rejected the write, and on what -- and they
+/// were missing here until `tests/spec/retryable/` compared a reply whole. The
+/// four driver-based corpora match through the driver's own error object and
+/// never see them.
+const DupKey = struct {
+    pattern: []const bson.Pair,
+    value: []const bson.Pair,
+};
+
+fn dup_key_fields(
+    ctx: *Context,
+    reply: *wire.Reply,
+    db_name: []const u8,
+    coll_name: []const u8,
+    doc: *const bson.Document,
+) !DupKey {
+    const arena = reply.arena_alloc();
+    const id_only = struct {
+        fn at(a: std.mem.Allocator, id: bson.Value) !DupKey {
+            const pattern = try a.alloc(bson.Pair, 1);
+            pattern[0] = .{ .key = "_id", .value = .{ .int32 = 1 } };
+            const value = try a.alloc(bson.Pair, 1);
+            value[0] = .{ .key = "_id", .value = id };
+            return .{ .pattern = pattern, .value = value };
+        }
+    }.at;
+
+    const coll = ctx.engine.get_collection(db_name, coll_name) orelse
+        return id_only(arena, doc.get("_id") orelse bson.Value.null);
+    const name = coll.dup_index orelse
+        return id_only(arena, doc.get("_id") orelse bson.Value.null);
+    const ix = coll.find_index(name) orelse
+        return id_only(arena, doc.get("_id") orelse bson.Value.null);
+
+    const pattern = try arena.alloc(bson.Pair, ix.keys.len);
+    const value = try arena.alloc(bson.Pair, ix.keys.len);
+    for (ix.keys, 0..) |k, i| {
+        pattern[i] = .{ .key = k.path, .value = switch (k.kind) {
+            .ascending => .{ .int32 = 1 },
+            .descending => .{ .int32 = -1 },
+            .hashed => .{ .string = "hashed" },
+        } };
+        // A path the document does not have reads as `null`, which is also the
+        // value the index stored for it -- measured, and the reason a second
+        // document missing the same paths collides with the first.
+        var values: std.ArrayListUnmanaged(bson.Value) = .empty;
+        defer values.deinit(arena);
+        try query.collect_values(arena, doc.pairs, k.path, &values, 0);
+        value[i] = .{
+            .key = k.path,
+            .value = if (values.items.len > 0) values.items[0] else bson.Value.null,
+        };
+    }
+    return .{ .pattern = pattern, .value = value };
+}
+
+/// Append `keyPattern` and `keyValue` to a writeError or a command error, which
+/// carry them identically.
+fn put_dup_key(pairs: []bson.Pair, at: usize, dup: DupKey) void {
+    pairs[at] = .{ .key = "keyPattern", .value = .{ .doc = dup.pattern } };
+    pairs[at + 1] = .{ .key = "keyValue", .value = .{ .doc = dup.value } };
+}
+
 fn duplicate_key_message(
     ctx: *Context,
     reply: *wire.Reply,
@@ -6021,7 +6091,12 @@ fn duplicate_key_error(
     doc: *const bson.Document,
 ) !void {
     const msg_text = try duplicate_key_message(ctx, reply, db_name, coll_name, doc);
-    return reply.put_error(@intFromEnum(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
+    try reply.put_error(@intFromEnum(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
+    // A command error carries the same two fields a writeError does -- measured
+    // on `findAndModify`, which has no writeErrors array to put them in.
+    const dup = try dup_key_fields(ctx, reply, db_name, coll_name, doc);
+    try reply.put("keyPattern", .{ .doc = dup.pattern });
+    try reply.put("keyValue", .{ .doc = dup.value });
 }
 
 /// Compact extended-JSON-ish rendering of a value for error messages.

@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	228 pass	63 fail	196 skip	175 files	0 errored
+total	229 pass	62 fail	196 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -145,7 +145,7 @@ findOneAndUpdate-arrayFilters.json	3	0	0
 findOneAndUpdate-collation.json	0	1	0
 findOneAndUpdate-comment.json	2	0	1
 findOneAndUpdate-dots_and_dollars.json	0	0	4
-findOneAndUpdate-errorResponse.json	0	1	1
+findOneAndUpdate-errorResponse.json	1	0	1
 findOneAndUpdate-hint-serverError.json	0	0	2
 findOneAndUpdate-hint-unacknowledged.json	2	0	2
 findOneAndUpdate-hint.json	2	0	0
@@ -360,7 +360,6 @@ findOneAndUpdate-dots_and_dollars.json	SKIP	Updating document to set top-level d
 findOneAndUpdate-dots_and_dollars.json	SKIP	Updating document to set top-level dotted key on 5.0+ server	needs server >= 5.0
 findOneAndUpdate-dots_and_dollars.json	SKIP	Updating document to set dollar-prefixed key in embedded doc on 5.0+ server	needs server >= 5.0
 findOneAndUpdate-dots_and_dollars.json	SKIP	Updating document to set dotted key in embedded doc on 5.0+ server	needs server >= 5.0
-findOneAndUpdate-errorResponse.json	FAIL	findOneAndUpdate DuplicateKey error is accessible	findOneAndUpdate.errorResponse.keyPattern: missing from actual
 findOneAndUpdate-errorResponse.json	SKIP	findOneAndUpdate document validation errInfo is accessible	needs server >= 5.0
 findOneAndUpdate-hint-serverError.json	SKIP	*	needs server <= 4.3.0
 findOneAndUpdate-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndUpdate with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99

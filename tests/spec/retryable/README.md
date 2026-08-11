@@ -1,7 +1,7 @@
 # The retryable-write corpus
 
-**This corpus is red on purpose.** See "Where it stands" below for exactly what
-turns it green. Nothing is broken.
+**Green as of step 3.** It was recorded red on purpose and stayed red for two
+commits; "Where it stands" below is the record of what each step moved.
 
 M4.5's first row. `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` measured what a
 retryable write is and found that this repository can neither run the upstream
@@ -66,14 +66,14 @@ deployment is, not what a retry did.
 ## Where it stands
 
 ```
-retryable-writes.json    21 pass   1 fail
+retryable-writes.json    22 pass   0 fail
 ```
 
 Recorded against mongod 8.3.7 in a single-node replica set.
 
 1. ~~this corpus, recorded red~~ — 2/22
 2. ~~the session table, in memory~~ — `src/session.zig`, still 2/22
-3. ~~the four commands recording and replaying~~ — **21/22**
+3. ~~the four commands recording and replaying~~ — **22/22**
    ← *you are here*
 4. persistence across a restart
 5. the replica-set advertisement
@@ -91,10 +91,14 @@ driver attach a transaction number to every write. The feature can land, and be
 measured, well before the advertisement. Steps 3 and 4 move this file; step 5
 moves `hello` and every assertion in the repository that reads it.
 
-The one still red is not about this feature at all: a duplicate-key
-`writeError` here carries `{index, code, errmsg}` where mongod's carries
-`keyPattern` and `keyValue` as well. This corpus compares replies whole, so it
-is the first thing in the repository to notice. `PLAN.md` §6 records it.
+It reached 22/22 by way of one thing that is not this feature at all: a
+duplicate-key `writeError` carried `{index, code, errmsg}` where mongod's
+carries `keyPattern` and `keyValue` too. Comparing replies whole is what made
+this corpus fail on it — but it was *not* the first to notice, and the check
+that it was cost nothing to make: the crud suite has a case named
+`findOneAndUpdate DuplicateKey error is accessible`, which had been failing on
+`keyPattern: missing from actual` all along. Fixed in its own commit; the
+scorecard moved 228 to 229 for it.
 
 ## What recording it settled
 
