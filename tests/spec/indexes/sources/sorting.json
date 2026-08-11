@@ -1,0 +1,132 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "What an index's declared direction does to a sorted read. Nothing in this",
+    "repository covered it, and the answer was wrong: a `{a: -1}` index",
+    "answered `sort({a: 1})` with a *descending* result, and a `{a: 1, b: -1}`",
+    "index ordered `b` the wrong way round. Silently, with ok: 1.",
+    "",
+    "The trees here are ascending in every component whatever the spec says --",
+    "`encode_key` never applies a direction -- so the direction is a fact about",
+    "the *spec*, not about the leaves, and only the sort's own directions may",
+    "decide which way a scan runs.",
+    "",
+    "Every value is distinct, deliberately: MongoDB does not define the order",
+    "of documents that tie on the sort key, and mongod's tie order follows",
+    "whichever index it walked. A case resting on that would measure nothing."
+  ],
+  "documents": [
+    { "_id": 1, "a": 3, "b": 10 },
+    { "_id": 2, "a": 1, "b": 30 },
+    { "_id": 3, "a": 2, "b": 20 }
+  ],
+  "cases": [
+    {
+      "description": "a descending index answers an ascending sort",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1 } } }
+      ]
+    },
+    {
+      "description": "a descending index answers a descending sort",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": -1 } } }
+      ]
+    },
+    {
+      "description": "a descending index answers a sorted range",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1 } } },
+        { "name": "find", "arguments": { "filter": { "a": { "$gte": 2 } }, "sort": { "a": 1 } } }
+      ]
+    },
+    {
+      "description": "a descending index answers a sorted range the other way",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1 } } },
+        { "name": "find", "arguments": { "filter": { "a": { "$lte": 2 } }, "sort": { "a": -1 } } }
+      ]
+    },
+    {
+      "description": "an ascending index answers a descending sort",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": -1 } } }
+      ]
+    },
+    {
+      "description": "a compound index with a descending second component, sorted its way",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1, "b": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1, "b": -1 } } }
+      ]
+    },
+    {
+      "description": "a compound index with a descending second component, sorted the other way",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1, "b": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1, "b": 1 } } }
+      ]
+    },
+    {
+      "description": "a wholly descending compound index, sorted ascending",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1, "b": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1, "b": 1 } } }
+      ]
+    },
+    {
+      "description": "a wholly descending compound index, sorted descending",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1, "b": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": -1, "b": -1 } } }
+      ]
+    },
+    {
+      "_comment": [
+        "A mixed sort is not a single scan of these leaves in either",
+        "direction, so it is sorted in memory -- and must still be right."
+      ],
+      "description": "an ascending compound index, sorted with mixed directions",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1, "b": 1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1, "b": -1 } } }
+      ]
+    },
+    {
+      "description": "a descending index with an equality pinning its first component",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1, "b": -1 } } },
+        { "name": "find", "arguments": { "filter": { "a": 3 }, "sort": { "b": -1 } } }
+      ]
+    },
+    {
+      "description": "a sort on a descending index's second component alone",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1, "b": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "b": 1 } } }
+      ]
+    },
+    {
+      "description": "a descending unique index still answers a sorted read",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1 }, "unique": true } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1 } } }
+      ]
+    },
+    {
+      "description": "a descending index over a field one document lacks",
+      "documents": [
+        { "_id": 1, "a": 3 },
+        { "_id": 2 },
+        { "_id": 3, "a": 2 }
+      ],
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": -1 } } },
+        { "name": "find", "arguments": { "filter": {}, "sort": { "a": 1 } } }
+      ]
+    }
+  ]
+}

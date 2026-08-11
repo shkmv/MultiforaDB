@@ -1312,13 +1312,16 @@ pub const Index = struct {
         try out.append(arena, .{ .key = "v", .value = .{ .int32 = 2 } });
         const key_pairs = try arena.alloc(bson.Pair, self.keys.len);
         for (self.keys, 0..) |k, i| {
-            key_pairs[i] = .{ .key = k.path, .value = switch (k.kind) {
-                .ascending => .{ .int32 = 1 },
-                .descending => .{ .int32 = -1 },
-                // A client is told the plugin's name, never the hash -- which
-                // is what leaves the encoding a private choice.
-                .hashed => .{ .string = "hashed" },
-            } };
+            key_pairs[i] = .{
+                .key = k.path,
+                .value = switch (k.kind) {
+                    .ascending => .{ .int32 = 1 },
+                    .descending => .{ .int32 = -1 },
+                    // A client is told the plugin's name, never the hash -- which
+                    // is what leaves the encoding a private choice.
+                    .hashed => .{ .string = "hashed" },
+                },
+            };
         }
         try out.append(arena, .{ .key = "key", .value = .{ .doc = key_pairs } });
         try out.append(arena, .{ .key = "name", .value = .{ .string = self.name } });
@@ -2983,9 +2986,24 @@ fn plan_better(a: *const Plan, b: *const Plan) bool {
 ///
 /// The sort keys must line up with the index components that follow the
 /// equality-pinned prefix: those components are fixed to one value each, so
-/// they do not affect the order of what remains. Directions must agree
-/// uniformly — every key the same way round, or every key opposite — since
-/// the leaves can only be read forwards or backwards.
+/// they do not affect the order of what remains.
+///
+/// **A key component's declared direction says nothing about the leaves.**
+/// `encode_key` never applies it -- the header above `entry_less` says so
+/// outright, "sorting handles direction itself" -- so every tree in this file
+/// is ascending in every component, and `{a: 1, b: -1}` is laid out exactly as
+/// `{a: 1, b: 1}`. This function used to compare each sort key against the
+/// component's direction, which is mongod's rule for mongod's layout and a
+/// wrong answer here: a `{a: -1}` index answered `sort({a: 1})` by reading the
+/// (ascending) leaves backwards and handing back a *descending* result, and a
+/// `{a: 1, b: -1}` index answered `sort({a: 1, b: -1})` forwards, which orders
+/// `b` the wrong way round. Silently, in both cases -- a wrong order is a
+/// wrong answer no error accompanies.
+///
+/// So the rule is the layout's: one direction for the whole scan. All keys
+/// ascending reads forwards, all descending reads backwards, and a mixed sort
+/// is not something a single scan of these leaves can produce -- it sorts in
+/// memory instead, which is correct and merely slower.
 ///
 /// A multikey index is excluded: it emits a document once per indexed
 /// value, so its order is not an order on documents.
@@ -3000,11 +3018,10 @@ fn index_provides_sort(ix: *const Index, run: usize, sort: []const query.SortKey
     for (0..sort.len) |i| {
         if (ix.keys[run + i].kind == .hashed) return null;
     }
-    const backward = sort[0].descending != ix.keys[run].descending();
+    const backward = sort[0].descending;
     for (sort, 0..) |sk, i| {
-        const k = ix.keys[run + i];
-        if (!std.mem.eql(u8, sk.path, k.path)) return null;
-        if ((sk.descending != k.descending()) != backward) return null;
+        if (!std.mem.eql(u8, sk.path, ix.keys[run + i].path)) return null;
+        if (sk.descending != backward) return null;
     }
     return backward;
 }
@@ -4502,6 +4519,64 @@ test "the _id index plan covers equality, ranges and _id sort order" {
         const f = [_]bson.Pair{.{ .key = "v", .value = .{ .int32 = 1 } }};
         try testing.expect((try plan(gpa, &ix, &.{}, &f, &.{})) == null);
     }
+}
+
+test "a key's declared direction does not decide which way the leaves are read" {
+    // The trees here are ascending in every component whatever the spec says,
+    // because `encode_key` never applies a direction. So a `{a: -1}` index
+    // reads *forwards* for `sort({a: 1})`, and the old rule -- compare the
+    // sort key against the component's direction, which is mongod's rule for
+    // mongod's layout -- read it backwards and answered in descending order.
+    //
+    // Mutation check: restore that rule and 8 of `tests/spec/indexes/
+    // sorting.json`'s 14 cases go red.
+    const gpa = testing.allocator;
+    const down = [_]IndexKey{.{ .path = "a", .kind = .descending }};
+    var ix = try Index.init(gpa, test_pager(), "down", &down, false, false, null);
+    defer ix.deinit(gpa);
+    for (0..4) |i| {
+        const d = try bytes_of(gpa, &.{
+            .{ .key = "_id", .value = .{ .int32 = @intCast(i + 1) } },
+            .{ .key = "a", .value = .{ .int32 = @intCast(i) } },
+        });
+        defer gpa.free(d);
+        _ = try ix.add_doc(gpa, d, @intCast(i + 1), false);
+    }
+
+    const asc = [_]query.SortKey{.{ .path = "a", .descending = false }};
+    var p = (try plan(gpa, null, &.{&ix}, &.{}, &asc)).?;
+    defer p.deinit(gpa);
+    try testing.expect(p.provides_sort and !p.backward);
+    var ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer ids.deinit(gpa);
+    try p.search(gpa, &ids);
+    try testing.expectEqual(@as(u64, 1), ids.items[0]);
+    try testing.expectEqual(@as(u64, 4), ids.items[3]);
+
+    const desc = [_]query.SortKey{.{ .path = "a", .descending = true }};
+    var q = (try plan(gpa, null, &.{&ix}, &.{}, &desc)).?;
+    defer q.deinit(gpa);
+    try testing.expect(q.provides_sort and q.backward);
+
+    // A compound index whose components disagree can still only be read one
+    // way, so a mixed sort is not something a scan of it provides -- it is
+    // sorted in memory instead, which is slower and right.
+    const mixed_keys = [_]IndexKey{
+        .{ .path = "a" },
+        .{ .path = "b", .kind = .descending },
+    };
+    var cx = try Index.init(gpa, test_pager(), "mixed", &mixed_keys, false, false, null);
+    defer cx.deinit(gpa);
+    const mixed = [_]query.SortKey{
+        .{ .path = "a", .descending = false },
+        .{ .path = "b", .descending = true },
+    };
+    try testing.expect(index_provides_sort(&cx, 0, &mixed) == null);
+    const both_up = [_]query.SortKey{
+        .{ .path = "a", .descending = false },
+        .{ .path = "b", .descending = false },
+    };
+    try testing.expectEqual(@as(?bool, false), index_provides_sort(&cx, 0, &both_up));
 }
 
 test "a partial index answers only a query that implies its filter" {
