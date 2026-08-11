@@ -526,7 +526,7 @@ as a divergence to be measured against `isolation.json`, not papered over.
 | M2 | **The `aggregate` command surface** | `$out` and `$merge` (7 of the 13 failures), and refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6). The other 6 failures are blocked on M2.5, M4 and M8 — see `docs/M2_DESIGN_REVIEW.md` §7 | `aggregate-*.json`: 0 fail among the 7 reachable cases |
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
 | M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters` (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (51), `tests/spec/operators/` 0 fail (125) and `tests/spec/indexes/` 0 fail (48), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
-| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them, `startSession`/`refreshSessions` implemented, `readConcern` and `writeConcern` validated instead of accepted and ignored (amendment A7) | `tests/spec/concerns/`: 0 fail, recorded from mongod; scorecard delta explained |
+| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **57/57**, recorded from a standalone mongod 8.3.7; the pinned scorecard did not move, and §6 says why that was a surprise |
 | M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7) | the 104 failpoint-free cases in `source/transactions/`, with the runner told its topology |
 | M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
 | M6 | **Admin/ops commands** | dbStats, collStats, serverStatus, ping, buildInfo, listDatabases filters, dropDatabase durability (log it) | mongosh UX smoke; e2e green |
@@ -1380,7 +1380,49 @@ has to be its own commit with its own re-recorded scorecard.
   already carries the identical standing failure, and emulating a bug fixed in
   4.4.14 for one command would make the two disagree. `distinct-collation`
   needs M8 and now fails with the honest "expected 1 elements, got 2".
-- **M4 transactions** — *reviewed, see amendment A7 and
+- **M4, the honest standalone** — *done.* `commitTransaction`/`abortTransaction`
+  answer IllegalOperation instead of CommandNotFound, `startSession` and
+  `refreshSessions` are implemented, and `readConcern`/`writeConcern` are
+  judged instead of discarded. `tests/spec/concerns/` is 57/57, recorded from a
+  standalone mongod 8.3.7 and driven green; the whole measured matrix (16
+  commands × 5 levels, 9 read-concern shapes, 26 write-concern shapes) diffs
+  byte-identically against the real server, messages included.
+
+  **The pinned scorecard did not move — not a case, not a byte.** 39 crud files
+  name a `writeConcern` and 8 name a `readConcern`, and every one asks for
+  something a standalone honours, so they were passing for the right answer by
+  the wrong route. Worth recording because the prediction was that they would
+  move.
+
+  Four things the corpus measured that no amount of reasoning would have given:
+  - **Read concern is judged in three phases** — shape, then a per-command
+    table of levels that command supports at all, then the deployment. That is
+    why `count` refuses `snapshot` with InvalidOptions (72) and `find` refuses
+    it with NotAReplicaSet (123): `count` supports every level *but* that one,
+    so the second phase answers before the third is asked.
+  - **A fractional `w` is truncated toward zero before anything is judged.**
+    `{w: 1.9}` is one acknowledgement and is accepted; `{w: 2.0}` is not.
+  - **`wtimeout` is never type-checked** — a string, a bool and a null are all
+    accepted — while `j` is, and `w` is by a rule of its own.
+  - **`txnNumber` must be an int64**, where this server also took an int32.
+
+  Deliberate divergences, both recorded rather than chased:
+  - **`writeConcern` is judged after the session fields, not between them.**
+    mongod answers a `w: 2` beside a malformed `lsid` for the `w`, and a `w: 2`
+    beside a bad `txnNumber` for the number — write-concern parsing sits
+    *between* mongod's two session checks, which are one check here. A client
+    sends one malformed field at a time, so every realistic request is answered
+    identically.
+  - **The two transaction commands judge concern *shapes* and skip concern
+    *verdicts*.** That much is reproduced (measured: a bogus level is BadValue,
+    an unhonourable one is IllegalOperation), and it is what
+    `Command.refuses_regardless` exists for.
+
+  And one divergence found on the way past, belonging to `find` rather than to
+  this row: **`find` with no `filter` answers BadValue (2)** where mongod
+  defaults it to `{}`, and `filter: null` answers BadValue where mongod answers
+  TypeMismatch (14). Measured on both servers side by side.
+- **M4.5 transactions** — *reviewed, see amendment A7 and
   `docs/M4_TRANSACTIONS_DESIGN_REVIEW.md`.* The row split: M4 is the honest
   standalone, M4.5 is the advertisement and the transactions. Three things the
   review settled that were open here:

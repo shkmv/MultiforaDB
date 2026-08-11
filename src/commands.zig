@@ -114,6 +114,10 @@ pub const ErrorCode = enum(i32) {
     // are what mongod's generated command parsers answer, not hand-written
     // checks, which is why they look unlike the rest of the table.
     illegal_operation = 20,
+    /// What a standalone answers a read concern it could only honour with
+    /// replication. Not "unknown" and not "unsupported": the level is real and
+    /// this deployment is the wrong shape for it.
+    not_a_replica_set = 123,
     invalid_uuid = 207,
     idl_failed_to_parse = 40414,
     idl_unknown_field = 40415,
@@ -171,10 +175,46 @@ const LockShape = struct {
     coll: enum { none, shared, exclusive } = .none,
 };
 
+/// Which read-concern levels a command supports *at all*, before the question
+/// of whether this deployment can honour one. mongod keeps such a table per
+/// command and consults it first, which is why `count` refuses `snapshot` with
+/// InvalidOptions where `find` refuses it with NotAReplicaSet -- a difference
+/// no amount of reasoning about replica sets would predict.
+///
+/// Measured across every command in this table: only the four that read
+/// support anything past `local`, and `count` is alone in supporting
+/// `linearizable` without supporting `snapshot`.
+const ReadConcerns = enum {
+    /// `local` and nothing else. Every write, every DDL, every handshake.
+    local_only,
+    /// Everything but `snapshot` -- `count` alone.
+    no_snapshot,
+    /// All five: `find`, `distinct`, `aggregate`, `getMore`.
+    all,
+};
+
 const Command = struct {
     name: []const u8,
     kind: CommandKind,
     locks: LockShape = .{},
+    /// See `ReadConcerns`. Defaulted to the answer that is right for all but
+    /// five commands, so a new command is conservative by omission.
+    read_concerns: ReadConcerns = .local_only,
+    /// Whether a `writeConcern` may be named at all. A command that takes one
+    /// and cannot honour it is a different (and worse) answer from a command
+    /// that says it takes none, so this is per command rather than derived
+    /// from `kind`: `aggregate` is a `.read` that accepts one, because `$out`
+    /// and `$merge` write.
+    write_concern: bool = false,
+    /// The command refuses for a reason of its own, whatever it carries, so
+    /// the envelope's *verdicts* are moot -- but its *shapes* are not. Only
+    /// `commitTransaction` and `abortTransaction`, and the split is measured,
+    /// not chosen: `{commitTransaction: 1, readConcern: {level: "bogus"}}` is
+    /// BadValue, `{..., readConcern: {level: "majority"}}` is IllegalOperation,
+    /// and `{..., writeConcern: {bogus: 1}}` is IDLUnknownField while
+    /// `{..., writeConcern: {w: 2}}` is IllegalOperation again. Malformed is
+    /// still malformed; unhonourable stops mattering.
+    refuses_regardless: bool = false,
     /// Body field naming the target collection, when it is not the command's
     /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
     coll_field: ?[]const u8 = null,
@@ -201,14 +241,30 @@ const command_table = [_]Command{
     // Real commands on a standalone, and refusals there: see
     // `cmd_transaction_unsupported`. They are `.none` because a refusal reads
     // nothing.
-    .{ .name = "commitTransaction", .kind = .none, .handler = cmd_transaction_unsupported },
-    .{ .name = "abortTransaction", .kind = .none, .handler = cmd_transaction_unsupported },
+    .{
+        .name = "commitTransaction",
+        .kind = .none,
+        .refuses_regardless = true,
+        .handler = cmd_transaction_unsupported,
+    },
+    .{
+        .name = "abortTransaction",
+        .kind = .none,
+        .refuses_regardless = true,
+        .handler = cmd_transaction_unsupported,
+    },
     .{ .name = "connectionStatus", .kind = .none, .handler = cmd_connection_status },
     // killCursors touches only the cursor store, so it needs no lock -- and its
     // own field really is the collection name, unlike getMore's.
     .{ .name = "killCursors", .kind = .none, .handler = cmd_kill_cursors },
     // Read-only: scan the engine without mutating it.
-    .{ .name = "find", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_find },
+    .{
+        .name = "find",
+        .kind = .read,
+        .locks = .{ .catalog = .shared, .coll = .shared },
+        .read_concerns = .all,
+        .handler = cmd_find,
+    },
     // getMore is the one command whose collection is not its own field: its
     // value is an int64 cursor id, so dispatch reads `collection` instead.
     .{
@@ -216,16 +272,36 @@ const command_table = [_]Command{
         .kind = .read,
         .locks = .{ .catalog = .shared, .coll = .shared },
         .coll_field = "collection",
+        .read_concerns = .all,
         .handler = cmd_get_more,
     },
-    .{ .name = "count", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_count },
-    .{ .name = "distinct", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_distinct },
-    .{ .name = "aggregate", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_aggregate },
+    .{
+        .name = "count",
+        .kind = .read,
+        .locks = .{ .catalog = .shared, .coll = .shared },
+        .read_concerns = .no_snapshot,
+        .handler = cmd_count,
+    },
+    .{
+        .name = "distinct",
+        .kind = .read,
+        .locks = .{ .catalog = .shared, .coll = .shared },
+        .read_concerns = .all,
+        .handler = cmd_distinct,
+    },
+    .{
+        .name = "aggregate",
+        .kind = .read,
+        .locks = .{ .catalog = .shared, .coll = .shared },
+        .read_concerns = .all,
+        .write_concern = true,
+        .handler = cmd_aggregate,
+    },
     .{ .name = "listDatabases", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_databases },
     .{ .name = "listCollections", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_collections },
     // Writes: the target collection exclusively; create/drop take the
     // catalog exclusively (they mutate the maps).
-    .{ .name = "create", .kind = .write, .locks = .{ .catalog = .exclusive, .coll = .exclusive }, .handler = cmd_create },
+    .{ .name = "create", .kind = .write, .locks = .{ .catalog = .exclusive, .coll = .exclusive }, .write_concern = true, .handler = cmd_create },
     // `drop` takes the catalog exclusively and **no collection lock**: it frees
     // the very Collection a lock would live in, and dispatch then unlocked the
     // freed memory. That was a use-after-free on an `Io.RwLock`, and under
@@ -238,14 +314,14 @@ const command_table = [_]Command{
     // holding it exclusively already keeps every one of them out. The
     // collection lock was buying exclusion that was already there, and paying
     // for it by locking an object about to cease existing.
-    .{ .name = "drop", .kind = .write, .locks = .{ .catalog = .exclusive }, .handler = cmd_drop },
-    .{ .name = "dropDatabase", .kind = .write, .locks = .{ .catalog = .exclusive }, .handler = cmd_drop_database },
-    .{ .name = "createIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_create_indexes },
-    .{ .name = "dropIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_drop_indexes },
-    .{ .name = "insert", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_insert },
-    .{ .name = "update", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_update },
-    .{ .name = "delete", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_delete },
-    .{ .name = "findAndModify", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .handler = cmd_find_and_modify },
+    .{ .name = "drop", .kind = .write, .locks = .{ .catalog = .exclusive }, .write_concern = true, .handler = cmd_drop },
+    .{ .name = "dropDatabase", .kind = .write, .locks = .{ .catalog = .exclusive }, .write_concern = true, .handler = cmd_drop_database },
+    .{ .name = "createIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_create_indexes },
+    .{ .name = "dropIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_drop_indexes },
+    .{ .name = "insert", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_insert },
+    .{ .name = "update", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_update },
+    .{ .name = "delete", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_delete },
+    .{ .name = "findAndModify", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_find_and_modify },
     .{ .name = "listIndexes", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_list_indexes },
 };
 
@@ -266,11 +342,27 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         return reply.put_error(@intFromEnum(ErrorCode.command_not_found), "CommandNotFound", errmsg);
     };
 
-    // Session and transaction fields are checked here: after the command is
-    // known -- mongod answers CommandNotFound to an unknown command carrying a
-    // malformed lsid, measured, not assumed -- and before any lock is taken,
-    // for the reason the comment below records at length.
-    if (try reject_bad_session_fields(msg, reply, name)) return;
+    // The envelope, in mongod's order, and all of it before any lock is taken:
+    // a command that is refused for the shape of its envelope must not have
+    // touched the engine, and must not have held anything while deciding not
+    // to.
+    //
+    // The order is measured rather than reasoned. The command is looked up
+    // first -- mongod answers CommandNotFound to an unknown command carrying a
+    // malformed lsid. Then `readConcern`, which beats both `lsid` and
+    // `txnNumber`: an insert carrying a bad level and a bad transaction number
+    // is answered for the level. Then the session fields. Then `writeConcern`.
+    //
+    // That last placement is the one deliberate divergence, and it is here
+    // rather than in a comment further away because it is a choice. mongod
+    // answers a `w: 2` beside a malformed `lsid` for the `w`, and a `w: 2`
+    // beside a bad `txnNumber` for the number -- write-concern parsing sits
+    // between the two session checks, which are one check here. A client sends
+    // one malformed field at a time, so both orders answer every realistic
+    // request identically; PLAN §6 records it.
+    if (try reject_bad_read_concern(msg, reply, cmd)) return;
+    if (try reject_bad_session_fields(msg, reply, cmd)) return;
+    if (try reject_bad_write_concern(msg, reply, cmd)) return;
 
     // Lock the catalog (shared for most commands, exclusive for DDL), then
     // the target collection, then run the handler. The collection lock is
@@ -700,7 +792,12 @@ fn reject_bad_lsid(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !boo
 /// a transaction; it is not, it is already durable, and the first the client
 /// hears of it is a failing `commitTransaction`. The order of the checks and
 /// every message below are mongod 8.3.7's, measured.
-fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !bool {
+fn reject_txn_fields(
+    msg: *wire.Message,
+    reply: *wire.Reply,
+    cmd: []const u8,
+    refuses_regardless: bool,
+) !bool {
     // The two transaction commands answer IllegalOperation whatever they carry,
     // and their handler is where that lives. Measured: a `txnNumber: "7"` on
     // `commitTransaction` is IllegalOperation, where the same field on `insert`
@@ -708,9 +805,7 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !b
     // would give the wrong answer. The `lsid` checks above still apply, also
     // measured: a malformed session id on `commitTransaction` is answered as a
     // malformed session id, not as a missing replica set.
-    if (std.mem.eql(u8, cmd, "commitTransaction") or std.mem.eql(u8, cmd, "abortTransaction")) {
-        return false;
-    }
+    if (refuses_regardless) return false;
     const txn_number = msg.body.get("txnNumber");
     if (msg.body.get("startTransaction") != null and msg.body.get("autocommit") == null) {
         try invalid_arg(reply, "'startTransaction' field requires 'autocommit' field to also be specified");
@@ -749,10 +844,297 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !b
     return true;
 }
 
+/// The five levels mongod's `readConcern.level` enumeration admits. The
+/// spelling is the wire spelling; nothing here is stored.
+const ReadLevel = enum { local, majority, available, linearizable, snapshot };
+
+/// Judges `readConcern` and answers whether it wrote an error reply.
+///
+/// This server honours exactly one level, `local`, because it is one node with
+/// one copy of the data and no oplog -- every other level is a promise about
+/// replication. Until now all five were accepted and discarded, so a client
+/// asking for `snapshot` was told it got a snapshot. That is the M2 class of
+/// lie rather than a missing feature, and it is removed the same way: answer
+/// what the real server answers.
+///
+/// The order below is mongod's and was measured, because it is not the order
+/// the rules suggest. *Shape* first (is it a document, are the fields known,
+/// is the level one of the five), then the *per-command support table*, then
+/// the *deployment*. That is why `count` refuses `snapshot` with
+/// InvalidOptions and `find` refuses it with NotAReplicaSet: `count` never
+/// supported the level, so the second question answers before the third is
+/// asked.
+fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
+    const rc = msg.body.get("readConcern") orelse return false;
+    const arena = reply.arena_alloc();
+
+    const pairs = switch (rc) {
+        .doc => |d| d,
+        else => {
+            // `find` names an IDL request type here and every other command
+            // names itself. Reproduced rather than tidied, for the reason the
+            // `endSessionsFromClient` comment gives: a field path that differs
+            // from the real server's is worse than an odd one.
+            const owner = if (std.mem.eql(u8, cmd.name, "find")) "FindCommandRequest" else cmd.name;
+            const text = try std.fmt.allocPrint(
+                arena,
+                "BSON field '{s}.readConcern' is the wrong type '{s}', expected type 'object'",
+                .{ owner, rc.type_name() },
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            return true;
+        },
+    };
+
+    var level: ?ReadLevel = null;
+    for (pairs) |pair| {
+        // `provenance` is how mongod labels where a concern came from, and it
+        // accepts one on the way in. `atClusterTime` and `afterClusterTime`
+        // are the causal-consistency fields; both are refused below, but as
+        // themselves rather than as unknown fields.
+        if (std.mem.eql(u8, pair.key, "provenance")) continue;
+        if (std.mem.eql(u8, pair.key, "afterClusterTime")) {
+            try reply.put_error(
+                @intFromEnum(ErrorCode.illegal_operation),
+                "IllegalOperation",
+                "Cannot specify afterClusterTime readConcern without replication enabled",
+            );
+            return true;
+        }
+        if (std.mem.eql(u8, pair.key, "atClusterTime")) {
+            try reply.put_error(
+                @intFromEnum(ErrorCode.invalid_options),
+                "InvalidOptions",
+                "atClusterTime field can be set only if level is equal to snapshot",
+            );
+            return true;
+        }
+        if (!std.mem.eql(u8, pair.key, "level")) {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "BSON field 'readConcern.{s}' is an unknown field.",
+                .{pair.key},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            return true;
+        }
+        const name = switch (pair.value) {
+            .string => |s| s,
+            else => {
+                const text = try std.fmt.allocPrint(
+                    arena,
+                    "BSON field 'readConcern.level' is the wrong type '{s}', expected type 'string'",
+                    .{pair.value.type_name()},
+                );
+                try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                return true;
+            },
+        };
+        level = std.meta.stringToEnum(ReadLevel, name) orelse {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "Enumeration value '{s}' for field 'readConcern.level' is not a valid value.",
+                .{name},
+            );
+            try bad_value(reply, text);
+            return true;
+        };
+    }
+
+    // An empty `readConcern` names no level, so it claims nothing and is
+    // accepted everywhere -- measured, including on commands that support no
+    // level but `local`.
+    const want = level orelse return false;
+    // Shape judged, verdict moot: see `Command.refuses_regardless`.
+    if (cmd.refuses_regardless) return false;
+    if (want == .local) return false;
+
+    const supported = switch (cmd.read_concerns) {
+        .local_only => false,
+        .no_snapshot => want != .snapshot,
+        .all => true,
+    };
+    if (!supported) {
+        const text = try std.fmt.allocPrint(
+            arena,
+            "Command {s} does not support {{ readConcern: {{ level: \"{s}\", " ++
+                "provenance: \"clientSupplied\" }} }} :: caused by :: read concern {s} not supported",
+            .{ cmd.name, @tagName(want), @tagName(want) },
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.invalid_options), "InvalidOptions", text);
+        return true;
+    }
+
+    // Supported by the command, and unavailable here. `majority` and
+    // `available` are not in this branch: on one node they mean what `local`
+    // means, and mongod accepts both rather than pretending otherwise.
+    if (want == .linearizable or want == .snapshot) {
+        const text = if (want == .snapshot)
+            "node needs to be a replica set member to use readConcern: snapshot"
+        else
+            "node needs to be a replica set member to use read concern";
+        try reply.put_error(@intFromEnum(ErrorCode.not_a_replica_set), "NotAReplicaSet", text);
+        return true;
+    }
+    return false;
+}
+
+/// Judges `writeConcern` and answers whether it wrote an error reply.
+///
+/// Same shape as the read side and for the same reason: `{w: 2}` was accepted
+/// and discarded, so a client asking for two acknowledgements was told it got
+/// them by a server that is one node. The order is again shape, then the
+/// command's support, then the deployment -- measured, since a `find` carrying
+/// `{w: 51}` answers FailedToParse while a `find` carrying `{w: 2}` answers
+/// "Command does not support writeConcern".
+fn reject_bad_write_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
+    const wc = msg.body.get("writeConcern") orelse return false;
+    const arena = reply.arena_alloc();
+
+    const pairs = switch (wc) {
+        .doc => |d| d,
+        else => {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "BSON field '{s}.writeConcern' is the wrong type '{s}', expected type 'object'",
+                .{ cmd.name, wc.type_name() },
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            return true;
+        },
+    };
+
+    var w: ?bson.Value = null;
+    for (pairs) |pair| {
+        if (std.mem.eql(u8, pair.key, "w")) {
+            w = pair.value;
+            continue;
+        }
+        // `wtimeout` is not type-checked at all -- measured with a string, a
+        // bool, a double and a null, all accepted. It is a duration this
+        // server never waits out, so there is nothing to check it against.
+        if (std.mem.eql(u8, pair.key, "wtimeout")) continue;
+        if (std.mem.eql(u8, pair.key, "fsync")) continue;
+        if (std.mem.eql(u8, pair.key, "provenance")) continue;
+        if (std.mem.eql(u8, pair.key, "j")) {
+            switch (pair.value) {
+                .bool, .int32, .int64, .double => continue,
+                else => {
+                    const text = try std.fmt.allocPrint(
+                        arena,
+                        "BSON field 'WriteConcernOptions.j' is the wrong type '{s}', " ++
+                            "expected types '[decimal, int, bool, long, double]'",
+                        .{pair.value.type_name()},
+                    );
+                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                    return true;
+                },
+            }
+        }
+        const text = try std.fmt.allocPrint(
+            arena,
+            "BSON field 'WriteConcernOptions.{s}' is an unknown field.",
+            .{pair.key},
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+        return true;
+    }
+
+    // The numeric range is part of parsing, so it is judged before the command
+    // is asked whether it takes a write concern at all.
+    var acknowledgements: ?i64 = null;
+    if (w) |v| switch (v) {
+        .int32, .int64, .double => {
+            // Truncated toward zero before anything is judged, and measured
+            // that way rather than assumed: `w: 1.9` is accepted, `w: 2.0` is
+            // not, `w: -0.5` is accepted, and the out-of-range message quotes
+            // the *truncated* value ("found: 51" for 51.5). A count of
+            // acknowledgements is an integer, and mongod makes one first.
+            const raw: f64 = switch (v) {
+                .int32 => |x| @floatFromInt(x),
+                .int64 => |x| @floatFromInt(x),
+                .double => |x| x,
+                else => unreachable,
+            };
+            // NaN fails every comparison, so it is caught by the negated test
+            // rather than by a range it could pass.
+            const n: i64 = if (raw >= -9e18 and raw <= 9e18) @intFromFloat(@trunc(raw)) else 51;
+            if (n < 0 or n > 50) {
+                const text = try std.fmt.allocPrint(
+                    arena,
+                    "w has to be a non-negative number and not greater than 50; found: {d}",
+                    .{n},
+                );
+                try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+                return true;
+            }
+            acknowledgements = n;
+        },
+        .string, .null => {},
+        // A document is a tagged write concern. Measured: a standalone accepts
+        // one with tags in it and refuses an empty one, which reads as odd
+        // until you notice it is a parse rule rather than a deployment one.
+        .doc => |d| if (d.len == 0) {
+            try reply.put_error(
+                @intFromEnum(ErrorCode.failed_to_parse),
+                "FailedToParse",
+                "tagged write concern requires tags",
+            );
+            return true;
+        },
+        else => {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "w has to be a number, string, or object; found: {s}",
+                .{v.type_name()},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+            return true;
+        },
+    };
+
+    if (cmd.refuses_regardless) return false;
+
+    if (!cmd.write_concern) {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.invalid_options),
+            "InvalidOptions",
+            "Command does not support writeConcern",
+        );
+        return true;
+    }
+
+    if (acknowledgements) |n| {
+        if (n > 1) {
+            try bad_value(reply, "cannot use 'w' > 1 when a host is not replicated");
+            return true;
+        }
+        return false;
+    }
+    // A mode rather than a count. `majority` of one node is that node, so it
+    // is honoured by arriving; every other mode names a tag set this
+    // deployment has no members for.
+    const mode: []const u8 = switch (w orelse return false) {
+        .string => |s| s,
+        .null => "",
+        else => return false,
+    };
+    if (!std.mem.eql(u8, mode, "majority")) {
+        const text = try std.fmt.allocPrint(
+            arena,
+            "cannot use non-majority 'w' mode \"{s}\" when a host is not a member of a replica set",
+            .{mode},
+        );
+        try bad_value(reply, text);
+        return true;
+    }
+    return false;
+}
+
 /// Answers whether an error reply was written, in which case dispatch is done.
-fn reject_bad_session_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !bool {
-    if (try reject_bad_lsid(msg, reply, cmd)) return true;
-    return reject_txn_fields(msg, reply, cmd);
+fn reject_bad_session_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
+    if (try reject_bad_lsid(msg, reply, cmd.name)) return true;
+    return reject_txn_fields(msg, reply, cmd.name, cmd.refuses_regardless);
 }
 
 /// Still a no-op -- there is nothing to end -- but no longer a blind `ok`.
@@ -5658,6 +6040,201 @@ test "startSession hands out a session id, and refreshSessions judges one" {
     try testing.expectEqual(@as(i32, 207), (try run_for_code(&ctx, "refreshSessions", .{ .array = &.{.{ .doc = &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = uuid[0..15] } } },
     } }} }, &.{})).?);
+}
+
+test "a read concern is judged by shape, then by the command, then by the deployment" {
+    // All five levels were accepted and discarded, so a client asking for
+    // `snapshot` was told it got a snapshot. Every code here is mongod
+    // 8.3.7's, and so is the *order*, which is the part reasoning would miss:
+    // `count` refuses `snapshot` with InvalidOptions and `find` refuses it
+    // with NotAReplicaSet, because a per-command support table answers before
+    // the replica-set question is asked.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    // The support table, one row per distinct answer. `count` is the row that
+    // matters: it is alone in taking `linearizable` and refusing `snapshot`.
+    const Row = struct { cmd: []const u8, level: []const u8, code: ?i32 };
+    const rows = [_]Row{
+        .{ .cmd = "find", .level = "local", .code = null },
+        .{ .cmd = "find", .level = "majority", .code = null },
+        .{ .cmd = "find", .level = "available", .code = null },
+        .{ .cmd = "find", .level = "linearizable", .code = 123 },
+        .{ .cmd = "find", .level = "snapshot", .code = 123 },
+        .{ .cmd = "count", .level = "majority", .code = null },
+        .{ .cmd = "count", .level = "linearizable", .code = 123 },
+        .{ .cmd = "count", .level = "snapshot", .code = 72 },
+        .{ .cmd = "distinct", .level = "snapshot", .code = 123 },
+        .{ .cmd = "insert", .level = "local", .code = null },
+        .{ .cmd = "insert", .level = "majority", .code = 72 },
+        .{ .cmd = "insert", .level = "snapshot", .code = 72 },
+        .{ .cmd = "ping", .level = "majority", .code = 72 },
+        .{ .cmd = "listIndexes", .level = "majority", .code = 72 },
+    };
+    for (rows) |row| {
+        const value: bson.Value = if (std.mem.eql(u8, row.cmd, "ping"))
+            .{ .int32 = 1 }
+        else
+            .{ .string = "rc" };
+        // Built into locals rather than returned from a helper: `&.{...}`
+        // holding a runtime value inside a function is a stack temporary, and
+        // handing one to the dispatcher is the SEGV this test found first.
+        var level_pair = [_]bson.Pair{.{ .key = "level", .value = .{ .string = row.level } }};
+        var extra: [2]bson.Pair = undefined;
+        var n: usize = 1;
+        extra[0] = .{ .key = "readConcern", .value = .{ .doc = &level_pair } };
+        if (std.mem.eql(u8, row.cmd, "insert")) {
+            extra[1] = .{ .key = "documents", .value = .{ .array = &.{.{ .doc = &.{} }} } };
+            n = 2;
+        } else if (std.mem.eql(u8, row.cmd, "distinct")) {
+            extra[1] = .{ .key = "key", .value = .{ .string = "a" } };
+            n = 2;
+        } else if (std.mem.eql(u8, row.cmd, "find")) {
+            // This server requires `filter`, where mongod defaults it to `{}`.
+            // A divergence found on the way past and recorded in PLAN §6, not
+            // fixed here.
+            extra[1] = .{ .key = "filter", .value = .{ .doc = &.{} } };
+            n = 2;
+        }
+        const got = try run_for_code(&ctx, row.cmd, value, extra[0..n]);
+        testing.expectEqual(row.code, got) catch |e| {
+            std.debug.print("{s} + {s}: expected {?d}, got {?d}\n", .{ row.cmd, row.level, row.code, got });
+            return e;
+        };
+    }
+
+    // Shape, judged before any of that -- an unsupported level on a command
+    // that supports none still answers for the shape when the shape is wrong.
+    const empty_filter = bson.Pair{ .key = "filter", .value = .{ .doc = &.{} } };
+    try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
+        empty_filter,
+        .{ .key = "readConcern", .value = .{ .string = "local" } },
+    })).?);
+    try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
+        empty_filter,
+        .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .int32 = 1 } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 2), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
+        empty_filter,
+        .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "bogus" } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 40415), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
+        empty_filter,
+        .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "bogus", .value = .{ .int32 = 1 } }} } },
+    })).?);
+    // An empty one claims nothing, so it is accepted even where no level is.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "ping", .{ .int32 = 1 }, &.{
+        .{ .key = "readConcern", .value = .{ .doc = &.{} } },
+    }));
+    // The causal-consistency fields, each refused as itself.
+    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
+        empty_filter,
+        .{ .key = "readConcern", .value = .{ .doc = &.{
+            .{ .key = "afterClusterTime", .value = .{ .timestamp = 1 } },
+        } } },
+    })).?);
+    try testing.expectEqual(@as(i32, 72), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
+        empty_filter,
+        .{ .key = "readConcern", .value = .{ .doc = &.{
+            .{ .key = "atClusterTime", .value = .{ .timestamp = 1 } },
+        } } },
+    })).?);
+}
+
+test "a write concern is judged by shape, then by the command, then by the deployment" {
+    // `{w: 2}` was accepted and discarded on a server that is one node. The
+    // ordering here is measured too: a `find` carrying `{w: 51}` answers
+    // FailedToParse and a `find` carrying `{w: 2}` answers "does not support
+    // writeConcern", so the grammar is judged before the command is asked
+    // whether it takes one at all.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const docs = bson.Value{ .array = &.{.{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} }} };
+    const Row = struct { why: []const u8, wc: bson.Value, code: ?i32 };
+    const rows = [_]Row{
+        .{ .why = "w 0", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 0 } }} }, .code = null },
+        .{ .why = "w 1", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 1 } }} }, .code = null },
+        .{ .why = "w 2", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} }, .code = 2 },
+        .{ .why = "w 50", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 50 } }} }, .code = 2 },
+        .{ .why = "w 51", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 51 } }} }, .code = 9 },
+        .{ .why = "w -1", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = -1 } }} }, .code = 9 },
+        // Truncated toward zero before it is judged, so 1.9 is one node.
+        .{ .why = "w 1.9", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .double = 1.9 } }} }, .code = null },
+        .{ .why = "w 2.0", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .double = 2.0 } }} }, .code = 2 },
+        .{ .why = "w -0.5", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .double = -0.5 } }} }, .code = null },
+        .{ .why = "w majority", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "majority" } }} }, .code = null },
+        .{ .why = "w nope", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "nope" } }} }, .code = 2 },
+        .{ .why = "w bool", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .bool = true } }} }, .code = 9 },
+        .{ .why = "w tagged", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .doc = &.{
+            .{ .key = "dc", .value = .{ .int32 = 2 } },
+        } } }} }, .code = null },
+        .{ .why = "w tagged empty", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .doc = &.{} } }} }, .code = 9 },
+        .{ .why = "j true", .wc = .{ .doc = &.{.{ .key = "j", .value = .{ .bool = true } }} }, .code = null },
+        .{ .why = "j int", .wc = .{ .doc = &.{.{ .key = "j", .value = .{ .int32 = 1 } }} }, .code = null },
+        .{ .why = "j string", .wc = .{ .doc = &.{.{ .key = "j", .value = .{ .string = "yes" } }} }, .code = 14 },
+        // Never type-checked: it is a duration this server does not wait out.
+        .{ .why = "wtimeout string", .wc = .{ .doc = &.{.{ .key = "wtimeout", .value = .{ .string = "soon" } }} }, .code = null },
+        .{ .why = "unknown field", .wc = .{ .doc = &.{.{ .key = "bogus", .value = .{ .int32 = 1 } }} }, .code = 40415 },
+        .{ .why = "empty", .wc = .{ .doc = &.{} }, .code = null },
+        .{ .why = "not a document", .wc = .{ .int32 = 1 }, .code = 14 },
+    };
+    for (rows) |row| {
+        const got = try run_for_code(&ctx, "insert", .{ .string = "wc" }, &.{
+            .{ .key = "documents", .value = docs },
+            .{ .key = "writeConcern", .value = row.wc },
+        });
+        testing.expectEqual(row.code, got) catch |e| {
+            std.debug.print("insert + {s}: expected {?d}, got {?d}\n", .{ row.why, row.code, got });
+            return e;
+        };
+    }
+
+    // A command that takes no write concern says so -- and says it only after
+    // the grammar has passed. Mutation: move the `write_concern` check above
+    // the numeric range and the second row answers 72.
+    try testing.expectEqual(@as(i32, 72), (try run_for_code(&ctx, "find", .{ .string = "wc" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+        .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 9), (try run_for_code(&ctx, "find", .{ .string = "wc" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+        .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 51 } }} } },
+    })).?);
+
+    // The refusal happens before the write. This is the half a code reading
+    // cannot show: `w: 2` is refused *and* nothing was inserted. A collection
+    // of its own, because the table above deliberately contains rows that are
+    // accepted and do write.
+    try testing.expectEqual(@as(i32, 2), (try run_for_code(&ctx, "insert", .{ .string = "refused" }, &.{
+        .{ .key = "documents", .value = docs },
+        .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "refused"));
+
+    // And the two commands that refuse whatever they carry still judge the
+    // shape, then stop: measured on mongod, `{bogus: 1}` is IDLUnknownField
+    // and `{w: 2}` is IllegalOperation.
+    try testing.expectEqual(@as(i32, 40415), (try run_for_code(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
+        .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "bogus", .value = .{ .int32 = 1 } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
+        .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 2), (try run_for_code(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
+        .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "bogus" } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
+        .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "majority" } }} } },
+    })).?);
 }
 
 test "an unknown command is reported before its session id is judged" {
