@@ -24,6 +24,7 @@ const index = @import("index.zig");
 const pgr = @import("pager.zig");
 const cursor = @import("cursor.zig");
 const session = @import("session.zig");
+const clock = @import("clock.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -808,6 +809,13 @@ pub const Engine = struct {
     /// is a leaf and is taken before any catalog or collection lock, never
     /// after: see `session.Table`.
     sessions: session.Table,
+    /// The cluster clock: what `operationTime` and `$clusterTime` report.
+    ///
+    /// Advanced by `log_append` and by nothing else, which is measured rather
+    /// than simplified -- a real replica set's clock stands still while it is
+    /// idle. Its mutex is a leaf and is taken inside `log_lock`, never the
+    /// other way round.
+    clock: clock.Clock = .{},
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -1371,6 +1379,13 @@ pub const Engine = struct {
         // Seqs start at 1 and only ever increase; 0 means "nothing appended",
         // which is what committed_seq is compared against.
         assert_msg(self.seq > 0, "log_append produced a zero seq");
+        // Here, and only here: this is the one place a mutation is serialized,
+        // so it is the one place the cluster clock can advance without two
+        // writers being able to disagree about the order they did it in. A
+        // session record is a mutation like any other -- a client that gossips
+        // the time it got back for a retryable write must not see it go
+        // backwards on the retry.
+        _ = self.clock.tick(self.io, wall_secs(self.io));
         switch (kind) {
             .upsert => try self.log.append_upsert(db, coll, doc, self.seq),
             .delete => try self.log.append_delete(db, coll, doc, self.seq),
@@ -1472,6 +1487,13 @@ pub const Engine = struct {
             };
         }
         try self.sessions.restore(self.io, id, txn, last_use_ms, stmts);
+    }
+
+    /// This machine's wall clock in whole seconds, which is the unit a MongoDB
+    /// `Timestamp` counts in.
+    fn wall_secs(io: std.Io) u32 {
+        const ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        return if (ms <= 0) 0 else @intCast(@divFloor(ms, 1000));
     }
 
     /// An int32 out of a session record's statement, tolerating the int64 a
@@ -2610,6 +2632,13 @@ pub const Engine = struct {
         // the whole catalog. Which is exactly what happened, and what the
         // crash test caught once it was made to assert a checkpoint had run.
         try self.write_session_catalog(out);
+        // A second trailing section, after the first and by the same argument:
+        // eight bytes, absent in a file written before it existed, and a
+        // reader that stops early simply starts the clock at zero. It is here
+        // so a restart cannot move the clock *backwards* -- a client holding a
+        // timestamp from before it would otherwise have its `afterClusterTime`
+        // refused for a write that did happen.
+        try put_u64(gpa, out, self.clock.read(self.io));
         try put_u64(gpa, out, std.hash.XxHash3.hash(0, out.items));
         return .{ .live = live_sum, .dead = dead_sum };
     }
@@ -2742,6 +2771,9 @@ pub const Engine = struct {
             }
         }
         try self.read_session_catalog(&r);
+        // Order matters and is the only thing holding these two sections
+        // together: sessions were written first, so they are read first.
+        if (!r.eof()) self.clock.restore(try r.read_u64());
     }
 
     /// The session table, restored from the end of the catalog.
@@ -3339,6 +3371,65 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
     pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
     pairs[1] = .{ .key = try arena.allocator().dupe(u8, "name"), .value = .{ .string = try arena.allocator().dupe(u8, name) } };
     return .{ .arena = arena, .pairs = pairs };
+}
+
+test "the cluster clock advances on writes and survives a restart" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+
+    var carried: clock.Time = 0;
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        // A fresh database has no time yet: nothing has happened in it.
+        try testing.expectEqual(@as(clock.Time, 0), engine.clock.read(io));
+
+        var d1 = try make_doc(gpa, 1, "alice");
+        defer d1.deinit();
+        try engine.lock();
+        try engine.insert("app", "users", &d1, &env.gen);
+        engine.unlock();
+        const after_one = engine.clock.read(io);
+        try testing.expect(after_one > 0);
+
+        var d2 = try make_doc(gpa, 2, "bob");
+        defer d2.deinit();
+        try engine.lock();
+        try engine.insert("app", "users", &d2, &env.gen);
+        engine.unlock();
+        try testing.expect(engine.clock.read(io) > after_one);
+
+        // Reading does not move it -- measured on mongod, which stands still
+        // while it is idle. Mutation: tick in `commit` as well as in
+        // `log_append`, and this goes red.
+        const quiet = engine.clock.read(io);
+        try engine.lock_read();
+        const seen = engine.get_collection("app", "users").?.doc_count;
+        engine.unlock_read();
+        try testing.expectEqual(@as(u64, 2), seen);
+        try testing.expectEqual(quiet, engine.clock.read(io));
+
+        try engine.checkpoint();
+        carried = engine.clock.read(io);
+    }
+
+    var reopened = try Engine.open(gpa, io, tmp.path);
+    defer reopened.deinit();
+    // The point: a client holding `carried` must not be told it is in the
+    // future. Mutation: drop the catalog section and this reads 0.
+    try testing.expect(reopened.clock.read(io) >= carried);
+    var d3 = try make_doc(gpa, 3, "carol");
+    defer d3.deinit();
+    try reopened.lock();
+    try reopened.insert("app", "users", &d3, &env.gen);
+    reopened.unlock();
+    try testing.expect(reopened.clock.read(io) > carried);
 }
 
 test "insert, query, remove" {
