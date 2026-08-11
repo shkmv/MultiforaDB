@@ -1,0 +1,187 @@
+{
+  "cases": [
+    {
+      "description": "the four commands that take a transaction number",
+      "documents": [{ "_id": 1, "v": 0 }, { "_id": 2, "v": 0 }, { "_id": 3, "v": 0 }],
+      "ops": [
+        { "session": 1, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 10 }] } },
+        { "session": 2, "txnNumber": 1, "command": { "update": "r", "updates": [{ "q": { "_id": 1 }, "u": { "$inc": { "v": 1 } } }] } },
+        { "session": 3, "txnNumber": 1, "command": { "delete": "r", "deletes": [{ "q": { "_id": 3 }, "limit": 1 }] } },
+        { "session": 4, "txnNumber": 1, "command": { "findAndModify": "r", "query": { "_id": 2 }, "update": { "$inc": { "v": 1 } } } }
+      ]
+    },
+    {
+      "_comment": "A multi-update is not idempotent, so it may not be retried. Refused per statement, beside ok:1, so the rest of a batch lands.",
+      "description": "a multi update may not be retried",
+      "documents": [{ "_id": 1, "v": 0 }, { "_id": 2, "v": 0 }],
+      "ops": [
+        { "session": 5, "txnNumber": 1, "command": { "update": "r", "updates": [{ "q": {}, "u": { "$inc": { "v": 1 } }, "multi": true }] } }
+      ]
+    },
+    {
+      "description": "a delete of everything may not be retried",
+      "documents": [{ "_id": 1 }, { "_id": 2 }],
+      "ops": [
+        { "session": 6, "txnNumber": 1, "command": { "delete": "r", "deletes": [{ "q": {}, "limit": 0 }] } }
+      ]
+    },
+    {
+      "description": "a command that is not a write refuses a transaction number",
+      "documents": [{ "_id": 1 }],
+      "ops": [
+        { "session": 7, "txnNumber": 1, "command": { "find": "r", "filter": {} } }
+      ]
+    },
+    {
+      "description": "createIndexes refuses a transaction number",
+      "documents": [],
+      "ops": [
+        { "session": 8, "txnNumber": 1, "command": { "createIndexes": "r", "indexes": [{ "key": { "v": 1 }, "name": "v_1" }] } }
+      ]
+    },
+    {
+      "description": "a transaction number with no session is refused",
+      "documents": [],
+      "ops": [
+        { "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } }
+      ]
+    },
+    {
+      "_comment": "The row this corpus exists for: the same key twice writes once.",
+      "description": "the same session and transaction number twice",
+      "documents": [],
+      "ops": [
+        { "session": 10, "txnNumber": 7, "command": { "insert": "r", "documents": [{ "_id": 1, "tag": "first" }] } },
+        { "session": 10, "txnNumber": 7, "command": { "insert": "r", "documents": [{ "_id": 1, "tag": "first" }] } }
+      ]
+    },
+    {
+      "_comment": "The key is the key: the content of the command is no part of it.",
+      "description": "the same key carrying a different document",
+      "documents": [],
+      "ops": [
+        { "session": 11, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1, "tag": "first" }] } },
+        { "session": 11, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 2, "tag": "second" }] } }
+      ]
+    },
+    {
+      "description": "the same key carrying a different command",
+      "documents": [],
+      "ops": [
+        { "session": 12, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } },
+        { "session": 12, "txnNumber": 1, "command": { "delete": "r", "deletes": [{ "q": {}, "limit": 1 }] } }
+      ]
+    },
+    {
+      "_comment": "A retry must not mint a second identifier, which is what makes an insert without an _id the sharpest case here.",
+      "description": "a retried insert does not generate a second id",
+      "documents": [],
+      "ops": [
+        { "session": 13, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "tag": "noid" }] } },
+        { "session": 13, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "tag": "noid" }] } }
+      ]
+    },
+    {
+      "description": "a retried findAndModify returns the same image",
+      "documents": [{ "_id": 1, "v": 0 }],
+      "ops": [
+        { "session": 14, "txnNumber": 1, "command": { "findAndModify": "r", "query": { "_id": 1 }, "update": { "$inc": { "v": 1 } }, "new": true } },
+        { "session": 14, "txnNumber": 1, "command": { "findAndModify": "r", "query": { "_id": 1 }, "update": { "$inc": { "v": 1 } }, "new": true } }
+      ]
+    },
+    {
+      "description": "a retried update is applied once",
+      "documents": [{ "_id": 1, "v": 0 }],
+      "ops": [
+        { "session": 15, "txnNumber": 1, "command": { "update": "r", "updates": [{ "q": { "_id": 1 }, "u": { "$inc": { "v": 1 } } }] } },
+        { "session": 15, "txnNumber": 1, "command": { "update": "r", "updates": [{ "q": { "_id": 1 }, "u": { "$inc": { "v": 1 } } }] } }
+      ]
+    },
+    {
+      "description": "a retried delete is applied once",
+      "documents": [{ "_id": 1 }, { "_id": 2 }],
+      "ops": [
+        { "session": 16, "txnNumber": 1, "command": { "delete": "r", "deletes": [{ "q": {}, "limit": 1 }] } },
+        { "session": 16, "txnNumber": 1, "command": { "delete": "r", "deletes": [{ "q": {}, "limit": 1 }] } }
+      ]
+    },
+    {
+      "description": "a batch of three replays all three",
+      "documents": [],
+      "ops": [
+        { "session": 17, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }, { "_id": 2 }, { "_id": 3 }] } },
+        { "session": 17, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }, { "_id": 2 }, { "_id": 3 }] } }
+      ]
+    },
+    {
+      "description": "a batch retried in part replays that part",
+      "documents": [],
+      "ops": [
+        { "session": 18, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }, { "_id": 2 }, { "_id": 3 }] } },
+        { "session": 18, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }, { "_id": 2 }] } }
+      ]
+    },
+    {
+      "_comment": "Statement ids are the key's last component, and a client may name them.",
+      "description": "explicit statement ids are the key",
+      "documents": [],
+      "ops": [
+        { "session": 19, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }, { "_id": 2 }], "stmtIds": [10, 11] } },
+        { "session": 19, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }, { "_id": 2 }], "stmtIds": [10, 11] } },
+        { "session": 19, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 3 }, { "_id": 4 }], "stmtIds": [20, 21] } }
+      ]
+    },
+    {
+      "_comment": "Only what succeeded is recorded, so a failure is re-attempted rather than replayed.",
+      "description": "a statement that failed is not recorded",
+      "documents": [{ "_id": 1 }],
+      "ops": [
+        { "session": 20, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } },
+        { "session": 20, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } }
+      ]
+    },
+    {
+      "description": "a transaction number below the highest seen is refused",
+      "documents": [],
+      "ops": [
+        { "session": 21, "txnNumber": 5, "command": { "insert": "r", "documents": [{ "_id": 50 }] } },
+        { "session": 21, "txnNumber": 6, "command": { "insert": "r", "documents": [{ "_id": 51 }] } },
+        { "session": 21, "txnNumber": 4, "command": { "insert": "r", "documents": [{ "_id": 52 }] } }
+      ]
+    },
+    {
+      "description": "a transaction number already used is refused once a higher one has been seen",
+      "documents": [],
+      "ops": [
+        { "session": 22, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } },
+        { "session": 22, "txnNumber": 2, "command": { "insert": "r", "documents": [{ "_id": 2 }] } },
+        { "session": 22, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } }
+      ]
+    },
+    {
+      "description": "two sessions do not share a transaction number",
+      "documents": [],
+      "ops": [
+        { "session": 23, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } },
+        { "session": 24, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 2 }] } }
+      ]
+    },
+    {
+      "description": "ending a session does not forget its writes",
+      "documents": [],
+      "ops": [
+        { "session": 25, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } },
+        { "endSessions": 25 },
+        { "session": 25, "txnNumber": 1, "command": { "insert": "r", "documents": [{ "_id": 1 }] } }
+      ]
+    },
+    {
+      "description": "a session with no transaction number is not retryable at all",
+      "documents": [],
+      "ops": [
+        { "session": 26, "command": { "insert": "r", "documents": [{ "_id": 1 }] } },
+        { "session": 26, "command": { "insert": "r", "documents": [{ "_id": 2 }] } }
+      ]
+    }
+  ]
+}

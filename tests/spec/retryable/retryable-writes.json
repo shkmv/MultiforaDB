@@ -1,0 +1,1245 @@
+{
+  "description": "retryable-writes",
+  "recordedAgainst": "mongod 8.3.7 replica set",
+  "cases": [
+    {
+      "description": "the four commands that take a transaction number",
+      "documents": [
+        {
+          "_id": 1,
+          "v": 0
+        },
+        {
+          "_id": 2,
+          "v": 0
+        },
+        {
+          "_id": 3,
+          "v": 0
+        }
+      ],
+      "ops": [
+        {
+          "session": 1,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 10
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 2,
+          "txnNumber": 1,
+          "command": {
+            "update": "r",
+            "updates": [
+              {
+                "q": {
+                  "_id": 1
+                },
+                "u": {
+                  "$inc": {
+                    "v": 1
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "nModified": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 3,
+          "txnNumber": 1,
+          "command": {
+            "delete": "r",
+            "deletes": [
+              {
+                "q": {
+                  "_id": 3
+                },
+                "limit": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 4,
+          "txnNumber": 1,
+          "command": {
+            "findAndModify": "r",
+            "query": {
+              "_id": 2
+            },
+            "update": {
+              "$inc": {
+                "v": 1
+              }
+            }
+          },
+          "expect": {
+            "lastErrorObject": {
+              "n": 1,
+              "updatedExisting": true
+            },
+            "value": {
+              "_id": 2,
+              "v": 0
+            },
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1,
+          "v": 1
+        },
+        {
+          "_id": 2,
+          "v": 1
+        },
+        {
+          "_id": 10
+        }
+      ]
+    },
+    {
+      "description": "a multi update may not be retried",
+      "documents": [
+        {
+          "_id": 1,
+          "v": 0
+        },
+        {
+          "_id": 2,
+          "v": 0
+        }
+      ],
+      "ops": [
+        {
+          "session": 5,
+          "txnNumber": 1,
+          "command": {
+            "update": "r",
+            "updates": [
+              {
+                "q": {},
+                "u": {
+                  "$inc": {
+                    "v": 1
+                  }
+                },
+                "multi": true
+              }
+            ]
+          },
+          "expect": {
+            "n": 0,
+            "writeErrors": [
+              {
+                "index": 0,
+                "code": 72
+              }
+            ],
+            "nModified": 0,
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1,
+          "v": 0
+        },
+        {
+          "_id": 2,
+          "v": 0
+        }
+      ]
+    },
+    {
+      "description": "a delete of everything may not be retried",
+      "documents": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        }
+      ],
+      "ops": [
+        {
+          "session": 6,
+          "txnNumber": 1,
+          "command": {
+            "delete": "r",
+            "deletes": [
+              {
+                "q": {},
+                "limit": 0
+              }
+            ]
+          },
+          "expect": {
+            "n": 0,
+            "writeErrors": [
+              {
+                "index": 0,
+                "code": 72
+              }
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        }
+      ]
+    },
+    {
+      "description": "a command that is not a write refuses a transaction number",
+      "documents": [
+        {
+          "_id": 1
+        }
+      ],
+      "ops": [
+        {
+          "session": 7,
+          "txnNumber": 1,
+          "command": {
+            "find": "r",
+            "filter": {}
+          },
+          "expect": {
+            "ok": 0,
+            "code": 50768,
+            "codeName": "NotARetryableWriteCommand"
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        }
+      ]
+    },
+    {
+      "description": "createIndexes refuses a transaction number",
+      "documents": [],
+      "ops": [
+        {
+          "session": 8,
+          "txnNumber": 1,
+          "command": {
+            "createIndexes": "r",
+            "indexes": [
+              {
+                "key": {
+                  "v": 1
+                },
+                "name": "v_1"
+              }
+            ]
+          },
+          "expect": {
+            "ok": 0,
+            "code": 50768,
+            "codeName": "NotARetryableWriteCommand"
+          }
+        }
+      ],
+      "outcome": []
+    },
+    {
+      "description": "a transaction number with no session is refused",
+      "documents": [],
+      "ops": [
+        {
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "ok": 0,
+            "code": 72,
+            "codeName": "InvalidOptions"
+          }
+        }
+      ],
+      "outcome": []
+    },
+    {
+      "description": "the same session and transaction number twice",
+      "documents": [],
+      "ops": [
+        {
+          "session": 10,
+          "txnNumber": 7,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1,
+                "tag": "first"
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 10,
+          "txnNumber": 7,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1,
+                "tag": "first"
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "retriedStmtIds": [
+              0
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1,
+          "tag": "first"
+        }
+      ]
+    },
+    {
+      "description": "the same key carrying a different document",
+      "documents": [],
+      "ops": [
+        {
+          "session": 11,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1,
+                "tag": "first"
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 11,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 2,
+                "tag": "second"
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "retriedStmtIds": [
+              0
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1,
+          "tag": "first"
+        }
+      ]
+    },
+    {
+      "description": "the same key carrying a different command",
+      "documents": [],
+      "ops": [
+        {
+          "session": 12,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 12,
+          "txnNumber": 1,
+          "command": {
+            "delete": "r",
+            "deletes": [
+              {
+                "q": {},
+                "limit": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "retriedStmtIds": [
+              0
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        }
+      ]
+    },
+    {
+      "description": "a retried insert does not generate a second id",
+      "documents": [],
+      "ops": [
+        {
+          "session": 13,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "tag": "noid"
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 13,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "tag": "noid"
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "retriedStmtIds": [
+              0
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": {
+            "$objectId": true
+          },
+          "tag": "noid"
+        }
+      ]
+    },
+    {
+      "description": "a retried findAndModify returns the same image",
+      "documents": [
+        {
+          "_id": 1,
+          "v": 0
+        }
+      ],
+      "ops": [
+        {
+          "session": 14,
+          "txnNumber": 1,
+          "command": {
+            "findAndModify": "r",
+            "query": {
+              "_id": 1
+            },
+            "update": {
+              "$inc": {
+                "v": 1
+              }
+            },
+            "new": true
+          },
+          "expect": {
+            "lastErrorObject": {
+              "n": 1,
+              "updatedExisting": true
+            },
+            "value": {
+              "_id": 1,
+              "v": 1
+            },
+            "ok": 1
+          }
+        },
+        {
+          "session": 14,
+          "txnNumber": 1,
+          "command": {
+            "findAndModify": "r",
+            "query": {
+              "_id": 1
+            },
+            "update": {
+              "$inc": {
+                "v": 1
+              }
+            },
+            "new": true
+          },
+          "expect": {
+            "lastErrorObject": {
+              "n": 1,
+              "updatedExisting": true
+            },
+            "value": {
+              "_id": 1,
+              "v": 1
+            },
+            "retriedStmtId": 0,
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1,
+          "v": 1
+        }
+      ]
+    },
+    {
+      "description": "a retried update is applied once",
+      "documents": [
+        {
+          "_id": 1,
+          "v": 0
+        }
+      ],
+      "ops": [
+        {
+          "session": 15,
+          "txnNumber": 1,
+          "command": {
+            "update": "r",
+            "updates": [
+              {
+                "q": {
+                  "_id": 1
+                },
+                "u": {
+                  "$inc": {
+                    "v": 1
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "nModified": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 15,
+          "txnNumber": 1,
+          "command": {
+            "update": "r",
+            "updates": [
+              {
+                "q": {
+                  "_id": 1
+                },
+                "u": {
+                  "$inc": {
+                    "v": 1
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "retriedStmtIds": [
+              0
+            ],
+            "nModified": 1,
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1,
+          "v": 1
+        }
+      ]
+    },
+    {
+      "description": "a retried delete is applied once",
+      "documents": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        }
+      ],
+      "ops": [
+        {
+          "session": 16,
+          "txnNumber": 1,
+          "command": {
+            "delete": "r",
+            "deletes": [
+              {
+                "q": {},
+                "limit": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 16,
+          "txnNumber": 1,
+          "command": {
+            "delete": "r",
+            "deletes": [
+              {
+                "q": {},
+                "limit": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "retriedStmtIds": [
+              0
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 2
+        }
+      ]
+    },
+    {
+      "description": "a batch of three replays all three",
+      "documents": [],
+      "ops": [
+        {
+          "session": 17,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              },
+              {
+                "_id": 2
+              },
+              {
+                "_id": 3
+              }
+            ]
+          },
+          "expect": {
+            "n": 3,
+            "ok": 1
+          }
+        },
+        {
+          "session": 17,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              },
+              {
+                "_id": 2
+              },
+              {
+                "_id": 3
+              }
+            ]
+          },
+          "expect": {
+            "n": 3,
+            "retriedStmtIds": [
+              0,
+              1,
+              2
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        },
+        {
+          "_id": 3
+        }
+      ]
+    },
+    {
+      "description": "a batch retried in part replays that part",
+      "documents": [],
+      "ops": [
+        {
+          "session": 18,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              },
+              {
+                "_id": 2
+              },
+              {
+                "_id": 3
+              }
+            ]
+          },
+          "expect": {
+            "n": 3,
+            "ok": 1
+          }
+        },
+        {
+          "session": 18,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              },
+              {
+                "_id": 2
+              }
+            ]
+          },
+          "expect": {
+            "n": 2,
+            "retriedStmtIds": [
+              0,
+              1
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        },
+        {
+          "_id": 3
+        }
+      ]
+    },
+    {
+      "description": "explicit statement ids are the key",
+      "documents": [],
+      "ops": [
+        {
+          "session": 19,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              },
+              {
+                "_id": 2
+              }
+            ],
+            "stmtIds": [
+              10,
+              11
+            ]
+          },
+          "expect": {
+            "n": 2,
+            "ok": 1
+          }
+        },
+        {
+          "session": 19,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              },
+              {
+                "_id": 2
+              }
+            ],
+            "stmtIds": [
+              10,
+              11
+            ]
+          },
+          "expect": {
+            "n": 2,
+            "retriedStmtIds": [
+              10,
+              11
+            ],
+            "ok": 1
+          }
+        },
+        {
+          "session": 19,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 3
+              },
+              {
+                "_id": 4
+              }
+            ],
+            "stmtIds": [
+              20,
+              21
+            ]
+          },
+          "expect": {
+            "n": 2,
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        },
+        {
+          "_id": 3
+        },
+        {
+          "_id": 4
+        }
+      ]
+    },
+    {
+      "description": "a statement that failed is not recorded",
+      "documents": [
+        {
+          "_id": 1
+        }
+      ],
+      "ops": [
+        {
+          "session": 20,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 0,
+            "writeErrors": [
+              {
+                "index": 0,
+                "code": 11000,
+                "keyPattern": {
+                  "_id": 1
+                },
+                "keyValue": {
+                  "_id": 1
+                }
+              }
+            ],
+            "ok": 1
+          }
+        },
+        {
+          "session": 20,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 0,
+            "writeErrors": [
+              {
+                "index": 0,
+                "code": 11000,
+                "keyPattern": {
+                  "_id": 1
+                },
+                "keyValue": {
+                  "_id": 1
+                }
+              }
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        }
+      ]
+    },
+    {
+      "description": "a transaction number below the highest seen is refused",
+      "documents": [],
+      "ops": [
+        {
+          "session": 21,
+          "txnNumber": 5,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 50
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 21,
+          "txnNumber": 6,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 51
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 21,
+          "txnNumber": 4,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 52
+              }
+            ]
+          },
+          "expect": {
+            "ok": 0,
+            "code": 225,
+            "codeName": "TransactionTooOld"
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 50
+        },
+        {
+          "_id": 51
+        }
+      ]
+    },
+    {
+      "description": "a transaction number already used is refused once a higher one has been seen",
+      "documents": [],
+      "ops": [
+        {
+          "session": 22,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 22,
+          "txnNumber": 2,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 2
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 22,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "ok": 0,
+            "code": 225,
+            "codeName": "TransactionTooOld"
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        }
+      ]
+    },
+    {
+      "description": "two sessions do not share a transaction number",
+      "documents": [],
+      "ops": [
+        {
+          "session": 23,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 24,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 2
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        }
+      ]
+    },
+    {
+      "description": "ending a session does not forget its writes",
+      "documents": [],
+      "ops": [
+        {
+          "session": 25,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "endSessions": 25
+        },
+        {
+          "session": 25,
+          "txnNumber": 1,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "retriedStmtIds": [
+              0
+            ],
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        }
+      ]
+    },
+    {
+      "description": "a session with no transaction number is not retryable at all",
+      "documents": [],
+      "ops": [
+        {
+          "session": 26,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 1
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        },
+        {
+          "session": 26,
+          "command": {
+            "insert": "r",
+            "documents": [
+              {
+                "_id": 2
+              }
+            ]
+          },
+          "expect": {
+            "n": 1,
+            "ok": 1
+          }
+        }
+      ],
+      "outcome": [
+        {
+          "_id": 1
+        },
+        {
+          "_id": 2
+        }
+      ]
+    }
+  ]
+}
