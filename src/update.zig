@@ -647,7 +647,7 @@ const Walk = struct {
             .literal => |lit| switch (elem) {
                 .doc, .array => {},
                 else => {
-                    note(self.opts.diag, self.path.text, lit);
+                    refuse_path(self.opts.diag, self.path.text, lit, elem);
                     return error.PathNotViable;
                 },
             },
@@ -1573,66 +1573,119 @@ fn set_path(
         return;
     }
     const idx = find_pair(pairs.items, segs[0]) orelse {
-        const is_array = parse_index(segs[1]) != null;
-        try pairs.append(arena, .{ .key = try arena.dupe(u8, segs[0]), .value = if (is_array) .{ .array = &.{} } else .{ .doc = &.{} } });
-        return set_path(arena, pairs, segs, value, path, diag);
+        try pairs.append(arena, .{
+            .key = try arena.dupe(u8, segs[0]),
+            .value = try create_path(arena, segs[1..], value),
+        });
+        return;
     };
-    switch (pairs.items[idx].value) {
+    pairs.items[idx].value = try set_in_value(
+        arena,
+        pairs.items[idx].value,
+        segs[1..],
+        value,
+        path,
+        diag,
+    );
+}
+
+/// The value a path names when nothing along it exists yet: nested documents,
+/// one per segment, however the segments are spelled.
+///
+/// **A numeric segment does not make an array.** `$set: {"z.0.b": 1}` on a
+/// document with no `z` writes `{z: {"0": {b: 1}}}` on mongod, not
+/// `{z: [{b: 1}]}` -- measured, and this file wrote the array. Nothing in an
+/// update path ever brings an array into being; a path only ever *descends*
+/// into one that is already there. The old rule read the next segment and
+/// guessed, so `{"scores.0": 90}` on a fresh document produced a shape the
+/// client never asked for and every later read of `scores.0` agreed with,
+/// which is what made it invisible.
+fn create_path(
+    arena: std.mem.Allocator,
+    segs: []const []const u8,
+    value: bson.Value,
+) UpdateError!bson.Value {
+    var built = value;
+    var i = segs.len;
+    while (i > 0) {
+        i -= 1;
+        const pair = try arena.alloc(bson.Pair, 1);
+        pair[0] = .{ .key = try arena.dupe(u8, segs[i]), .value = built };
+        built = .{ .doc = pair };
+    }
+    return built;
+}
+
+/// Write `value` at `segs` below `current`, returning what `current` becomes.
+///
+/// The rule mongod enforces and this file did not: **a path descends into a
+/// document or an array, and through nothing else.** A segment below a scalar
+/// -- a number, a string, a bool, or an explicit null -- is `PathNotViable`,
+/// and the document is left alone. This file replaced whatever it found with
+/// a document, so `$set: {"y.a.b": 1}` on `y: {a: 7}` answered ok: 1 having
+/// silently destroyed the 7.
+///
+/// Padding is the exception that makes this more than "refuse a non-document":
+/// `$set: {"y.3.b": 1}` on a two-element array *is* a legal creation, and the
+/// nulls it appends are created rather than found. So the test is not on the
+/// element's type alone but on whether the index existed a moment ago.
+fn set_in_value(
+    arena: std.mem.Allocator,
+    current: bson.Value,
+    segs: []const []const u8,
+    value: bson.Value,
+    path: []const u8,
+    diag: ?*Diagnostic,
+) UpdateError!bson.Value {
+    assert(segs.len >= 1);
+    switch (current) {
         .doc => |sub| {
             var sub_pairs = try copy_to_list(bson.Pair, arena, sub);
             defer sub_pairs.deinit(arena);
-            try set_path(arena, &sub_pairs, segs[1..], value, path, diag);
-            pairs.items[idx].value = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
+            try set_path(arena, &sub_pairs, segs, value, path, diag);
+            return .{ .doc = try sub_pairs.toOwnedSlice(arena) };
         },
         .array => |arr| {
-            const index = parse_index(segs[1]) orelse {
+            const index = parse_index(segs[0]) orelse {
                 // A non-numeric segment under an array is never a field to
                 // create. This branch used to read "treat as non-array:
                 // replace with a doc" and did exactly that -- `y.nope.b`
                 // turned `y: [{b: 3}]` into `y: {nope: {b: 2}}`, discarding
-                // every element and answering ok: 1. mongod refuses with
-                // PathNotViable and leaves the document alone.
+                // every element and answering ok: 1.
                 //
                 // The positional spellings took this same branch and are the
                 // reason it was found; they are refused earlier, by
                 // `reject_positional`. What reaches here is the rest of the
                 // class: a plain field name, and a `$`-prefixed one that is
                 // not positional.
-                note(diag, path, segs[1]);
+                refuse_path(diag, path, segs[0], current);
                 return error.PathNotViable;
             };
             var items = try copy_to_list(bson.Value, arena, arr);
             defer items.deinit(arena);
-            if (index >= items.items.len) {
-                try items.appendNTimes(arena, .null, index + 1 - items.items.len);
-            }
-            if (segs.len == 2) {
-                items.items[index] = value;
-            } else {
-                switch (items.items[index]) {
-                    .doc => |sub| {
-                        var sub_pairs = try copy_to_list(bson.Pair, arena, sub);
-                        defer sub_pairs.deinit(arena);
-                        try set_path(arena, &sub_pairs, segs[2..], value, path, diag);
-                        items.items[index] = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
-                    },
-                    else => {
-                        var sub_pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
-                        defer sub_pairs.deinit(arena);
-                        try set_path(arena, &sub_pairs, segs[2..], value, path, diag);
-                        items.items[index] = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
-                    },
-                }
-            }
-            pairs.items[idx].value = .{ .array = try items.toOwnedSlice(arena) };
+            const existed = index < items.items.len;
+            if (!existed) try items.appendNTimes(arena, .null, index + 1 - items.items.len);
+            items.items[index] = if (segs.len == 1)
+                value
+            else if (existed)
+                try set_in_value(arena, items.items[index], segs[1..], value, path, diag)
+            else
+                try create_path(arena, segs[1..], value);
+            return .{ .array = try items.toOwnedSlice(arena) };
         },
         else => {
-            var sub_pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
-            defer sub_pairs.deinit(arena);
-            try set_path(arena, &sub_pairs, segs[1..], value, path, diag);
-            pairs.items[idx].value = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
+            refuse_path(diag, path, segs[0], current);
+            return error.PathNotViable;
         },
     }
+}
+
+/// Name the segment that could not be created and what was in its way. mongod
+/// renders the offending element itself ("Cannot create field 'b' in element
+/// {a: 7}"); nothing here formats a BSON value as text, so the type is what
+/// the sentence carries instead.
+fn refuse_path(diag: ?*Diagnostic, path: []const u8, segment: []const u8, blocker: bson.Value) void {
+    if (diag) |d| d.* = .{ .path = path, .segment = segment, .other = blocker.type_name() };
 }
 
 fn unset_path(
@@ -1846,9 +1899,13 @@ test "$set nested creation and _id protection" {
     const a = bson.get_pair(doc.pairs, "a").?;
     const b = bson.get_pair(a.doc, "b").?;
     try testing.expectEqual(@as(i64, 42), bson.get_pair(b.doc, "c").?.int32);
-    const arr = bson.get_pair(doc.pairs, "arr").?.array;
-    try testing.expectEqual(@as(usize, 2), arr.len);
-    try testing.expectEqualStrings("x", arr[1].string);
+    // A numeric segment over a field that does not exist creates a *document*
+    // keyed "1", not a two-element array. Measured on mongod 8.3.7; this test
+    // asserted the array until the measurement, which is what an untested
+    // guess looks like once something checks it.
+    const arr = bson.get_pair(doc.pairs, "arr").?;
+    try testing.expect(arr == .doc);
+    try testing.expectEqualStrings("x", bson.get_pair(arr.doc, "1").?.string);
 
     try testing.expectError(error.ImmutableId, apply(&doc, &doc_of(&.{
         .{ .key = "$set", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} } },
@@ -2521,6 +2578,89 @@ test "a numeric segment still addresses an array element" {
     try testing.expectEqual(@as(i32, 7), y.array[0].doc[0].value.int32);
     try testing.expect(y.array[2] == .null);
     try testing.expectEqual(@as(i32, 8), y.array[3].doc[0].value.int32);
+}
+
+test "a path creates documents, and a numeric segment does not make an array" {
+    // Measured on mongod 8.3.7: `$set: {"z.0.b": 1}` on a document with no `z`
+    // writes `{z: {"0": {b: 1}}}`. Nothing in an update path brings an array
+    // into being -- a path only ever descends into one already there.
+    //
+    // Mutation check: build an array whenever the segment parses as an index,
+    // which is what this file did, and both halves go red.
+    var doc = try doc_with(testing.allocator, &.{.{ .key = "_id", .value = .{ .int32 = 1 } }});
+    defer doc.arena.deinit();
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "$set", .value = .{ .doc = &.{
+            .{ .key = "z.0.b", .value = .{ .int32 = 1 } },
+            .{ .key = "w.2", .value = .{ .int32 = 5 } },
+        } } },
+    }), .{});
+    const z = doc.get("z").?;
+    try testing.expect(z == .doc);
+    try testing.expectEqual(@as(i32, 1), bson.get_pair(z.doc[0].value.doc, "b").?.int32);
+    const w = doc.get("w").?;
+    try testing.expect(w == .doc);
+    try testing.expectEqualStrings("2", w.doc[0].key);
+}
+
+test "a path descends through documents and arrays, and through nothing else" {
+    // The other half of the same walk. A scalar with more path below it is
+    // PathNotViable wherever it sits -- a document's field, an array's
+    // element, at any depth -- and the document is left alone. This file
+    // replaced whatever it found with a document and answered ok: 1.
+    //
+    // Mutation check: restore that branch and every case here goes red.
+    const cases = [_]struct { doc: []const bson.Pair, path: []const u8 }{
+        .{ .doc = &.{.{ .key = "y", .value = .{ .int32 = 7 } }}, .path = "y.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .null }}, .path = "y.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .int32 = 7 } }}, .path = "y.b.c" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .doc = &.{
+            .{ .key = "a", .value = .{ .int32 = 7 } },
+        } } }}, .path = "y.a.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .array = &.{.null} } }}, .path = "y.0.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .array = &.{.{ .string = "ab" }} } }}, .path = "y.0.1" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .array = &.{
+            .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } },
+        } } }}, .path = "y.0.b" },
+    };
+    for (cases) |case| {
+        var doc = try doc_with(testing.allocator, case.doc);
+        defer doc.arena.deinit();
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.PathNotViable, apply(&doc, &doc_of(&.{
+            .{ .key = "$set", .value = .{ .doc = &.{
+                .{ .key = case.path, .value = .{ .int32 = 9 } },
+            } } },
+        }), .{ .diag = &diag }));
+        // The refusal names what was in the way, which is the whole of the
+        // message a client reads.
+        try testing.expect(diag.other.len > 0);
+    }
+}
+
+test "an array inside an array is indexed, not replaced" {
+    // `y.0.1` on `y: [[1, 2]]` writes the inner array's element 1. This file
+    // turned the inner array into `{1: 9}` -- the same silent destruction as
+    // the scalar case, one level down.
+    var doc = try doc_with(testing.allocator, &.{
+        .{ .key = "y", .value = .{ .array = &.{
+            .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } },
+        } } },
+    });
+    defer doc.arena.deinit();
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "$set", .value = .{ .doc = &.{
+            .{ .key = "y.0.1", .value = .{ .int32 = 9 } },
+            .{ .key = "y.0.3", .value = .{ .int32 = 8 } },
+        } } },
+    }), .{});
+    const inner = doc.get("y").?.array[0];
+    try testing.expect(inner == .array);
+    try testing.expectEqual(@as(usize, 4), inner.array.len);
+    try testing.expectEqual(@as(i32, 1), inner.array[0].int32);
+    try testing.expectEqual(@as(i32, 9), inner.array[1].int32);
+    try testing.expect(inner.array[2] == .null);
+    try testing.expectEqual(@as(i32, 8), inner.array[3].int32);
 }
 
 test "a replacement is not a path, so it is not refused" {

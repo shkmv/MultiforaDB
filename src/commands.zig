@@ -6012,8 +6012,8 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "PathNotViable",
             try std.fmt.allocPrint(
                 arena,
-                "Cannot create field '{s}' in an array, at path '{s}'",
-                .{ diag.segment, diag.path },
+                "Cannot create field '{s}' in {s} element, at path '{s}'",
+                .{ diag.segment, diag.other, diag.path },
             ),
         ),
         error.ImmutableId, error.InvalidUpdate => return bad_value(reply, "bad update"),

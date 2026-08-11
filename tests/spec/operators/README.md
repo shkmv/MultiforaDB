@@ -68,6 +68,7 @@ current-date.json      11 pass   0 fail   0 skip
 modifiers.json         14 pass   0 fail   0 skip
 numeric.json           21 pass   0 fail   0 skip
 push-modifiers.json    36 pass   0 fail   0 skip
+paths.json             27 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -113,6 +114,11 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `$match`, `$group`, `$sort`, `$unwind` in an update | InvalidOptions (72) — real stages, refused *here* |
 | a name that is no stage at all | 40324; two stages in one array element, 40323 |
 | `arrayFilters` beside a pipeline | FailedToParse (9) |
+| a numeric segment over a **missing** field | creates a *document* keyed `"0"` — a path never brings an array into being |
+| a segment below a scalar, a null, or an array element that is one | PathNotViable (28), for every operator that creates |
+| the same below an index **past the end** of an array | a legal creation — the nulls it pads with are made, not found |
+| a numeric segment below an array element that is an array | indexes the inner array, padding it if need be |
+| `$unset` and `$setOnInsert` below a scalar | no-op — they do not create, so they do not refuse |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline
