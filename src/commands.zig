@@ -196,6 +196,8 @@ const command_table = [_]Command{
     .{ .name = "getCmdLineOpts", .kind = .none, .handler = cmd_get_cmd_line_opts },
     .{ .name = "serverStatus", .kind = .none, .handler = cmd_server_status },
     .{ .name = "endSessions", .kind = .none, .handler = cmd_end_sessions },
+    .{ .name = "startSession", .kind = .none, .handler = cmd_start_session },
+    .{ .name = "refreshSessions", .kind = .none, .handler = cmd_refresh_sessions },
     // Real commands on a standalone, and refusals there: see
     // `cmd_transaction_unsupported`. They are `.none` because a refusal reads
     // nothing.
@@ -765,29 +767,80 @@ fn reject_bad_session_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []cons
 /// different name -- and it is reproduced rather than tidied, because a name
 /// that differs from the real server's is worse than an odd one.
 fn cmd_end_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    return judge_session_list(msg, reply, "endSessions");
+}
+
+/// `refreshSessions` keeps a session alive past its idle timeout. There is no
+/// registry to keep anything alive in -- PLAN §6 records why, and M4.5's
+/// transaction state machine is what gets to say what shape one needs -- so
+/// this is the same no-op `endSessions` is, and validates for the same reason.
+///
+/// It is here at all because the design review found the M1 reasoning was
+/// about the wrong server: CommandNotFound was called honest because no driver
+/// calls this, which is true of us and not of mongod, where it answers.
+fn cmd_refresh_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    return judge_session_list(msg, reply, "refreshSessions");
+}
+
+/// The shared body of `endSessions` and `refreshSessions`, which differ only
+/// in the name mongod's IDL gives the parsed argument: `<cmd>FromClient` for a
+/// member and the bare command name for the array itself. Both are reproduced
+/// rather than tidied -- a field path that differs from the real server's is
+/// worse than an odd one.
+fn judge_session_list(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !void {
     const arena = reply.arena_alloc();
-    const sessions = switch (msg.body.get("endSessions").?) {
+    const sessions = switch (msg.body.get(cmd).?) {
         .array => |a| a,
         else => |v| {
             const text = try std.fmt.allocPrint(
                 arena,
-                "BSON field 'endSessions.endSessions' is the wrong type '{s}', expected type 'array'",
-                .{v.type_name()},
+                "BSON field '{s}.{s}' is the wrong type '{s}', expected type 'array'",
+                .{ cmd, cmd, v.type_name() },
             );
             return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
         },
     };
 
+    const prefix = try std.fmt.allocPrint(arena, "BSON field '{s}.{s}FromClient", .{ cmd, cmd });
     for (sessions, 0..) |entry, i| {
-        if (try reject_bad_session_entry(entry, i, reply)) return;
+        if (try reject_bad_session_entry(entry, i, prefix, reply)) return;
     }
     try reply.put_ok();
 }
 
+/// Hands out a session id the client is free to use and this server does not
+/// record. That is not a shortcut: a driver generates its own id locally and
+/// never calls this, and a session here would own nothing -- no transaction to
+/// scope, no retryable write, and cursors that outlive their connection for
+/// reasons of their own (PLAN §6).
+///
+/// What it buys is that the answer is mongod's. Measured: `{id: {id: <UUID>},
+/// timeoutMinutes: 30, ok: 1}`, from any database, and unknown fields beside
+/// the command are ignored rather than refused.
+fn cmd_start_session(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    var uuid: [16]u8 = undefined;
+    ctx.io.random(&uuid);
+    // Version 4, variant 1: a client is entitled to parse what it is handed as
+    // the UUID the field is typed as, and 16 random bytes are not one.
+    uuid[6] = (uuid[6] & 0x0f) | 0x40;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    const owned = try reply.arena_alloc().dupe(u8, &uuid);
+    try reply.put("id", .{ .doc = try dup_pairs(reply, &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = owned } } },
+    }) });
+    try reply.put("timeoutMinutes", .{ .int32 = 30 });
+    try reply.put_ok();
+}
+
+/// A reply's arena outlives the stack frame that built the pairs; a literal
+/// slice of them does not.
+fn dup_pairs(reply: *wire.Reply, pairs: []const bson.Pair) ![]const bson.Pair {
+    return reply.arena_alloc().dupe(bson.Pair, pairs);
+}
+
 /// One element of `endSessions`. Answers whether an error reply was written.
-fn reject_bad_session_entry(entry: bson.Value, i: usize, reply: *wire.Reply) !bool {
+fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, reply: *wire.Reply) !bool {
     const arena = reply.arena_alloc();
-    const prefix = "BSON field 'endSessions.endSessionsFromClient";
     const doc = switch (entry) {
         .doc => |d| d,
         else => {
@@ -5546,6 +5599,65 @@ test "endSessions judges the array it is handed" {
     } }} }, &.{})).?);
     // A bad entry after a good one is still a bad entry.
     try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "endSessions", .{ .array = &.{ one, .{ .int32 = 5 } } }, &.{})).?);
+}
+
+test "startSession hands out a session id, and refreshSessions judges one" {
+    // Both answered CommandNotFound until now. PLAN §6 called that honest on
+    // the grounds that no driver calls either -- true of us, and not of
+    // mongod, which answers both from any database. Every code and shape below
+    // is mongod 8.3.7's, measured.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    var first: [16]u8 = undefined;
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("startSession", .{ .int32 = 1 }, &.{});
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
+        try testing.expectEqual(@as(i32, 30), bson.get_pair(reply.pairs.items, "timeoutMinutes").?.int32);
+        const id = bson.get_pair(reply.pairs.items, "id").?.doc;
+        const bin = bson.get_pair(id, "id").?.binary;
+        try testing.expectEqual(@as(u8, 4), bin.subtype);
+        try testing.expectEqual(@as(usize, 16), bin.data.len);
+        // A client is entitled to parse this as the UUID the field is typed
+        // as. Mutation: drop either line in `cmd_start_session` and this
+        // fails one time in sixteen, so it is asserted rather than eyeballed.
+        try testing.expectEqual(@as(u8, 0x40), bin.data[6] & 0xf0);
+        try testing.expectEqual(@as(u8, 0x80), bin.data[8] & 0xc0);
+        @memcpy(&first, bin.data);
+    }
+    // Two sessions are two sessions. Nothing records them, so the only thing
+    // that could make them equal is not drawing them at all.
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("startSession", .{ .int32 = 1 }, &.{});
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const id = bson.get_pair(bson.get_pair(reply.pairs.items, "id").?.doc, "id").?.binary;
+        try testing.expect(!std.mem.eql(u8, &first, id.data));
+    }
+
+    // refreshSessions judges its list exactly as endSessions judges its own,
+    // and the field paths differ only by the command's name.
+    const uuid = [_]u8{0x77} ** 16;
+    const good = bson.Value{ .binary = .{ .subtype = 4, .data = &uuid } };
+    const one = bson.Value{ .doc = &.{.{ .key = "id", .value = good }} };
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "refreshSessions", .{ .array = &.{} }, &.{}));
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "refreshSessions", .{ .array = &.{one} }, &.{}));
+    try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "refreshSessions", .{ .int32 = 1 }, &.{})).?);
+    try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "refreshSessions", .{ .array = &.{.{ .int32 = 5 }} }, &.{})).?);
+    try testing.expectEqual(@as(i32, 40414), (try run_for_code(&ctx, "refreshSessions", .{ .array = &.{.{ .doc = &.{} }} }, &.{})).?);
+    try testing.expectEqual(@as(i32, 207), (try run_for_code(&ctx, "refreshSessions", .{ .array = &.{.{ .doc = &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = uuid[0..15] } } },
+    } }} }, &.{})).?);
 }
 
 test "an unknown command is reported before its session id is judged" {
