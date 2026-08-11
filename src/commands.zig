@@ -5895,6 +5895,32 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "Unrecognized or invalid $push modifier '{s}' at field '{s}'",
             .{ diag.segment, diag.path },
         )),
+        // Six sentences for one modifier, measured on 8.3.7. The two that
+        // differ only in a `$` are mongod's own: the whole-element form and a
+        // field of one are validated by different code there.
+        error.BadPushSortOperand => return bad_value(
+            reply,
+            "The $sort is invalid: use 1/-1 to sort the whole element, or " ++
+                "{field:1/-1} to sort embedded fields",
+        ),
+        error.BadPushSortWhole => return bad_value(
+            reply,
+            "The $sort element value must be either 1 or -1",
+        ),
+        error.EmptySortPattern => return bad_value(
+            reply,
+            "The sort pattern is empty when it should be a set of fields.",
+        ),
+        error.EmptySortField => return bad_value(reply, "The sort field cannot be empty"),
+        error.DottedSortFieldEmptyPart => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "The sort field is a dotted field but has an empty part: {s}",
+            .{diag.segment},
+        )),
+        error.BadSortElementValue => return bad_value(
+            reply,
+            "The sort element value must be either 1 or -1",
+        ),
         error.BadCurrentDateType => return bad_value(
             reply,
             "The '$type' string field is required to be 'date' or 'timestamp': " ++

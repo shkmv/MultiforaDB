@@ -73,6 +73,102 @@
       "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [{ "a": 2 }], "$sort": { "a": 1 } } } } }
     },
     {
+      "description": "$sort on two fields of the elements",
+      "documents": [{ "_id": 1, "t": [{ "x": 2, "y": 1 }, { "x": 1, "y": 2 }] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [{ "x": 1, "y": 1 }], "$sort": { "x": 1, "y": -1 } } } } }
+    },
+    {
+      "description": "$sort on two fields, both descending",
+      "documents": [{ "_id": 1, "t": [{ "x": 1, "y": 1 }, { "x": 1, "y": 2 }, { "x": 2, "y": 1 }] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "x": -1, "y": -1 } } } } }
+    },
+    {
+      "description": "$sort on three fields",
+      "documents": [{ "_id": 1, "t": [{ "x": 1, "y": 1, "z": 1 }, { "x": 1, "y": 1, "z": 2 }] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "x": 1, "y": 1, "z": -1 } } } } }
+    },
+    {
+      "description": "$sort on a dotted path beside a plain one, with $slice",
+      "documents": [
+        { "_id": 1, "t": [{ "p": { "q": 2 }, "y": 1 }, { "p": { "q": 2 }, "y": 0 }, { "p": { "q": 1 }, "y": 5 }] }
+      ],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {},
+        "update": { "$push": { "t": { "$each": [{ "p": { "q": 1 }, "y": 9 }], "$sort": { "p.q": 1, "y": -1 }, "$slice": 3 } } }
+      }
+    },
+    {
+      "_comment": [
+        "A two-field sort over elements that are not all documents, and that do",
+        "not all hold the fields: a missing field and a scalar element both rank",
+        "as null, which is the rank a missing field has everywhere else here."
+      ],
+      "description": "$sort on two fields over elements that lack them",
+      "documents": [{ "_id": 1, "t": [{ "x": 1, "y": 2 }, { "x": 1 }, { "y": 1 }, 5] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "x": 1, "y": 1 } } } } }
+    },
+    {
+      "description": "$sort on two fields over an empty array",
+      "documents": [{ "_id": 1, "t": [] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "x": 1, "y": 1 } } } } }
+    },
+    {
+      "description": "$sort by a whole-element direction that is not 1 or -1",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": 2 } } } }
+    },
+    {
+      "description": "$sort by something that is neither a number nor a document",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": "x" } } } }
+    },
+    {
+      "description": "$sort by an empty pattern",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": {} } } } }
+    },
+    {
+      "description": "$sort by a field direction that is not 1 or -1",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "x": 5 } } } } }
+    },
+    {
+      "description": "$sort where only the second field's direction is bad",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "x": 1, "y": 0 } } } } }
+    },
+    {
+      "description": "$sort by an empty field name",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "": 1 } } } } }
+    },
+    {
+      "description": "$sort by a dotted field with an empty part",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "t": { "$each": [], "$sort": { "p..q": 1 } } } } }
+    },
+    {
+      "_comment": [
+        "The modifiers are judged before the scan, not where they are applied:",
+        "mongod parses the update document first, so a filter matching nothing",
+        "does not excuse a malformed $sort. This server used to answer ok: 1."
+      ],
+      "description": "a malformed $sort is refused even when the filter matches nothing",
+      "operation": "updateOne",
+      "arguments": { "filter": { "_id": 999 }, "update": { "$push": { "t": { "$each": [], "$sort": {} } } } }
+    },
+    {
+      "description": "a malformed $slice is refused even when the filter matches nothing",
+      "operation": "updateOne",
+      "arguments": { "filter": { "_id": 999 }, "update": { "$push": { "t": { "$each": [], "$slice": "x" } } } }
+    },
+    {
       "description": "$sort and $slice together",
       "documents": [{ "_id": 1, "t": [3, 1] }],
       "operation": "updateOne",

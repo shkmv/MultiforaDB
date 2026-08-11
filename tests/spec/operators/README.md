@@ -67,7 +67,7 @@ pipeline.json          23 pass   0 fail   0 skip
 current-date.json      11 pass   0 fail   0 skip
 modifiers.json         14 pass   0 fail   0 skip
 numeric.json           21 pass   0 fail   0 skip
-push-modifiers.json    21 pass   0 fail   0 skip
+push-modifiers.json    36 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -100,6 +100,9 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `$pullAll` with a non-array argument | BadValue (2) |
 | `$push` modifiers without `$each` | **not modifiers at all** — `{$slice: 1}` is pushed as a value |
 | `$push` modifier order | insert at `$position`, then `$sort` the whole array, then `$slice` |
+| a `$sort` pattern | may name **any number** of fields, dotted ones included, and ties fall through to the next |
+| a `$sort` direction | exactly 1 or -1 — `2` is refused, where a *key pattern* takes it as a direction |
+| a malformed `$push` modifier | refused **before the scan**: a filter matching nothing is still an error |
 | `$position` negative | counted from the end |
 | `$currentDate` with `false` | still writes a date; the boolean's value is ignored |
 | `$currentDate` with anything but a bool or `{$type: date\|timestamp}` | BadValue (2) |

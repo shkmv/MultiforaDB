@@ -47,9 +47,26 @@ pub const UpdateError = error{
     /// `$currentDate` handed something that is neither a bool nor a document.
     BadCurrentDateOperand,
     /// A `$push` modifier that is unknown, or whose operand is not what it
-    /// takes: `$slice`/`$position` want a number, `$sort` a number or a
-    /// one-field document.
+    /// takes: `$slice` and `$position` want a number.
     BadPushModifier,
+    /// `$push`'s `$sort` handed something that is neither a number nor a
+    /// document. mongod has six sentences for a bad `$sort` and they are six
+    /// errors here, because each names a different mistake and a client
+    /// reading one of them is being told which.
+    BadPushSortOperand,
+    /// `$sort: <n>` where `n` is not exactly 1 or -1. `2` is refused, where a
+    /// *key pattern* would take it as a direction -- measured, and the two
+    /// rules genuinely differ.
+    BadPushSortWhole,
+    /// `$sort: {}`. A sort pattern names fields; an empty one names none.
+    EmptySortPattern,
+    /// `$sort: {"": 1}`.
+    EmptySortField,
+    /// `$sort: {"p..q": 1}` or `{"p.": 1}` -- a dotted field with an empty
+    /// part. Distinct from `EmptySortField`: mongod names the offending field.
+    DottedSortFieldEmptyPart,
+    /// `$sort: {a: <n>}` where `n` is not exactly 1 or -1.
+    BadSortElementValue,
     /// A path segment that is not a field to create: a non-numeric name
     /// applied to an array, or any name applied to a scalar element a
     /// positional segment selected. mongod's `PathNotViable`.
@@ -254,8 +271,17 @@ pub fn validate(update: []const bson.Pair, opts: Options) UpdateError!void {
             return error.ModifierNeedsFields;
         };
         const rename = std.mem.eql(u8, op.key, "$rename");
+        const push = std.mem.eql(u8, op.key, "$push");
         for (ops) |p| {
             try note_written(&written, p.key, opts);
+            // `$push`'s modifiers are judged here, not where they are applied:
+            // mongod parses the whole update document before it looks for a
+            // document, so `{$each: [], $sort: {}}` against a filter that
+            // matches nothing is still an error. Measured, and the reason a
+            // no-match update used to answer ok: 1 to a malformed `$sort`.
+            if (push and each_of(p.value) != null) {
+                _ = try parse_push_modifiers(p.value.doc, opts, p.key);
+            }
             if (rename and p.value == .string) try note_written(&written, p.value.string, opts);
             if (rename) {
                 if (has_positional(p.key)) {
@@ -918,8 +944,12 @@ const PushModifiers = struct {
     each: []const bson.Value,
     /// Where the new elements go. Negative counts back from the end.
     position: ?i64 = null,
-    /// Ascending/descending over whole elements, or a document naming a field
-    /// of them.
+    /// Ascending/descending over whole elements, or a document naming the
+    /// fields of them to order by. Held as it was written: `check_push_sort`
+    /// has already refused every shape `sort_elements` cannot read, so the
+    /// comparison re-reads the operand rather than a parsed copy of it -- which
+    /// is what lets a sort pattern hold any number of fields without this file
+    /// allocating one.
     sort: ?bson.Value = null,
     /// Keep the first n, or with a negative n the last -n. Applied last, and
     /// on its own it truncates without adding anything.
@@ -949,6 +979,7 @@ fn parse_push_modifiers(spec: []const bson.Pair, opts: Options, path: []const u8
             continue;
         }
         if (std.mem.eql(u8, p.key, "$sort")) {
+            try check_push_sort(p.value, opts);
             m.sort = p.value;
             continue;
         }
@@ -986,7 +1017,7 @@ fn op_push(
             };
             if (mods) |m| {
                 try insert_each(arena, &items, m);
-                if (m.sort) |key| try sort_elements(items.items, key);
+                if (m.sort) |key| sort_elements(items.items, key);
                 if (m.slice) |n| {
                     const kept = slice_range(items.items.len, n);
                     std.mem.copyForwards(bson.Value, items.items[0..kept.len], kept.of(items.items));
@@ -1033,16 +1064,69 @@ fn slice_range(len: usize, n: i64) struct {
     return .{ .start = len - keep, .len = keep };
 }
 
-/// `$sort: 1` orders whole elements; `$sort: {a: 1}` orders on a field of
-/// them, which is only meaningful when they are documents -- an element that
-/// is not one, or that lacks the field, sorts as null, the same rank a missing
-/// field has everywhere else here.
-const ElementSort = struct {
-    path: ?[]const u8,
-    descending: bool,
+/// Everything `$sort` refuses, judged without a document.
+///
+/// It runs from `parse_push_modifiers`, which `validate` calls before the scan,
+/// so a malformed `$sort` is refused whether or not the update matched
+/// anything -- which is what mongod does, measured: `{$sort: {}}` against a
+/// filter matching no document is still an error.
+///
+/// mongod's rule for a direction is *not* a key pattern's: `$sort: 2` is
+/// refused where `createIndex({a: 2})` is accepted. Six sentences, measured on
+/// 8.3.7, and the pair that differ by one character (`The $sort element value`
+/// for the whole-element form, `The sort element value` for a field of one) are
+/// two of them.
+fn check_push_sort(key: bson.Value, opts: Options) UpdateError!void {
+    const pairs = switch (key) {
+        .doc => |d| d,
+        else => {
+            if (!key.is_number()) return error.BadPushSortOperand;
+            if (!is_sort_direction(key)) return error.BadPushSortWhole;
+            return;
+        },
+    };
+    if (pairs.len == 0) return error.EmptySortPattern;
+    for (pairs) |p| {
+        if (p.key.len == 0) return error.EmptySortField;
+        if (has_empty_part(p.key)) {
+            note(opts.diag, "", p.key);
+            return error.DottedSortFieldEmptyPart;
+        }
+        if (!is_sort_direction(p.value)) return error.BadSortElementValue;
+    }
+}
 
-    fn key_of(self: ElementSort, v: bson.Value) bson.Value {
-        const path = self.path orelse return v;
+/// A `$sort` direction: exactly 1 or -1, in any numeric type. `1.0` and a
+/// `long` 1 are both accepted -- measured, and the reason the test is on the
+/// value rather than on the tag.
+fn is_sort_direction(v: bson.Value) bool {
+    if (!v.is_number()) return false;
+    const n = v.as_f128();
+    return n == 1 or n == -1;
+}
+
+/// Whether a dotted path has an empty segment: `p..q`, `p.`, `.q`. An empty
+/// *whole* name is `EmptySortField` and is tested before this.
+fn has_empty_part(path: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, path, '.') == null) return false;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |seg| if (seg.len == 0) return true;
+    return false;
+}
+
+/// `$sort: 1` orders whole elements; `$sort: {a: 1, b: -1}` orders on fields of
+/// them, in the order written, which is only meaningful when they are
+/// documents -- an element that is not one, or that lacks the field, sorts as
+/// null, the same rank a missing field has everywhere else here.
+///
+/// The operand is read as it was written rather than parsed into a list of
+/// keys: a pattern may name any number of fields, and re-reading a handful of
+/// pairs per comparison is what keeps that unbounded without an allocation.
+/// `check_push_sort` has already refused everything this cannot read.
+const ElementSort = struct {
+    key: bson.Value,
+
+    fn value_at(path: []const u8, v: bson.Value) bson.Value {
         const sub = switch (v) {
             .doc => |d| d,
             else => return .null,
@@ -1053,23 +1137,27 @@ const ElementSort = struct {
     }
 
     fn less(self: ElementSort, a: bson.Value, b: bson.Value) bool {
-        const order = bson.compare(self.key_of(a), self.key_of(b));
-        return if (self.descending) order == .gt else order == .lt;
+        switch (self.key) {
+            .doc => |pairs| {
+                for (pairs) |p| {
+                    const order = bson.compare(value_at(p.key, a), value_at(p.key, b));
+                    if (order == .eq) continue;
+                    return if (is_descending(p.value)) order == .gt else order == .lt;
+                }
+                // Equal on every key: `std.mem.sort` is stable, so the two keep
+                // the order they had. mongod's does too -- measured.
+                return false;
+            },
+            else => {
+                const order = bson.compare(a, b);
+                return if (is_descending(self.key)) order == .gt else order == .lt;
+            },
+        }
     }
 };
 
-fn sort_elements(items: []bson.Value, key: bson.Value) UpdateError!void {
-    const spec: ElementSort = switch (key) {
-        .doc => |pairs| blk: {
-            if (pairs.len != 1) return error.BadPushModifier;
-            break :blk .{ .path = pairs[0].key, .descending = is_descending(pairs[0].value) };
-        },
-        else => blk: {
-            if (!key.is_number()) return error.BadPushModifier;
-            break :blk .{ .path = null, .descending = is_descending(key) };
-        },
-    };
-    std.mem.sort(bson.Value, items, spec, ElementSort.less);
+fn sort_elements(items: []bson.Value, key: bson.Value) void {
+    std.mem.sort(bson.Value, items, ElementSort{ .key = key }, ElementSort.less);
 }
 
 fn is_descending(v: bson.Value) bool {
@@ -2627,6 +2715,92 @@ test "a $push modifier that is not one, or is handed the wrong thing, is refused
         ));
     }
     try testing.expectEqual(@as(usize, 1), doc.get("t").?.array.len);
+}
+
+test "a $sort pattern may name several fields, and ties fall through to the next" {
+    // The measured shape: `{x: 1, y: -1}` orders on `x` first and breaks its
+    // ties on `y` the other way. Mutation check: refuse a pattern with more
+    // than one field, as this file did, and every case here is an error
+    // instead -- which is what mongod accepts and answered.
+    var doc = try doc_with(testing.allocator, &.{
+        .{ .key = "t", .value = .{ .array = &.{
+            .{ .doc = &.{ .{ .key = "x", .value = .{ .int32 = 2 } }, .{ .key = "y", .value = .{ .int32 = 1 } } } },
+            .{ .doc = &.{ .{ .key = "x", .value = .{ .int32 = 1 } }, .{ .key = "y", .value = .{ .int32 = 1 } } } },
+            .{ .doc = &.{ .{ .key = "x", .value = .{ .int32 = 1 } }, .{ .key = "y", .value = .{ .int32 = 2 } } } },
+        } } },
+    });
+    defer doc.arena.deinit();
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "$push", .value = .{ .doc = &.{.{ .key = "t", .value = .{ .doc = &.{
+            .{ .key = "$each", .value = .{ .array = &.{} } },
+            .{ .key = "$sort", .value = .{ .doc = &.{
+                .{ .key = "x", .value = .{ .int32 = 1 } },
+                .{ .key = "y", .value = .{ .int32 = -1 } },
+            } } },
+        } } }} } },
+    }), .{});
+    const t = doc.get("t").?.array;
+    try testing.expectEqual(@as(usize, 3), t.len);
+    const want = [3][2]i32{ .{ 1, 2 }, .{ 1, 1 }, .{ 2, 1 } };
+    for (t, want) |v, pair| {
+        try testing.expectEqual(pair[0], v.doc[0].value.int32);
+        try testing.expectEqual(pair[1], v.doc[1].value.int32);
+    }
+}
+
+test "$sort refuses every shape mongod refuses, each with its own error" {
+    // Six sentences on 8.3.7, so six errors here. The pair worth keeping apart
+    // is `$sort: 2` and a key pattern's `{a: 2}`: the first is refused and the
+    // second is a direction, which is not a rule anyone would guess.
+    var doc = try doc_with(testing.allocator, &.{
+        .{ .key = "t", .value = .{ .array = &.{.{ .int32 = 1 }} } },
+    });
+    defer doc.arena.deinit();
+    const bad = [_]struct { want: anyerror, sort: bson.Value }{
+        .{ .want = error.BadPushSortOperand, .sort = .{ .string = "x" } },
+        .{ .want = error.BadPushSortWhole, .sort = .{ .int32 = 2 } },
+        .{ .want = error.EmptySortPattern, .sort = .{ .doc = &.{} } },
+        .{ .want = error.EmptySortField, .sort = .{ .doc = &.{
+            .{ .key = "", .value = .{ .int32 = 1 } },
+        } } },
+        .{ .want = error.DottedSortFieldEmptyPart, .sort = .{ .doc = &.{
+            .{ .key = "p..q", .value = .{ .int32 = 1 } },
+        } } },
+        .{ .want = error.BadSortElementValue, .sort = .{ .doc = &.{
+            .{ .key = "x", .value = .{ .int32 = 1 } },
+            .{ .key = "y", .value = .{ .int32 = 0 } },
+        } } },
+    };
+    for (bad) |case| {
+        const spec = [2]bson.Pair{
+            .{ .key = "$each", .value = .{ .array = &.{} } },
+            .{ .key = "$sort", .value = case.sort },
+        };
+        const arg = [1]bson.Pair{.{ .key = "t", .value = .{ .doc = &spec } }};
+        const u = doc_of(&.{.{ .key = "$push", .value = .{ .doc = &arg } }});
+        try testing.expectError(case.want, apply(&doc, &u, .{}));
+        // And refused by `validate` too, which is what makes it observable on
+        // an update that matches no document at all.
+        try testing.expectError(case.want, validate(u.pairs, .{}));
+    }
+    try testing.expectEqual(@as(usize, 1), doc.get("t").?.array.len);
+}
+
+test "a $sort direction is exactly 1 or -1, in any numeric type" {
+    // `1.0` and a `long` 1 are directions; `0.5` and `-2` are not. The test is
+    // on the value rather than the tag because mongod's is.
+    const ok = [_]bson.Value{
+        .{ .int32 = 1 },    .{ .int32 = -1 },
+        .{ .double = 1.0 }, .{ .double = -1.0 },
+        .{ .int64 = 1 },    .{ .int64 = -1 },
+    };
+    for (ok) |v| try testing.expect(is_sort_direction(v));
+    const not = [_]bson.Value{
+        .{ .int32 = 0 },    .{ .int32 = 2 },
+        .{ .double = 0.5 }, .{ .double = -2.0 },
+        .{ .string = "1" }, .null,
+    };
+    for (not) |v| try testing.expect(!is_sort_direction(v));
 }
 
 test "$setOnInsert writes only on the branch that inserts" {
