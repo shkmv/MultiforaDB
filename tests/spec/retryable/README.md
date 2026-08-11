@@ -1,6 +1,6 @@
 # The retryable-write corpus
 
-**Green as of step 3.** It was recorded red on purpose and stayed red for two
+**Green as of step 3, and M4.5 is complete as of step 5.** It was recorded red on purpose and stayed red for two
 commits; "Where it stands" below is the record of what each step moved.
 
 M4.5's first row. `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` measured what a
@@ -74,8 +74,8 @@ Recorded against mongod 8.3.7 in a single-node replica set.
 1. ~~this corpus, recorded red~~ — 2/22
 2. ~~the session table, in memory~~ — `src/session.zig`, still 2/22
 3. ~~the four commands recording and replaying~~ — **22/22**
-4. ~~persistence across a restart~~ — `crash.js` ← *you are here*
-5. the replica-set advertisement
+4. ~~persistence across a restart~~ — `crash.js`
+5. ~~the replica-set advertisement~~ ← *you are here*, and it moved nothing
 
 **This file was expected to stay at 2 until step 5, and that was wrong.** The
 design review's §1 argued that a retryable write cannot be observed before the

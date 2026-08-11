@@ -23,6 +23,12 @@ pub const Server = struct {
     /// Seconds between idle-cursor sweeps; 0 leaves that monitor unspawned.
     /// mongod's own `clientCursorMonitorFrequencySecs` default is 4.
     cursor_sweep_secs: i64,
+    /// The replica set this server calls itself a member of; empty keeps it a
+    /// standalone. What it turns on is not cosmetic -- a driver that sees a
+    /// `setName` attaches a transaction number to every write it sends.
+    repl_set: []const u8 = "",
+    /// `hosts`/`me`/`primary`, built once from the bound address by `run`.
+    advertised: []const u8 = "",
 
     pub fn run(self: *Server) !void {
         // Unbounded async limit: connection handlers otherwise fall back to
@@ -39,6 +45,18 @@ pub const Server = struct {
         defer listener.deinit(io);
 
         std.debug.print("multiforadb: listening on {s}:{d}\n", .{ self.bind_ip, self.port });
+        // The address a client is told to reach this server at has to be the
+        // one it connected to, or a driver discovers the server a second time
+        // under a different name and monitors both.
+        const advertised = try std.fmt.allocPrint(self.gpa, "{s}:{d}", .{ self.bind_ip, self.port });
+        defer self.gpa.free(advertised);
+        self.advertised = advertised;
+        if (self.repl_set.len > 0) {
+            std.debug.print("multiforadb: advertising replica set '{s}' as {s}\n", .{
+                self.repl_set,
+                advertised,
+            });
+        }
 
         var group: std.Io.Group = .init;
         defer group.cancel(io);
@@ -142,6 +160,8 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
         .client_desc = "127.0.0.1:0",
         .engine = server.engine,
         .server_start = server.start_time,
+        .repl_set = if (server.repl_set.len > 0) server.repl_set else null,
+        .me = server.advertised,
     };
 
     while (true) {

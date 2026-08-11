@@ -8,6 +8,8 @@ const usage =
     \\  --port <n>    listen port (default 27017)
     \\  --bind <ip>   bind address (default 127.0.0.1)
     \\  --db <path>   database file (default multiforadb.log)
+    \\  --repl-set <name>       call itself a replica set member (default
+    \\                          "multifora"; empty stays a standalone)
     \\  --ttl-sweep-secs <n>
     \\                seconds between TTL index sweeps (default 60, 0 disables)
     \\  --cursor-timeout-ms <n>
@@ -63,6 +65,7 @@ const Options = struct {
     bind_ip: []const u8 = "127.0.0.1",
     db_path: []const u8 = "multiforadb.log",
     ttl_sweep_secs: i64 = 60,
+    repl_set: []const u8 = "multifora",
     compact_threshold: u64 = 16 * 1024 * 1024,
     cursor_timeout_ms: i64 = mongo.cursor.default_idle_timeout_ms,
     cursor_sweep_secs: i64 = 4,
@@ -98,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
         .engine = &engine,
         .start_time = std.Io.Timestamp.now(init.io, .real),
         .ttl_sweep_secs = opts.ttl_sweep_secs,
+        .repl_set = opts.repl_set,
         .cursor_sweep_secs = opts.cursor_sweep_secs,
     };
     try server.run();
@@ -120,6 +124,8 @@ fn parse_args(init: std.process.Init) !?Options {
             o.bind_ip = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--db")) {
             o.db_path = it.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--repl-set")) {
+            o.repl_set = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--ttl-sweep-secs")) {
             const v = it.next() orelse return error.MissingValue;
             // i64 is the width std.Io.Duration.fromSeconds takes, so the value

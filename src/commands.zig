@@ -49,6 +49,18 @@ pub const Context = struct {
     ///
     /// Cleared at the top of every dispatch, like `pending_write`.
     retry: ?Retry = null,
+    /// The replica set this server calls itself a member of, or null to keep
+    /// calling itself a standalone.
+    ///
+    /// Null by default so a Context built without one -- every unit test, and
+    /// any embedded caller -- advertises exactly what it did before. The server
+    /// sets it from `--repl-set`.
+    repl_set: ?[]const u8 = null,
+    /// The address this server tells clients to reach it at: `hosts`, `me` and
+    /// `primary` are all this one string. It must be the address the client
+    /// actually connected to, or a driver rediscovers the server under a second
+    /// name and monitors it twice.
+    me: []const u8 = "127.0.0.1:27017",
 };
 
 /// A write an aggregation pipeline asked the epilogue to perform.
@@ -907,8 +919,33 @@ fn write_uuid(out: *[36]u8, id: session.Id) void {
 // Handshake / administration
 // ---------------------------------------------------------------------------
 
+/// What mongod answers on a set that has never held an election past its
+/// first: `ObjectId("7fffffff0000000000000001")`, measured. A driver pairs it
+/// with `setVersion` to spot a primary that has been deposed and is still
+/// answering, so a server that cannot be deposed answers the same one forever.
+const election_id: [12]u8 = .{ 0x7f, 0xff, 0xff, 0xff } ++ .{0} ** 7 ++ .{0x01};
+
 fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("isWritablePrimary", .{ .bool = true });
+    // The replica-set advertisement. Everything in this block is measured
+    // against a single-node `rs0` on mongod 8.3.7, and what is *absent* from it
+    // is the part worth reading: no `topologyVersion` (see the note at the
+    // bottom of this function, which predates this and still decides it), no
+    // `$clusterTime`/`operationTime` (the cluster clock is its own row, and
+    // without them causal consistency stays off rather than being faked), and
+    // no `lastWrite` (drivers use it for `maxStalenessSeconds`, which needs a
+    // secondary to be stale against).
+    if (ctx.repl_set) |name| {
+        try reply.put("setName", .{ .string = name });
+        try reply.put("setVersion", .{ .int32 = 1 });
+        try reply.put("secondary", .{ .bool = false });
+        const hosts = try reply.arena_alloc().alloc(bson.Value, 1);
+        hosts[0] = .{ .string = ctx.me };
+        try reply.put("hosts", .{ .array = hosts });
+        try reply.put("primary", .{ .string = ctx.me });
+        try reply.put("me", .{ .string = ctx.me });
+        try reply.put("electionId", .{ .object_id = election_id });
+    }
     try reply.put("maxBsonObjectSize", .{ .int32 = wire.max_bson_object_size });
     try reply.put("maxMessageSizeBytes", .{ .int32 = 48000000 });
     try reply.put("maxWriteBatchSize", .{ .int32 = 100000 });
@@ -6587,6 +6624,58 @@ test "a transactional write is refused rather than applied" {
         .{ .key = "startTransaction", .value = .{ .bool = true } },
     })).?);
     try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+}
+
+test "the replica-set advertisement says what it must and nothing it cannot keep" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    // Off by default, which is what keeps every other test in this file
+    // describing a standalone.
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("hello", .{ .int32 = 1 }, &.{});
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expect(bson.get_pair(reply.pairs.items, "setName") == null);
+    }
+
+    ctx.repl_set = "rs-test";
+    ctx.me = "127.0.0.1:27099";
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    var msg = try parse_fake_msg("hello", .{ .int32 = 1 }, &.{});
+    defer msg.deinit();
+    try dispatch(&ctx, &msg, &reply);
+    const p = reply.pairs.items;
+
+    try testing.expectEqualStrings("rs-test", bson.get_pair(p, "setName").?.string);
+    try testing.expectEqualStrings("127.0.0.1:27099", bson.get_pair(p, "me").?.string);
+    try testing.expectEqualStrings("127.0.0.1:27099", bson.get_pair(p, "primary").?.string);
+    // `hosts` must contain the address the client dialled, or a driver
+    // rediscovers this server under a second name and monitors it twice.
+    const hosts = bson.get_pair(p, "hosts").?.array;
+    try testing.expectEqual(@as(usize, 1), hosts.len);
+    try testing.expectEqualStrings("127.0.0.1:27099", hosts[0].string);
+    try testing.expect(bson.get_pair(p, "isWritablePrimary").?.bool);
+    try testing.expect(!bson.get_pair(p, "secondary").?.bool);
+    try testing.expect(bson.get_pair(p, "electionId") != null);
+
+    // The three absences, each one load-bearing and none of them an oversight.
+    //
+    // `topologyVersion` would tell a driver this server speaks the streaming
+    // hello protocol, which it does not: the measured symptom is a
+    // connect/disconnect loop once per heartbeat. See `add_server_info`.
+    try testing.expect(bson.get_pair(p, "topologyVersion") == null);
+    // The cluster clock is its own row. Absent, causal consistency stays off;
+    // present and invented, it would be a lie a client orders reads by.
+    try testing.expect(bson.get_pair(p, "$clusterTime") == null);
+    try testing.expect(bson.get_pair(p, "operationTime") == null);
 }
 
 test "a retryable write the table cannot remember is refused, not applied" {

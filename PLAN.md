@@ -1002,6 +1002,26 @@ has to be its own commit with its own re-recorded scorecard.
 
 ## 6. Deferred designs (grill each at its milestone)
 
+- **The advertisement made three concern answers wrong, and `tests/spec/concerns/`
+  now passes for the wrong reason.** That corpus recorded a *standalone* mongod,
+  and its answers were right while this server was one. Measured side by side
+  against a single-node `rs0` on the day the advertisement landed:
+
+  | | rs0 | here |
+  |---|---|---|
+  | `readConcern: linearizable` on `find` | ok | NotAReplicaSet (123) |
+  | `readConcern: snapshot` on `find` | ok | NotAReplicaSet (123) |
+  | `writeConcern: {w: 2}` | ok, then `writeConcernError` 100 after the timeout | BadValue (2) up front |
+
+  `majority` already agreed, so the gap is three cells rather than the whole
+  table. `linearizable` on a set that cannot have a stale primary is trivially
+  satisfiable and should simply be accepted. `snapshot` is not: it needs MVCC,
+  which this engine does not have, and accepting it would be the same lie M4's
+  review refused for transactions — so that cell is a *refusal to fix*, not a
+  gap, until there is something to snapshot. The `w: 2` difference is failing
+  fast where mongod fails slow, which is defensible but is still a difference.
+  Fixing this means re-recording the corpus against a replica set, which its
+  recorder currently refuses to run against by design: its own row, not M4.5's.
 - **A torn commit can leave a retryable write applied but not recorded.** The
   session record is appended after the writes it describes and lands in the same
   fsync, so the only exposure is a command whose records span more than one
