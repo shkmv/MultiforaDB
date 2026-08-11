@@ -63,6 +63,42 @@ they cost this engine:
    chosen, and maps onto a code mongod already sends.
 4. **A read snapshot** — the expensive one. See §4.
 
+## 2b. The state machine, measured
+
+Added before starting the implementation, because every code below is one this
+server will have to send and none of them was written down anywhere.
+
+| | answer |
+|---|---|
+| `autocommit: false` with no transaction open | **NoSuchTransaction (251)** |
+| `startTransaction: true` | opens it |
+| a following op carrying `autocommit` and no `startTransaction` | joins it |
+| `startTransaction: true` again on the same `txnNumber` | **ConflictingOperationInProgress (117)** |
+| `commitTransaction` | ok |
+| `commitTransaction` **again** | **ok — idempotent** |
+| any op after the commit | **TransactionCommitted (256)** |
+| `abortTransaction` after the commit | TransactionCommitted (256) |
+| `commitTransaction` with no transaction ever started | NoSuchTransaction (251) |
+| `abortTransaction` | ok, and the write is gone |
+| a *newer* `txnNumber` while one is open | opens the new one, abandons the old |
+| committing the abandoned one | **TransactionTooOld (225)** |
+| `startTransaction` without `autocommit` | InvalidOptions (72) — already sent |
+| a DDL (`create`) inside a transaction | **accepted** |
+
+Two rows are worth pausing on. **Commit is idempotent** — committing twice
+answers `ok` both times, which is what makes a retried `commitTransaction` safe
+and is the same reasoning M4.5's retryable writes are built on; the transaction
+row inherits that machinery rather than needing its own. And **a newer
+transaction number silently abandons the open one**, so the session holds at
+most one transaction and the "abandon" is not an error until the old number is
+used again — which is the same one-live-number shape `session.zig` already
+implements for retryable writes, and the review's §6 guess that the transaction
+state hangs off that table rather than a second registry.
+
+The DDL row is a divergence waiting to happen: `create` inside a transaction is
+accepted by mongod and this engine's DDL takes the catalog lock *exclusively*,
+which is the one lock the buffering design cannot defer.
+
 ## 3. What this engine does not have
 
 **No undo.** A write is applied to the slab and to every index as it happens,
