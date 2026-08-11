@@ -316,6 +316,59 @@ passes. It is a smaller question than it looks, because a client that opened a
 transaction against an embedded single-writer database has already accepted a
 serialised database.
 
+## Outcome
+
+**M4's half landed; M4.5 has not started.** `tests/spec/concerns/` was recorded
+red at 18/39 and driven to 57/57, and the whole measured matrix — 16 commands ×
+5 read-concern levels, 9 read-concern shapes, 26 write-concern shapes, the
+fractional-`w` rows — diffs byte-identically against a live standalone mongod
+8.3.7, messages included.
+
+Four things this review got wrong, kept because the point of writing it before
+the code was to find out which parts would not survive contact:
+
+1. **The per-command support table is the rule, not `count`'s exception.** §3
+   and §7 both wrote InvalidOptions (72) as the code *`count`* gives
+   `snapshot`. Measured across every command in the table, it is what *every
+   command that is not one of the five reads* gives every level that is not
+   `local` — including plain `majority` on an `insert`. The review saw one cell
+   and described it as an oddity.
+2. **"The five refusals in §3's table" was not the write-concern grammar.** A
+   tagged write concern (`{w: {dc: 2}}`) is accepted on a node with no tags,
+   an empty tag set is FailedToParse, `wtimeout` is never type-checked at all,
+   and a fractional `w` is **truncated toward zero before anything is judged**
+   — `{w: 1.9}` is one acknowledgement and passes, `{w: 2.0}` does not.
+3. **The scorecard did not move.** §7 said to expect it might, on the grounds
+   that 39 crud files name a `writeConcern` and 8 name a `readConcern`. It did
+   not move by a case or a byte, and the reason is worth more than the
+   prediction was: every concern the pinned corpus sends is one a standalone
+   honours, so those files were passing for the right answer by the wrong
+   route.
+4. **The two transaction commands are not flat refusals.** §4 and §7 had them
+   answering IllegalOperation and nothing else. Measured, they judge concern
+   *shapes* and skip concern *verdicts*: a bogus level is BadValue, an
+   unhonourable one is IllegalOperation. That distinction is what
+   `Command.refuses_regardless` exists for.
+
+What held up: the topology finding (54 files, zero runnable on `single`) and
+everything built on it; the forced ordering of M4.5, retryable writes first;
+and the uniformity of the commit/abort refusal, which is total across
+database, fields and even the command value's type.
+
+Two things measured on the way that this review had no reason to look for:
+
+- **`txnNumber` must be an int64**, where this server also accepted an int32.
+  M1 checked that field with a long and never with anything else; the corpus
+  caught it by accident, because plain JSON has no syntax for a long and a
+  source that meant one wrote an int.
+- **`find` with no `filter` answers BadValue (2)** where mongod defaults it to
+  `{}`, and `filter: null` answers BadValue where mongod answers TypeMismatch
+  (14). Belongs to `find`, not to this row; PLAN §6.
+
+§6's reading of the engine — that the COW is for the checkpoint and not for
+readers, so there is no MVCC to build snapshot isolation on — was not exercised
+by this half at all. It stands as the open question M4.5 opens with.
+
 ## 8. Not covered
 
 Causal consistency (`afterClusterTime`, `atClusterTime`) beyond noting the
