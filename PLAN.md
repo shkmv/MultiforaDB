@@ -1483,6 +1483,29 @@ has to be its own commit with its own re-recorded scorecard.
   one-at-a-time invariant (`db.zig:199`) — the same objection that kept
   `$lookup` out of M2.5's first cut and that `$out`/`$merge` raised in A6.
   Three milestones have now hit it; it is one decision, not three.
+- **M4.5 the cluster clock** — *reviewed, see
+  `docs/M4_5_CLUSTER_CLOCK_DESIGN_REVIEW.md`.* Measured against a replica set
+  and a standalone side by side. Three things the review expected and the
+  measurement contradicted:
+  - **A future `afterClusterTime` is refused instantly, not waited for** —
+    InvalidOptions (72) at 0 ms, even one second ahead. On a primary there is
+    nothing to catch up to; waiting is a secondary's problem and a single-node
+    set has none.
+  - **The clock does not tick on its own.** Idle three seconds, `$clusterTime`
+    did not move. A clock driven entirely by writes is not an approximation of
+    mongod here, it is what mongod does here.
+  - **A client can push the clock forward by up to a year** by gossiping one,
+    which means the refusal above is a consistency check and not an
+    authorization one — a client wanting a future timestamp accepted need only
+    gossip the clock there first.
+
+  The row is therefore *protocol, not mechanism*: causal consistency already
+  holds on this engine, because a write is published before it is acknowledged
+  and there is one node. What has to be built is a monotonic number, emitted on
+  every reply including errors, accepted back with a drift bound, and compared
+  — no waiting anywhere. It cannot land in halves: emitting `operationTime` is
+  what makes a driver start sending `afterClusterTime`.
+
 - **M4.5 retryable writes** — *reviewed, see
   `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md`.* Measured over raw OP_MSG,
   because the driver replaces `lsid` with its own implicit session and owns
