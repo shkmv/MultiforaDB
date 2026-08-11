@@ -12,6 +12,7 @@
 const std = @import("std");
 const bson = @import("bson.zig");
 const query = @import("query.zig");
+const assert = @import("assert.zig").assert;
 
 pub const UpdateError = error{
     ImmutableId,
@@ -92,6 +93,23 @@ pub const UpdateError = error{
     EmptyArrayFilter,
     /// An array filter whose top-level fields name two different identifiers.
     MultipleArrayFilterIdentifiers,
+    /// A `$`-prefixed name at the top of an array filter that is no operator
+    /// at all. mongod's sentence names it and suggests `$getField`; `$not` has
+    /// a sentence of its own pointing at `$nor`.
+    UnknownArrayFilterOperator,
+    /// `$expr`, `$where` or `$text` in an array filter: real operators, refused
+    /// *here*. `$expr` answers 224 where the other two answer 2 -- measured,
+    /// and the reason the name travels with the error.
+    ArrayFilterOperatorNotAllowed,
+    /// `$and`/`$or`/`$nor` in an array filter handed something that is not an
+    /// array, an empty one, or an array holding a non-document. Three
+    /// sentences, one per mistake, each naming the operator.
+    ArrayFilterOperandNotArray,
+    ArrayFilterOperandEmpty,
+    ArrayFilterBranchNotDocument,
+    /// Logical operators nested deeper than this file walks. mongod has its own
+    /// (much larger) depth limit; this is a bound, not a rule copied from it.
+    ArrayFilterTooDeep,
     /// A positional segment whose array is absent from the document. Array
     /// updates address what is there; unlike `$set` on a plain path, they do
     /// not bring it into being.
@@ -374,22 +392,55 @@ fn prefix_of(a: []const u8, b: []const u8) ?[]const u8 {
     return short;
 }
 
-/// Read each array filter's identifier off its top-level field names.
+/// What a name at the top of an array filter is, before anything is bound.
+///
+/// The whole point of the table is that an array filter is a *query*, and a
+/// query's top level may hold operators as well as fields. This file used to
+/// read the identifier off top-level names alone, which made every one of
+/// these a `BadArrayFilterIdentifier` -- including the three mongod descends
+/// into to find the identifier written inside them.
+const FilterKey = enum {
+    /// A field name. The identifier is the part before its first dot.
+    field,
+    /// `$and`/`$or`/`$nor`: walked into, and kept in the predicate.
+    logical,
+    /// `$comment`: carries no identifier and no meaning. mongod ignores it --
+    /// measured, beside a field that does bind one -- so it is dropped rather
+    /// than handed to a matcher that has never heard of it.
+    comment,
+    /// A real operator that this context refuses: `$expr`, `$where`, `$text`.
+    not_allowed,
+    /// Everything else `$`-prefixed.
+    unknown,
+};
+
+fn classify_filter_key(key: []const u8) FilterKey {
+    if (key.len == 0 or key[0] != '$') return .field;
+    const logical = [_][]const u8{ "$and", "$or", "$nor" };
+    for (logical) |name| if (std.mem.eql(u8, key, name)) return .logical;
+    if (std.mem.eql(u8, key, "$comment")) return .comment;
+    const not_allowed = [_][]const u8{ "$expr", "$where", "$text" };
+    for (not_allowed) |name| if (std.mem.eql(u8, key, name)) return .not_allowed;
+    return .unknown;
+}
+
+/// How deep `$and`/`$or`/`$nor` may nest in one array filter. mongod's own
+/// limit is far larger; this is a bound so the walk below cannot recurse on
+/// client input without one, and no filter anybody writes comes near it.
+const max_filter_depth = 16;
+
+/// Read each array filter's identifier off the field names it holds, at the
+/// top level or inside a logical operator.
 ///
 /// `{"i.b": 3}` binds `i`; `{"i.b": 3, "i.c": 1}` also binds `i` and is legal;
-/// `{"i.b": 3, "j.b": 1}` names two and is not. Measured, all four.
+/// `{"i.b": 3, "j.b": 1}` names two and is not. Measured, all four -- and
+/// measured again for the operators: `{$or: [{"i.b": 3}]}` binds `i` from
+/// inside the branch, and `{$or: [{"i.b": 3}, {"j.b": 7}]}` is the same
+/// two-identifier refusal a flat one would be.
 fn bind_array_filters(opts: Options) UpdateError!void {
     for (opts.array_filters) |*f| {
         var ident: ?[]const u8 = null;
-        for (f.pairs) |p| {
-            const name = p.key[0 .. std.mem.indexOfScalar(u8, p.key, '.') orelse p.key.len];
-            if (ident) |first| {
-                if (std.mem.eql(u8, first, name)) continue;
-                if (opts.diag) |d| d.* = .{ .segment = first, .other = name };
-                return error.MultipleArrayFilterIdentifiers;
-            }
-            ident = name;
-        }
+        try scan_filter_idents(f.pairs, opts, &ident, 0);
         const name = ident orelse return error.EmptyArrayFilter;
         if (!valid_identifier(name)) {
             note(opts.diag, "", name);
@@ -404,6 +455,69 @@ fn bind_array_filters(opts: Options) UpdateError!void {
             return error.DuplicateArrayFilter;
         }
     }
+}
+
+/// One level of the identifier walk: field names bind, logical operators are
+/// descended into, everything else is refused with the sentence mongod uses.
+///
+/// Recursive, bounded by `max_filter_depth`. The file's other tree walks are
+/// iterative; this one follows `query.zig`, which recurses through the same
+/// three operators when it evaluates them, and the bound is what a recursion
+/// on client input owes.
+fn scan_filter_idents(
+    pairs: []const bson.Pair,
+    opts: Options,
+    ident: *?[]const u8,
+    depth: usize,
+) UpdateError!void {
+    if (depth >= max_filter_depth) return error.ArrayFilterTooDeep;
+    for (pairs) |p| switch (classify_filter_key(p.key)) {
+        .comment => continue,
+        .not_allowed => {
+            note(opts.diag, "", p.key);
+            return error.ArrayFilterOperatorNotAllowed;
+        },
+        .unknown => {
+            note(opts.diag, "", p.key);
+            return error.UnknownArrayFilterOperator;
+        },
+        .logical => {
+            for (try filter_branches(p, opts)) |branch| {
+                try scan_filter_idents(branch.doc, opts, ident, depth + 1);
+            }
+        },
+        .field => {
+            const name = p.key[0 .. std.mem.indexOfScalar(u8, p.key, '.') orelse p.key.len];
+            if (ident.*) |first| {
+                if (std.mem.eql(u8, first, name)) continue;
+                if (opts.diag) |d| d.* = .{ .segment = first, .other = name };
+                return error.MultipleArrayFilterIdentifiers;
+            }
+            ident.* = name;
+        },
+    };
+}
+
+/// A logical operator's branches, with the three shapes mongod refuses refused.
+/// Every element is known to be a `.doc` on return, which is what lets
+/// `rewrite_filter` walk the same tree without re-checking it.
+fn filter_branches(p: bson.Pair, opts: Options) UpdateError![]const bson.Value {
+    const branches = switch (p.value) {
+        .array => |a| a,
+        else => {
+            note(opts.diag, "", p.key);
+            return error.ArrayFilterOperandNotArray;
+        },
+    };
+    if (branches.len == 0) {
+        note(opts.diag, "", p.key);
+        return error.ArrayFilterOperandEmpty;
+    }
+    for (branches) |b| if (b != .doc) {
+        note(opts.diag, "", p.key);
+        return error.ArrayFilterBranchNotDocument;
+    };
+    return branches;
 }
 
 /// Whether an update document is a *replacement* rather than a set of
@@ -509,7 +623,7 @@ const Walk = struct {
             .all => for (arr, 0..) |elem, k| try self.element(elem, k, i),
             .filtered => |fi| {
                 const f = self.opts.array_filters[fi];
-                const pred = try rewrite_keys(self.arena, f.pairs, f.ident.len);
+                const pred = try rewrite_filter(self.arena, f.pairs, f.ident.len, 0);
                 for (arr, 0..) |elem, k| {
                     if (matches_element(self.arena, .{ .wrapped = pred }, elem)) {
                         try self.element(elem, k, i);
@@ -660,6 +774,51 @@ fn rewrite_keys(
         };
     }
     return out;
+}
+
+/// An array filter's predicate, re-pointed onto `elem_key` through whatever
+/// logical operators it was written with.
+///
+/// `{$or: [{"i.b": 3}]}` becomes `{$or: [{"e.b": 3}]}`, which the matcher
+/// already knows how to answer -- `query.match_top_level` walks the same three
+/// operators. Only the leaf field names move; the operators are copied through.
+///
+/// `bind_array_filters` has already walked this tree and refused every shape
+/// that is not an array of documents, so the two `assert`s here are checking a
+/// established fact rather than validating input.
+fn rewrite_filter(
+    arena: std.mem.Allocator,
+    pairs: []const bson.Pair,
+    prefix_len: usize,
+    depth: usize,
+) UpdateError![]const bson.Pair {
+    assert(depth < max_filter_depth);
+    var out: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try out.ensureTotalCapacity(arena, pairs.len);
+    for (pairs) |p| switch (classify_filter_key(p.key)) {
+        // Carried no meaning to mongod and carries none here. Kept, it would
+        // reach a matcher that reads an unknown `$`-name as "no match".
+        .comment => continue,
+        .logical => {
+            assert(p.value == .array);
+            const branches = p.value.array;
+            const copies = try arena.alloc(bson.Value, branches.len);
+            for (branches, 0..) |b, i| {
+                assert(b == .doc);
+                copies[i] = .{ .doc = try rewrite_filter(arena, b.doc, prefix_len, depth + 1) };
+            }
+            out.appendAssumeCapacity(.{ .key = p.key, .value = .{ .array = copies } });
+        },
+        .field => out.appendAssumeCapacity(.{
+            .key = try std.mem.concat(arena, u8, &.{ elem_key, p.key[prefix_len..] }),
+            .value = p.value,
+        }),
+        // Refused while binding. Asserted rather than left `unreachable`,
+        // which in this project's default ReleaseFast build is a promise to
+        // the optimizer instead of a check.
+        .not_allowed, .unknown => assert(false),
+    };
+    return out.items;
 }
 
 /// The query's predicates about elements of the array at `prefix`.
@@ -2130,6 +2289,77 @@ test "an array filter names exactly one identifier, spelled the one legal way" {
         );
         try testing.expectEqualStrings(bad, diag.segment);
     }
+}
+
+test "an array filter's identifier is found inside a logical operator" {
+    // An array filter is a query, and a query's top level may hold `$and`,
+    // `$or` and `$nor`. This file read the identifier off top-level field
+    // names only, so every one of these was refused as a bad identifier --
+    // where mongod descends and finds the `i` written inside the branch.
+    //
+    // Mutation check: classify the three as unknown operators and both halves
+    // go red, the write and the selection alike.
+    var doc = try array_doc(testing.allocator);
+    defer doc.arena.deinit();
+    var wrapped = [_]ArrayFilter{.{ .pairs = &.{.{ .key = "$or", .value = .{ .array = &.{
+        .{ .doc = &.{.{ .key = "i.b", .value = .{ .int32 = 3 } }} },
+    } } }} }};
+    try apply_set(&doc, "y.$[i].b", .{ .int32 = 2 }, .{ .array_filters = &wrapped });
+    const y = doc.get("y").?.array;
+    // Only the element the branch selected moved.
+    try testing.expectEqual(@as(i32, 2), y[0].doc[0].value.int32);
+    try testing.expectEqual(@as(i32, 1), y[1].doc[0].value.int32);
+}
+
+test "a logical operator in an array filter is refused the way mongod refuses it" {
+    var doc = try array_doc(testing.allocator);
+    defer doc.arena.deinit();
+    var diag: Diagnostic = .{};
+    const branch = bson.Value{ .doc = &.{.{ .key = "i.b", .value = .{ .int32 = 3 } }} };
+    const cases = [_]struct { want: anyerror, pairs: []const bson.Pair }{
+        // Two identifiers, one of them inside a branch: the same refusal a flat
+        // filter naming two would get.
+        .{ .want = error.MultipleArrayFilterIdentifiers, .pairs = &.{
+            .{ .key = "$or", .value = .{ .array = &.{
+                branch,
+                .{ .doc = &.{.{ .key = "j.b", .value = .{ .int32 = 7 } }} },
+            } } },
+        } },
+        // A branch that names nothing leaves the whole filter binding nothing.
+        .{ .want = error.EmptyArrayFilter, .pairs = &.{
+            .{ .key = "$or", .value = .{ .array = &.{.{ .doc = &.{} }} } },
+        } },
+        .{ .want = error.ArrayFilterOperandNotArray, .pairs = &.{
+            .{ .key = "$and", .value = branch },
+        } },
+        .{ .want = error.ArrayFilterOperandEmpty, .pairs = &.{
+            .{ .key = "$and", .value = .{ .array = &.{} } },
+        } },
+        .{ .want = error.ArrayFilterBranchNotDocument, .pairs = &.{
+            .{ .key = "$nor", .value = .{ .array = &.{.{ .int32 = 5 }} } },
+        } },
+        .{ .want = error.UnknownArrayFilterOperator, .pairs = &.{
+            .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+        } },
+        .{ .want = error.ArrayFilterOperatorNotAllowed, .pairs = &.{
+            .{ .key = "$where", .value = .{ .string = "true" } },
+        } },
+        // `$comment` carries no identifier, so a filter holding only it binds
+        // nothing -- which is mongod's answer, measured.
+        .{ .want = error.EmptyArrayFilter, .pairs = &.{
+            .{ .key = "$comment", .value = .{ .string = "x" } },
+        } },
+    };
+    for (cases) |case| {
+        var f = [_]ArrayFilter{.{ .pairs = case.pairs }};
+        try testing.expectError(case.want, apply_set(
+            &doc,
+            "y.$[i].b",
+            .{ .int32 = 2 },
+            .{ .array_filters = &f, .diag = &diag },
+        ));
+    }
+    try expect_y_untouched(&doc);
 }
 
 test "$ writes the one element the query matched" {

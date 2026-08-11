@@ -320,6 +320,9 @@ pub const ErrorCode = enum(i32) {
     /// 85 next door.
     index_key_specs_conflict = 86,
     cannot_create_index = 67,
+    /// `QueryFeatureNotAllowed`, measured: what `$expr` inside `arrayFilters`
+    /// answers, where `$where` and `$text` in the same position answer 2.
+    query_feature_not_allowed = 224,
     invalid_index_specification_option = 197,
     /// The three hashed-index codes, measured on mongod 8.3.7. They are bare
     /// location numbers with no name in `error_codes.yml`, so the reply's
@@ -5835,6 +5838,58 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 "name, found '{s}' and '{s}'",
             .{ diag.segment, diag.other },
         )),
+        // mongod has a sentence of its own for `$not`, pointing at the operator
+        // that does what the client meant. Measured, tail included.
+        error.UnknownArrayFilterOperator => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: unknown top level operator: {s}. {s}",
+            .{
+                diag.segment,
+                if (std.mem.eql(u8, diag.segment, "$not"))
+                    "If you are trying to negate an entire expression, use $nor."
+                else
+                    "If you have a field name that starts with a '$' symbol, consider " ++
+                        "using $getField or $setField.",
+            },
+        )),
+        // One sentence, two codes: `$expr` answers QueryFeatureNotAllowed
+        // where `$where` and `$text` answer BadValue. Measured on 8.3.7, and
+        // not a rule anything else here would predict.
+        error.ArrayFilterOperatorNotAllowed => {
+            const msg = try std.fmt.allocPrint(
+                arena,
+                "Error parsing array filter :: caused by :: {s} is not allowed in this context",
+                .{diag.segment},
+            );
+            if (!std.mem.eql(u8, diag.segment, "$expr")) return bad_value(reply, msg);
+            return reply.put_error(
+                @intFromEnum(ErrorCode.query_feature_not_allowed),
+                "QueryFeatureNotAllowed",
+                msg,
+            );
+        },
+        error.ArrayFilterOperandNotArray => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: {s} argument must be an array",
+            .{diag.segment},
+        )),
+        error.ArrayFilterOperandEmpty => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: {s} argument must be a non-empty array",
+            .{diag.segment},
+        )),
+        error.ArrayFilterBranchNotDocument => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: {s} argument's entries must be objects",
+            .{diag.segment},
+        )),
+        // No measured counterpart: mongod's own nesting limit is far past
+        // anything this refuses, so the sentence says what happened rather
+        // than borrowing one.
+        error.ArrayFilterTooDeep => return failed_to_parse(
+            reply,
+            "Error parsing array filter :: caused by :: too many nested logical operators",
+        ),
         error.NotNumericField => return reply.put_error(
             @intFromEnum(ErrorCode.type_mismatch),
             "TypeMismatch",

@@ -262,6 +262,184 @@
         "replacement": { "z": 1 },
         "arrayFilters": [{ "i.b": 3 }]
       }
+    },
+    {
+      "_comment": [
+        "An array filter is a *query*, so its top level may hold the logical",
+        "operators a query's does. The identifier is written inside them and",
+        "mongod finds it there; this server read top-level field names only,",
+        "so every case below was refused as a bad identifier."
+      ],
+      "description": "an array filter written through a top-level $or",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].c": 9 } },
+        "arrayFilters": [{ "$or": [{ "i.b": 3 }] }]
+      }
+    },
+    {
+      "description": "a top-level $or with two branches selects through both",
+      "documents": [{ "_id": 1, "y": [{ "b": 3 }, { "b": 1 }, { "b": 7 }] }],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].c": 9 } },
+        "arrayFilters": [{ "$or": [{ "i.b": 3 }, { "i.b": 7 }] }]
+      }
+    },
+    {
+      "description": "a top-level $and of two predicates on one element",
+      "documents": [{ "_id": 1, "y": [{ "b": 3, "c": 1 }, { "b": 1, "c": 2 }] }],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$and": [{ "i.b": 3 }, { "i.c": 1 }] }]
+      }
+    },
+    {
+      "description": "a top-level $nor selects what its branches do not",
+      "documents": [{ "_id": 1, "y": [{ "b": 3 }, { "b": 1 }] }],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$nor": [{ "i.b": 3 }] }]
+      }
+    },
+    {
+      "description": "a logical operator nested inside another",
+      "documents": [{ "_id": 1, "y": [{ "b": 3, "c": 1 }, { "b": 1, "c": 2 }] }],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$or": [{ "$and": [{ "i.b": 1 }, { "i.c": 2 }] }] }]
+      }
+    },
+    {
+      "description": "a logical operator beside a plain predicate",
+      "documents": [{ "_id": 1, "y": [{ "b": 3, "d": 1 }, { "b": 3, "d": 2 }] }],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "i.d": 1, "$and": [{ "i.b": 3 }] }]
+      }
+    },
+    {
+      "description": "an operator document inside a branch",
+      "documents": [{ "_id": 1, "y": [{ "b": 3 }, { "b": 1 }] }],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$or": [{ "i.b": { "$gt": 2 } }] }]
+      }
+    },
+    {
+      "description": "two identifiers, one of them inside a branch",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$or": [{ "i.b": 3 }, { "j.b": 7 }] }]
+      }
+    },
+    {
+      "description": "a branch that binds no identifier at all",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$or": [{}] }]
+      }
+    },
+    {
+      "description": "a logical operator handed an empty array",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$and": [] }]
+      }
+    },
+    {
+      "description": "a logical operator handed something that is not an array",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$and": { "i.b": 3 } }]
+      }
+    },
+    {
+      "description": "a logical operator whose branch is not a document",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$and": [5] }]
+      }
+    },
+    {
+      "description": "a top-level name that is no operator at all",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$bogus": 1 }]
+      }
+    },
+    {
+      "_comment": ["mongod points at $nor rather than repeating the generic sentence."],
+      "description": "a top-level $not",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$not": { "i.b": 3 } }]
+      }
+    },
+    {
+      "_comment": ["$expr answers 224 where $where and $text answer 2."],
+      "description": "$expr in an array filter",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$expr": { "$eq": ["$i.b", 3] } }]
+      }
+    },
+    {
+      "description": "$where in an array filter",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$where": "true" }]
+      }
+    },
+    {
+      "_comment": ["Carries no identifier, so a filter holding only it binds nothing."],
+      "description": "$comment alone in an array filter",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "$comment": "x" }]
+      }
+    },
+    {
+      "description": "$comment beside a predicate that does bind one",
+      "documents": [{ "_id": 1, "y": [{ "b": 3 }, { "b": 1 }] }],
+      "operation": "updateOne",
+      "arguments": {
+        "filter": { "_id": 1 },
+        "update": { "$set": { "y.$[i].z": 9 } },
+        "arrayFilters": [{ "i.b": 3, "$comment": "x" }]
+      }
     }
   ]
 }
