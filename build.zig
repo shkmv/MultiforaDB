@@ -73,6 +73,41 @@ pub fn build(b: *std.Build) void {
     const wasm_step = b.step("wasm", "Build the WebAssembly module for the browser playground");
     wasm_step.dependOn(&install_wasm.step);
 
+    // `zig build tutorial` — build the module, then serve web/ and open it.
+    //
+    // One step rather than a README instruction because the two halves are easy to
+    // get out of order: serving a stale (or absent) multiforadb.wasm fails inside a
+    // worker, where the page has nothing useful to say about it. Depending on the
+    // wasm step makes that unrepresentable.
+    //
+    // The server is Zig (tools/serve.zig) rather than `python3 -m http.server` so
+    // this needs nothing that building the database did not already need. It is
+    // native and Debug: it serves a handful of files over loopback, and the safety
+    // checks are worth more here than the speed.
+    const serve_mod = b.createModule(.{
+        .root_source_file = b.path("tools/serve.zig"),
+        .target = target,
+        .optimize = .Debug,
+    });
+    const serve = b.addExecutable(.{ .name = "serve", .root_module = serve_mod });
+
+    const serve_run = b.addRunArtifact(serve);
+    serve_run.addArgs(&.{ "--dir", "web", "--open" });
+    // Extra arguments reach the server, so `zig build tutorial -- --port 9000`
+    // works when 8000 is taken.
+    if (b.args) |args| serve_run.addArgs(args);
+    // It listens until Ctrl-C, so it has no meaningful stdio to compare against and
+    // must not be treated as a failed step when the user stops it.
+    serve_run.stdio = .inherit;
+
+    // The edge that makes the ordering real. Depending on both from `tutorial`
+    // would make them siblings, which the runner is free to run concurrently --
+    // so the server could come up before the module it is meant to serve.
+    serve_run.step.dependOn(&install_wasm.step);
+
+    const tutorial_step = b.step("tutorial", "Build the wasm module and serve the browser tutorial");
+    tutorial_step.dependOn(&serve_run.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
@@ -85,6 +120,15 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(test_step);
     const test_help = b.step("test", "Run unit tests");
     test_help.dependOn(&run_tests.step);
+
+    // serve.zig's tests join `zig build test` rather than living only under the
+    // tutorial step. `src/lib.zig`'s test block cannot reach them -- it is the
+    // library root and a dev tool does not belong in it -- so they are their own
+    // compilation. What they guard is worth guarding: `resolve` refusing every path
+    // that climbs out of the served directory, and the wasm module keeping the one
+    // content type that makes it loadable.
+    const serve_tests = b.addTest(.{ .root_module = serve_mod });
+    test_help.dependOn(&b.addRunArtifact(serve_tests).step);
 
     // The B+tree harnesses were in no build step, so `zig build test` -- which
     // only compiles src/lib.zig's test block -- could not see an API break in
