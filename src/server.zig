@@ -218,6 +218,10 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
                 "internal error",
             ) catch return;
         };
+        // One place, after every path through dispatch including the ones that
+        // wrote an error: measured, a replica set puts these on an error reply
+        // too, so they belong to the envelope rather than to any result.
+        commands.add_cluster_time(&ctx, &reply) catch {};
 
         // An OP_MSG request with moreToCome set is fire-and-forget: the driver
         // will not read a reply, so sending one leaves it unread in the socket

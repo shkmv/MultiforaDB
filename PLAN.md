@@ -1483,6 +1483,13 @@ has to be its own commit with its own re-recorded scorecard.
   one-at-a-time invariant (`db.zig:199`) — the same objection that kept
   `$lookup` out of M2.5's first cut and that `$out`/`$merge` raised in A6.
   Three milestones have now hit it; it is one decision, not three.
+- **A virgin database reports no `operationTime` at all.** The clock starts at
+  zero and only a write moves it, so a database that has never been written to
+  sends neither field where a real replica set always has *something* —
+  `rs.initiate()` is itself a write. A driver reads the absence correctly (it
+  simply does not enable causal consistency yet) and the first write starts the
+  clock, so this is coherent rather than broken; it is recorded because it is a
+  visible difference and the reason for it is not obvious from the code.
 - **M4.5 the cluster clock** — *reviewed, see
   `docs/M4_5_CLUSTER_CLOCK_DESIGN_REVIEW.md`.* Measured against a replica set
   and a standalone side by side. Three things the review expected and the

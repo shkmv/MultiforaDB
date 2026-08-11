@@ -12,6 +12,7 @@ const update = @import("update.zig");
 const index = @import("index.zig");
 const cursor = @import("cursor.zig");
 const session = @import("session.zig");
+const clock = @import("clock.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
@@ -335,6 +336,8 @@ pub const ErrorCode = enum(i32) {
     invalid_uuid = 207,
     idl_failed_to_parse = 40414,
     idl_unknown_field = 40415,
+    /// A gossiped `$clusterTime` further ahead than the drift bound allows.
+    cluster_time_fails_rate_limiter = 205,
     // Retryable-write codes, measured the same way. The two four-digit-and-up
     // ones look unlike the rest for the usual reason: they are what mongod's
     // generated parsers answer rather than hand-written checks.
@@ -668,7 +671,11 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // between the two session checks, which are one check here. A client sends
     // one malformed field at a time, so both orders answer every realistic
     // request identically; PLAN §6 records it.
-    if (try reject_bad_read_concern(msg, reply, cmd)) return;
+    // The gossiped clock, before everything: it is an envelope field rather
+    // than a command argument, and mongod refuses one that is too far ahead
+    // whatever command carried it.
+    if (try take_gossiped_time(ctx, msg, reply)) return;
+    if (try reject_bad_read_concern(ctx, msg, reply, cmd)) return;
     if (try reject_bad_session_fields(msg, reply, cmd)) return;
     if (try reject_bad_write_concern(msg, reply, cmd)) return;
 
@@ -1340,7 +1347,125 @@ const ReadLevel = enum { local, majority, available, linearizable, snapshot };
 /// InvalidOptions and `find` refuses it with NotAReplicaSet: `count` never
 /// supported the level, so the second question answers before the third is
 /// asked.
-fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
+/// Fold a client's `$clusterTime` into this server's, or refuse it.
+///
+/// Accepted from any client and unsigned, which is what mongod does without a
+/// key server -- and measured: gossiping +1 s, +10 s, +60 s, +600 s and
+/// +3600 s all moved the clock, and only +400 days was refused. So the bound is
+/// not an authorization check, and this is not the place a signature would be
+/// verified if there were one.
+///
+/// A malformed `$clusterTime` is ignored rather than refused: it is an envelope
+/// a proxy or an older client may attach, and mongod does not fail a command
+/// over one.
+fn take_gossiped_time(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool {
+    const gossip = switch (msg.body.get("$clusterTime") orelse return false) {
+        .doc => |d| d,
+        else => return false,
+    };
+    const t = switch (bson.get_pair(gossip, "clusterTime") orelse return false) {
+        .timestamp => |v| v,
+        else => return false,
+    };
+    ctx.engine.clock.gossip(ctx.io, t, wall_secs(ctx)) catch {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.cluster_time_fails_rate_limiter),
+            "ClusterTimeFailsRateLimiter",
+            "Cache Reader No keys found for HMAC that is valid for time",
+        );
+        return true;
+    };
+    return false;
+}
+
+fn wall_secs(ctx: *Context) u32 {
+    const ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
+    return if (ms <= 0) 0 else @intCast(@divFloor(ms, 1000));
+}
+
+/// The two fields every reply carries on a replica set and none carries on a
+/// standalone, measured -- including on error replies, which is why this is
+/// called from one place at the end of dispatch rather than from each handler.
+///
+/// The signature is the unauthenticated one mongod itself sends: twenty zero
+/// bytes and `keyId: 0`. Reproducing it is not faking a signature; it becomes
+/// real only with a key server, which this project does not have.
+pub fn add_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
+    if (ctx.repl_set == null) return;
+    const now = ctx.engine.clock.read(ctx.io);
+    if (now == 0) return;
+    try reply.put("operationTime", .{ .timestamp = now });
+    const sig = try reply.arena_alloc().alloc(bson.Pair, 2);
+    sig[0] = .{ .key = "hash", .value = .{ .binary = .{ .subtype = 0, .data = &(.{0} ** 20) } } };
+    sig[1] = .{ .key = "keyId", .value = .{ .int64 = 0 } };
+    const ct = try reply.arena_alloc().alloc(bson.Pair, 2);
+    ct[0] = .{ .key = "clusterTime", .value = .{ .timestamp = now } };
+    ct[1] = .{ .key = "signature", .value = .{ .doc = sig } };
+    try reply.put("$clusterTime", .{ .doc = ct });
+}
+
+/// Judge an `afterClusterTime`, which is the whole of causal consistency on a
+/// single node.
+///
+/// **Nothing waits here, and that is measured rather than simplified.** mongod
+/// on a primary refuses a timestamp it has not reached, at 0 ms and one second
+/// ahead, before it so much as looks at `maxTimeMS`. There is nothing for a
+/// primary to catch up to -- the primary is the clock -- and waiting is a
+/// secondary's problem that a single-node set does not have.
+///
+/// This engine satisfies the *guarantee* without any of it: a write is
+/// published before it is acknowledged (`db.zig:5`) and there is one node, so a
+/// read that begins after an acknowledged write already sees it. What is left
+/// is the comparison.
+fn judge_after_cluster_time(
+    ctx: *Context,
+    reply: *wire.Reply,
+    level: ?ReadLevel,
+    after: ?clock.Time,
+) !bool {
+    const want = after orelse return false;
+    // A deployment with no clock of its own has nothing to compare against.
+    // Measured: a standalone refuses this outright, while still accepting a
+    // gossiped `$clusterTime` -- the two halves are independent.
+    if (ctx.repl_set == null) {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.illegal_operation),
+            "IllegalOperation",
+            "Cannot specify afterClusterTime readConcern without replication enabled",
+        );
+        return true;
+    }
+    if (level) |lvl| {
+        if (lvl != .local and lvl != .majority and lvl != .snapshot) {
+            try invalid_arg(
+                reply,
+                "afterClusterTime field can be set only if level is equal to majority, " ++
+                    "local, or snapshot",
+            );
+            return true;
+        }
+    }
+    const now = ctx.engine.clock.read(ctx.io);
+    if (want > now) {
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "readConcern afterClusterTime value must not be greater than the current " ++
+                "clusterTime. Requested clusterTime: {{ ts: Timestamp({d}, {d}) }}; " ++
+                "current clusterTime: {{ ts: Timestamp({d}, {d}) }}",
+            .{ clock.secs_of(want), clock.ordinal_of(want), clock.secs_of(now), clock.ordinal_of(now) },
+        );
+        try invalid_arg(reply, text);
+        return true;
+    }
+    return false;
+}
+
+fn reject_bad_read_concern(
+    ctx: *Context,
+    msg: *wire.Message,
+    reply: *wire.Reply,
+    cmd: *const Command,
+) !bool {
     const rc = msg.body.get("readConcern") orelse return false;
 
     const pairs = switch (rc) {
@@ -1358,7 +1483,9 @@ fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const C
     };
 
     var level: ?ReadLevel = null;
-    if (try reject_bad_read_concern_shape(pairs, reply, &level)) return true;
+    var after: ?clock.Time = null;
+    if (try reject_bad_read_concern_shape(pairs, reply, &level, &after)) return true;
+    if (try judge_after_cluster_time(ctx, reply, level, after)) return true;
 
     // An empty `readConcern` names no level, so it claims nothing and is
     // accepted everywhere -- measured, including on commands that support no
@@ -1406,6 +1533,7 @@ fn reject_bad_read_concern_shape(
     pairs: []const bson.Pair,
     reply: *wire.Reply,
     level: *?ReadLevel,
+    after: *?clock.Time,
 ) !bool {
     const arena = reply.arena_alloc();
     for (pairs) |pair| {
@@ -1415,12 +1543,14 @@ fn reject_bad_read_concern_shape(
         // themselves rather than as unknown fields.
         if (std.mem.eql(u8, pair.key, "provenance")) continue;
         if (std.mem.eql(u8, pair.key, "afterClusterTime")) {
-            try reply.put_error(
-                @intFromEnum(ErrorCode.illegal_operation),
-                "IllegalOperation",
-                "Cannot specify afterClusterTime readConcern without replication enabled",
-            );
-            return true;
+            after.* = switch (pair.value) {
+                .timestamp => |t| t,
+                else => {
+                    try wrong_type(reply, "readConcern.afterClusterTime", pair.value, "timestamp");
+                    return true;
+                },
+            };
+            continue;
         }
         if (std.mem.eql(u8, pair.key, "atClusterTime")) {
             try invalid_arg(
@@ -6624,6 +6754,110 @@ test "a transactional write is refused rather than applied" {
         .{ .key = "startTransaction", .value = .{ .bool = true } },
     })).?);
     try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+}
+
+test "afterClusterTime is compared, never waited for" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    // A write, so the clock is past zero and there is something to compare to.
+    const docs = bson.Value{ .array = &.{.{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} }} };
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "ct" }, &.{
+        .{ .key = "documents", .value = docs },
+    }));
+    const now = ctx.engine.clock.read(io);
+    try testing.expect(now > 0);
+
+    // Local arrays throughout: an anonymous literal holding a runtime value is
+    // a temporary in this frame, and one handed to something outliving it is a
+    // segfault rather than an error.
+    var rc = [_]bson.Pair{.{ .key = "afterClusterTime", .value = .{ .timestamp = now } }};
+    const at_now = bson.Value{ .doc = &rc };
+
+    // No clock of its own: a standalone refuses this outright. Measured, and
+    // the same deployment still accepts gossip -- the two halves are separate.
+    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "find", .{ .string = "ct" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+        .{ .key = "readConcern", .value = at_now },
+    })).?);
+
+    ctx.repl_set = "rs-test";
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "find", .{ .string = "ct" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+        .{ .key = "readConcern", .value = at_now },
+    }));
+
+    // One second ahead is refused, and refused *immediately*: mongod does not
+    // wait on a primary, because the primary is the clock. Nothing in this
+    // path blocks, which is what the 0 ms in the review measured.
+    var future = [_]bson.Pair{.{
+        .key = "afterClusterTime",
+        .value = .{ .timestamp = clock.pack(clock.secs_of(now) + 1, 1) },
+    }};
+    try testing.expectEqual(@as(i32, 72), (try run_for_code(&ctx, "find", .{ .string = "ct" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+        .{ .key = "readConcern", .value = .{ .doc = &future } },
+    })).?);
+
+    // The level table: `linearizable` beside it is its own refusal.
+    var linear = [_]bson.Pair{
+        .{ .key = "level", .value = .{ .string = "linearizable" } },
+        .{ .key = "afterClusterTime", .value = .{ .timestamp = now } },
+    };
+    try testing.expectEqual(@as(i32, 72), (try run_for_code(&ctx, "find", .{ .string = "ct" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+        .{ .key = "readConcern", .value = .{ .doc = &linear } },
+    })).?);
+}
+
+test "a gossiped clock is taken, and refused only past the drift bound" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    ctx.repl_set = "rs-test";
+
+    const before = ctx.engine.clock.read(io);
+    // This machine's real wall clock, because that is what the bound is
+    // measured against -- not the current cluster time, which the +600 s row
+    // below is about to push far past it.
+    const wall = wall_secs(&ctx);
+
+    var sig = [_]bson.Pair{
+        .{ .key = "hash", .value = .{ .binary = .{ .subtype = 0, .data = &(.{0} ** 20) } } },
+        .{ .key = "keyId", .value = .{ .int64 = 0 } },
+    };
+    var ahead = [_]bson.Pair{
+        .{ .key = "clusterTime", .value = .{ .timestamp = clock.pack(wall + 600, 1) } },
+        .{ .key = "signature", .value = .{ .doc = &sig } },
+    };
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "ping", .{ .int32 = 1 }, &.{
+        .{ .key = "$clusterTime", .value = .{ .doc = &ahead } },
+    }));
+    // Taken, by a lot: measured, +600 s moves a real server's clock. The
+    // consequence is that the refusal in the test above is a consistency check
+    // and not an authorization one -- a client wanting a future timestamp
+    // accepted need only gossip the clock there first.
+    try testing.expect(ctx.engine.clock.read(io) >= clock.pack(wall + 600, 1));
+    try testing.expect(ctx.engine.clock.read(io) > before);
+
+    var far = [_]bson.Pair{
+        .{ .key = "clusterTime", .value = .{ .timestamp = clock.pack(wall + clock.drift_max_secs + 60, 1) } },
+        .{ .key = "signature", .value = .{ .doc = &sig } },
+    };
+    const kept = ctx.engine.clock.read(io);
+    try testing.expectEqual(@as(i32, 205), (try run_for_code(&ctx, "ping", .{ .int32 = 1 }, &.{
+        .{ .key = "$clusterTime", .value = .{ .doc = &far } },
+    })).?);
+    // A refusal moves nothing, or one bad message would push the clock to the
+    // end of time and make every later afterClusterTime refusable.
+    try testing.expectEqual(kept, ctx.engine.clock.read(io));
 }
 
 test "the replica-set advertisement says what it must and nothing it cannot keep" {
