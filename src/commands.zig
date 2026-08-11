@@ -196,6 +196,11 @@ const command_table = [_]Command{
     .{ .name = "getCmdLineOpts", .kind = .none, .handler = cmd_get_cmd_line_opts },
     .{ .name = "serverStatus", .kind = .none, .handler = cmd_server_status },
     .{ .name = "endSessions", .kind = .none, .handler = cmd_end_sessions },
+    // Real commands on a standalone, and refusals there: see
+    // `cmd_transaction_unsupported`. They are `.none` because a refusal reads
+    // nothing.
+    .{ .name = "commitTransaction", .kind = .none, .handler = cmd_transaction_unsupported },
+    .{ .name = "abortTransaction", .kind = .none, .handler = cmd_transaction_unsupported },
     .{ .name = "connectionStatus", .kind = .none, .handler = cmd_connection_status },
     // killCursors touches only the cursor store, so it needs no lock -- and its
     // own field really is the collection name, unlike getMore's.
@@ -446,6 +451,30 @@ fn cmd_ping(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
+/// The message a standalone gives for the whole transaction surface.
+const not_a_replica_set_txn = "Transaction numbers are only allowed on a replica set member or mongos";
+
+/// `commitTransaction` and `abortTransaction`, which a standalone has but
+/// cannot run. Both answered CommandNotFound here until now, which is a
+/// different claim: that this server has never heard of transactions, rather
+/// than that this deployment cannot hold one. A driver's retry logic reads the
+/// two differently, and mongod says the second.
+///
+/// The answer is *uniform*, which is the part worth measuring rather than
+/// assuming. Against mongod 8.3.7 it is IllegalOperation for every combination
+/// of database (`admin` or not), `txnNumber` (absent, long, int, double, even
+/// a string, where `insert` would answer TypeMismatch), `autocommit`,
+/// `startTransaction` and `writeConcern`. Everything past the session id is
+/// short-circuited, so `reject_txn_fields` steps aside for these two and lets
+/// this handler answer -- see the note there.
+fn cmd_transaction_unsupported(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    try reply.put_error(
+        @intFromEnum(ErrorCode.illegal_operation),
+        "IllegalOperation",
+        not_a_replica_set_txn,
+    );
+}
+
 fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("version", .{ .string = "4.4.0" });
     try reply.put("gitVersion", .{ .string = "multiforadb" });
@@ -670,6 +699,16 @@ fn reject_bad_lsid(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !boo
 /// hears of it is a failing `commitTransaction`. The order of the checks and
 /// every message below are mongod 8.3.7's, measured.
 fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !bool {
+    // The two transaction commands answer IllegalOperation whatever they carry,
+    // and their handler is where that lives. Measured: a `txnNumber: "7"` on
+    // `commitTransaction` is IllegalOperation, where the same field on `insert`
+    // is TypeMismatch -- so these checks are not merely redundant here, they
+    // would give the wrong answer. The `lsid` checks above still apply, also
+    // measured: a malformed session id on `commitTransaction` is answered as a
+    // malformed session id, not as a missing replica set.
+    if (std.mem.eql(u8, cmd, "commitTransaction") or std.mem.eql(u8, cmd, "abortTransaction")) {
+        return false;
+    }
     const txn_number = msg.body.get("txnNumber");
     if (msg.body.get("startTransaction") != null and msg.body.get("autocommit") == null) {
         try invalid_arg(reply, "'startTransaction' field requires 'autocommit' field to also be specified");
@@ -696,7 +735,7 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !b
     try reply.put_error(
         @intFromEnum(ErrorCode.illegal_operation),
         "IllegalOperation",
-        "Transaction numbers are only allowed on a replica set member or mongos",
+        not_a_replica_set_txn,
     );
     return true;
 }
@@ -5370,6 +5409,85 @@ test "a transactional write is refused rather than applied" {
         .{ .key = "startTransaction", .value = .{ .bool = true } },
     })).?);
     try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+}
+
+test "committing and aborting are refused as a standalone refuses them" {
+    // Both were CommandNotFound until now, which says this server has never
+    // heard of transactions rather than that this deployment cannot hold one --
+    // and a driver's retry logic reads the two differently. Every code below is
+    // mongod 8.3.7's, measured over a raw OP_MSG because the driver replaces a
+    // malformed `lsid` with its own.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const uuid = [_]u8{0x5C} ** 16;
+    const lsid = bson.Value{ .doc = &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+    } };
+
+    // The refusal is uniform: measured, nothing a client can put beside these
+    // two commands changes the answer. `txnNumber` as a string is the row that
+    // matters -- on `insert` that is TypeMismatch (14), and answering 14 here
+    // would mean the txn-field checks are still running for these commands.
+    const uniform = [_]struct { why: []const u8, extra: []const bson.Pair }{
+        .{ .why = "bare", .extra = &.{} },
+        .{ .why = "a session id and nothing else", .extra = &.{.{ .key = "lsid", .value = lsid }} },
+        .{ .why = "a transaction number", .extra = &.{
+            .{ .key = "lsid", .value = lsid },
+            .{ .key = "txnNumber", .value = .{ .int64 = 5 } },
+            .{ .key = "autocommit", .value = .{ .bool = false } },
+        } },
+        .{ .why = "autocommit with no number", .extra = &.{
+            .{ .key = "lsid", .value = lsid },
+            .{ .key = "autocommit", .value = .{ .bool = false } },
+        } },
+        .{ .why = "startTransaction with no autocommit", .extra = &.{
+            .{ .key = "lsid", .value = lsid },
+            .{ .key = "startTransaction", .value = .{ .bool = true } },
+        } },
+        .{ .why = "a transaction number of the wrong type", .extra = &.{
+            .{ .key = "lsid", .value = lsid },
+            .{ .key = "txnNumber", .value = .{ .string = "nope" } },
+        } },
+        .{ .why = "a write concern", .extra = &.{
+            .{ .key = "lsid", .value = lsid },
+            .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "majority" } }} } },
+        } },
+    };
+    for ([_][]const u8{ "commitTransaction", "abortTransaction" }) |cmd| {
+        for (uniform) |c| {
+            const code = try run_for_code(&ctx, cmd, .{ .int32 = 1 }, c.extra);
+            testing.expectEqual(@as(i32, 20), code.?) catch |e| {
+                std.debug.print("{s} with {s}: expected 20, got {?d}\n", .{ cmd, c.why, code });
+                return e;
+            };
+        }
+        // The command value's own type is not looked at either.
+        try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, cmd, .{ .string = "yes" }, &.{})).?);
+
+        // But the session id still is, and *first*: measured, a malformed one
+        // on these two commands is answered as a malformed session id, not as
+        // a missing replica set. Mutation: drop the early return in
+        // `reject_txn_fields` and these become 20.
+        try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{
+            .{ .key = "lsid", .value = .{ .int32 = 1 } },
+        })).?);
+        try testing.expectEqual(@as(i32, 207), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{
+            .{ .key = "lsid", .value = .{ .doc = &.{
+                .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &[_]u8{0} ** 8 } } },
+            } } },
+        })).?);
+        try testing.expectEqual(@as(i32, 40415), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{
+            .{ .key = "lsid", .value = .{ .doc = &.{
+                .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+                .{ .key = "bogus", .value = .{ .int32 = 1 } },
+            } } },
+        })).?);
+    }
 }
 
 test "endSessions judges the array it is handed" {
