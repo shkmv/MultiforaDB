@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en" data-theme="">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MultiforaDB — a database in your browser</title>
+<!-- Four pages: two allocated, one durable (teal), one still only in the log (amber). -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23171b22'/%3E%3Crect x='2' y='2' width='5' height='5' fill='%2345c2b6'/%3E%3Crect x='9' y='2' width='5' height='5' fill='%233b4350'/%3E%3Crect x='2' y='9' width='5' height='5' fill='%233b4350'/%3E%3Crect x='9' y='9' width='5' height='5' fill='%23e0a441'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="src/app.css">
+</head>
+<body>
+
+<header class="masthead">
+    <div class="brand">
+        <span class="brand-name">MultiforaDB</span>
+        <span class="brand-sub">wasm32-wasi · in this tab</span>
+    </div>
+
+    <!-- The engine's own accounting, visible at all times. The storage lessons are
+         about watching these numbers move, so they are chrome rather than content. -->
+    <dl class="strip" id="strip" aria-label="Engine state">
+        <div class="stat"><dt>seq</dt><dd id="stat-seq">—</dd></div>
+        <div class="stat"><dt>live</dt><dd id="stat-live">—</dd></div>
+        <div class="stat"><dt>dead</dt><dd id="stat-dead">—</dd></div>
+        <div class="stat"><dt>log</dt><dd id="stat-log">—</dd></div>
+        <div class="stat"><dt>image</dt><dd id="stat-data">—</dd></div>
+    </dl>
+
+    <button id="theme" class="ghost" type="button" aria-label="Switch theme">
+        <span data-theme-label>auto</span>
+    </button>
+</header>
+
+<div class="frame">
+
+    <nav class="navigator" id="navigator" aria-label="Lessons">
+        <!-- filled by ui.js -->
+    </nav>
+
+    <main class="lesson" id="lesson">
+        <div class="lesson-head">
+            <p class="eyebrow"><span id="lesson-track">—</span></p>
+            <h1 id="lesson-title">Loading the engine…</h1>
+        </div>
+        <article class="prose" id="prose"></article>
+        <div class="lesson-nav">
+            <button class="ghost" id="prev" type="button">← Previous</button>
+            <button class="ghost" id="next" type="button">Next →</button>
+        </div>
+    </main>
+
+    <section class="workbench" aria-label="Editor and output">
+        <div class="editor-wrap">
+            <div class="bar">
+                <span class="bar-title">Editor</span>
+                <span class="hint"><kbd>⌘</kbd><kbd>↵</kbd> to run</span>
+            </div>
+            <textarea id="editor" spellcheck="false" aria-label="Lesson code"></textarea>
+            <div class="actions">
+                <button id="run" class="primary" type="button">Run</button>
+                <button id="crash" class="danger" type="button"
+                        title="Abandon the engine without closing it — no flush, no clean shutdown">
+                    Crash
+                </button>
+                <button id="reset" class="ghost" type="button"
+                        title="Throw the files away and start from an empty database">
+                    Reset
+                </button>
+                <button id="revert" class="ghost" type="button">Restore snippet</button>
+                <span class="status" id="status" role="status"></span>
+            </div>
+        </div>
+
+        <div class="panes">
+            <div class="tabs" role="tablist">
+                <button class="tab is-on" data-pane="output" role="tab">Output</button>
+                <button class="tab" data-pane="wire" role="tab">Wire</button>
+                <button class="tab" data-pane="files" role="tab">Files</button>
+            </div>
+            <div class="pane is-on" id="pane-output" role="tabpanel"></div>
+            <div class="pane" id="pane-wire" role="tabpanel"></div>
+            <div class="pane" id="pane-files" role="tabpanel"></div>
+        </div>
+    </section>
+
+</div>
+
+<script type="module" src="src/ui.js"></script>
+</body>
+</html>
