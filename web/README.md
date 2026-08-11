@@ -62,7 +62,8 @@ that have nothing to do with MongoDB.
 | | |
 |---|---|
 | `src/wasi.js` | A WASI preview1 shim. Exactly the 27 imports the module asks for, taken from `WebAssembly.Module.imports()` rather than guessed. Eight are stubs the engine never calls; each records itself so the claim stays checkable. |
-| `src/fs-memory.js` | The file system, in a `Uint8Array`. Synchronous because a WASI import must answer while the module is mid-call. |
+| `src/fs-memory.js` | The volatile backend, in a `Uint8Array`. States the contract both backends implement. |
+| `src/fs-opfs.js` | The durable backend, over OPFS sync access handles. What makes a reload survivable. |
 | `src/engine.js` | The `mfdb_*` surface with the byte marshalling folded away. |
 | `src/worker.js` | Owns the engine and runs snippets. |
 | `src/wire.js` | OP_MSG framing and hexdump. |
@@ -108,14 +109,45 @@ as an option.
 
 ## Persistence
 
-The file system currently lives in memory, so a reload starts from an empty
-database. Phase 2 swaps `fs-memory.js` for an OPFS backend behind the same
-interface — no Zig changes — which is what will make the recovery lesson survive a
-reload rather than only a crash. The worker and the synchronous interface are
-already shaped for it: OPFS sync access handles are worker-only.
+The database lives in the Origin Private File System and survives closing the tab.
+Write documents, reload the page, and they are still there — recovered by the engine
+the same way it recovers from a crash, since a reload *is* the colder case: the
+worker is destroyed, the module is recompiled, and the engine opens from scratch
+over the two files that survived.
 
-**The browser target is a demonstration surface, not a deployment.** Nothing about
-it is a durability guarantee. See PLAN amendment A8.
+Two backends implement one contract:
+
+```
+static async open(paths)                 acquire; the only async step
+has is_dir mkdir create remove size      synchronous, callable mid-wasm-call
+truncate read write flush list
+wipe close                               lifecycle
+```
+
+The synchronous half is forced: `wasi.js` answers `fd_pread` while the wasm module
+is mid-call, and there is nowhere to await. `FileSystemSyncAccessHandle` provides
+exactly that — but every step that *obtains* one is async, which is why acquisition
+is a separate phase and not a comment. `open()` takes every path the engine will
+name and holds a handle for each before the module is instantiated. That is
+affordable because the engine names exactly two files and never renames, never lists
+a directory, and only deletes in tests.
+
+A file created during acquisition starts empty, and empty is what the engine already
+reads as "not there yet" — `storage.Log.open_mode` writes a fresh header when its
+first read returns zero bytes, and `Pager.open` says outright that a zero-length file
+is as good as absent. So pre-creating both files needs no bookkeeping to pretend they
+are missing.
+
+**It degrades rather than failing.** OPFS needs a worker (it has one) and a secure
+context, which `localhost` satisfies; and a sync access handle is exclusive, so a
+second tab cannot have one. When acquisition fails the tutorial falls back to the
+in-memory backend, the indicator in the masthead turns amber and reads *in memory*,
+and its tooltip says why. Measured, not assumed: a second tab reports
+`NoModificationAllowedError` and keeps working without persistence.
+
+**The browser target is still a demonstration surface, not a deployment.** OPFS makes
+a reload survivable; it is not a durability guarantee, and PLAN amendment A8 should be
+read before anyone treats it as one.
 
 ## The one thing the engine needed
 

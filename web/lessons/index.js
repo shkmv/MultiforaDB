@@ -374,8 +374,14 @@ The property being demonstrated is the **prefix invariant**: every write that wa
 acknowledged before the crash is still there afterwards. Write some documents,
 crash, and count them.
 
+If the indicator at the top right says **persistent**, the files are in the Origin
+Private File System and the stronger version of this works too: reload the page.
+The worker is destroyed, the wasm module is thrown away and recompiled, and the
+engine is opened from scratch over the two files that survived — which is a colder
+start than the Crash button gives you, and the documents still come back.
+
 > Run the snippet, press **Crash**, then run it again — the second run reports what
-> survived. Nothing was closed in between.
+> survived. Then try reloading the page instead of crashing.
 `,
         code: `// If this is the run *after* a crash, report what came back.
 const found = db.survivors.countDocuments();

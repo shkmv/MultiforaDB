@@ -284,6 +284,16 @@ let stats_shown = false;
 function render_state(state) {
     render_files(state.files);
     render_stats(state.stats, state.files);
+    render_storage(state.storage);
+}
+
+function render_storage(storage) {
+    if (!storage) return;
+    const el = $('storage');
+    const durable = storage.durable;
+    el.className = `storage ${durable ? 'durable' : 'volatile'}`;
+    $('storage-label').textContent = durable ? 'persistent' : 'in memory';
+    el.title = storage.note;
 }
 
 function render_stats(stats, files) {

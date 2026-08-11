@@ -1,10 +1,20 @@
 // A file system in a Uint8Array, behind the interface wasi.js calls.
 //
-// Phase 1 of persistence. The interface is deliberately narrow and synchronous --
-// path in, bytes out -- because that is what a WASI import can be: the wasm module
-// calls fd_pread and expects an answer before it returns, with no chance to await
-// anything. That constraint is why the OPFS backend has to live in a Worker and
-// use sync access handles; it is the same interface either way.
+// The volatile backend: everything here dies with the tab. `fs-opfs.js` is the
+// other implementation of the same contract and survives a reload.
+//
+// **The contract**, since there are now two of it:
+//
+//   static async open(paths)  acquire whatever the backend needs for these paths,
+//                             before the module is instantiated
+//   has, is_dir, mkdir, create, remove, size, truncate, read, write, flush, list
+//                             all synchronous, all callable mid-wasm-call
+//   wipe, close               lifecycle
+//
+// The synchronous half is not a style choice: `wasi.js` answers `fd_pread` while
+// the wasm module is mid-call, and there is nowhere to await. The async `open` is
+// what lets a backend whose *acquisition* is async (OPFS, whose handles all arrive
+// through promises) still satisfy the synchronous half afterwards.
 //
 // The engine only ever asks for two files (`<db>` and `<db>.data`), so this is not
 // a general file system and does not try to be one. Directories exist only far
@@ -64,6 +74,20 @@ export class MemoryFS {
         this.dirs = new Set(dirs);
     }
 
+    /// Nothing to acquire: a heap allocation needs no handle. Present so the two
+    /// backends are chosen between rather than special-cased, and so the caller
+    /// cannot forget the step that the OPFS one genuinely needs.
+    static async open(paths) {
+        const dirs = ['/'];
+        for (const path of paths) {
+            const parts = path.split('/').filter((p) => p.length > 0);
+            parts.pop();
+            let walked = '';
+            for (const segment of parts) dirs.push((walked += `/${segment}`));
+        }
+        return new MemoryFS(dirs);
+    }
+
     has(path) {
         return this.files.has(path);
     }
@@ -103,8 +127,17 @@ export class MemoryFS {
     }
 
     /// Nothing to flush: there is no layer below this one. Present so the OPFS
-    /// backend can be swapped in without wasi.js knowing which it has.
+    /// backend, where this is the durability point, can be swapped in without
+    /// wasi.js knowing which it has.
     flush() {}
+
+    /// Start over. The OPFS backend cannot simply be dropped and rebuilt -- its
+    /// handles are expensive to reacquire -- so both empty themselves in place.
+    wipe() {
+        this.files.clear();
+    }
+
+    close() {}
 
     /// What the storage lessons show: the files, and how big they are.
     ///

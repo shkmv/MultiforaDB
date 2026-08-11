@@ -14,17 +14,26 @@
 // output going out.
 
 import { BSON } from '../vendor/bson.mjs';
-import { Engine, DB_PATH, memory_fs } from './engine.js';
+import { Engine, DB_PATH } from './engine.js';
+import { MemoryFS } from './fs-memory.js';
+import { OpfsFS } from './fs-opfs.js';
 import { Shell } from './shell.js';
 import * as wire from './wire.js';
 import { LESSONS } from '../lessons/index.js';
 
 const WASM_URL = new URL('../public/multiforadb.wasm', import.meta.url);
 
+/// Every path the engine will name. The data file's name is the pager's doing:
+/// `Engine.open` appends ".data" to the log's path (db.zig). Both are listed here
+/// because the OPFS backend has to hold a handle for each before the module runs.
+const DB_PATHS = [DB_PATH, `${DB_PATH}.data`];
+
 let module = null;
 let fs = null;
 let engine = null;
 let shell = null;
+/// Which backend booted, and why, for the persistence indicator.
+let storage = { kind: 'none', durable: false, note: '' };
 /// What the last `run` produced, so `check` can judge it without re-running.
 let last_run = null;
 
@@ -97,14 +106,47 @@ function plain_stats() {
 }
 
 function snapshot() {
-    return { files: engine.files(), stats: plain_stats() };
+    return { files: engine.files(), stats: plain_stats(), storage };
+}
+
+/// Acquire the file system once, preferring the one that survives a reload.
+///
+/// A failure here is not fatal: OPFS needs a secure context and can refuse if
+/// another tab still holds the handles, and a tutorial with no persistence is far
+/// better than a tutorial that will not boot. The reason is carried to the UI
+/// rather than swallowed, so "why did my database not come back" has an answer on
+/// the page.
+async function open_fs() {
+    if (OpfsFS.available()) {
+        try {
+            const opfs = await OpfsFS.open(DB_PATHS);
+            storage = { kind: 'opfs', durable: true, note: 'this database survives a reload' };
+            return opfs;
+        } catch (err) {
+            storage = {
+                kind: 'memory',
+                durable: false,
+                note: `OPFS unavailable (${err.message}); this database lives in memory`,
+            };
+            return MemoryFS.open(DB_PATHS);
+        }
+    }
+    storage = {
+        kind: 'memory',
+        durable: false,
+        note: 'OPFS needs a secure context (https or localhost); this database lives in memory',
+    };
+    return MemoryFS.open(DB_PATHS);
 }
 
 async function boot({ reset = false } = {}) {
     module ??= await WebAssembly.compileStreaming(fetch(WASM_URL));
-    // A reset throws the file system away; a reopen keeps it, which is what makes
-    // the recovery lesson possible.
-    if (reset || fs === null) fs = memory_fs();
+    // The file system is acquired once and kept. A crash drops the *engine* and
+    // reopens over the same files, which is what makes the recovery lesson real; a
+    // reset empties them in place, because the OPFS backend's handles are expensive
+    // to reacquire and dropping the object would strand them.
+    fs ??= await open_fs();
+    if (reset) fs.wipe();
     engine = await Engine.instantiate(module, { fs });
     engine.open(DB_PATH);
     shell = new Shell(engine, BSON);

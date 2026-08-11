@@ -168,6 +168,35 @@ body {
     100% { background: transparent; color: var(--ink); }
 }
 
+/* The persistence indicator. Teal when the database is durable, amber when it
+ * lives only in memory -- the same two hues the rest of the page uses for exactly
+ * that distinction. */
+.storage {
+    display: flex;
+    align-items: center;
+    gap: calc(var(--step) * 1.5);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ink-dim);
+    white-space: nowrap;
+    cursor: default;
+}
+
+.storage i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--rule-strong);
+    flex: none;
+}
+
+.storage.durable i { background: var(--durable); }
+.storage.durable { color: var(--durable); }
+.storage.volatile i { background: var(--pending); }
+.storage.volatile { color: var(--pending); }
+
 /* ------------------------------------------------------------------- frame */
 
 .frame {
