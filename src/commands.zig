@@ -86,6 +86,9 @@ pub const Retry = struct {
     /// make the whole row unmeasurable from outside.
     replayed: std.ArrayListUnmanaged(i32) = .empty,
     arena: std.mem.Allocator,
+    /// One statement, named by `stmtId` rather than `stmtIds` and reported as
+    /// `retriedStmtId`. Only `findAndModify`.
+    singular: bool = false,
 
     fn id_of(self: *const Retry, i: usize) i32 {
         return if (i < self.ids.len) self.ids[i] else @intCast(i);
@@ -108,6 +111,44 @@ pub const Retry = struct {
         count: usize,
         doc_bytes: usize,
     ) !bool {
+        // `findAndModify` carries one statement, so its field is the singular
+        // `stmtId` -- and the plural is not merely unused there, it is an
+        // unknown field. Measured: `{findAndModify: ..., stmtIds: [9]}` is
+        // IDLUnknownField, where `stmtId: 9` is accepted.
+        if (self.singular) {
+            assert(count == 1);
+            if (msg.body.get("stmtIds") != null) {
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "BSON field '{s}.stmtIds' is an unknown field.",
+                    .{cmd},
+                );
+                try reply.put_error(
+                    @intFromEnum(ErrorCode.idl_unknown_field),
+                    "IDLUnknownField",
+                    text,
+                );
+                return true;
+            }
+            if (msg.body.get("stmtId")) |v| {
+                const id = std.math.cast(i32, int_value(v) orelse {
+                    const text = try std.fmt.allocPrint(
+                        reply.arena_alloc(),
+                        "BSON field '{s}.stmtId' is the wrong type '{s}', expected type 'int'",
+                        .{ cmd, v.type_name() },
+                    );
+                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                    return true;
+                }) orelse {
+                    try bad_value(reply, "statement id out of range");
+                    return true;
+                };
+                const ids = try self.arena.alloc(i32, 1);
+                ids[0] = id;
+                self.ids = ids;
+            }
+            return self.take_room(ctx, reply, 1, doc_bytes);
+        }
         if (msg.body.get("stmtIds")) |v| {
             const given = switch (v) {
                 .array => |a| a,
@@ -194,9 +235,9 @@ pub const Retry = struct {
 
     /// Add `retriedStmtIds` to the reply if anything was replayed. The singular
     /// `retriedStmtId` is `findAndModify`'s, which carries one statement.
-    fn report(self: *Retry, reply: *wire.Reply, singular: bool) !void {
+    fn report(self: *Retry, reply: *wire.Reply) !void {
         if (self.replayed.items.len == 0) return;
-        if (singular) {
+        if (self.singular) {
             assert(self.replayed.items.len == 1);
             return reply.put("retriedStmtId", .{ .int32 = self.replayed.items[0] });
         }
@@ -557,10 +598,7 @@ const command_table = [_]Command{
         .kind = .write,
         .locks = .{ .catalog = .shared, .coll = .exclusive },
         .write_concern = true,
-        // Retryable on mongod, and not here yet: it stores an image rather than
-        // a pair of counters, so it is its own commit. Until then it answers
-        // NotARetryableWriteCommand, which is a wrong answer deliberately left
-        // visible -- `tests/spec/retryable/` is red on that case and says so.
+        .retryable = true,
         .handler = cmd_find_and_modify,
     },
     .{ .name = "listIndexes", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_list_indexes },
@@ -801,6 +839,9 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         .session = claimed,
         .ids = &.{},
         .arena = reply.arena_alloc(),
+        // Compared against the table entry rather than against the name, so it
+        // cannot drift from the command it is about.
+        .singular = cmd == command_for("findAndModify"),
     };
     return false;
 }
@@ -2052,7 +2093,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         @memcpy(arr, write_errors.items);
         try reply.put("writeErrors", .{ .array = arr });
     }
-    if (ctx.retry) |*r| try r.report(reply, false);
+    if (ctx.retry) |*r| try r.report(reply);
     try reply.put_ok();
 }
 
@@ -3076,7 +3117,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         for (upserted.items, 0..) |u, i| arr[i] = u.value;
         try reply.put("upserted", .{ .array = arr });
     }
-    if (ctx.retry) |*r| try r.report(reply, false);
+    if (ctx.retry) |*r| try r.report(reply);
     try reply.put_ok();
 }
 
@@ -3145,7 +3186,7 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         @memcpy(arr, write_errors.items);
         try reply.put("writeErrors", .{ .array = arr });
     }
-    if (ctx.retry) |*r| try r.report(reply, false);
+    if (ctx.retry) |*r| try r.report(reply);
     try reply.put_ok();
 }
 
@@ -3182,6 +3223,14 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
 
     if (remove and do_update) return bad_value(reply, "remove and update are mutually exclusive");
     if (!remove and !do_update) return bad_value(reply, "must specify update or remove");
+
+    // Replayed before the scan, and after the shape checks above: a retry of a
+    // malformed command is still malformed, but a retry of a good one must not
+    // read the collection at all -- the answer it is owed is the one it got.
+    if (ctx.retry) |*r| {
+        if (try r.begin(ctx, reply, msg, "findAndModify", 1, 0)) return;
+        if (try r.replay(0)) |seen| return replay_find_and_modify(reply, r, seen);
+    }
 
     var diag: update.Diagnostic = .{};
     const opts = update.Options{
@@ -3230,21 +3279,34 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     var updated_existing = false;
     var upserted_id: ?bson.Value = null;
     var value: bson.Value = .null;
+    // The reply's two variable parts, serialized for the session table. Built
+    // in each branch *before* that branch's write, which is possible because
+    // what this command answers is decided by what it read and never by what
+    // the write returned -- see `fam_image_bytes`.
+    var image: []const u8 = "";
 
     if (target == null and do_update and upsert) {
         const new_doc = (try build_upsert_doc(reply, ctx, q, u_doc, u_pipeline, opts, &diag)) orelse return;
+        upserted_id = try bson.copy_value(arena, new_doc.get("_id") orelse bson.Value.null);
+        if (ret_new) value = try project_doc(reply, new_doc, proj_pairs);
+        if (ctx.retry) |*r| {
+            image = try fam_image_bytes(reply, value, upserted_id);
+            if (try r.reserve_doc(ctx, reply, image.len)) return;
+        }
         ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
             error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
             error.HashedArray => return hashed_array_error(reply),
             else => return err,
         };
         n = 1;
-        upserted_id = try bson.copy_value(arena, new_doc.get("_id") orelse bson.Value.null);
-        if (ret_new) value = try project_doc(reply, new_doc, proj_pairs);
     } else if (target != null and remove) {
         n = 1;
         // Project before removing: this reads the stored document.
         value = try project_doc(reply, target.?, proj_pairs);
+        if (ctx.retry) |*r| {
+            image = try fam_image_bytes(reply, value, null);
+            if (try r.reserve_doc(ctx, reply, image.len)) return;
+        }
         _ = try ctx.engine.remove_by_id(db_name, coll_name, target.?.get("_id") orelse unreachable);
     } else if (target != null and do_update) {
         const before = try bson.copy_pairs(arena, target.?.pairs);
@@ -3256,6 +3318,11 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
                 return update_refusal(reply, err, diag);
             break :blk c;
         };
+        value = if (ret_new) try project_doc(reply, copy, proj_pairs) else .{ .doc = before };
+        if (ctx.retry) |*r| {
+            image = try fam_image_bytes(reply, value, null);
+            if (try r.reserve_doc(ctx, reply, image.len)) return;
+        }
         // findAndModify reports `n` (matched) and `updatedExisting`, neither of
         // which distinguishes a no-op, so whether it wrote is not needed here.
         // It has no writeErrors array either, so a document a hashed index
@@ -3266,8 +3333,13 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         };
         n = 1;
         updated_existing = true;
-        value = if (ret_new) try project_doc(reply, copy, proj_pairs) else .{ .doc = before };
-    } // else: no match and no upsert — an empty result
+    } else if (ctx.retry) |*r| {
+        // No match and no upsert. Nothing was written, but the statement ran,
+        // and a retry that scanned again could find a document inserted since
+        // and modify it -- which the first attempt reported it had not.
+        image = try fam_image_bytes(reply, .null, null);
+        if (try r.reserve_doc(ctx, reply, image.len)) return;
+    }
 
     var leo: std.ArrayListUnmanaged(bson.Pair) = .empty;
     defer leo.deinit(arena);
@@ -3276,6 +3348,44 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     if (upserted_id) |id| try leo.append(arena, .{ .key = "upserted", .value = id });
     try reply.put("value", value);
     try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(arena) });
+    if (ctx.retry) |*r| r.record(0, .{
+        .n = @intCast(n),
+        // `updatedExisting` is the one part of this reply that is neither a
+        // count nor a document, and it rides in the counter a single-statement
+        // command has no other use for.
+        .n_modified = @intFromBool(updated_existing),
+        .doc = image,
+    });
+    try reply.put_ok();
+}
+
+/// A `findAndModify` reply's two variable parts as one document, so the session
+/// table can hold them as opaque bytes. `n` and `updatedExisting` are counters
+/// and travel in the outcome beside it.
+fn fam_image_bytes(reply: *wire.Reply, value: bson.Value, upserted_id: ?bson.Value) ![]const u8 {
+    const arena = reply.arena_alloc();
+    var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try pairs.append(arena, .{ .key = "value", .value = value });
+    if (upserted_id) |id| try pairs.append(arena, .{ .key = "upserted", .value = id });
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try bson.write_doc(pairs.items, arena, &out);
+    return out.items;
+}
+
+/// Answer a `findAndModify` from the record: the same `value` and the same
+/// `lastErrorObject`, and the update applied once however many times it is
+/// sent. The one thing that differs from the first reply is `retriedStmtId`,
+/// which is what tells the client the record is talking.
+fn replay_find_and_modify(reply: *wire.Reply, r: *Retry, seen: session.Outcome) !void {
+    const arena = reply.arena_alloc();
+    var stored = try bson.Document.parse(arena, seen.doc);
+    var leo: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try leo.append(arena, .{ .key = "n", .value = .{ .int32 = @intCast(seen.n) } });
+    try leo.append(arena, .{ .key = "updatedExisting", .value = .{ .bool = seen.n_modified != 0 } });
+    if (stored.get("upserted")) |id| try leo.append(arena, .{ .key = "upserted", .value = id });
+    try reply.put("value", stored.get("value") orelse bson.Value.null);
+    try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(arena) });
+    try r.report(reply);
     try reply.put_ok();
 }
 

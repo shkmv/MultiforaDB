@@ -66,15 +66,15 @@ deployment is, not what a retry did.
 ## Where it stands
 
 ```
-retryable-writes.json    19 pass   3 fail
+retryable-writes.json    21 pass   1 fail
 ```
 
 Recorded against mongod 8.3.7 in a single-node replica set.
 
 1. ~~this corpus, recorded red~~ — 2/22
 2. ~~the session table, in memory~~ — `src/session.zig`, still 2/22
-3. `insert`, `update` and `delete` recording and replaying ← *you are here*,
-   **19/22**; `findAndModify` is the next commit
+3. ~~the four commands recording and replaying~~ — **21/22**
+   ← *you are here*
 4. persistence across a restart
 5. the replica-set advertisement
 
@@ -91,11 +91,10 @@ driver attach a transaction number to every write. The feature can land, and be
 measured, well before the advertisement. Steps 3 and 4 move this file; step 5
 moves `hello` and every assertion in the repository that reads it.
 
-The three still red are two cases carrying a `findAndModify`, deliberately, and
-one that is not about this feature at all: a duplicate-key `writeError` here
-carries `{index, code, errmsg}` where mongod's carries `keyPattern` and
-`keyValue` as well. This corpus compares replies whole, so it is the first
-thing in the repository to notice. `PLAN.md` §6 records it.
+The one still red is not about this feature at all: a duplicate-key
+`writeError` here carries `{index, code, errmsg}` where mongod's carries
+`keyPattern` and `keyValue` as well. This corpus compares replies whole, so it
+is the first thing in the repository to notice. `PLAN.md` §6 records it.
 
 ## What recording it settled
 
