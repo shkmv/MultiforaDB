@@ -1,16 +1,17 @@
 # The read/write-concern corpus
 
-**Re-recorded against a replica set, and red on purpose: 44 of 57.** This
+**Re-recorded against a replica set, and red on purpose: 53 of 57.** This
 server calls itself a replica set as of M4.5, so a standalone's answers stopped
 being the ones it owes. The three sections below say what each red is and which
-of them is a refusal rather than a gap.
+of them is a refusal rather than a gap. The only reds left are the four that
+cannot be fixed without MVCC.
 
 ## Where it stands
 
 ```
 read-concern      16 pass   4 fail
 session-commands  18 pass   0 fail
-write-concern     10 pass   9 fail
+write-concern     19 pass   0 fail
 ```
 
 **`readConcern: snapshot` — 4 cases, a refusal to fix.** A real set accepts it;
@@ -19,17 +20,12 @@ promises one is the lie M4's review would not ship for transactions. These stay
 red until there is something to snapshot, and that is a milestone rather than a
 commit.
 
-**`writeConcern` with an unsatisfiable `w` — 8 cases, not done.** Measured, and
-larger than a code swap: mongod **performs the write** and reports the failure
-beside `ok: 1` as a `writeConcernError` — 100 `UnsatisfiableWriteConcern` ("Not
-enough data-bearing nodes") for a numeric `w` over one, 79
-`UnknownReplWriteConcern` for a mode name it does not know. This server refuses
-the command up front with BadValue and writes nothing, so the difference is the
-*semantics*, not the number. One of the red cases is literally named "a refused
-write concern writes nothing", which on a replica set is no longer true.
-
-**`createIndexes` omits `commitQuorum` — 1 case.** A replica set answers it and
-this server does not. Found here, not about concerns, recorded in `PLAN.md` §6.
+**The other two are closed.** An unsatisfiable `writeConcern` is now reported
+the way mongod reports it -- the write happens and the failure rides beside
+`ok: 1` as a `writeConcernError` (100 `UnsatisfiableWriteConcern` for a numeric
+`w` over one, 79 `UnknownReplWriteConcern` for an unknown mode name). And
+`createIndexes` answers `commitQuorum: "votingMembers"`, which a replica set
+sends and a standalone does not.
 
 ## What re-recording settled
 

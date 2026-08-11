@@ -1002,17 +1002,6 @@ has to be its own commit with its own re-recorded scorecard.
 
 ## 6. Deferred designs (grill each at its milestone)
 
-- **`createIndexes` omits `commitQuorum`.** A replica set answers it and this
-  server does not. Found by re-recording the concerns corpus, and nothing to do
-  with concerns.
-- **An unsatisfiable `writeConcern` refuses the command where mongod performs
-  the write.** Measured: `w` over one gives `ok: 1` plus a `writeConcernError`
-  100 (UnsatisfiableWriteConcern, "Not enough data-bearing nodes"), and an
-  unknown mode name gives 79 (UnknownReplWriteConcern). This server answers
-  BadValue up front and writes nothing, so the gap is the *semantics* rather
-  than the code — one of the red corpus cases is named "a refused write concern
-  writes nothing", which on a replica set is no longer true. 8 cases in
-  `tests/spec/concerns/`, red and documented there.
 - **(closed) The advertisement made three concern answers wrong, and `tests/spec/concerns/`
   now passes for the wrong reason.** That corpus recorded a *standalone* mongod,
   and its answers were right while this server was one. Measured side by side

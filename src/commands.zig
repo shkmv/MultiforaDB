@@ -50,6 +50,17 @@ pub const Context = struct {
     ///
     /// Cleared at the top of every dispatch, like `pending_write`.
     retry: ?Retry = null,
+    /// A write concern this deployment cannot honour, to be reported *beside*
+    /// the write rather than instead of it.
+    ///
+    /// Measured, and the reason this is deferred state rather than an early
+    /// refusal: mongod performs the write and answers `ok: 1` with a
+    /// `writeConcernError` next to it. Refusing up front, which this server did
+    /// until now, is a different promise -- it tells the client nothing was
+    /// written, and on a replica set that is false.
+    ///
+    /// Cleared at the top of every dispatch, like `pending_write` and `retry`.
+    write_concern_error: ?WriteConcernError = null,
     /// The replica set this server calls itself a member of, or null to keep
     /// calling itself a standalone.
     ///
@@ -78,6 +89,13 @@ pub const PendingWrite = struct {
         /// the only one this server implements.
         merge,
     },
+};
+
+/// A write concern that parsed but cannot be met here.
+pub const WriteConcernError = struct {
+    code: i32,
+    name: []const u8,
+    msg: []const u8,
 };
 
 /// One command's claim on a session, and the statement ids it answers for.
@@ -336,6 +354,10 @@ pub const ErrorCode = enum(i32) {
     invalid_uuid = 207,
     idl_failed_to_parse = 40414,
     idl_unknown_field = 40415,
+    /// A numeric `w` larger than this deployment has nodes for.
+    unsatisfiable_write_concern = 100,
+    /// A `w` naming a mode the replica set configuration does not define.
+    unknown_repl_write_concern = 79,
     /// A gossiped `$clusterTime` further ahead than the drift bound allows.
     cluster_time_fails_rate_limiter = 205,
     // Retryable-write codes, measured the same way. The two four-digit-and-up
@@ -674,10 +696,15 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // The gossiped clock, before everything: it is an envelope field rather
     // than a command argument, and mongod refuses one that is too far ahead
     // whatever command carried it.
+    // Cleared before the envelope, not after it: the write-concern check below
+    // is what *sets* this, and clearing it further down -- where
+    // `pending_write` is cleared, after the checks -- threw away the very flag
+    // it had just raised.
+    ctx.write_concern_error = null;
     if (try take_gossiped_time(ctx, msg, reply)) return;
     if (try reject_bad_read_concern(ctx, msg, reply, cmd)) return;
     if (try reject_bad_session_fields(msg, reply, cmd)) return;
-    if (try reject_bad_write_concern(msg, reply, cmd)) return;
+    if (try reject_bad_write_concern(ctx, msg, reply, cmd)) return;
 
     // Lock the catalog (shared for most commands, exclusive for DDL), then
     // the target collection, then run the handler. The collection lock is
@@ -1621,7 +1648,12 @@ fn reject_bad_read_concern_shape(
 /// command's support, then the deployment -- measured, since a `find` carrying
 /// `{w: 51}` answers FailedToParse while a `find` carrying `{w: 2}` answers
 /// "Command does not support writeConcern".
-fn reject_bad_write_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
+fn reject_bad_write_concern(
+    ctx: *Context,
+    msg: *wire.Message,
+    reply: *wire.Reply,
+    cmd: *const Command,
+) !bool {
     const wc = msg.body.get("writeConcern") orelse return false;
 
     const pairs = switch (wc) {
@@ -1651,11 +1683,18 @@ fn reject_bad_write_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const 
         return true;
     }
 
+    // Neither of the two below refuses the command any more, and that is the
+    // whole change: a write concern this deployment cannot meet is reported
+    // *beside* the write, not instead of it. Measured on a single-node replica
+    // set -- `{w: 2}` inserts the document and answers `ok: 1` with a
+    // writeConcernError. The old behaviour said nothing had been written, which
+    // on a replica set is simply untrue.
     if (acknowledgements) |n| {
-        if (n > 1) {
-            try bad_value(reply, "cannot use 'w' > 1 when a host is not replicated");
-            return true;
-        }
+        if (n > 1) ctx.write_concern_error = .{
+            .code = @intFromEnum(ErrorCode.unsatisfiable_write_concern),
+            .name = "UnsatisfiableWriteConcern",
+            .msg = "Not enough data-bearing nodes",
+        };
         return false;
     }
     // A mode rather than a count. `majority` of one node is that node, so it
@@ -1667,15 +1706,37 @@ fn reject_bad_write_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const 
         else => return false,
     };
     if (!std.mem.eql(u8, mode, "majority")) {
-        const text = try std.fmt.allocPrint(
-            reply.arena_alloc(),
-            "cannot use non-majority 'w' mode \"{s}\" when a host is not a member of a replica set",
-            .{mode},
-        );
-        try bad_value(reply, text);
-        return true;
+        ctx.write_concern_error = .{
+            .code = @intFromEnum(ErrorCode.unknown_repl_write_concern),
+            .name = "UnknownReplWriteConcern",
+            .msg = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "No write concern mode named '{s}' found in replica set configuration",
+                .{mode},
+            ),
+        };
+        return false;
     }
     return false;
+}
+
+/// Attach a deferred write-concern failure to whatever the command answered.
+///
+/// From one place at the end of the request, like the cluster time next to it:
+/// it belongs to the reply rather than to any handler, and the handler that
+/// produced the reply does not know the concern was unmeetable.
+pub fn add_write_concern_error(ctx: *Context, reply: *wire.Reply) !void {
+    const wce = ctx.write_concern_error orelse return;
+    ctx.write_concern_error = null;
+    // Only beside a reply the command actually produced. A command that failed
+    // for its own reasons never reached the write, so there is no write for the
+    // concern to have failed on.
+    if (bson.get_pair(reply.pairs.items, "code") != null) return;
+    const e = try reply.arena_alloc().alloc(bson.Pair, 3);
+    e[0] = .{ .key = "code", .value = .{ .int32 = wce.code } };
+    e[1] = .{ .key = "codeName", .value = .{ .string = wce.name } };
+    e[2] = .{ .key = "errmsg", .value = .{ .string = wce.msg } };
+    try reply.put("writeConcernError", .{ .doc = e });
 }
 
 /// The field grammar: which keys may appear and what types they may hold.
@@ -2138,6 +2199,14 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     try reply.put("createdCollectionAutomatically", .{ .bool = !existed });
     try reply.put("numIndexesBefore", .{ .int32 = num_before });
     try reply.put("numIndexesAfter", .{ .int32 = @intCast(coll.indexes.items.len + 1) });
+    // How many members had to agree before the build was committed. A replica
+    // set answers it and a standalone does not, so it appeared the moment this
+    // server started calling itself one -- found by re-recording the concerns
+    // corpus, which had a write-concern case that happened to run createIndexes.
+    //
+    // `votingMembers` is the default and, on a set of one, is also the truth:
+    // the one voting member agreed by building it. Measured.
+    if (ctx.repl_set != null) try reply.put("commitQuorum", .{ .string = "votingMembers" });
     try reply.put_ok();
 }
 
@@ -7319,8 +7388,11 @@ test "a read concern is judged by shape, then by the command, then by the deploy
 }
 
 test "a write concern is judged by shape, then by the command, then by the deployment" {
-    // `{w: 2}` was accepted and discarded on a server that is one node. The
-    // ordering here is measured too: a `find` carrying `{w: 51}` answers
+    // `{w: 2}` no longer refuses the command: since the advertisement, an
+    // unmeetable concern is reported *beside* the write as a writeConcernError,
+    // which is what mongod does -- the rows below that used to be BadValue are
+    // `null` now, and the block after the table is what checks they were not
+    // simply forgotten. The ordering here is measured too: a `find` carrying `{w: 51}` answers
     // FailedToParse and a `find` carrying `{w: 2}` answers "does not support
     // writeConcern", so the grammar is judged before the command is asked
     // whether it takes one at all.
@@ -7336,16 +7408,16 @@ test "a write concern is judged by shape, then by the command, then by the deplo
     const rows = [_]Row{
         .{ .why = "w 0", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 0 } }} }, .code = null },
         .{ .why = "w 1", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 1 } }} }, .code = null },
-        .{ .why = "w 2", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} }, .code = 2 },
-        .{ .why = "w 50", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 50 } }} }, .code = 2 },
+        .{ .why = "w 2", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} }, .code = null },
+        .{ .why = "w 50", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 50 } }} }, .code = null },
         .{ .why = "w 51", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 51 } }} }, .code = 9 },
         .{ .why = "w -1", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = -1 } }} }, .code = 9 },
         // Truncated toward zero before it is judged, so 1.9 is one node.
         .{ .why = "w 1.9", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .double = 1.9 } }} }, .code = null },
-        .{ .why = "w 2.0", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .double = 2.0 } }} }, .code = 2 },
+        .{ .why = "w 2.0", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .double = 2.0 } }} }, .code = null },
         .{ .why = "w -0.5", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .double = -0.5 } }} }, .code = null },
         .{ .why = "w majority", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "majority" } }} }, .code = null },
-        .{ .why = "w nope", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "nope" } }} }, .code = 2 },
+        .{ .why = "w nope", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "nope" } }} }, .code = null },
         .{ .why = "w bool", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .bool = true } }} }, .code = 9 },
         .{ .why = "w tagged", .wc = .{ .doc = &.{.{ .key = "w", .value = .{ .doc = &.{
             .{ .key = "dc", .value = .{ .int32 = 2 } },
@@ -7383,15 +7455,33 @@ test "a write concern is judged by shape, then by the command, then by the deplo
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 51 } }} } },
     })).?);
 
-    // The refusal happens before the write. This is the half a code reading
-    // cannot show: `w: 2` is refused *and* nothing was inserted. A collection
-    // of its own, because the table above deliberately contains rows that are
-    // accepted and do write.
-    try testing.expectEqual(@as(i32, 2), (try run_for_code(&ctx, "insert", .{ .string = "refused" }, &.{
+    // The half a code reading cannot show, and it is the opposite of what it
+    // used to be: `w: 2` now *writes*, and reports the concern beside it. A
+    // collection of its own, because the table above contains rows that write
+    // for uninteresting reasons.
+    try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "kept"));
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "kept" }, &.{
         .{ .key = "documents", .value = docs },
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
-    })).?);
-    try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "refused"));
+    }));
+    // The failure was not dropped on the floor -- checked *before* the count
+    // below, because every dispatch clears this and `count` is a dispatch.
+    try testing.expect(ctx.write_concern_error != null);
+    try testing.expectEqual(
+        @as(i32, @intFromEnum(ErrorCode.unsatisfiable_write_concern)),
+        ctx.write_concern_error.?.code,
+    );
+    // Written, not refused. Mutation: put the old `bad_value` back in
+    // `reject_bad_write_concern` and this is 0.
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "kept"));
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "kept" }, &.{
+        .{ .key = "documents", .value = docs },
+        .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "nope" } }} } },
+    }));
+    try testing.expectEqual(
+        @as(i32, @intFromEnum(ErrorCode.unknown_repl_write_concern)),
+        ctx.write_concern_error.?.code,
+    );
 
     // And the two commands that refuse whatever they carry still judge the
     // shape, then stop: measured on mongod, `{bogus: 1}` is IDLUnknownField
