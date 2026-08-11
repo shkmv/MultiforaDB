@@ -1,17 +1,64 @@
-# The concerns corpus
+# The read/write-concern corpus
 
-M4's row: read concern, write concern, and the session commands.
-`docs/M4_TRANSACTIONS_DESIGN_REVIEW.md` measured a standalone mongod 8.3.7
-beside this server and found four divergences, two of which are lies rather
-than gaps — `readConcern` and `writeConcern` are accepted and ignored
-completely, so a client asking for `{level: "snapshot"}` is told it got a
-snapshot and a client asking for `{w: 2}` is told two nodes acknowledged the
-write. There is one node, and there is no snapshot.
+**Re-recorded against a replica set, and red on purpose: 44 of 57.** This
+server calls itself a replica set as of M4.5, so a standalone's answers stopped
+being the ones it owes. The three sections below say what each red is and which
+of them is a refusal rather than a gap.
 
-As with `tests/spec/indexes/`, no test in this repository covered any of it.
-`grep -l writeConcern` over the pinned crud corpus finds 39 files, and not one
-of them notices: every concern they send is one a standalone honours, so they
-were passing for the right answer by the wrong route.
+## Where it stands
+
+```
+read-concern      16 pass   4 fail
+session-commands  18 pass   0 fail
+write-concern     10 pass   9 fail
+```
+
+**`readConcern: snapshot` — 4 cases, a refusal to fix.** A real set accepts it;
+this engine has no MVCC, and serving a non-snapshot read under a name that
+promises one is the lie M4's review would not ship for transactions. These stay
+red until there is something to snapshot, and that is a milestone rather than a
+commit.
+
+**`writeConcern` with an unsatisfiable `w` — 8 cases, not done.** Measured, and
+larger than a code swap: mongod **performs the write** and reports the failure
+beside `ok: 1` as a `writeConcernError` — 100 `UnsatisfiableWriteConcern` ("Not
+enough data-bearing nodes") for a numeric `w` over one, 79
+`UnknownReplWriteConcern` for a mode name it does not know. This server refuses
+the command up front with BadValue and writes nothing, so the difference is the
+*semantics*, not the number. One of the red cases is literally named "a refused
+write concern writes nothing", which on a replica set is no longer true.
+
+**`createIndexes` omits `commitQuorum` — 1 case.** A replica set answers it and
+this server does not. Found here, not about concerns, recorded in `PLAN.md` §6.
+
+## What re-recording settled
+
+Two things that had nothing to do with concerns and that only a re-recording
+could have surfaced:
+
+- **`commitTransaction`/`abortTransaction` are refused for the *database*
+  first** — Unauthorized (13), "may only be run against the admin database",
+  anywhere but `admin`. A standalone's not-a-replica-set refusal fired before
+  that check could matter, so the rule was invisible while the corpus recorded
+  one. Fixed in the same commit that found it, because it is the corpus's own
+  subject rather than a bug it stumbled over.
+- **`readConcern: linearizable` is accepted.** On a set whose primary cannot be
+  deposed it is trivially satisfiable, and a server calling itself one has no
+  business answering NotAReplicaSet. Also fixed.
+
+## Two things the recorder has to get right
+
+**It records against a replica set and refuses a standalone** — the exact
+reverse of what it did until M4.5, and for the reason above.
+
+**Four fields are stripped and one is masked.** `$clusterTime`,
+`operationTime`, `electionId` and `opTime` are what the *deployment* is rather
+than what a concern did, and they carry a wall-clock timestamp: recording them
+made two consecutive recordings disagree on every case. The same four
+`tests/spec/retryable/raw.js` strips. `atClusterTime` is *masked* rather than
+stripped, because a snapshot read answering with the time it read at is the
+concern's behaviour — only the value is unpredictable. Two consecutive
+recordings are now byte-identical.
 
 ## The one rule
 

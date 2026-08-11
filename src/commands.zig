@@ -1023,7 +1023,22 @@ const not_a_replica_set_txn = "Transaction numbers are only allowed on a replica
 /// `startTransaction` and `writeConcern`. Everything past the session id is
 /// short-circuited, so `reject_txn_fields` steps aside for these two and lets
 /// this handler answer -- see the note there.
-fn cmd_transaction_unsupported(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+fn cmd_transaction_unsupported(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    // The database check comes first, and it is not a deployment matter at all.
+    // A standalone answered these with the not-a-replica-set refusal whatever
+    // database they arrived on, which hid the fact that mongod refuses them for
+    // the *database* as well -- Unauthorized (13), on a replica set, where the
+    // deployment check no longer fires. Found by re-recording the concerns
+    // corpus against a replica set, which is exactly what re-recording is for.
+    const db_name = msg.db_name() orelse "";
+    if (!std.mem.eql(u8, db_name, "admin")) {
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "{s} may only be run against the admin database.",
+            .{msg.command_name()},
+        );
+        return reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+    }
     try reply.put_error(
         @intFromEnum(ErrorCode.illegal_operation),
         "IllegalOperation",
@@ -1512,15 +1527,25 @@ fn reject_bad_read_concern(
         return true;
     }
 
-    // Supported by the command, and unavailable here. `majority` and
-    // `available` are not in this branch: on one node they mean what `local`
-    // means, and mongod accepts both rather than pretending otherwise.
-    if (want == .linearizable or want == .snapshot) {
-        const text = if (want == .snapshot)
-            "node needs to be a replica set member to use readConcern: snapshot"
-        else
-            "node needs to be a replica set member to use read concern";
-        try reply.put_error(@intFromEnum(ErrorCode.not_a_replica_set), "NotAReplicaSet", text);
+    // Supported by the command, and unavailable here.
+    //
+    // `linearizable` left this branch when the advertisement landed: on a set
+    // whose primary cannot be deposed it is trivially satisfiable, and a server
+    // calling itself a replica set has no business answering NotAReplicaSet to
+    // it. Measured -- a real single-node set accepts it.
+    //
+    // `snapshot` stays, and stays as a **refusal to fix** rather than a gap: it
+    // needs MVCC, which this engine does not have, and accepting it would serve
+    // a non-snapshot read under a name that promises one. That is the lie M4's
+    // review would not ship for transactions, and it is the same lie here.
+    // `majority` and `available` are in neither branch: on one node they mean
+    // what `local` means, and mongod accepts both rather than pretending.
+    if (want == .snapshot) {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.not_a_replica_set),
+            "NotAReplicaSet",
+            "node needs to be a replica set member to use readConcern: snapshot",
+        );
         return true;
     }
     return false;
@@ -6581,12 +6606,25 @@ test "insert counts only successful inserts" {
 }
 
 fn parse_fake_msg(name: []const u8, value: bson.Value, extra: []const bson.Pair) !wire.Message {
+    return parse_fake_msg_db(name, value, extra, "test");
+}
+
+/// The same, on a named database. `commitTransaction` and `abortTransaction`
+/// are refused for the *database* before anything else -- Unauthorized (13)
+/// anywhere but `admin` -- so a test that means to reach the deployment
+/// refusal behind it has to say where it is sending the command.
+fn parse_fake_msg_db(
+    name: []const u8,
+    value: bson.Value,
+    extra: []const bson.Pair,
+    db_name: []const u8,
+) !wire.Message {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(testing.allocator);
     const pairs = try testing.allocator.alloc(bson.Pair, 2 + extra.len);
     defer testing.allocator.free(pairs);
     pairs[0] = .{ .key = name, .value = value };
-    pairs[1] = .{ .key = "$db", .value = .{ .string = "test" } };
+    pairs[1] = .{ .key = "$db", .value = .{ .string = db_name } };
     @memcpy(pairs[2..], extra);
     try bson.write_doc(pairs, testing.allocator, &out);
     var msg: std.ArrayListUnmanaged(u8) = .empty;
@@ -6601,9 +6639,19 @@ fn parse_fake_msg(name: []const u8, value: bson.Value, extra: []const bson.Pair)
 
 /// Runs one command and hands back its reply's `code`, or null on ok:1.
 fn run_for_code(ctx: *Context, name: []const u8, value: bson.Value, extra: []const bson.Pair) !?i32 {
+    return run_for_code_db(ctx, name, value, extra, "test");
+}
+
+fn run_for_code_db(
+    ctx: *Context,
+    name: []const u8,
+    value: bson.Value,
+    extra: []const bson.Pair,
+    db_name: []const u8,
+) !?i32 {
     var reply = wire.Reply.init(testing.allocator);
     defer reply.deinit();
-    var msg = try parse_fake_msg(name, value, extra);
+    var msg = try parse_fake_msg_db(name, value, extra, db_name);
     defer msg.deinit();
     try dispatch(ctx, &msg, &reply);
     if (bson.get_pair(reply.pairs.items, "code")) |c| return c.int32;
@@ -7023,15 +7071,21 @@ test "committing and aborting are refused as a standalone refuses them" {
         } },
     };
     for ([_][]const u8{ "commitTransaction", "abortTransaction" }) |cmd| {
+        // On `admin`, because these are refused for the *database* first --
+        // Unauthorized (13) anywhere else, whatever else they carry. A
+        // standalone's not-a-replica-set refusal used to fire before that check
+        // could matter, which is how the database rule stayed invisible until
+        // the corpus was re-recorded against a replica set.
+        try testing.expectEqual(@as(i32, 13), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{})).?);
         for (uniform) |c| {
-            const code = try run_for_code(&ctx, cmd, .{ .int32 = 1 }, c.extra);
+            const code = try run_for_code_db(&ctx, cmd, .{ .int32 = 1 }, c.extra, "admin");
             testing.expectEqual(@as(i32, 20), code.?) catch |e| {
                 std.debug.print("{s} with {s}: expected 20, got {?d}\n", .{ cmd, c.why, code });
                 return e;
             };
         }
         // The command value's own type is not looked at either.
-        try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, cmd, .{ .string = "yes" }, &.{})).?);
+        try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, cmd, .{ .string = "yes" }, &.{}, "admin")).?);
 
         // But the session id still is, and *first*: measured, a malformed one
         // on these two commands is answered as a malformed session id, not as
@@ -7170,15 +7224,22 @@ test "a read concern is judged by shape, then by the command, then by the deploy
 
     // The support table, one row per distinct answer. `count` is the row that
     // matters: it is alone in taking `linearizable` and refusing `snapshot`.
+    //
+    // `linearizable` is accepted since the advertisement: on a set whose
+    // primary cannot be deposed it is trivially satisfiable, and re-recording
+    // the corpus against a replica set is what caught this server still
+    // answering NotAReplicaSet to it. `snapshot` stays refused, and stays a
+    // refusal to fix -- it needs MVCC, and serving a non-snapshot read under
+    // that name is the lie M4's review would not ship.
     const Row = struct { cmd: []const u8, level: []const u8, code: ?i32 };
     const rows = [_]Row{
         .{ .cmd = "find", .level = "local", .code = null },
         .{ .cmd = "find", .level = "majority", .code = null },
         .{ .cmd = "find", .level = "available", .code = null },
-        .{ .cmd = "find", .level = "linearizable", .code = 123 },
+        .{ .cmd = "find", .level = "linearizable", .code = null },
         .{ .cmd = "find", .level = "snapshot", .code = 123 },
         .{ .cmd = "count", .level = "majority", .code = null },
-        .{ .cmd = "count", .level = "linearizable", .code = 123 },
+        .{ .cmd = "count", .level = "linearizable", .code = null },
         .{ .cmd = "count", .level = "snapshot", .code = 72 },
         .{ .cmd = "distinct", .level = "snapshot", .code = 123 },
         .{ .cmd = "insert", .level = "local", .code = null },
@@ -7335,18 +7396,18 @@ test "a write concern is judged by shape, then by the command, then by the deplo
     // And the two commands that refuse whatever they carry still judge the
     // shape, then stop: measured on mongod, `{bogus: 1}` is IDLUnknownField
     // and `{w: 2}` is IllegalOperation.
-    try testing.expectEqual(@as(i32, 40415), (try run_for_code(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
+    try testing.expectEqual(@as(i32, 40415), (try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "bogus", .value = .{ .int32 = 1 } }} } },
-    })).?);
-    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
+    }, "admin")).?);
+    try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
-    })).?);
-    try testing.expectEqual(@as(i32, 2), (try run_for_code(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
+    }, "admin")).?);
+    try testing.expectEqual(@as(i32, 2), (try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "bogus" } }} } },
-    })).?);
-    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
+    }, "admin")).?);
+    try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "majority" } }} } },
-    })).?);
+    }, "admin")).?);
 }
 
 test "an unknown command is reported before its session id is judged" {

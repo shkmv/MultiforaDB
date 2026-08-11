@@ -1002,7 +1002,18 @@ has to be its own commit with its own re-recorded scorecard.
 
 ## 6. Deferred designs (grill each at its milestone)
 
-- **The advertisement made three concern answers wrong, and `tests/spec/concerns/`
+- **`createIndexes` omits `commitQuorum`.** A replica set answers it and this
+  server does not. Found by re-recording the concerns corpus, and nothing to do
+  with concerns.
+- **An unsatisfiable `writeConcern` refuses the command where mongod performs
+  the write.** Measured: `w` over one gives `ok: 1` plus a `writeConcernError`
+  100 (UnsatisfiableWriteConcern, "Not enough data-bearing nodes"), and an
+  unknown mode name gives 79 (UnknownReplWriteConcern). This server answers
+  BadValue up front and writes nothing, so the gap is the *semantics* rather
+  than the code — one of the red corpus cases is named "a refused write concern
+  writes nothing", which on a replica set is no longer true. 8 cases in
+  `tests/spec/concerns/`, red and documented there.
+- **(closed) The advertisement made three concern answers wrong, and `tests/spec/concerns/`
   now passes for the wrong reason.** That corpus recorded a *standalone* mongod,
   and its answers were right while this server was one. Measured side by side
   against a single-node `rs0` on the day the advertisement landed:
@@ -1020,8 +1031,11 @@ has to be its own commit with its own re-recorded scorecard.
   review refused for transactions — so that cell is a *refusal to fix*, not a
   gap, until there is something to snapshot. The `w: 2` difference is failing
   fast where mongod fails slow, which is defensible but is still a difference.
-  Fixing this means re-recording the corpus against a replica set, which its
-  recorder currently refuses to run against by design: its own row, not M4.5's.
+  *Re-recorded on 2026-08-11.* `linearizable` is accepted now; `snapshot` stays
+  refused as above; the `w` row turned out to be a semantics difference and is
+  the separate entry above. Re-recording also found two things that were not
+  about concerns at all: the transaction commands' admin-database rule (fixed)
+  and `commitQuorum` (above).
 - **A torn commit can leave a retryable write applied but not recorded.** The
   session record is appended after the writes it describes and lands in the same
   fsync, so the only exposure is a command whose records span more than one

@@ -21,7 +21,7 @@
 // `count`, `distinct`, `update` and `delete` with the same fields, so there is
 // nothing here to mask but a session id.
 //
-//   node tests/spec/concerns/record.js --mongod-port 27099
+//   node tests/spec/concerns/record.js --mongod-port 27098
 //
 // Options:
 //   --mongod-port <n>  a running mongod to measure against (default 27099)
@@ -40,7 +40,7 @@ function opt(name, dflt) {
     return v === undefined || v.startsWith('--') ? true : v;
 }
 
-const PORT = parseInt(opt('mongod-port', '27099'), 10);
+const PORT = parseInt(opt('mongod-port', '27098'), 10);
 const ONLY = opt('only', null);
 const SRC_DIR = path.join(__dirname, 'sources');
 const DB_NAME = 'concern-corpus';
@@ -56,10 +56,43 @@ function mask(value) {
     if (Array.isArray(value)) return value.map(mask);
     if (value && typeof value === 'object' && value.constructor === Object) {
         const out = {};
-        for (const [k, v] of Object.entries(value)) out[k] = mask(v);
+        for (const [k, v] of Object.entries(value)) {
+            // A snapshot read reports the timestamp it read at. Masked rather
+            // than stripped, unlike the deployment fields below: *that* it
+            // answers one is the concern's behaviour, and only the value is
+            // unpredictable. Without this the corpus is irreproducible, which
+            // is how it was found -- two recordings a second apart disagreed
+            // on four cases and nothing else.
+            out[k] = k === 'atClusterTime' ? { $$type: 'timestamp' } : mask(v);
+        }
         return out;
     }
     return value;
+}
+
+/// What a deployment puts on every reply and a standalone puts on none:
+/// `$clusterTime`, `operationTime`, `electionId`, `opTime`. The same four
+/// `tests/spec/retryable/raw.js` strips, for the same reason and now for a
+/// second one.
+///
+/// They carry a wall-clock timestamp, so recording them makes the corpus
+/// *irreproducible* -- two consecutive recordings disagree on every case. They
+/// are also not what this corpus is about: it asks what a read concern and a
+/// write concern do, and a timestamp is what the deployment is. The unified
+/// matcher treats `expectResult` as a root document, so leaving them out of the
+/// expectation lets the real reply carry them and be matched anyway.
+///
+/// This is why the recorder used to refuse a replica set outright. It no longer
+/// has to, and it no longer may: this server calls itself one.
+const DEPLOYMENT_FIELDS = ['$clusterTime', 'operationTime', 'electionId', 'opTime'];
+
+function strip_deployment(reply) {
+    if (!reply || typeof reply !== 'object') return reply;
+    const out = {};
+    for (const [k, v] of Object.entries(reply)) {
+        if (!DEPLOYMENT_FIELDS.includes(k)) out[k] = v;
+    }
+    return out;
 }
 
 /// A cursor reply is kept whole -- dropping `id` and `ns` would not weaken the
@@ -86,12 +119,17 @@ async function main() {
     }
     const build = await client.db('admin').command({ buildInfo: 1 });
     const hello = await client.db('admin').command({ hello: 1 });
-    if (hello.setName) {
-        console.error(`:${PORT} is a member of replica set '${hello.setName}'. This corpus records what a\n` +
-            'standalone answers; a replica set answers several of these differently.');
+    // Records against a *replica set* now, and refuses a standalone -- the
+    // exact reverse of what it did until M4.5. This server advertises a replica
+    // set, so a standalone's answers are no longer the ones it owes: three of
+    // them differ, and the corpus was passing on them for the wrong reason.
+    if (!hello.setName) {
+        console.error(`:${PORT} is a standalone. This corpus records what a replica set answers,\n` +
+            'because that is what this server now calls itself. Start one with\n' +
+            `  mongod --port ${PORT} --replSet rs0 --dbpath <dir>   # then rs.initiate()`);
         process.exit(2);
     }
-    console.log(`recording against standalone mongod ${build.version} on :${PORT}`);
+    console.log(`recording against mongod ${build.version}, replica set '${hello.setName}', on :${PORT}`);
 
     const sources = fs.readdirSync(SRC_DIR).filter((f) => f.endsWith('.json'))
         .filter((f) => !ONLY || f === ONLY || f === ONLY + '.json')
@@ -134,7 +172,7 @@ async function record(client, src) {
                 },
             };
             try {
-                rec.expectResult = mask_cursor(mask(await db.command(structuredClone(op.command))));
+                rec.expectResult = mask_cursor(mask(strip_deployment(await db.command(structuredClone(op.command)))));
             } catch (e) {
                 // The code, not the message: mongod's write-concern messages
                 // name the deployment shape ("when a host is not replicated"),
