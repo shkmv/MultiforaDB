@@ -214,6 +214,11 @@ const Command = struct {
     /// and `{..., writeConcern: {bogus: 1}}` is IDLUnknownField while
     /// `{..., writeConcern: {w: 2}}` is IllegalOperation again. Malformed is
     /// still malformed; unhonourable stops mattering.
+    ///
+    /// The session fields are the exception, and measured as one:
+    /// `{commitTransaction: 1, txnNumber: "nope"}` is IllegalOperation where
+    /// the same field on an `insert` is TypeMismatch, so `reject_txn_fields`
+    /// skips its *shape* check too. Three consult sites, two policies.
     refuses_regardless: bool = false,
     /// Body field naming the target collection, when it is not the command's
     /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
@@ -301,7 +306,13 @@ const command_table = [_]Command{
     .{ .name = "listCollections", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_collections },
     // Writes: the target collection exclusively; create/drop take the
     // catalog exclusively (they mutate the maps).
-    .{ .name = "create", .kind = .write, .locks = .{ .catalog = .exclusive, .coll = .exclusive }, .write_concern = true, .handler = cmd_create },
+    .{
+        .name = "create",
+        .kind = .write,
+        .locks = .{ .catalog = .exclusive, .coll = .exclusive },
+        .write_concern = true,
+        .handler = cmd_create,
+    },
     // `drop` takes the catalog exclusively and **no collection lock**: it frees
     // the very Collection a lock would live in, and dispatch then unlocked the
     // freed memory. That was a use-after-free on an `Io.RwLock`, and under
@@ -314,14 +325,62 @@ const command_table = [_]Command{
     // holding it exclusively already keeps every one of them out. The
     // collection lock was buying exclusion that was already there, and paying
     // for it by locking an object about to cease existing.
-    .{ .name = "drop", .kind = .write, .locks = .{ .catalog = .exclusive }, .write_concern = true, .handler = cmd_drop },
-    .{ .name = "dropDatabase", .kind = .write, .locks = .{ .catalog = .exclusive }, .write_concern = true, .handler = cmd_drop_database },
-    .{ .name = "createIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_create_indexes },
-    .{ .name = "dropIndexes", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_drop_indexes },
-    .{ .name = "insert", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_insert },
-    .{ .name = "update", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_update },
-    .{ .name = "delete", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_delete },
-    .{ .name = "findAndModify", .kind = .write, .locks = .{ .catalog = .shared, .coll = .exclusive }, .write_concern = true, .handler = cmd_find_and_modify },
+    .{
+        .name = "drop",
+        .kind = .write,
+        .locks = .{ .catalog = .exclusive },
+        .write_concern = true,
+        .handler = cmd_drop,
+    },
+    .{
+        .name = "dropDatabase",
+        .kind = .write,
+        .locks = .{ .catalog = .exclusive },
+        .write_concern = true,
+        .handler = cmd_drop_database,
+    },
+    .{
+        .name = "createIndexes",
+        .kind = .write,
+        .locks = .{ .catalog = .shared, .coll = .exclusive },
+        .write_concern = true,
+        .handler = cmd_create_indexes,
+    },
+    .{
+        .name = "dropIndexes",
+        .kind = .write,
+        .locks = .{ .catalog = .shared, .coll = .exclusive },
+        .write_concern = true,
+        .handler = cmd_drop_indexes,
+    },
+    .{
+        .name = "insert",
+        .kind = .write,
+        .locks = .{ .catalog = .shared, .coll = .exclusive },
+        .write_concern = true,
+        .handler = cmd_insert,
+    },
+    .{
+        .name = "update",
+        .kind = .write,
+        .locks = .{ .catalog = .shared, .coll = .exclusive },
+        .write_concern = true,
+        .handler = cmd_update,
+    },
+    .{
+        .name = "delete",
+        .kind = .write,
+        .locks = .{ .catalog = .shared, .coll = .exclusive },
+        .write_concern = true,
+        .handler = cmd_delete,
+    },
+    .{
+        .name = "findAndModify",
+        .kind = .write,
+        .locks = .{ .catalog = .shared, .coll = .exclusive },
+        .write_concern = true,
+        .handler = cmd_find_and_modify,
+    },
     .{ .name = "listIndexes", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_list_indexes },
 };
 
@@ -333,6 +392,13 @@ const command_index = blk: {
     for (&command_table, 0..) |c, i| kvs[i] = .{ c.name, i };
     break :blk std.StaticStringMap(usize).initComptime(kvs);
 };
+
+/// The table entry for a name known at comptime to be in it. For a handler
+/// that needs its own entry: the alternative is passing the name as a literal,
+/// which drifts silently when the table is edited.
+fn command_for(comptime name: []const u8) *const Command {
+    return &command_table[comptime command_index.get(name).?];
+}
 
 pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const name = msg.command_name();
@@ -866,7 +932,6 @@ const ReadLevel = enum { local, majority, available, linearizable, snapshot };
 /// asked.
 fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
     const rc = msg.body.get("readConcern") orelse return false;
-    const arena = reply.arena_alloc();
 
     const pairs = switch (rc) {
         .doc => |d| d,
@@ -876,70 +941,14 @@ fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const C
             // `endSessionsFromClient` comment gives: a field path that differs
             // from the real server's is worse than an odd one.
             const owner = if (std.mem.eql(u8, cmd.name, "find")) "FindCommandRequest" else cmd.name;
-            const text = try std.fmt.allocPrint(
-                arena,
-                "BSON field '{s}.readConcern' is the wrong type '{s}', expected type 'object'",
-                .{ owner, rc.type_name() },
-            );
-            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            const field = try std.fmt.allocPrint(reply.arena_alloc(), "{s}.readConcern", .{owner});
+            try wrong_type_dynamic(reply, field, rc, "object");
             return true;
         },
     };
 
     var level: ?ReadLevel = null;
-    for (pairs) |pair| {
-        // `provenance` is how mongod labels where a concern came from, and it
-        // accepts one on the way in. `atClusterTime` and `afterClusterTime`
-        // are the causal-consistency fields; both are refused below, but as
-        // themselves rather than as unknown fields.
-        if (std.mem.eql(u8, pair.key, "provenance")) continue;
-        if (std.mem.eql(u8, pair.key, "afterClusterTime")) {
-            try reply.put_error(
-                @intFromEnum(ErrorCode.illegal_operation),
-                "IllegalOperation",
-                "Cannot specify afterClusterTime readConcern without replication enabled",
-            );
-            return true;
-        }
-        if (std.mem.eql(u8, pair.key, "atClusterTime")) {
-            try reply.put_error(
-                @intFromEnum(ErrorCode.invalid_options),
-                "InvalidOptions",
-                "atClusterTime field can be set only if level is equal to snapshot",
-            );
-            return true;
-        }
-        if (!std.mem.eql(u8, pair.key, "level")) {
-            const text = try std.fmt.allocPrint(
-                arena,
-                "BSON field 'readConcern.{s}' is an unknown field.",
-                .{pair.key},
-            );
-            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
-            return true;
-        }
-        const name = switch (pair.value) {
-            .string => |s| s,
-            else => {
-                const text = try std.fmt.allocPrint(
-                    arena,
-                    "BSON field 'readConcern.level' is the wrong type '{s}', expected type 'string'",
-                    .{pair.value.type_name()},
-                );
-                try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
-                return true;
-            },
-        };
-        level = std.meta.stringToEnum(ReadLevel, name) orelse {
-            const text = try std.fmt.allocPrint(
-                arena,
-                "Enumeration value '{s}' for field 'readConcern.level' is not a valid value.",
-                .{name},
-            );
-            try bad_value(reply, text);
-            return true;
-        };
-    }
+    if (try reject_bad_read_concern_shape(pairs, reply, &level)) return true;
 
     // An empty `readConcern` names no level, so it claims nothing and is
     // accepted everywhere -- measured, including on commands that support no
@@ -956,12 +965,13 @@ fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const C
     };
     if (!supported) {
         const text = try std.fmt.allocPrint(
-            arena,
+            reply.arena_alloc(),
             "Command {s} does not support {{ readConcern: {{ level: \"{s}\", " ++
-                "provenance: \"clientSupplied\" }} }} :: caused by :: read concern {s} not supported",
+                "provenance: \"clientSupplied\" }} }} :: caused by :: " ++
+                "read concern {s} not supported",
             .{ cmd.name, @tagName(want), @tagName(want) },
         );
-        try reply.put_error(@intFromEnum(ErrorCode.invalid_options), "InvalidOptions", text);
+        try invalid_arg(reply, text);
         return true;
     }
 
@@ -979,6 +989,65 @@ fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const C
     return false;
 }
 
+/// The first of `reject_bad_read_concern`'s three phases: what the document
+/// says, before anyone asks whether it can be honoured. Hands back the level
+/// it found, if it found one.
+fn reject_bad_read_concern_shape(
+    pairs: []const bson.Pair,
+    reply: *wire.Reply,
+    level: *?ReadLevel,
+) !bool {
+    const arena = reply.arena_alloc();
+    for (pairs) |pair| {
+        // `provenance` is how mongod labels where a concern came from, and it
+        // accepts one on the way in. `atClusterTime` and `afterClusterTime`
+        // are the causal-consistency fields; both are refused here, but as
+        // themselves rather than as unknown fields.
+        if (std.mem.eql(u8, pair.key, "provenance")) continue;
+        if (std.mem.eql(u8, pair.key, "afterClusterTime")) {
+            try reply.put_error(
+                @intFromEnum(ErrorCode.illegal_operation),
+                "IllegalOperation",
+                "Cannot specify afterClusterTime readConcern without replication enabled",
+            );
+            return true;
+        }
+        if (std.mem.eql(u8, pair.key, "atClusterTime")) {
+            try invalid_arg(
+                reply,
+                "atClusterTime field can be set only if level is equal to snapshot",
+            );
+            return true;
+        }
+        if (!std.mem.eql(u8, pair.key, "level")) {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "BSON field 'readConcern.{s}' is an unknown field.",
+                .{pair.key},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            return true;
+        }
+        const name = switch (pair.value) {
+            .string => |v| v,
+            else => {
+                try wrong_type(reply, "readConcern.level", pair.value, "string");
+                return true;
+            },
+        };
+        level.* = std.meta.stringToEnum(ReadLevel, name) orelse {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "Enumeration value '{s}' for field 'readConcern.level' is not a valid value.",
+                .{name},
+            );
+            try bad_value(reply, text);
+            return true;
+        };
+    }
+    return false;
+}
+
 /// Judges `writeConcern` and answers whether it wrote an error reply.
 ///
 /// Same shape as the read side and for the same reason: `{w: 2}` was accepted
@@ -989,118 +1058,31 @@ fn reject_bad_read_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const C
 /// "Command does not support writeConcern".
 fn reject_bad_write_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
     const wc = msg.body.get("writeConcern") orelse return false;
-    const arena = reply.arena_alloc();
 
     const pairs = switch (wc) {
         .doc => |d| d,
         else => {
-            const text = try std.fmt.allocPrint(
-                arena,
-                "BSON field '{s}.writeConcern' is the wrong type '{s}', expected type 'object'",
-                .{ cmd.name, wc.type_name() },
-            );
-            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            const arena = reply.arena_alloc();
+            const field = try std.fmt.allocPrint(arena, "{s}.writeConcern", .{cmd.name});
+            try wrong_type_dynamic(reply, field, wc, "object");
             return true;
         },
     };
 
     var w: ?bson.Value = null;
-    for (pairs) |pair| {
-        if (std.mem.eql(u8, pair.key, "w")) {
-            w = pair.value;
-            continue;
-        }
-        // `wtimeout` is not type-checked at all -- measured with a string, a
-        // bool, a double and a null, all accepted. It is a duration this
-        // server never waits out, so there is nothing to check it against.
-        if (std.mem.eql(u8, pair.key, "wtimeout")) continue;
-        if (std.mem.eql(u8, pair.key, "fsync")) continue;
-        if (std.mem.eql(u8, pair.key, "provenance")) continue;
-        if (std.mem.eql(u8, pair.key, "j")) {
-            switch (pair.value) {
-                .bool, .int32, .int64, .double => continue,
-                else => {
-                    const text = try std.fmt.allocPrint(
-                        arena,
-                        "BSON field 'WriteConcernOptions.j' is the wrong type '{s}', " ++
-                            "expected types '[decimal, int, bool, long, double]'",
-                        .{pair.value.type_name()},
-                    );
-                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
-                    return true;
-                },
-            }
-        }
-        const text = try std.fmt.allocPrint(
-            arena,
-            "BSON field 'WriteConcernOptions.{s}' is an unknown field.",
-            .{pair.key},
-        );
-        try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
-        return true;
-    }
+    if (try reject_bad_write_concern_fields(pairs, reply, &w)) return true;
 
     // The numeric range is part of parsing, so it is judged before the command
     // is asked whether it takes a write concern at all.
     var acknowledgements: ?i64 = null;
-    if (w) |v| switch (v) {
-        .int32, .int64, .double => {
-            // Truncated toward zero before anything is judged, and measured
-            // that way rather than assumed: `w: 1.9` is accepted, `w: 2.0` is
-            // not, `w: -0.5` is accepted, and the out-of-range message quotes
-            // the *truncated* value ("found: 51" for 51.5). A count of
-            // acknowledgements is an integer, and mongod makes one first.
-            const raw: f64 = switch (v) {
-                .int32 => |x| @floatFromInt(x),
-                .int64 => |x| @floatFromInt(x),
-                .double => |x| x,
-                else => unreachable,
-            };
-            // NaN fails every comparison, so it is caught by the negated test
-            // rather than by a range it could pass.
-            const n: i64 = if (raw >= -9e18 and raw <= 9e18) @intFromFloat(@trunc(raw)) else 51;
-            if (n < 0 or n > 50) {
-                const text = try std.fmt.allocPrint(
-                    arena,
-                    "w has to be a non-negative number and not greater than 50; found: {d}",
-                    .{n},
-                );
-                try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
-                return true;
-            }
-            acknowledgements = n;
-        },
-        .string, .null => {},
-        // A document is a tagged write concern. Measured: a standalone accepts
-        // one with tags in it and refuses an empty one, which reads as odd
-        // until you notice it is a parse rule rather than a deployment one.
-        .doc => |d| if (d.len == 0) {
-            try reply.put_error(
-                @intFromEnum(ErrorCode.failed_to_parse),
-                "FailedToParse",
-                "tagged write concern requires tags",
-            );
-            return true;
-        },
-        else => {
-            const text = try std.fmt.allocPrint(
-                arena,
-                "w has to be a number, string, or object; found: {s}",
-                .{v.type_name()},
-            );
-            try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
-            return true;
-        },
-    };
+    if (w) |v| {
+        if (try reject_bad_w(v, reply, &acknowledgements)) return true;
+    }
 
     if (cmd.refuses_regardless) return false;
 
     if (!cmd.write_concern) {
-        try reply.put_error(
-            @intFromEnum(ErrorCode.invalid_options),
-            "InvalidOptions",
-            "Command does not support writeConcern",
-        );
+        try invalid_arg(reply, "Command does not support writeConcern");
         return true;
     }
 
@@ -1121,12 +1103,110 @@ fn reject_bad_write_concern(msg: *wire.Message, reply: *wire.Reply, cmd: *const 
     };
     if (!std.mem.eql(u8, mode, "majority")) {
         const text = try std.fmt.allocPrint(
-            arena,
+            reply.arena_alloc(),
             "cannot use non-majority 'w' mode \"{s}\" when a host is not a member of a replica set",
             .{mode},
         );
         try bad_value(reply, text);
         return true;
+    }
+    return false;
+}
+
+/// The field grammar: which keys may appear and what types they may hold.
+/// Hands back `w`, which is judged separately because its rule is its own.
+fn reject_bad_write_concern_fields(
+    pairs: []const bson.Pair,
+    reply: *wire.Reply,
+    w: *?bson.Value,
+) !bool {
+    for (pairs) |pair| {
+        if (std.mem.eql(u8, pair.key, "w")) {
+            w.* = pair.value;
+            continue;
+        }
+        // `wtimeout` is not type-checked at all -- measured with a string, a
+        // bool, a double and a null, all accepted. It is a duration this
+        // server never waits out, so there is nothing to check it against.
+        if (std.mem.eql(u8, pair.key, "wtimeout")) continue;
+        if (std.mem.eql(u8, pair.key, "fsync")) continue;
+        if (std.mem.eql(u8, pair.key, "provenance")) continue;
+        if (std.mem.eql(u8, pair.key, "j")) {
+            switch (pair.value) {
+                .bool, .int32, .int64, .double => continue,
+                else => {
+                    // Not `wrong_type`: mongod lists the accepted types here,
+                    // plural, where every other field names one.
+                    const text = try std.fmt.allocPrint(
+                        reply.arena_alloc(),
+                        "BSON field 'WriteConcernOptions.j' is the wrong type '{s}', " ++
+                            "expected types '[decimal, int, bool, long, double]'",
+                        .{pair.value.type_name()},
+                    );
+                    const code = @intFromEnum(ErrorCode.type_mismatch);
+                    try reply.put_error(code, "TypeMismatch", text);
+                    return true;
+                },
+            }
+        }
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "BSON field 'WriteConcernOptions.{s}' is an unknown field.",
+            .{pair.key},
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+        return true;
+    }
+    return false;
+}
+
+/// `w` alone: a count, a mode, or a tag set. Hands back the count when it is
+/// one, so the caller can ask whether this deployment can reach it.
+fn reject_bad_w(v: bson.Value, reply: *wire.Reply, acknowledgements: *?i64) !bool {
+    switch (v) {
+        .int32, .int64, .double => {
+            // Truncated toward zero before anything is judged, and measured
+            // that way rather than assumed: `w: 1.9` is accepted, `w: 2.0` is
+            // not, `w: -0.5` is accepted, and the out-of-range message quotes
+            // the *truncated* value ("found: 51" for 51.5). A count of
+            // acknowledgements is an integer, and mongod makes one first.
+            const raw: f64 = switch (v) {
+                .int32 => |x| @floatFromInt(x),
+                .int64 => |x| @floatFromInt(x),
+                .double => |x| x,
+                else => unreachable,
+            };
+            // NaN fails every comparison, so it is caught by the negated test
+            // rather than by a range it could pass.
+            const n: i64 = if (raw >= -9e18 and raw <= 9e18) @intFromFloat(@trunc(raw)) else 51;
+            if (n < 0 or n > 50) {
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "w has to be a non-negative number and not greater than 50; found: {d}",
+                    .{n},
+                );
+                try failed_to_parse(reply, text);
+                return true;
+            }
+            acknowledgements.* = n;
+        },
+        .string, .null => {},
+        // A document is a tagged write concern. Measured: a standalone accepts
+        // one with tags in it and refuses an empty one, which reads as odd
+        // until you notice it is a parse rule rather than a deployment one.
+        .doc => |d| if (d.len == 0) {
+            try failed_to_parse(reply, "tagged write concern requires tags");
+            return true;
+        },
+        else => {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "w has to be a number, string, or object; found: {s}",
+                .{v.type_name()},
+            );
+            try failed_to_parse(reply, text);
+            return true;
+        },
     }
     return false;
 }
@@ -1149,7 +1229,7 @@ fn reject_bad_session_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const
 /// different name -- and it is reproduced rather than tidied, because a name
 /// that differs from the real server's is worse than an odd one.
 fn cmd_end_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    return judge_session_list(msg, reply, "endSessions");
+    return judge_session_list(msg, reply, command_for("endSessions"));
 }
 
 /// `refreshSessions` keeps a session alive past its idle timeout. There is no
@@ -1161,7 +1241,7 @@ fn cmd_end_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 /// about the wrong server: CommandNotFound was called honest because no driver
 /// calls this, which is true of us and not of mongod, where it answers.
 fn cmd_refresh_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    return judge_session_list(msg, reply, "refreshSessions");
+    return judge_session_list(msg, reply, command_for("refreshSessions"));
 }
 
 /// The shared body of `endSessions` and `refreshSessions`, which differ only
@@ -1169,21 +1249,21 @@ fn cmd_refresh_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
 /// member and the bare command name for the array itself. Both are reproduced
 /// rather than tidied -- a field path that differs from the real server's is
 /// worse than an odd one.
-fn judge_session_list(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !void {
+fn judge_session_list(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !void {
     const arena = reply.arena_alloc();
-    const sessions = switch (msg.body.get(cmd).?) {
+    // The command's own name, from the table dispatch already matched, so the
+    // two derived field paths cannot drift from the entry that routed here.
+    const name = cmd.name;
+    const sessions = switch (msg.body.get(name).?) {
         .array => |a| a,
         else => |v| {
-            const text = try std.fmt.allocPrint(
-                arena,
-                "BSON field '{s}.{s}' is the wrong type '{s}', expected type 'array'",
-                .{ cmd, cmd, v.type_name() },
-            );
-            return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            const field = try std.fmt.allocPrint(arena, "{s}.{s}", .{ name, name });
+            return wrong_type_dynamic(reply, field, v, "array");
         },
     };
+    if (sessions.len == 0) return reply.put_ok();
 
-    const prefix = try std.fmt.allocPrint(arena, "BSON field '{s}.{s}FromClient", .{ cmd, cmd });
+    const prefix = try std.fmt.allocPrint(arena, "BSON field '{s}.{s}FromClient", .{ name, name });
     for (sessions, 0..) |entry, i| {
         if (try reject_bad_session_entry(entry, i, prefix, reply)) return;
     }
@@ -1206,18 +1286,13 @@ fn cmd_start_session(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     // the UUID the field is typed as, and 16 random bytes are not one.
     uuid[6] = (uuid[6] & 0x0f) | 0x40;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    const owned = try reply.arena_alloc().dupe(u8, &uuid);
-    try reply.put("id", .{ .doc = try dup_pairs(reply, &.{
-        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = owned } } },
+    // `copy_pairs` deep-copies into the arena, which is what makes handing it
+    // a stack array safe: the reply outlives this frame and the bytes move.
+    try reply.put("id", .{ .doc = try bson.copy_pairs(reply.arena_alloc(), &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     }) });
     try reply.put("timeoutMinutes", .{ .int32 = 30 });
     try reply.put_ok();
-}
-
-/// A reply's arena outlives the stack frame that built the pairs; a literal
-/// slice of them does not.
-fn dup_pairs(reply: *wire.Reply, pairs: []const bson.Pair) ![]const bson.Pair {
-    return reply.arena_alloc().dupe(bson.Pair, pairs);
 }
 
 /// One element of `endSessions`. Answers whether an error reply was written.
