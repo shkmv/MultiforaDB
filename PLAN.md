@@ -527,7 +527,7 @@ as a divergence to be measured against `isolation.json`, not papered over.
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
 | M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters` (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (51), `tests/spec/operators/` 0 fail (125) and `tests/spec/indexes/` 0 fail (48), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
 | M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **57/57**, recorded from a standalone mongod 8.3.7; the pinned scorecard did not move, and §6 says why that was a surprise |
-| M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7) | the 104 failpoint-free cases in `source/transactions/`, with the runner told its topology |
+| M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7); the retryable-write half is reviewed in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` and lands *with* the advertisement, not before it | a **raw-wire corpus** for retryable writes — 31 of the 35 upstream files need a failpoint and none runs on `single`, and the driver owns `txnNumber` so `run.js` cannot express a retry — then the 104 failpoint-free cases in `source/transactions/` |
 | M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
 | M6 | **Admin/ops commands** | dbStats, collStats, serverStatus, ping, buildInfo, listDatabases filters, dropDatabase durability (log it) | mongosh UX smoke; e2e green |
 | M7 | **Auth** | SCRAM-SHA-1/256, user management commands | auth spec suite (subset) green |
@@ -1442,6 +1442,38 @@ has to be its own commit with its own re-recorded scorecard.
   one-at-a-time invariant (`db.zig:199`) — the same objection that kept
   `$lookup` out of M2.5's first cut and that `$out`/`$merge` raised in A6.
   Three milestones have now hit it; it is one decision, not three.
+- **M4.5 retryable writes** — *reviewed, see
+  `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md`.* Measured over raw OP_MSG,
+  because the driver replaces `lsid` with its own implicit session and owns
+  `txnNumber`, so the feature cannot be observed through it at all.
+
+  Four things the review settled, each of which changes what has to be built:
+  - **They cannot land before the advertisement.** M4's review had them first
+    in a sequence; measured, a standalone refuses `txnNumber`, so the client
+    that could exercise them is the client the handshake already told not to
+    try. They are one change with the `hello` change, not two.
+  - **The key is `(lsid, txnNumber, stmtId)` and the command's content is no
+    part of it.** The same pair carrying a *different command* — a `delete`
+    where the first was an `insert` — replays the insert's result. A retry is
+    not recognised, it is assumed from the key. `findAndModify` is the one
+    exception, checking compatibility and answering Location40608.
+  - **mongod stores a pointer into the oplog, not the results**, reaped by
+    session age (30 minutes), which is why its table is bounded by live
+    sessions rather than by writes. The analogous shape here is a catalog
+    section rather than a log-only record: our log is truncated at each
+    checkpoint, so a log-only table would lose a session's record at a
+    checkpoint boundary — a correctness cliff wearing a performance
+    parameter's clothes.
+  - **A failed statement is not recorded**, and a `txnNumber` below the
+    highest seen is TransactionTooOld (225) whether or not it was ever used.
+
+  And the gate is worse than the transaction row's: **31 of the 35 upstream
+  files need `configureFailPoint`** and none runs on `single`, because a
+  retryable write is about a lost acknowledgement and you cannot produce one
+  without injecting the failure. The wire fact — the same key arriving twice —
+  *is* reproducible by hand, but not through `run.js`, which drives the real
+  driver. So this row needs a raw-wire corpus, a fifth harness beside the four
+  recorded ones. It is the largest unpriced item in M4.5.
 - **M5 change streams**: resume-token design (log seq), live fan-out,
   durability of the resume point.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
