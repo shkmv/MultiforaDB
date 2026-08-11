@@ -354,6 +354,46 @@ pub const Reply = struct {
     }
 };
 
+/// Serialize `reply` into `out` as the answer to `msg`, or report that there is
+/// none to send.
+///
+/// Answers `false` when the request set `moreToCome`. That is fire-and-forget: the
+/// driver will not read a reply, so sending one leaves it unread in the socket and
+/// every later command on that connection reads the wrong one. The command still
+/// runs -- only the reply is suppressed.
+///
+/// This is not an obscure corner. The Node driver sends `endSessions` with
+/// `writeConcern: {w: 0}` when a client closes, and every unacknowledged write uses
+/// the same mechanism. Ignoring the flag desynced the connection on first use,
+/// which surfaced as an unrelated-looking timeout on the *next* command:
+///
+///   insert crud-v1.coll ... Command failed, durationMS: 8004,
+///   failure: 'connection 2 to 127.0.0.1:27222 timed out'
+///
+/// The engine was answering in microseconds the whole time; the driver was waiting
+/// for a reply it had already been sent, out of order.
+///
+/// Here rather than in each front-end because it is a property of the protocol,
+/// not of the transport -- and because the request id must only advance when a
+/// reply is actually sent, which a caller that has to remember both rules will
+/// eventually get wrong in one of them.
+pub fn finish(
+    gpa: std.mem.Allocator,
+    msg: *const Message,
+    reply: *Reply,
+    request_id: u32,
+    out: *std.ArrayListUnmanaged(u8),
+) !bool {
+    if (msg.op_code == op_code_msg and msg.more_to_come()) return false;
+    out.clearRetainingCapacity();
+    if (msg.op_code == op_code_query) {
+        try write_reply_query(gpa, request_id, msg.request_id, reply.pairs.items, out);
+    } else {
+        try reply.build(gpa, request_id, msg.request_id, out);
+    }
+    return true;
+}
+
 /// Write the 16-byte message header with a zero length placeholder. Returns
 /// the offset `end_message` needs to patch the length in.
 fn begin_message(

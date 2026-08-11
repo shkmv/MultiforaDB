@@ -34,6 +34,45 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run multiforadb server");
     run_step.dependOn(&run_cmd.step);
 
+    // The browser front-end. A second root beside src/main.zig, not a variant of
+    // it: std.Io.Threaded compiles networking out on WASI, so a root that
+    // reaches src/server.zig cannot build for this target at all. src/wasm.zig
+    // therefore imports the engine directly and never the server.
+    //
+    // Its own target, so `zig build wasm` needs no -Dtarget and the native
+    // default stays ReleaseFast. Single-threaded because there is nothing to
+    // schedule in a tab and because std.heap.WasmAllocator is defined only for
+    // single-threaded builds. Reactor rather than command exec model: the module
+    // has no main to run, it exports functions and waits to be called.
+    const wasm_mod = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+        // ReleaseSmall, not ReleaseFast: src/assert.zig is always on regardless
+        // of mode, and outside ReleaseFast the pager also arms its stable-image
+        // check -- which is a no-op under buffer backing, so the better
+        // assertion messages cost nothing here.
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+    });
+    const wasm = b.addExecutable(.{
+        .name = "multiforadb",
+        .root_module = wasm_mod,
+    });
+    // Reactor, and *not* `entry = .disabled` on top of it. The reactor model is
+    // already the no-main model; disabling the entry as well strips the
+    // `_initialize` export that reactor exists to provide, and a WASI host then
+    // refuses to service any import ("wasi.start() has not been called") because
+    // nothing ever told it the instance was live.
+    wasm.rdynamic = true;
+    wasm.wasi_exec_model = .reactor;
+    const install_wasm = b.addInstallFileWithDir(
+        wasm.getEmittedBin(),
+        .{ .custom = "../web/public" },
+        "multiforadb.wasm",
+    );
+    const wasm_step = b.step("wasm", "Build the WebAssembly module for the browser playground");
+    wasm_step.dependOn(&install_wasm.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,

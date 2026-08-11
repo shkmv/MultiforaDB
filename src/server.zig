@@ -203,57 +203,35 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
 
         reply.reset();
 
-        commands.dispatch(&ctx, &msg, &reply) catch |err| {
-            // Discard any partial reply (the client would read the first
-            // ok field, which may already say 1) and send a clean error.
+        // The envelope -- dispatch, the partial-reply discard, the write-concern
+        // and cluster-time fields -- is `commands.execute`, so this front-end and the
+        // wasm one cannot answer the same command differently. What is left here
+        // is the logging, which is the part that legitimately differs: this one
+        // has a connection to name.
+        if (commands.execute(&ctx, &msg, &reply)) |err| {
             std.debug.print("multiforadb: dispatch error on conn {d} cmd {s}: {s}\n", .{
                 connection_id,
                 msg.command_name(),
                 @errorName(err),
             });
-            reply.pairs.clearRetainingCapacity();
-            reply.put_error(
-                @intFromEnum(commands.ErrorCode.internal_error),
-                "InternalError",
-                "internal error",
-            ) catch return;
-        };
-        // One place, after every path through dispatch including the ones that
-        // wrote an error: measured, a replica set puts these on an error reply
-        // too, so they belong to the envelope rather than to any result.
-        commands.add_write_concern_error(&ctx, &reply) catch {};
-        commands.add_cluster_time(&ctx, &reply) catch {};
+        }
 
-        // An OP_MSG request with moreToCome set is fire-and-forget: the driver
-        // will not read a reply, so sending one leaves it unread in the socket
-        // and every later command on this connection reads the wrong one. The
-        // command still runs -- only the reply is suppressed.
-        //
-        // This is not an obscure corner. The Node driver sends `endSessions`
-        // with `writeConcern: {w: 0}` when a client closes, and every
-        // unacknowledged write uses the same mechanism. Ignoring the flag
-        // desynced the connection on first use, which surfaced as an
-        // unrelated-looking timeout on the *next* command:
-        //
-        //   insert crud-v1.coll ... Command failed, durationMS: 8004,
-        //   failure: 'connection 2 to 127.0.0.1:27222 timed out'
-        //
-        // The engine was answering in microseconds the whole time; the driver
-        // was waiting for a reply it had already been sent, out of order.
-        if (msg.op_code == wire.op_code_msg and msg.more_to_come()) continue;
-
-        out_buf.clearRetainingCapacity();
-        const built = if (msg.op_code == wire.op_code_query)
-            wire.write_reply_query(server.gpa, reply_request_id, msg.request_id, reply.pairs.items, &out_buf)
-        else
-            reply.build(server.gpa, reply_request_id, msg.request_id, &out_buf);
-        built catch |err| {
+        // False means the request set `moreToCome` and there is nothing to send;
+        // see `wire.finish` for why answering anyway desyncs the connection.
+        const sending = wire.finish(
+            server.gpa,
+            &msg,
+            &reply,
+            reply_request_id,
+            &out_buf,
+        ) catch |err| {
             std.debug.print("multiforadb: reply build error on conn {d}: {s}\n", .{
                 connection_id,
                 @errorName(err),
             });
             return;
         };
+        if (!sending) continue;
         reply_request_id +%= 1;
         writer.interface.writeAll(out_buf.items) catch |err| {
             std.debug.print("multiforadb: write error on conn {d}: {s}\n", .{

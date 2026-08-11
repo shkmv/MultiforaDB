@@ -866,6 +866,45 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     return result;
 }
 
+/// Run one command and complete its reply's envelope.
+///
+/// Everything a front-end must do around `dispatch` and must not get wrong: the
+/// partial-reply discard when dispatch fails, and the two envelope fields that
+/// belong on *every* reply including error ones.
+///
+/// It lives here rather than in either front-end because there are two of them --
+/// `src/server.zig` over TCP and `src/wasm.zig` in a browser -- and PLAN D1 has a
+/// third coming in the C API. Written once per front-end, the sequence had already
+/// drifted: the wasm copy reported `@errorName(err)` where the server reports
+/// `"internal error"`. A divergence here means the same command answered
+/// differently depending on how the bytes arrived, which is the one thing a second
+/// front-end must never introduce.
+///
+/// Returns the error dispatch failed with -- already turned into an error reply --
+/// rather than logging it, because that is the part the front-ends legitimately do
+/// differently: the server names the connection, the browser has no connection to
+/// name.
+pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
+    var failed: ?anyerror = null;
+    dispatch(ctx, msg, reply) catch |err| {
+        failed = err;
+        // Discard any partial reply -- the client would read the first `ok`
+        // field, which may already say 1 -- and answer one clean error.
+        reply.pairs.clearRetainingCapacity();
+        reply.put_error(
+            @intFromEnum(ErrorCode.internal_error),
+            "InternalError",
+            "internal error",
+        ) catch {};
+    };
+    // After every path through dispatch including the ones that wrote an error:
+    // measured, a replica set puts these on an error reply too, so they belong to
+    // the envelope rather than to any result.
+    add_write_concern_error(ctx, reply) catch {};
+    add_cluster_time(ctx, reply) catch {};
+    return failed;
+}
+
 /// Claim the session a `txnNumber` names, or write the refusal. Answers whether
 /// dispatch is done.
 ///
@@ -2614,8 +2653,15 @@ fn find_feed(
     // Documents needed to fill the page, counting the skipped prefix; 0 means
     // unbounded. Only an index-ordered scan may stop there.
     const page_end: usize = if (req.limit == 0) 0 else blk: {
+        // Both cast, and both fall back to unbounded when they do not fit. On a
+        // 64-bit target `usize` is `u64` and neither cast can fail, so this is the
+        // same arithmetic it always was; on a 32-bit one a `skip` or `limit` past
+        // 4 billion means "do not stop early", which is slower and never wrong.
+        // `req.limit` was added at `u64` and assigned to a `usize`, which only ever
+        // type-checked because the two happened to be the same width.
         const skip_usize = std.math.cast(usize, req.skip) orelse break :blk 0;
-        break :blk skip_usize +| req.limit;
+        const limit_usize = std.math.cast(usize, req.limit) orelse break :blk 0;
+        break :blk skip_usize +| limit_usize;
     };
     // Lives only until `find_source` copies what it needs into `arena`.
     var matched: std.ArrayListUnmanaged(u64) = .empty;
@@ -2668,9 +2714,18 @@ fn find_source(
     shape: SourceShape,
 ) !cursor.Source {
     const c = coll orelse return .{ .offsets = .{ .items = &.{} } };
+
+    // A slice index is `usize` and `skip` is `u64`. The two are the same width on a
+    // 64-bit target, which is why neither of the two slicings below ever needed
+    // saying until 32-bit entered the picture. Saturating at `maxInt` rather than at
+    // either length keeps one cast for both: a skip that does not fit `usize` is
+    // larger than any list this can be holding, so both comparisons take their else
+    // branch and skip everything -- which is the same answer.
+    const skip: usize = std.math.cast(usize, shape.skip) orelse std.math.maxInt(usize);
+
     if (shape.sort_keys.len == 0 or shape.index_sorted) {
         // Already in the order the client asked for, so skip is a slice.
-        const rest = if (shape.skip < matched.len) matched[shape.skip..] else &.{};
+        const rest = if (skip < matched.len) matched[skip..] else &.{};
         return .{ .offsets = .{ .items = try arena.allocator().dupe(u64, rest) } };
     }
 
@@ -2683,7 +2738,7 @@ fn find_source(
     } else {
         try query.sort_docs(reply_arena, tree_docs.items, shape.sort_keys);
     }
-    const rest = if (shape.skip < tree_docs.items.len) tree_docs.items[shape.skip..] else &.{};
+    const rest = if (skip < tree_docs.items.len) tree_docs.items[skip..] else &.{};
     return buffered_source(arena.allocator(), rest);
 }
 
