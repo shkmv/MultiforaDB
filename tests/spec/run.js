@@ -476,7 +476,14 @@ function unmetRequirement(reqs, server) {
         const why = [];
         if (r.minServerVersion && cmpVersion(server.version, r.minServerVersion) < 0) why.push(`needs server >= ${r.minServerVersion}`);
         if (r.maxServerVersion && cmpVersion(server.version, r.maxServerVersion) > 0) why.push(`needs server <= ${r.maxServerVersion}`);
-        if (r.topologies && !r.topologies.includes('single')) why.push(`needs topology ${r.topologies.join('/')}`);
+        // The topology this server actually presents, not a constant. It was
+        // `single` from the beginning and stayed `single` through M4.5's
+        // advertisement, which is why every transaction file went on skipping
+        // for a reason that had stopped being true -- the M4 review noticed the
+        // hardcoding and the advertisement is what invalidated it.
+        if (r.topologies && !r.topologies.some((t) => server.topologies.includes(t))) {
+            why.push(`needs topology ${r.topologies.join('/')}`);
+        }
         if (r.auth === true) why.push('needs auth (M7)');
         if (r.csfle) why.push('needs csfle');
         if (r.serverless === 'require') why.push('needs serverless');
@@ -898,7 +905,16 @@ function checkError(exp, err, entities, where) {
     await harness.connect();
     const bi = await harness.db('admin').command({ buildInfo: 1 }).catch(() => ({ version: '0.0.0' }));
     const hello = await harness.db('admin').command({ hello: 1 }).catch(() => ({}));
-    const server = { version: bi.version || '0.0.0', maxWireVersion: hello.maxWireVersion };
+    // `single` unless the handshake says otherwise. A server that answers
+    // `setName` is a replica set to every driver, so it is one to the suite's
+    // requirement filter too -- and `single` stays in the list because a
+    // one-node set satisfies anything written for a standalone.
+    const topologies = hello.setName ? ['replicaset', 'single'] : ['single'];
+    const server = {
+        version: bi.version || '0.0.0',
+        maxWireVersion: hello.maxWireVersion,
+        topologies,
+    };
 
     const results = [];
     let died = null;

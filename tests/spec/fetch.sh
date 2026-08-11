@@ -26,7 +26,10 @@ rm -rf "$DEST"
 mkdir -p "$DEST"
 cd "$DEST"
 
-# Sparse + depth 1: the full history is ~100 MB and we need two directories.
+# Sparse + depth 1: the full history is ~100 MB and we need three directories.
+# `transactions/` joined them for M4: the lock-model review asks how many of its
+# cases this server can now even attempt, and that is a count rather than an
+# estimate only if the files are here.
 git init -q .
 git remote add origin "$SPEC_REPO"
 git config core.sparseCheckout true
@@ -34,6 +37,7 @@ mkdir -p .git/info
 cat > .git/info/sparse-checkout <<'EOF'
 source/crud/tests/
 source/unified-test-format/
+source/transactions/tests/
 EOF
 
 echo "fetching $SPEC_COMMIT ..."

@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	229 pass	62 fail	196 skip	175 files	0 errored
+total	234 pass	65 fail	188 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -26,10 +26,10 @@ aggregate-collation.json	0	1	0
 aggregate-let.json	0	2	2
 aggregate-merge-errorResponse.json	0	0	1
 aggregate-merge.json	5	0	0
-aggregate-out-readConcern.json	0	0	4
+aggregate-out-readConcern.json	3	1	0
 aggregate-out.json	2	0	0
 aggregate-rawdata.json	1	0	1
-aggregate-write-readPreference.json	0	0	4
+aggregate-write-readPreference.json	2	0	2
 aggregate.json	5	0	2
 bulkWrite-arrayFilters.json	3	0	0
 bulkWrite-collation.json	0	2	0
@@ -88,7 +88,7 @@ countDocuments-comment.json	2	0	1
 countDocuments-rawdata.json	1	0	1
 create-null-ids.json	0	6	1
 db-aggregate-rawdata.json	0	1	1
-db-aggregate-write-readPreference.json	0	0	4
+db-aggregate-write-readPreference.json	0	2	2
 db-aggregate.json	0	2	0
 deleteMany-collation.json	0	1	0
 deleteMany-comment.json	2	0	1
@@ -204,9 +204,10 @@ aggregate-let.json	FAIL	Aggregate with let option unsupported (server-side error
 aggregate-let.json	SKIP	Aggregate to collection with let option	needs server >= 5.0
 aggregate-let.json	FAIL	Aggregate to collection with let option unsupported (server-side error)	aggregate: expected an error, the operation succeeded
 aggregate-merge-errorResponse.json	SKIP	aggregate $merge DuplicateKey error is accessible	needs server >= 5.1
-aggregate-out-readConcern.json	SKIP	*	needs topology replicaset/sharded
+aggregate-out-readConcern.json	FAIL	readConcern linearizable with out stage	aggregate: expected an error, the operation succeeded
 aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
-aggregate-write-readPreference.json	SKIP	*	needs topology replicaset/sharded/load-balanced
+aggregate-write-readPreference.json	SKIP	Aggregate with $out includes read preference for 5.0+ server	needs server >= 5.0
+aggregate-write-readPreference.json	SKIP	Aggregate with $merge includes read preference for 5.0+ server	needs server >= 5.0
 aggregate.json	SKIP	aggregate with a document comment - pre 4.4	needs server <= 4.2.99
 aggregate.json	SKIP	aggregate with comment does not set comment on getMore - pre 4.4	needs server <= 4.3.99
 bulkWrite-collation.json	FAIL	BulkWrite with delete operations and collation	bulkWrite.deletedCount: expected 4, got 0
@@ -289,9 +290,12 @@ create-null-ids.json	FAIL	inserting _id with type null via updateMany	countDocum
 create-null-ids.json	FAIL	inserting _id with type null via replaceOne	countDocuments: expected 1, got 0
 create-null-ids.json	FAIL	inserting _id with type null via bulkWrite	countDocuments: expected 1, got 0
 create-null-ids.json	SKIP	inserting _id with type null via clientBulkWrite	needs server >= 8.0
-db-aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0, needs topology replicaset
+db-aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
 db-aggregate-rawdata.json	FAIL	Aggregate with rawData option on less than 8.2.0 - ignore argument	MongoServerError: command requires a collection name
-db-aggregate-write-readPreference.json	SKIP	*	needs topology replicaset
+db-aggregate-write-readPreference.json	SKIP	Database-level aggregate with $out includes read preference for 5.0+ server	needs server >= 5.0
+db-aggregate-write-readPreference.json	FAIL	Database-level aggregate with $out omits read preference for pre-5.0 server	MongoServerError: command requires a collection name
+db-aggregate-write-readPreference.json	SKIP	Database-level aggregate with $merge includes read preference for 5.0+ server	needs server >= 5.0
+db-aggregate-write-readPreference.json	FAIL	Database-level aggregate with $merge omits read preference for pre-5.0 server	MongoServerError: command requires a collection name
 db-aggregate.json	FAIL	Aggregate with $listLocalSessions	MongoServerError: command requires a collection name
 db-aggregate.json	FAIL	Aggregate with $listLocalSessions and allowDiskUse	MongoServerError: command requires a collection name
 deleteMany-collation.json	FAIL	DeleteMany when many documents match with collation	deleteMany.deletedCount: expected 2, got 0
