@@ -165,6 +165,25 @@ pub const Session = struct {
         };
     }
 
+    /// One recorded statement, for the two places that have to write the table
+    /// out: the log record a command appends beside its writes, and the catalog
+    /// section a checkpoint writes. Both read it, neither may see the offsets
+    /// `Statement` stores it with.
+    pub const Recorded = struct { stmt_id: i32, outcome: Outcome };
+
+    pub fn count(self: *const Session) usize {
+        return self.statements.items.len;
+    }
+
+    pub fn at(self: *const Session, i: usize) Recorded {
+        const st = self.statements.items[i];
+        return .{ .stmt_id = st.stmt_id, .outcome = .{
+            .n = st.n,
+            .n_modified = st.n_modified,
+            .doc = self.docs.items[st.doc_off..][0..st.doc_len],
+        } };
+    }
+
     /// Forget everything recorded, which is what a higher transaction number
     /// does. Capacity is kept, so the charge against the budget does not move.
     fn forget(self: *Session) void {
@@ -293,7 +312,13 @@ pub const Table = struct {
         assert_msg(s.busy, "a session was reserved against without being checked out");
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        return self.take_room(s, count, doc_bytes);
+    }
 
+    /// The body of `reserve`, with the mutex already held. `restore` shares it,
+    /// which is what keeps an open's accounting the same accounting a running
+    /// server does rather than a second copy of it. Caller holds the mutex.
+    fn take_room(self: *Table, s: *Session, count: u32, doc_bytes: usize) ReserveError!void {
         assert(s.footprint() == s.charged);
         const statements_need = s.statements.items.len + count;
         const docs_need = s.docs.items.len + doc_bytes;
@@ -320,6 +345,12 @@ pub const Table = struct {
     /// already taken the room, and the assertions below are what say so.
     pub fn record(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
         assert_msg(s.busy, "a statement was recorded without checking the session out");
+        self.write(s, stmt_id, outcome);
+    }
+
+    /// The body of `record`, without the check-out assertion, so `restore` can
+    /// use it during an open when nothing is checked out at all.
+    fn write(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
         const hit = s.seek(stmt_id);
         assert_msg(!hit.found, "a statement was recorded twice under one transaction number");
         assert_msg(
@@ -365,6 +396,54 @@ pub const Table = struct {
             reaped += 1;
         }
         return reaped;
+    }
+
+    /// Put a session back as an open found it: from the catalog section a
+    /// checkpoint wrote, or from a log record replayed on top of that.
+    ///
+    /// Not `checkout`: nothing is claimed, no transaction number is refused,
+    /// and no `busy` flag is set. An open is replaying history, and history
+    /// does not get to be rejected -- a number *below* what is already restored
+    /// is simply an older record, and the newer one already won.
+    ///
+    /// The whole record is handed over at once so a partially restored session
+    /// cannot exist: `reserve` takes the room before anything is written into
+    /// it, exactly as the live path does.
+    pub fn restore(
+        self: *Table,
+        io: std.Io,
+        id: Id,
+        txn: i64,
+        last_use_ms: i64,
+        stmts: []const Session.Recorded,
+    ) CheckoutError!void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const s = try self.entry(id, txn, last_use_ms);
+        assert_msg(!s.busy, "a session was restored while a command held it");
+        if (txn < s.txn_number) return;
+        if (txn > s.txn_number) {
+            s.forget();
+            s.txn_number = txn;
+        }
+        if (last_use_ms > s.last_use_ms) s.last_use_ms = last_use_ms;
+        var doc_bytes: usize = 0;
+        for (stmts) |st| doc_bytes += st.outcome.doc.len;
+        try self.take_room(s, @intCast(stmts.len), doc_bytes);
+        for (stmts) |st| {
+            // A log record may repeat what the catalog section already held --
+            // the checkpoint and the record it overlaps are both truthful. The
+            // first writer wins, which is the same statement either way.
+            if (s.seek(st.stmt_id).found) continue;
+            self.write(s, st.stmt_id, st.outcome);
+        }
+    }
+
+    /// Every live session, for a checkpoint to write out. Caller holds the
+    /// mutex -- the checkpoint holds it across the whole walk, so a writer
+    /// cannot record into a session that has already been half serialized.
+    pub fn rows(self: *const Table) []const *Session {
+        return self.map.values();
     }
 
     /// The highest transaction number a session has been seen at, which the

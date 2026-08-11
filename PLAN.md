@@ -1002,6 +1002,18 @@ has to be its own commit with its own re-recorded scorecard.
 
 ## 6. Deferred designs (grill each at its milestone)
 
+- **A torn commit can leave a retryable write applied but not recorded.** The
+  session record is appended after the writes it describes and lands in the same
+  fsync, so the only exposure is a command whose records span more than one
+  256 KiB log block *and* a crash inside its own commit: the earlier block is
+  durable, the block holding the record is not, and the retry re-executes. The
+  other order — record first — trades this for a retry answering success for a
+  write that is not there, which is silent data loss rather than a duplicate on
+  a write the client never saw acknowledged. Closing it properly means putting
+  the statement key on each write record so the two cannot separate, which is
+  what mongod does and what its oplog is shaped for; it is a log-format change
+  and it is not M4.5's. `tests/spec/retryable/crash.js` covers the ordinary
+  case, both from the log and from the catalog section.
 - **Two refusal messages are deliberately shorter than mongod's.**
   `InvalidLength` on a mismatched `stmtIds` quotes the whole command back,
   including defaults the client never sent (`bypassDocumentValidation`,

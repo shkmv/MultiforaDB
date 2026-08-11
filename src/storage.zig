@@ -50,6 +50,11 @@ pub const record_type_upsert: u8 = 1;
 pub const record_type_delete: u8 = 2;
 pub const record_type_index_create: u8 = 3;
 pub const record_type_index_drop: u8 = 4;
+/// A retryable-write session's record: which statements of `(lsid, txnNumber)`
+/// have run and what they answered. Carries no namespace -- a session spans
+/// collections -- so its `db` and `coll` are empty and `apply_record` is the
+/// only thing that reads its payload.
+pub const record_type_session: u8 = 5;
 
 pub const header_len: usize = 24; // per-record: len + hash + seq + type + reserved
 pub const block_header_len: usize = 16; // block: total + hash + codec + reserved
@@ -374,6 +379,20 @@ pub const Log = struct {
         seq: u64,
     ) !void {
         try self.append(record_type_index_create, db, coll, doc, seq);
+    }
+
+    /// The payload is the session record document; only apply_record reads it.
+    ///
+    /// Appended *after* the writes it describes, and the order is a choice with
+    /// a cost either way. A torn commit truncates the log at a block boundary,
+    /// so the two possible losses are "writes without their record" and "a
+    /// record without its writes". The first makes a retry re-execute; the
+    /// second makes it answer success for a write that is not there. Losing an
+    /// unacknowledged write silently is worse than doing it twice, so the
+    /// record goes last. See PLAN §6 for the exact window, which needs a batch
+    /// larger than one block *and* a crash inside its own commit.
+    pub fn append_session(self: *Log, doc: []const u8, seq: u64) !void {
+        try self.append(record_type_session, "", "", doc, seq);
     }
 
     /// The payload is {name: "..."}; only apply_record interprets it.

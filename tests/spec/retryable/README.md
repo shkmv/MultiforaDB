@@ -74,8 +74,7 @@ Recorded against mongod 8.3.7 in a single-node replica set.
 1. ~~this corpus, recorded red~~ — 2/22
 2. ~~the session table, in memory~~ — `src/session.zig`, still 2/22
 3. ~~the four commands recording and replaying~~ — **22/22**
-   ← *you are here*
-4. persistence across a restart
+4. ~~persistence across a restart~~ — `crash.js` ← *you are here*
 5. the replica-set advertisement
 
 **This file was expected to stay at 2 until step 5, and that was wrong.** The
@@ -118,12 +117,28 @@ scorecard moved 228 to 229 for it.
 | `endSessions`, then a retry | still replays |
 | the retry, in the reply | `retriedStmtIds: [...]`, or `retriedStmtId` on `findAndModify` |
 
-## What this corpus cannot see
+## What this corpus cannot see, and what `crash.js` does
 
 It cannot see a *real* retry — one caused by a lost acknowledgement rather than
-by a client sending the same key twice. The two are identical on the wire,
-which is what makes the substitution sound, but a bug that depends on the
-server having crashed between the two arrivals is invisible here. Persistence
-across a restart is measured, and the review asks for it to be tested the way
-`tests/fuzz/crash-fuzz.js` tests durability: kill after the acknowledgement,
-reopen, retry, assert one document.
+by a client sending the same key twice. The two are identical on the wire, which
+is what makes the substitution sound, but a bug that depends on the server
+having crashed between the two arrivals is invisible here.
+
+`crash.js` beside it is that case: SIGKILL, reopen, retry, assert one document.
+Two rounds, because the record can live in two places and a short test only
+reaches one of them — from the log, and from the catalog section after a
+checkpoint has truncated the log past it. The second round is the one the design
+review was about.
+
+```sh
+node tests/spec/retryable/crash.js
+```
+
+Its first version was **vacuous** and said so only under mutation: it wrote a
+fixed amount of filler hoping to trigger a checkpoint, the checkpoint did not
+fire, and disabling the catalog section entirely left the test green. It now
+writes until it *observes* the log shrink and asserts that it did. With that in
+place the same mutation turns the catalog round red — and it found a real bug on
+the first honest run: the section was being written after the catalog's
+checksum rather than inside it, so every reopen refused the whole catalog and
+fell back to a full replay.

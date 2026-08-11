@@ -89,6 +89,10 @@ pub const Retry = struct {
     /// One statement, named by `stmtId` rather than `stmtIds` and reported as
     /// `retriedStmtId`. Only `findAndModify`.
     singular: bool = false,
+    /// What *this command* recorded, kept a second time so dispatch can append
+    /// it to the log. Not read back out of the table: the table holds the whole
+    /// session, and the log record wants only what this command added to it.
+    fresh: std.ArrayListUnmanaged(session.Session.Recorded) = .empty,
 
     fn id_of(self: *const Retry, i: usize) i32 {
         return if (i < self.ids.len) self.ids[i] else @intCast(i);
@@ -231,6 +235,12 @@ pub const Retry = struct {
 
     fn record(self: *Retry, i: usize, outcome: session.Outcome) void {
         self.table.record(self.session, self.id_of(i), outcome);
+        // Grown from the reply arena, and a failure here is dropped on purpose:
+        // the statement is already recorded in memory, so losing its place in
+        // the log costs a retry *after a restart* running twice -- the same
+        // cliff the thirty-minute reap has. Unwinding a write that has already
+        // happened would be worse.
+        self.fresh.append(self.arena, .{ .stmt_id = self.id_of(i), .outcome = outcome }) catch {};
     }
 
     /// Add `retriedStmtIds` to the reply if anything was replayed. The singular
@@ -748,6 +758,29 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // dropped database waited for some later write to trigger a checkpoint
     // before the catalog recording it was written.
     if (cmd.kind == .write) {
+        // After the writes and before the commit, so the record reaches disk in
+        // the same fsync they do. `storage.Log.append_session` records why it
+        // goes after them rather than before, and what that costs.
+        if (ctx.retry) |*r| {
+            if (r.fresh.items.len > 0) {
+                ctx.engine.log_session(
+                    r.session.id,
+                    r.session.txn_number,
+                    now_ms(ctx),
+                    r.fresh.items,
+                ) catch |err| {
+                    // The writes are appended and about to be committed, so
+                    // this cannot become a failure the client acts on. What it
+                    // costs is a retry after a restart running a second time,
+                    // said out loud rather than swallowed.
+                    std.debug.print(
+                        "multiforadb: WARNING: a retryable write was not logged as one ({s}); " ++
+                            "a retry of it after a restart will run a second time\n",
+                        .{@errorName(err)},
+                    );
+                };
+            }
+        }
         // Durability (seal + fsync) coalesces across concurrent writers. A
         // commit error deliberately wins over the handler's captured `result`:
         // whether the write reached disk matters more to the client than why

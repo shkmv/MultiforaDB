@@ -40,7 +40,7 @@ const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
 /// off whatever is left of the one before it.
 const slab_run_min_pages: u32 = slab_extent_pages / 8;
 
-const LogKind = enum { upsert, delete, index_create, index_drop };
+const LogKind = enum { upsert, delete, index_create, index_drop, session };
 
 /// Dead bytes in one `map_align` window. The window is the unit of reclamation
 /// -- a whole system page is the smallest thing `mark_appendable` and
@@ -1376,7 +1376,112 @@ pub const Engine = struct {
             .delete => try self.log.append_delete(db, coll, doc, self.seq),
             .index_create => try self.log.append_index_create(db, coll, doc, self.seq),
             .index_drop => try self.log.append_index_drop(db, coll, doc, self.seq),
+            .session => try self.log.append_session(doc, self.seq),
         }
+    }
+
+    /// Append what a retryable write just recorded, so a reopen still knows it.
+    ///
+    /// Called with the command's writes already appended and its commit not yet
+    /// taken, so the record reaches disk in the same fsync they do -- see
+    /// `storage.Log.append_session` for why it goes after them rather than
+    /// before.
+    ///
+    /// Short keys: this rides beside every retryable write, and `lsid` alone
+    /// would be four bytes of name per record for no reader's benefit -- nothing
+    /// but `restore_session` ever parses it.
+    pub fn log_session(
+        self: *Engine,
+        id: session.Id,
+        txn: i64,
+        last_use_ms: i64,
+        stmts: []const session.Session.Recorded,
+    ) !void {
+        assert(stmts.len > 0);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const items = try a.alloc(bson.Value, stmts.len);
+        for (stmts, 0..) |st, i| {
+            var f: std.ArrayListUnmanaged(bson.Pair) = .empty;
+            try f.append(a, .{ .key = "i", .value = .{ .int32 = st.stmt_id } });
+            try f.append(a, .{ .key = "n", .value = .{ .int32 = @intCast(st.outcome.n) } });
+            try f.append(a, .{ .key = "m", .value = .{ .int32 = @intCast(st.outcome.n_modified) } });
+            // Binary, not a sub-document: these bytes are already a canonical
+            // document and re-parsing them to nest and re-serialize would be
+            // work whose only possible effect is to change them.
+            if (st.outcome.doc.len > 0) try f.append(a, .{
+                .key = "d",
+                .value = .{ .binary = .{ .subtype = 0, .data = st.outcome.doc } },
+            });
+            items[i] = .{ .doc = try f.toOwnedSlice(a) };
+        }
+        const body = [_]bson.Pair{
+            .{ .key = "l", .value = .{ .binary = .{ .subtype = 4, .data = &id } } },
+            .{ .key = "t", .value = .{ .int64 = txn } },
+            .{ .key = "u", .value = .{ .int64 = last_use_ms } },
+            .{ .key = "s", .value = .{ .array = items } },
+        };
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        try bson.write_doc(&body, a, &out);
+        try self.log_append(.session, "", "", out.items);
+    }
+
+    /// The inverse, during replay. Restores rather than checks out: an open is
+    /// replaying history, and history does not get to be refused.
+    fn restore_session(self: *Engine, doc: *const bson.Document) !void {
+        const id_bin = switch (doc.get("l") orelse return error.CorruptSessionRecord) {
+            .binary => |b| b.data,
+            else => return error.CorruptSessionRecord,
+        };
+        if (id_bin.len != @typeInfo(session.Id).array.len) return error.CorruptSessionRecord;
+        var id: session.Id = undefined;
+        @memcpy(&id, id_bin);
+        const txn = switch (doc.get("t") orelse return error.CorruptSessionRecord) {
+            .int64 => |v| v,
+            else => return error.CorruptSessionRecord,
+        };
+        const last_use_ms = switch (doc.get("u") orelse return error.CorruptSessionRecord) {
+            .int64 => |v| v,
+            else => return error.CorruptSessionRecord,
+        };
+        const items = switch (doc.get("s") orelse return error.CorruptSessionRecord) {
+            .array => |a| a,
+            else => return error.CorruptSessionRecord,
+        };
+
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const stmts = try arena.allocator().alloc(session.Session.Recorded, items.len);
+        for (items, 0..) |it, i| {
+            const f = switch (it) {
+                .doc => |d| d,
+                else => return error.CorruptSessionRecord,
+            };
+            stmts[i] = .{
+                .stmt_id = int32_field(f, "i") orelse return error.CorruptSessionRecord,
+                .outcome = .{
+                    .n = @intCast(@max(0, int32_field(f, "n") orelse 0)),
+                    .n_modified = @intCast(@max(0, int32_field(f, "m") orelse 0)),
+                    .doc = switch (bson.get_pair(f, "d") orelse bson.Value.null) {
+                        .binary => |b| b.data,
+                        else => &.{},
+                    },
+                },
+            };
+        }
+        try self.sessions.restore(self.io, id, txn, last_use_ms, stmts);
+    }
+
+    /// An int32 out of a session record's statement, tolerating the int64 a
+    /// future writer might use. Only `restore_session` needs it.
+    fn int32_field(pairs: []const bson.Pair, key: []const u8) ?i32 {
+        return switch (bson.get_pair(pairs, key) orelse return null) {
+            .int32 => |v| v,
+            .int64 => |v| std.math.cast(i32, v),
+            else => null,
+        };
     }
 
     /// Insert a document. Fails with error.DuplicateKey if the _id exists.
@@ -2499,6 +2604,12 @@ pub const Engine = struct {
                 for (coll.indexes.items) |ix| try write_index_catalog(gpa, out, ix);
             }
         }
+        // Before the hash, which covers everything above it -- appending after
+        // it puts the section outside the checksummed body, and `read_catalog`
+        // then reads this section's last eight bytes as the hash and refuses
+        // the whole catalog. Which is exactly what happened, and what the
+        // crash test caught once it was made to assert a checkpoint had run.
+        try self.write_session_catalog(out);
         try put_u64(gpa, out, std.hash.XxHash3.hash(0, out.items));
         return .{ .live = live_sum, .dead = dead_sum };
     }
@@ -2628,6 +2739,87 @@ pub const Engine = struct {
                 // that kept a hashmap had to read every document here to recover
                 // its `_id`, and that alone faulted the entire database in.
                 coll.doc_count = coll.id_index.count();
+            }
+        }
+        try self.read_session_catalog(&r);
+    }
+
+    /// The session table, restored from the end of the catalog.
+    ///
+    /// A *trailing* section, and read only if there is anything left, so
+    /// `catalog_version` stays 1: a file written before this existed simply
+    /// ends where the collections end and opens with an empty table. The same
+    /// argument the free list and partial indexes both used for their own
+    /// additions -- and here it matters more than tidiness, because bumping the
+    /// version would make every existing database fall back to a full replay.
+    fn read_session_catalog(self: *Engine, r: *Reader) !void {
+        if (r.eof()) return;
+        const nsessions = try r.read_u32();
+        var i: u32 = 0;
+        while (i < nsessions) : (i += 1) {
+            const id_bytes = try r.take(@typeInfo(session.Id).array.len);
+            var id: session.Id = undefined;
+            @memcpy(&id, id_bytes);
+            const txn: i64 = @bitCast(try r.read_u64());
+            const last_use_ms: i64 = @bitCast(try r.read_u64());
+            const nstmts = try r.read_u32();
+            var stmts = try self.gpa.alloc(session.Session.Recorded, nstmts);
+            defer self.gpa.free(stmts);
+            var j: u32 = 0;
+            while (j < nstmts) : (j += 1) {
+                stmts[j] = .{
+                    .stmt_id = @bitCast(try r.read_u32()),
+                    .outcome = .{
+                        .n = try r.read_u32(),
+                        .n_modified = try r.read_u32(),
+                        .doc = try r.read_bytes(),
+                    },
+                };
+            }
+            self.sessions.restore(self.io, id, txn, last_use_ms, stmts) catch |err| {
+                // Same one-way consequence as everywhere else in this feature:
+                // a session that could not be restored means a retry of it runs
+                // again, which is the thirty-minute cliff arriving early. Never
+                // a reason to refuse to open.
+                std.debug.print(
+                    "multiforadb: WARNING: a session could not be restored from the " ++
+                        "catalog ({s}); a retry of it will run a second time\n",
+                    .{@errorName(err)},
+                );
+            };
+        }
+    }
+
+    /// Write the session table out, last, so the section can be absent in a
+    /// file this version did not write. See `read_session_catalog`.
+    ///
+    /// This is what makes a retryable write survive a checkpoint: the log is
+    /// truncated by one, so a table living only in the log would forget a
+    /// session at a checkpoint boundary rather than at thirty minutes -- a
+    /// correctness cliff wearing a performance parameter's clothes, which is
+    /// the reason the design review picked a catalog section over the log-only
+    /// shape mongod uses. mongod can point into its oplog because its oplog is
+    /// a capped collection; ours is truncated.
+    fn write_session_catalog(self: *Engine, out: *std.ArrayListUnmanaged(u8)) !void {
+        const gpa = self.gpa;
+        // Under the table's own mutex for the whole walk: it is a leaf, and a
+        // checkpoint reading half of a session while a writer records into the
+        // other half would publish a row that never existed.
+        try self.sessions.mutex.lock(self.io);
+        defer self.sessions.mutex.unlock(self.io);
+        const live = self.sessions.rows();
+        try put_u32(gpa, out, @intCast(live.len));
+        for (live) |sess| {
+            try out.appendSlice(gpa, &sess.id);
+            try put_u64(gpa, out, @bitCast(sess.txn_number));
+            try put_u64(gpa, out, @bitCast(sess.last_use_ms));
+            try put_u32(gpa, out, @intCast(sess.count()));
+            for (0..sess.count()) |i| {
+                const st = sess.at(i);
+                try put_u32(gpa, out, @bitCast(st.stmt_id));
+                try put_u32(gpa, out, st.outcome.n);
+                try put_u32(gpa, out, st.outcome.n_modified);
+                try put_bytes(gpa, out, st.outcome.doc);
             }
         }
     }
@@ -2996,6 +3188,23 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     defer {
         doc.deinit();
         self.gpa.destroy(doc);
+    }
+
+    // A session record names no collection -- a session spans them -- so it is
+    // answered before the namespace is resolved, or replay would create a
+    // collection named "" for every retryable write ever made.
+    if (record.type == storage.record_type_session) {
+        self.restore_session(doc) catch |err| {
+            // The database must always open. A session that could not be
+            // restored means a retry of it re-executes, which is the same cliff
+            // the thirty-minute reap has -- worth a line, not a refusal.
+            std.debug.print(
+                "multiforadb: WARNING: a retryable-write session record could not be " ++
+                    "restored ({s}); a retry of it will run a second time\n",
+                .{@errorName(err)},
+            );
+        };
+        return;
     }
 
     const coll = self.get_or_create_collection(record.db, record.coll) catch return;
@@ -5910,6 +6119,12 @@ const Reader = struct {
     fn read_bytes(self: *Reader) ![]const u8 {
         const n = try self.read_u32();
         return self.take(n);
+    }
+
+    /// Whether anything is left. What lets a section be appended to the format
+    /// without a version bump: a catalog written before it simply ends here.
+    fn eof(self: *const Reader) bool {
+        return self.at >= self.b.len;
     }
 };
 
