@@ -994,7 +994,14 @@ pub const Pager = struct {
                     .read_only => .{ .READ = true },
                     .read_write => .{ .READ = true, .WRITE = true },
                 };
-                const ptr: *anyopaque = @ptrCast(@alignCast(self.reserve.ptr + first));
+                // `map_align` is the alignment `std.c.mprotect` demands, and
+                // annotating it here is what carries it through: an
+                // `*anyopaque` is align 1, so declaring the pointer that way
+                // threw the reservation's alignment away and the call would not
+                // compile. Both callers align `first` to `map_align` before
+                // asking, so the cast is sound rather than hopeful.
+                const base: [*]align(map_align) u8 = @alignCast(self.reserve.ptr + first);
+                const ptr: *align(map_align) anyopaque = @ptrCast(base);
                 return std.c.mprotect(ptr, end - first, prot) == 0;
             },
             .buffer => return false,
