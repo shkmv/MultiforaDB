@@ -1,0 +1,105 @@
+{
+  "documents": [
+    { "_id": 1, "a": 1 },
+    { "_id": 2, "a": 2 }
+  ],
+  "cases": [
+    {
+      "description": "the write concerns one node can honour",
+      "ops": [
+        { "command": { "insert": "coll", "documents": [{ "_id": 10 }], "writeConcern": { "w": 1 } } },
+        { "command": { "insert": "coll", "documents": [{ "_id": 11 }], "writeConcern": { "w": "majority" } } },
+        { "command": { "insert": "coll", "documents": [{ "_id": 12 }], "writeConcern": { "j": true } } },
+        { "command": { "insert": "coll", "documents": [{ "_id": 13 }], "writeConcern": { "j": false } } },
+        { "command": { "insert": "coll", "documents": [{ "_id": 14 }], "writeConcern": { "wtimeout": 100 } } },
+        { "command": { "insert": "coll", "documents": [{ "_id": 15 }], "writeConcern": { "w": 1, "wtimeout": 0 } } },
+        { "command": { "insert": "coll", "documents": [{ "_id": 16 }], "writeConcern": {} } }
+      ]
+    },
+    {
+      "_comment": "w: 0 asks for no acknowledgement. Sent as an ordinary command it still gets a reply -- the driver's fire-and-forget path is a wire flag, not this.",
+      "description": "w zero is accepted",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 17 }], "writeConcern": { "w": 0 } } }]
+    },
+    {
+      "_comment": "The row this corpus exists for: a client asking for two acknowledgements is told it got them, on a server that is one node.",
+      "description": "insert refuses w greater than one",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 20 }], "writeConcern": { "w": 2 } } }]
+    },
+    {
+      "description": "update refuses w greater than one",
+      "ops": [{ "command": { "update": "coll", "updates": [{ "q": { "_id": 1 }, "u": { "$set": { "a": 9 } } }], "writeConcern": { "w": 2 } } }]
+    },
+    {
+      "description": "delete refuses w greater than one",
+      "ops": [{ "command": { "delete": "coll", "deletes": [{ "q": { "_id": 1 }, "limit": 1 }], "writeConcern": { "w": 2 } } }]
+    },
+    {
+      "description": "findAndModify refuses w greater than one",
+      "ops": [{ "command": { "findAndModify": "coll", "query": { "_id": 1 }, "update": { "$set": { "a": 9 } }, "writeConcern": { "w": 2 } } }]
+    },
+    {
+      "description": "a w mode that is not majority is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 21 }], "writeConcern": { "w": "nope" } } }]
+    },
+    {
+      "description": "a negative w is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 22 }], "writeConcern": { "w": -1 } } }]
+    },
+    {
+      "description": "a w above the cap is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 23 }], "writeConcern": { "w": 51 } } }]
+    },
+    {
+      "description": "a j of the wrong type is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 24 }], "writeConcern": { "j": "yes" } } }]
+    },
+    {
+      "description": "a w of the wrong type is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 25 }], "writeConcern": { "w": true } } }]
+    },
+    {
+      "description": "a wtimeout of the wrong type is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 26 }], "writeConcern": { "wtimeout": "soon" } } }]
+    },
+    {
+      "description": "a writeConcern that is not a document is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 27 }], "writeConcern": 1 } }]
+    },
+    {
+      "description": "an unknown field in writeConcern",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 28 }], "writeConcern": { "w": 1, "bogus": 1 } } }]
+    },
+    {
+      "_comment": "The refusal has to happen before the write, not after it. The read that follows is the assertion.",
+      "description": "a refused write concern writes nothing",
+      "ops": [
+        { "command": { "insert": "coll", "documents": [{ "_id": 30 }], "writeConcern": { "w": 2 } } }
+      ]
+    },
+    {
+      "description": "a refused write concern on a multi-document insert writes none of it",
+      "ops": [
+        { "command": { "insert": "coll", "documents": [{ "_id": 31 }, { "_id": 32 }], "writeConcern": { "w": "nope" } } }
+      ]
+    },
+    {
+      "description": "a write concern on a read",
+      "ops": [
+        { "command": { "find": "coll", "filter": {}, "writeConcern": { "w": 1 } } },
+        { "command": { "find": "coll", "filter": {}, "writeConcern": { "w": 2 } } }
+      ]
+    },
+    {
+      "description": "a write concern on createIndexes and dropIndexes",
+      "ops": [
+        { "command": { "createIndexes": "coll", "indexes": [{ "key": { "a": 1 }, "name": "a_1" }], "writeConcern": { "w": 1 } } },
+        { "command": { "dropIndexes": "coll", "index": "a_1", "writeConcern": { "w": 2 } } }
+      ]
+    },
+    {
+      "description": "a write concern on drop",
+      "ops": [{ "command": { "drop": "coll", "writeConcern": { "w": 2 } } }]
+    }
+  ]
+}

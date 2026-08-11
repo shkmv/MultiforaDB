@@ -1,0 +1,83 @@
+{
+  "documents": [{ "_id": 1, "a": 1 }],
+  "cases": [
+    {
+      "_comment": "Both are real commands on a standalone. PLAN §6 called CommandNotFound honest here because no driver calls them; honest about us, wrong about mongod.",
+      "description": "startSession hands out a session id",
+      "ops": [{ "command": { "startSession": 1 } }]
+    },
+    {
+      "description": "startSession twice hands out two",
+      "ops": [
+        { "command": { "startSession": 1 } },
+        { "command": { "startSession": 1 } }
+      ]
+    },
+    {
+      "description": "refreshSessions accepts an empty list",
+      "ops": [{ "command": { "refreshSessions": [] } }]
+    },
+    {
+      "description": "refreshSessions refuses a list that is not one",
+      "ops": [{ "command": { "refreshSessions": 1 } }]
+    },
+    {
+      "description": "refreshSessions refuses a member that is not a session",
+      "ops": [{ "command": { "refreshSessions": [1] } }]
+    },
+    {
+      "description": "endSessions accepts an empty list",
+      "ops": [{ "command": { "endSessions": [] } }]
+    },
+    {
+      "description": "endSessions refuses a list that is not one",
+      "ops": [{ "command": { "endSessions": 1 } }]
+    },
+    {
+      "_comment": "A standalone has these and refuses them. The answer is uniform: nothing beside them changes it.",
+      "description": "commitTransaction is refused",
+      "ops": [{ "command": { "commitTransaction": 1 } }]
+    },
+    {
+      "description": "abortTransaction is refused",
+      "ops": [{ "command": { "abortTransaction": 1 } }]
+    },
+    {
+      "description": "commitTransaction with a transaction number is refused the same way",
+      "ops": [{ "command": { "commitTransaction": 1, "autocommit": false, "txnNumber": 5 } }]
+    },
+    {
+      "description": "abortTransaction with a transaction number is refused the same way",
+      "ops": [{ "command": { "abortTransaction": 1, "autocommit": false, "txnNumber": 5 } }]
+    },
+    {
+      "_comment": "The same field on an insert is TypeMismatch. Here it is not looked at.",
+      "description": "commitTransaction with a transaction number of the wrong type",
+      "ops": [{ "command": { "commitTransaction": 1, "txnNumber": "nope" } }]
+    },
+    {
+      "description": "commitTransaction with a write concern is refused the same way",
+      "ops": [{ "command": { "commitTransaction": 1, "writeConcern": { "w": "majority" } } }]
+    },
+    {
+      "description": "a write carrying a transaction number is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 40 }], "txnNumber": 1, "autocommit": false, "startTransaction": true } }]
+    },
+    {
+      "description": "a refused transactional write writes nothing",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 41 }], "txnNumber": 1, "autocommit": false, "startTransaction": true } }]
+    },
+    {
+      "description": "autocommit without a transaction number is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 42 }], "autocommit": false } }]
+    },
+    {
+      "description": "startTransaction without autocommit is refused",
+      "ops": [{ "command": { "insert": "coll", "documents": [{ "_id": 43 }], "startTransaction": true } }]
+    },
+    {
+      "description": "a read carrying a transaction number is refused",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "txnNumber": 1, "autocommit": false, "startTransaction": true } }]
+    }
+  ]
+}

@@ -1,0 +1,117 @@
+{
+  "documents": [
+    { "_id": 1, "a": 1 },
+    { "_id": 2, "a": 2 },
+    { "_id": 3, "a": 2 }
+  ],
+  "cases": [
+    {
+      "description": "readConcern local is accepted by every read",
+      "ops": [
+        { "command": { "find": "coll", "filter": {}, "readConcern": { "level": "local" } } },
+        { "command": { "count": "coll", "readConcern": { "level": "local" } } },
+        { "command": { "distinct": "coll", "key": "a", "readConcern": { "level": "local" } } },
+        { "command": { "aggregate": "coll", "pipeline": [], "cursor": {}, "readConcern": { "level": "local" } } }
+      ]
+    },
+    {
+      "description": "readConcern majority is accepted by every read",
+      "ops": [
+        { "command": { "find": "coll", "filter": {}, "readConcern": { "level": "majority" } } },
+        { "command": { "count": "coll", "readConcern": { "level": "majority" } } },
+        { "command": { "distinct": "coll", "key": "a", "readConcern": { "level": "majority" } } },
+        { "command": { "aggregate": "coll", "pipeline": [], "cursor": {}, "readConcern": { "level": "majority" } } }
+      ]
+    },
+    {
+      "description": "readConcern available is accepted by every read",
+      "ops": [
+        { "command": { "find": "coll", "filter": {}, "readConcern": { "level": "available" } } },
+        { "command": { "count": "coll", "readConcern": { "level": "available" } } },
+        { "command": { "distinct": "coll", "key": "a", "readConcern": { "level": "available" } } },
+        { "command": { "aggregate": "coll", "pipeline": [], "cursor": {}, "readConcern": { "level": "available" } } }
+      ]
+    },
+    {
+      "_comment": "One node cannot linearize a read. Each command is its own case: a refusal ends a case, and four refusals in one case would only ever measure the first.",
+      "description": "find refuses readConcern linearizable",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "readConcern": { "level": "linearizable" } } }]
+    },
+    {
+      "description": "count refuses readConcern linearizable",
+      "ops": [{ "command": { "count": "coll", "readConcern": { "level": "linearizable" } } }]
+    },
+    {
+      "description": "distinct refuses readConcern linearizable",
+      "ops": [{ "command": { "distinct": "coll", "key": "a", "readConcern": { "level": "linearizable" } } }]
+    },
+    {
+      "description": "aggregate refuses readConcern linearizable",
+      "ops": [{ "command": { "aggregate": "coll", "pipeline": [], "cursor": {}, "readConcern": { "level": "linearizable" } } }]
+    },
+    {
+      "_comment": "The one this row exists for: a client told ok has been told it is reading a snapshot, and there is no snapshot.",
+      "description": "find refuses readConcern snapshot",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "readConcern": { "level": "snapshot" } } }]
+    },
+    {
+      "description": "distinct refuses readConcern snapshot",
+      "ops": [{ "command": { "distinct": "coll", "key": "a", "readConcern": { "level": "snapshot" } } }]
+    },
+    {
+      "description": "aggregate refuses readConcern snapshot",
+      "ops": [{ "command": { "aggregate": "coll", "pipeline": [], "cursor": {}, "readConcern": { "level": "snapshot" } } }]
+    },
+    {
+      "_comment": "count answers a different code from the other three, because a per-command table of supported read concerns is consulted before the replica-set question is reached.",
+      "description": "count refuses readConcern snapshot with its own code",
+      "ops": [{ "command": { "count": "coll", "readConcern": { "level": "snapshot" } } }]
+    },
+    {
+      "description": "a level that is not one of the five is refused",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "readConcern": { "level": "bogus" } } }]
+    },
+    {
+      "description": "a level of the wrong type is refused",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "readConcern": { "level": 1 } } }]
+    },
+    {
+      "description": "a readConcern that is not a document is refused",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "readConcern": "local" } }]
+    },
+    {
+      "description": "an unknown field in readConcern is refused",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "readConcern": { "level": "local", "bogus": 1 } } }]
+    },
+    {
+      "description": "an empty readConcern is accepted",
+      "ops": [{ "command": { "find": "coll", "filter": {}, "readConcern": {} } }]
+    },
+    {
+      "_comment": "A write does get judged, and by the per-command support table rather than the replica-set rule -- which is why the code is count's and not find's.",
+      "description": "readConcern on a write",
+      "ops": [
+        { "command": { "insert": "coll", "documents": [{ "_id": 9 }], "readConcern": { "level": "local" } } },
+        { "command": { "insert": "coll", "documents": [{ "_id": 10 }], "readConcern": { "level": "snapshot" } } }
+      ]
+    },
+    {
+      "description": "a refused read concern leaves the read unperformed",
+      "ops": [
+        { "command": { "find": "coll", "filter": { "a": 2 }, "readConcern": { "level": "snapshot" } } }
+      ]
+    },
+    {
+      "description": "getMore does not carry a read concern",
+      "ops": [
+        { "command": { "find": "coll", "filter": {}, "batchSize": 2, "readConcern": { "level": "local" } } }
+      ]
+    },
+    {
+      "description": "findAndModify with a read concern",
+      "ops": [
+        { "command": { "findAndModify": "coll", "query": { "_id": 1 }, "update": { "$set": { "a": 5 } }, "readConcern": { "level": "snapshot" } } }
+      ]
+    }
+  ]
+}
