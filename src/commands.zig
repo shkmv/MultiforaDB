@@ -347,6 +347,11 @@ pub const ErrorCode = enum(i32) {
     command_failed = 125,
     transaction_committed = 256,
     conflicting_operation_in_progress = 117,
+    /// What mongod answers for a command that may not run inside a transaction
+    /// at all. Measured on the legacy `count`, which a transaction refuses
+    /// where `aggregate` -- what a driver's `countDocuments` actually sends --
+    /// is allowed.
+    operation_not_supported_in_transaction = 263,
     /// What a transaction gets when something it read moved underneath it.
     /// mongod raises this **at the write**, because it holds a snapshot and can
     /// see the document change; this server has no snapshot and raises it at
@@ -1181,21 +1186,59 @@ fn transaction_step(
     // wrote straight to the engine, answered `ok` and survived the abort. It is
     // back because its three write points now buffer; the list and the code
     // have to move together.
-    const runs_in_txn = [_][]const u8{ "insert", "find", "update", "delete", "findAndModify" };
+    const runs_in_txn = [_][]const u8{
+        "insert",   "find",      "update",        "delete",
+        "distinct", "aggregate", "findAndModify",
+        // A cursor opened inside a transaction is continued inside it --
+        // measured, mongod allows this. It works here for a reason worth
+        // naming: a transaction's `find` answers from a *snapshot* source
+        // holding serialized documents, so the cursor is self-contained and
+        // resuming it needs neither the buffer nor the slab.
+        "getMore",
+    };
+    // **`count` is not on that list, and not because of anything missing
+    // here.** mongod refuses it inside a transaction outright --
+    // OperationNotSupportedInTransaction (263) -- and it is the *legacy* count:
+    // a driver's `countDocuments` sends an aggregate, which is allowed. So the
+    // compatible answer and the easy one point the same way for once, and the
+    // view code written for it came back out.
+    if (std.mem.eql(u8, cmd.name, "count")) {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+            "OperationNotSupportedInTransaction",
+            "Cannot run 'count' in a multi-document transaction. Please see " ++
+                "http://dochub.mongodb.org/core/transaction-count for a recommended alternative.",
+        );
+        return true;
+    }
     for (runs_in_txn) |name| if (std.mem.eql(u8, cmd.name, name)) return false;
-    // What is left is DDL (`create`, `createIndexes`, `drop`) and the reads
-    // that do not go through `find`'s feed -- `count`, `distinct`, `aggregate`.
-    // The DDL half is not a gap that shrinks with more of the same work: it
-    // takes the catalog lock *exclusively*, which is the one lock a design
-    // built on deferring writes cannot defer, and it is the row the review's
-    // §2b flagged as a divergence waiting to happen.
+    // Everything else is refused with **mongod's own code for this class**,
+    // 263, rather than the IllegalOperation this used to send. Measured: a
+    // transaction refuses `ping`, `hello`, `listCollections`, `killCursors`,
+    // `dropIndexes` and `collStats` with 263 too, so the code is not about DDL
+    // -- it is "this command does not run in a transaction", and a client that
+    // handles the class handles ours.
+    //
+    // One deliberate divergence inside it: mongod **allows `create`**. Here it
+    // would take the catalog lock exclusively and apply at once, which is the
+    // one lock a design built on deferring writes cannot defer (§2b called it a
+    // divergence waiting to happen). Refusing is the honest answer; answering
+    // `ok` for a namespace that exists whether or not the transaction commits
+    // is not.
+    return try not_in_transaction(reply, cmd.name);
+}
+
+/// mongod's refusal for a command that has no meaning inside a transaction.
+fn not_in_transaction(reply: *wire.Reply, name: []const u8) !bool {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "Cannot run '{s}' in a multi-document transaction.",
+        .{name},
+    );
     try reply.put_error(
-        @intFromEnum(ErrorCode.illegal_operation),
-        "IllegalOperation",
-        "this server executes inserts, finds, updates and deletes inside a transaction: " ++
-            "a DDL command needs the catalog lock exclusively, which a transaction that " ++
-            "defers its writes cannot hold, and the other reads do not yet consult the " ++
-            "transaction's own buffer",
+        @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+        "OperationNotSupportedInTransaction",
+        text,
     );
     return true;
 }
@@ -4787,13 +4830,24 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // arena; the collection lock dispatch is holding is what keeps the slab
     // bytes they were read from mapped for the duration.
     const arena = reply.arena_alloc();
+    // Inside a transaction the documents are the merged view's rather than the
+    // slab's, which is also why this walks *bytes* either way: a buffered
+    // document has no offset, and `collect_values_bytes` never needed one.
+    var sources: std.ArrayListUnmanaged([]const u8) = .empty;
+    if (ctx.txn) |claim| {
+        var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
+        try transaction_view(ctx, claim, arena, db_name, coll_name, filter, offs.items, coll, &view);
+        for (view.items) |d| try sources.append(arena, d.bytes);
+    } else {
+        for (offs.items) |off| try sources.append(arena, coll.doc_bytes(off));
+    }
     var values: std.ArrayListUnmanaged(bson.Value) = .empty;
     var at_key: std.ArrayListUnmanaged(bson.Value) = .empty;
-    for (offs.items) |off| {
+    for (sources.items) |bytes| {
         at_key.clearRetainingCapacity();
         // Byte-walked, and the same traversal the matcher and the index use:
         // a path through an array of subdocuments collects from each of them.
-        try query.collect_values_bytes(arena, coll.doc_bytes(off), key, &at_key, 0);
+        try query.collect_values_bytes(arena, bytes, key, &at_key, 0);
         for (at_key.items) |v| switch (v) {
             // A terminal array contributes its elements rather than itself,
             // and exactly one level deep: `[[7, 8], 9]` answers `[7, 8]` and
@@ -4912,10 +4966,16 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     };
     // A leading $match is pushed down into an indexed candidate scan; the
     // stage is then dropped from the pipeline so it is not applied twice.
+    var pushed_down: []const bson.Pair = &.{};
     if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len > 0 and std.mem.eql(u8, stages[0].doc[0].key, "$match")) {
         const filter = doc_arg(stages[0].doc[0].value) orelse return bad_value(reply, "$match requires a document");
         if (try refuse_filter(reply, filter)) return;
         _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
+        // Kept for the transaction path below: the stage is gone from the
+        // pipeline, so a buffered document would never be filtered by it, and
+        // an aggregate inside a transaction would see documents its own
+        // `$match` excluded.
+        pushed_down = filter;
         stages = stages[1..];
     } else {
         // Every document, in _id order. A pipeline materializes its stream
@@ -4927,8 +4987,21 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         while (it.next()) |e| try offs.append(ctx.gpa, e.off);
     }
 
+    // Inside a transaction the pipeline's input is the merged view, so it
+    // starts already materialized: a buffered document has no offset, and every
+    // stage below that walks `offs` reads the slab. `in_trees` is the switch the
+    // pipeline already had for the stages that must materialize -- this just
+    // arrives at it one step earlier.
+    if (ctx.txn) |claim| {
+        const arena = reply.arena_alloc();
+        var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
+        try transaction_view(ctx, claim, arena, db_name, coll_name, pushed_down, offs.items, coll, &view);
+        for (view.items) |d| try trees.append(ctx.gpa, try doc_tree_bytes(arena, d.bytes));
+        in_trees = true;
+    }
+
     var start: usize = 0;
-    var end: usize = offs.items.len;
+    var end: usize = if (in_trees) trees.items.len else offs.items.len;
     var count_stage: ?[]const u8 = null;
 
     for (stages) |stage_v| {
@@ -5057,6 +5130,17 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             start = 0;
             end = trees.items.len;
         } else if (std.mem.eql(u8, stage_name, "$out") or std.mem.eql(u8, stage_name, "$merge")) {
+            // Refused inside a transaction, and not only for parity: this
+            // stage's write goes through `Context.pending_write`, which the
+            // dispatch epilogue applies *after* every lock is released and
+            // regardless of whether the transaction ever commits. Accepting it
+            // would be the `findAndModify` mistake again -- a write inside a
+            // transaction that is neither invisible nor undoable. mongod
+            // refuses it with 263, measured.
+            if (ctx.txn != null) {
+                _ = try not_in_transaction(reply, stage_name);
+                return;
+            }
             const is_out = std.mem.eql(u8, stage_name, "$out");
             // MongoDB requires either to be last, and this server needs it too:
             // the stage does not produce a stream for a later one to read.
