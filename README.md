@@ -17,7 +17,10 @@ server-side cursors, the aggregation surface and engine, the update operators
 and index types, and an honest standalone that judges read and write concerns
 instead of accepting and ignoring them. **M4.5 is in progress**: this server
 advertises itself as a replica set, retryable writes and the cluster clock
-work, and transactions do not — they are refused, not faked.
+work, and multi-document transactions work — optimistically, with the writes
+buffered until commit and the reads validated there. What that costs a client
+is under "Not (yet) implemented" below, because a transaction that differs from
+MongoDB's is worth a paragraph rather than a checkmark.
 
 The compatibility work is measured rather than asserted. Beside the pinned
 `mongodb/specifications` corpus there are six corpora written here, with every
@@ -44,7 +47,7 @@ mongosh --port 27017
 ## Features
 
 - **Wire protocol**: OP_MSG (2013) plus legacy OP_QUERY/OP_REPLY (2004/2001)
-  for the driver handshake; hello/isMaster with `maxWireVersion: 8`, so
+  for the driver handshake; hello/isMaster with `maxWireVersion: 9`, so
   modern drivers (Node, Python, mongosh) connect without workarounds.
 - **BSON**: full parse/serialize round-trip for all common types
   (including binary, regex, timestamps, ObjectId), canonical MongoDB
@@ -195,9 +198,22 @@ detect. Several of these refusals exist because the silent version was found
 and removed.
 
 - Authentication (SCRAM) — run without credentials
-- Transactions. `startSession` and `refreshSessions` work, retryable writes
-  work, and `commitTransaction`/`abortTransaction` are refused the way a
-  standalone refuses them
+- **Transactions are optimistic, not snapshot-isolated.** They are real —
+  writes are invisible until `commitTransaction` and gone on
+  `abortTransaction`, they land together across collections, and a transaction
+  reads its own unapplied writes. But there is no MVCC underneath, so:
+  - **reads are not repeatable.** Two identical reads inside one transaction
+    can differ if someone commits between them.
+  - **conflicts are refused rather than resolved.** Every committed document a
+    transaction matched is remembered; if one changed by commit time, the
+    commit answers WriteConflict — where mongod, holding a snapshot, commits.
+    That is stricter than MongoDB and safe only because the reply carries
+    `errorLabels: ["TransientTransactionError"]`, which is what makes a driver
+    retry the transaction instead of handing the error to the application.
+  - **WriteConflict and DuplicateKey arrive at commit, not at the write.**
+    mongod raises them on the statement that caused them.
+  - `count` inside a transaction is refused, as mongod refuses it;
+    `readConcern: "snapshot"` is refused everywhere, for the reason below.
 - Change streams; collation beyond the simple locale; compression
   (OP_COMPRESSED)
 - Tailable/awaitData cursors, which need capped collections; a tailable
