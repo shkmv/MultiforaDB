@@ -219,7 +219,13 @@ async function phaseA(db) {
   eq('13 id 0 is 43', await codeOf(() => db.command({ getMore: Long.fromNumber(0), collection: 'c' })), 43);
   eq('13 an unknown id is 43', await codeOf(() => db.command({ getMore: Long.fromString('987654321'), collection: 'c' })), 43);
   eq('13 a non-numeric id is TypeMismatch 14', await codeOf(() => db.command({ getMore: 'nope', collection: 'c' })), 14);
-  eq('13 a missing collection is BadValue 2', await codeOf(() => db.command({ getMore: Long.fromNumber(1) })), 2);
+  // This asserted BadValue 2 until the three shapes were measured side by side.
+  // `collection` is a named IDL field, so an absent one is IDLFailedToParse, a
+  // non-string one is TypeMismatch, and only the empty string reaches the
+  // namespace check -- three answers where this server sent one.
+  eq('13 a missing collection is IDLFailedToParse 40414', await codeOf(() => db.command({ getMore: Long.fromNumber(1) })), 40414);
+  eq('13 a non-string collection is TypeMismatch 14', await codeOf(() => db.command({ getMore: Long.fromNumber(1), collection: 1 })), 14);
+  eq('13 an empty collection is InvalidNamespace 73', await codeOf(() => db.command({ getMore: Long.fromNumber(1), collection: '' })), 73);
 
   // 14. tailable is refused, which is parity: mongod rejects it on a non-capped
   //     collection and this engine has none. Ignoring it would make a driver's

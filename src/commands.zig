@@ -311,6 +311,11 @@ pub const ErrorCode = enum(i32) {
     /// table at all, so that is the name this used to send.
     invalid_options = 72,
     namespace_not_found = 26,
+    /// The namespace is not merely absent but unusable: the collection name is
+    /// not a string, or it is empty. Measured across every collection-targeting
+    /// command -- one code for all of them, where this server used to answer a
+    /// generic BadValue.
+    invalid_namespace = 73,
     index_not_found = 27,
     duplicate_key = 11000,
     namespace_exists = 48,
@@ -538,6 +543,14 @@ const Command = struct {
     /// Body field naming the target collection, when it is not the command's
     /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
     coll_field: ?[]const u8 = null,
+    /// Whether this command's value may legally *not* be a collection name.
+    /// Only `aggregate`: `db.aggregate([...])` sends `{aggregate: 1}`, which is
+    /// a database-level pipeline rather than a malformed namespace. Dispatch
+    /// therefore takes no collection lock and lets the handler answer, because
+    /// the sentence mongod sends names the *stage* that needed a collection --
+    /// "Collection name has invalid type int" would be a true statement about
+    /// the BSON and a false one about the mistake.
+    db_level: bool = false,
     handler: *const fn (*Context, *wire.Message, *wire.Reply) anyerror!void,
 };
 
@@ -619,6 +632,7 @@ const command_table = [_]Command{
         .locks = .{ .catalog = .shared, .coll = .shared },
         .read_concerns = .all,
         .write_concern = true,
+        .db_level = true,
         .handler = cmd_aggregate,
     },
     .{ .name = "listDatabases", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_databases },
@@ -795,10 +809,40 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (cmd.locks.coll != .none) {
         const db_name = msg.db_name() orelse
             return bad_value(reply, "command requires a $db");
-        const field = cmd.coll_field orelse name;
-        const coll_name = str_arg(msg.body.get(field)) orelse
-            return bad_value(reply, "command requires a collection name");
-        ns = .{ .db = db_name, .coll = coll_name };
+        // **Two shapes, and mongod answers them differently because they are
+        // validated in different places.** When the collection name *is* the
+        // command's value it goes through namespace parsing: a non-string is
+        // InvalidNamespace "Collection name has invalid type <t>" and an empty
+        // one is "Invalid namespace specified: <db>". When it is a named field
+        // -- only `getMore` -- it goes through the IDL first, so a missing field
+        // is IDLFailedToParse, a non-string is *TypeMismatch* rather than
+        // InvalidNamespace, and only the empty string reaches the namespace
+        // check, with a third sentence again. Measured across thirteen
+        // commands; every one of them answered a generic BadValue here.
+        if (cmd.coll_field) |field| {
+            const v = msg.body.get(field) orelse
+                return missing_required_field(reply, name, field);
+            const qualified = try std.fmt.allocPrint(reply.arena_alloc(), "{s}.{s}", .{ name, field });
+            const coll_name = str_arg(v) orelse
+                return wrong_type_dynamic(reply, qualified, v, "string");
+            if (coll_name.len == 0) return empty_collection_name(reply);
+            ns = .{ .db = db_name, .coll = coll_name };
+        } else {
+            // Present by construction: the command was looked up by this key.
+            // `db_level` and not a string: no namespace, so no collection lock,
+            // and the handler answers for itself.
+            if (cmd.db_level and str_arg(msg.body.get(name).?) == null) {
+                // Leaves `ns` null.
+            } else {
+                // An empty collection name used to be *served*: `{insert: "",
+                // documents: [...]}` created a collection whose name was the
+                // empty string, `listCollections` reported it, and no driver
+                // call could address it again. A wrong code would have been the
+                // smaller half of that bug.
+                const coll_name = try own_collection_name(reply, msg, name, db_name) orelse return;
+                ns = .{ .db = db_name, .coll = coll_name };
+            }
+        }
     }
 
     switch (cmd.locks.catalog) {
@@ -2580,7 +2624,10 @@ fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
 fn cmd_drop(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "drop requires $db");
-    const coll_name = str_arg(msg.body.get("drop")) orelse return bad_value(reply, "drop requires a collection name");
+    // Judged here rather than in dispatch: `drop` takes the catalog
+    // exclusively and no collection lock, so dispatch resolves no namespace
+    // for it. Same rule, same sentences -- see `own_collection_name`.
+    const coll_name = try own_collection_name(reply, msg, "drop", db_name) orelse return;
     if (!try ctx.engine.drop_collection(db_name, coll_name)) {
         return reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
     }
@@ -4987,14 +5034,24 @@ fn distinct_wrong_type(
 
 fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "aggregate requires $db");
-    const coll_name = str_arg(msg.body.get("aggregate")) orelse return bad_value(reply, "aggregate requires a collection name");
+    // May be absent: `db.aggregate([...])` sends `{aggregate: 1}`. Dispatch let
+    // it through without a collection lock (`Command.db_level`), so nothing
+    // below may touch a collection until this is known to be a name.
+    const maybe_coll = str_arg(msg.body.get("aggregate").?);
 
     const batch_size = (try aggregate_batch_size(reply, msg) orelse return).value;
-    const pipeline_value = msg.body.get("pipeline") orelse return bad_value(reply, "aggregate requires pipeline");
+    const pipeline_value = msg.body.get("pipeline") orelse
+        return missing_required_field(reply, "aggregate", "pipeline");
     var stages = switch (pipeline_value) {
         .array => |a| a,
         else => return bad_value(reply, "pipeline must be an array"),
     };
+
+    // A database-level pipeline, refused here because this server implements no
+    // stage that can run without a collection. The order is measured: mongod
+    // answers a missing `pipeline` and a bad `cursor.batchSize` *before* this,
+    // which is why those two are parsed above.
+    const coll_name = maybe_coll orelse return db_level_refusal(reply, stages);
 
     // countDocuments() reaches us as [{$match: F}?, {$group: {_id: <literal>,
     // n: {$sum: 1}}}]. The general path answers that by materializing every
@@ -6773,9 +6830,13 @@ fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*curs
 
 fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "getMore requires $db");
+    // Dispatch checks both of these first, with the codes mongod sends
+    // (IDLFailedToParse, TypeMismatch, InvalidNamespace). They stay because this
+    // handler must not depend on that having happened -- and the code here was
+    // BadValue, which is not what an empty namespace answers.
     const coll_name = str_arg(msg.body.get("collection")) orelse
-        return bad_value(reply, "Field 'collection' must be of type string");
-    if (coll_name.len == 0) return bad_value(reply, "Collection names cannot be empty");
+        return wrong_type(reply, "getMore.collection", msg.body.get("collection") orelse .null, "string");
+    if (coll_name.len == 0) return empty_collection_name(reply);
     const req = try parse_get_more(reply, msg) orelse return;
     const id = req.id;
 
@@ -6832,9 +6893,10 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
 fn cmd_kill_cursors(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "killCursors requires $db");
-    // Unlike getMore, killCursors' own field really is the collection name.
-    const coll_name = str_arg(msg.body.get("killCursors")) orelse
-        return bad_value(reply, "killCursors requires a collection name");
+    // Unlike getMore, killCursors' own field really is the collection name --
+    // so it is judged by the command-value rule, and judged here because this
+    // command takes no lock at all for dispatch to have resolved one.
+    const coll_name = try own_collection_name(reply, msg, "killCursors", db_name) orelse return;
     const cursors_arg = msg.body.get("cursors") orelse
         return bad_value(reply, "killCursors requires a cursors array");
     const ids = switch (cursors_arg) {
@@ -7215,6 +7277,140 @@ fn parse_array_filters(
         } };
     }
     return out;
+}
+
+/// Stages this server implements. Every one of them reads a collection, which
+/// is the only thing this list is consulted for: which sentence a
+/// database-level `{aggregate: 1}` gets. A stage missing from it falls through
+/// to the walk's "Unrecognized pipeline stage name", so the list going stale
+/// costs a message and never a result -- the walk, not this, decides what runs.
+const collection_stages = [_][]const u8{
+    "$match",     "$sort",    "$skip",  "$limit",       "$group",
+    "$addFields", "$set",     "$unset", "$replaceRoot", "$replaceWith",
+    "$unwind",    "$project", "$out",   "$merge",       "$count",
+};
+
+/// `{aggregate: 1}` -- a pipeline with no collection. mongod names the stage
+/// that needed one, and has a separate sentence for the empty pipeline.
+fn db_level_refusal(reply: *wire.Reply, stages: []const bson.Value) !void {
+    if (stages.len == 0) {
+        return reply.put_error(
+            @intFromEnum(ErrorCode.invalid_namespace),
+            "InvalidNamespace",
+            "{aggregate: 1} is not valid for an empty pipeline.",
+        );
+    }
+    const first: ?[]const u8 = switch (stages[0]) {
+        .doc => |d| if (d.len == 1) d[0].key else null,
+        else => null,
+    };
+    if (first) |stage_name| {
+        if (contains_name(&collection_stages, stage_name)) {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "{{aggregate: 1}} is not valid for '{s}'; a collection is required.",
+                .{stage_name},
+            );
+            return reply.put_error(
+                @intFromEnum(ErrorCode.invalid_namespace),
+                "InvalidNamespace",
+                text,
+            );
+        }
+        // Not a stage this server has. Its own refusal is the honest one and it
+        // already exists, so send that rather than blaming the missing
+        // collection: mongod runs `$documents` at the database level, and
+        // "a collection is required" would be a false explanation of why this
+        // server will not.
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "Unrecognized pipeline stage name: '{s}'",
+            .{stage_name},
+        );
+        return reply.put_error(
+            @intFromEnum(ErrorCode.location_unrecognized_stage),
+            "Location40324",
+            text,
+        );
+    }
+    return reply.put_error(
+        @intFromEnum(ErrorCode.location_stage_needs_one_field),
+        "Location40323",
+        "A pipeline stage specification object must contain exactly one field.",
+    );
+}
+
+/// The collection name a command carries as its own value, judged the way
+/// mongod judges it: a non-string is InvalidNamespace naming the type it got, an
+/// empty string is InvalidNamespace naming the database. Returns null having
+/// already written the reply.
+///
+/// Dispatch calls this for every command that takes a collection lock. The two
+/// that do not -- `drop`, which takes the catalog exclusively instead, and
+/// `killCursors`, which takes nothing -- call it themselves, which is why it is a
+/// function and not four lines inline.
+/// A required field that is not there. mongod's IDL parser answers this before
+/// it judges anything the field would have contained.
+fn missing_required_field(
+    reply: *wire.Reply,
+    command: []const u8,
+    field: []const u8,
+) !void {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "BSON field '{s}.{s}' is missing but a required field",
+        .{ command, field },
+    );
+    return reply.put_error(
+        @intFromEnum(ErrorCode.idl_failed_to_parse),
+        "IDLFailedToParse",
+        text,
+    );
+}
+
+fn own_collection_name(
+    reply: *wire.Reply,
+    msg: *wire.Message,
+    field: []const u8,
+    db_name: []const u8,
+) !?[]const u8 {
+    const v = msg.body.get(field) orelse .null;
+    const s = str_arg(v) orelse {
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "Collection name has invalid type {s}",
+            .{v.type_name()},
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.invalid_namespace), "InvalidNamespace", text);
+        return null;
+    };
+    if (s.len == 0) {
+        try invalid_namespace_for(reply, db_name);
+        return null;
+    }
+    return s;
+}
+
+/// The empty collection name, reached through a named field. mongod's sentence
+/// here is not the one it sends when the command's own value is empty -- see the
+/// namespace resolution in `dispatch`.
+fn empty_collection_name(reply: *wire.Reply) !void {
+    return reply.put_error(
+        @intFromEnum(ErrorCode.invalid_namespace),
+        "InvalidNamespace",
+        "Collection names cannot be empty",
+    );
+}
+
+/// The empty collection name as a command's own value. mongod names the
+/// database, which is all the namespace it managed to parse.
+fn invalid_namespace_for(reply: *wire.Reply, db_name: []const u8) !void {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "Invalid namespace specified: {s}",
+        .{db_name},
+    );
+    return reply.put_error(@intFromEnum(ErrorCode.invalid_namespace), "InvalidNamespace", text);
 }
 
 fn wrong_type(
@@ -10918,9 +11114,17 @@ test "a command with no collection name errors and holds no lock" {
         try dispatch(&ctx, &msg, &reply);
         // A proper error, not an empty reply.
         try testing.expectEqual(@as(f64, 0.0), bson.get_pair(reply.pairs.items, "ok").?.double);
+        // This asserted BadValue until the namespace rules were measured. A
+        // database-level pipeline is InvalidNamespace, and with an empty
+        // pipeline mongod's sentence blames the pipeline rather than the type of
+        // the value -- which is the sentence this now sends.
         try testing.expectEqual(
-            @as(i32, @intFromEnum(ErrorCode.bad_value)),
+            @as(i32, @intFromEnum(ErrorCode.invalid_namespace)),
             bson.get_pair(reply.pairs.items, "code").?.int32,
+        );
+        try testing.expectEqualStrings(
+            "{aggregate: 1} is not valid for an empty pipeline.",
+            bson.get_pair(reply.pairs.items, "errmsg").?.string,
         );
     }
 
@@ -10929,6 +11133,121 @@ test "a command with no collection name errors and holds no lock" {
     try dispatch_insert(&tdb, io, "after", &.{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
     });
+}
+
+test "a collection name that is not a name is refused, and creates nothing" {
+    // The empty collection name was *served*: `{insert: "", documents: [...]}`
+    // answered ok and created a collection whose name was the empty string,
+    // which `listCollections` then reported and no driver call could address
+    // again. mongod answers InvalidNamespace to all of it.
+    //
+    // Mutation check: take the `s.len == 0` arm out of `own_collection_name` and
+    // the last assertion here fails on the collection existing -- which is the
+    // half that matters, since a wrong error code leaves nothing behind.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+
+    const Case = struct {
+        name: []const u8,
+        value: bson.Value,
+        extra: []const bson.Pair,
+        code: ErrorCode,
+        text: []const u8,
+    };
+    const one_doc = [_]bson.Value{.{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} }};
+    const cases = [_]Case{
+        // The command's own value: the type it got, or the database it managed
+        // to parse.
+        .{
+            .name = "count",
+            .value = .{ .int32 = 1 },
+            .extra = &.{},
+            .code = .invalid_namespace,
+            .text = "Collection name has invalid type int",
+        },
+        .{
+            .name = "count",
+            .value = .{ .doc = &.{} },
+            .extra = &.{},
+            .code = .invalid_namespace,
+            .text = "Collection name has invalid type object",
+        },
+        .{
+            .name = "count",
+            .value = .{ .string = "" },
+            .extra = &.{},
+            .code = .invalid_namespace,
+            .text = "Invalid namespace specified: test",
+        },
+        .{
+            .name = "insert",
+            .value = .{ .string = "" },
+            .extra = &.{.{ .key = "documents", .value = .{ .array = &one_doc } }},
+            .code = .invalid_namespace,
+            .text = "Invalid namespace specified: test",
+        },
+        // `drop` and `killCursors` take no collection lock, so they judge their
+        // own value -- same rule, reached by a different route.
+        .{
+            .name = "drop",
+            .value = .{ .int32 = 1 },
+            .extra = &.{},
+            .code = .invalid_namespace,
+            .text = "Collection name has invalid type int",
+        },
+        .{
+            .name = "killCursors",
+            .value = .{ .string = "" },
+            .extra = &.{.{ .key = "cursors", .value = .{ .array = &.{} } }},
+            .code = .invalid_namespace,
+            .text = "Invalid namespace specified: test",
+        },
+        // A *named* field goes through the IDL first, so the same three
+        // mistakes get three different answers.
+        .{
+            .name = "getMore",
+            .value = .{ .int64 = 1 },
+            .extra = &.{},
+            .code = .idl_failed_to_parse,
+            .text = "BSON field 'getMore.collection' is missing but a required field",
+        },
+        .{
+            .name = "getMore",
+            .value = .{ .int64 = 1 },
+            .extra = &.{.{ .key = "collection", .value = .{ .int32 = 1 } }},
+            .code = .type_mismatch,
+            .text = "BSON field 'getMore.collection' is the wrong type 'int', expected type 'string'",
+        },
+        .{
+            .name = "getMore",
+            .value = .{ .int64 = 1 },
+            .extra = &.{.{ .key = "collection", .value = .{ .string = "" } }},
+            .code = .invalid_namespace,
+            .text = "Collection names cannot be empty",
+        },
+    };
+
+    for (cases) |c| {
+        var ctx = tdb.ctx(io);
+        var msg = try parse_fake_msg(c.name, c.value, c.extra);
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqual(@as(f64, 0.0), bson.get_pair(reply.pairs.items, "ok").?.double);
+        try testing.expectEqual(
+            @as(i32, @intFromEnum(c.code)),
+            bson.get_pair(reply.pairs.items, "code").?.int32,
+        );
+        try testing.expectEqualStrings(c.text, bson.get_pair(reply.pairs.items, "errmsg").?.string);
+    }
+
+    // The half that outlived the reply: the refused insert must not have left a
+    // namespace behind.
+    try testing.expect(tdb.engine.get_collection("test", "") == null);
 }
 
 test "compare-equal _id encodings collide under the unique _id_ index" {
