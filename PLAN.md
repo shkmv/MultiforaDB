@@ -582,7 +582,7 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **53/57** and red on purpose: re-recorded against a replica set once M4.5's advertisement landed, and the four remaining are `readConcern: snapshot`, which needs MVCC. That corpus's README says so; the pinned scorecard did not move, and §6 says why that was a surprise |
 | M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7); the retryable-write half is reviewed in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` and lands *with* the advertisement, not before it | a **raw-wire corpus** for retryable writes — 31 of the 35 upstream files need a failpoint and none runs on `single`, and the driver owns `txnNumber` so `run.js` cannot express a retry — then the 104 failpoint-free cases in `source/transactions/` |
 | M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
-| M6 | **Admin/ops commands** | dbStats, collStats, serverStatus, ping, buildInfo, listDatabases filters, dropDatabase durability (log it) | mongosh UX smoke; e2e green |
+| M6 | **Admin/ops commands** | dbStats (**done**), collStats (**done**) and the `$collStats` stage beside it, which is what `db.c.stats()` actually sends (**done**); listDatabases' `nameOnly`/`filter`/`authorizedDatabases`, which were accepted and ignored (**done**); serverStatus, ping, buildInfo and dropDatabase durability were already in place — **the row is closed** | `tests/e2e/mongosh-smoke.js` **28/28, and 28/28 against mongod**; `tests/spec/admin/` 58 pass with one deliberate red (the filesystem fields, see §6); e2e green |
 | M7 | **Auth** | SCRAM-SHA-1/256, user management commands | auth spec suite (subset) green |
 | M8 | **Collation** | `simple` locale + hand-rolled subset (case-insensitive etc.) | collation spec suite (passing files) green |
 | M9 | **OP_COMPRESSED** | snappy/zstd codecs, negotiation | driver handshake with compression on |
@@ -1611,13 +1611,20 @@ has to be its own commit with its own re-recorded scorecard.
   - **`readConcern: snapshot` on `abortTransaction`** answers NotAReplicaSet
     (123) here and 125 there — the same deliberate snapshot refusal the
     concerns corpus is red on, reached through a command that does not read.
-  - **`create` inside a transaction**, which mongod allows and this refuses with
-    the class's own code. It needs the catalog lock exclusively, which is the one
-    lock a design built on deferring writes cannot defer — §2b called it a
-    divergence waiting to happen, and it is the one that arrived.
-  - **`dbStats`/`collStats`** answer CommandNotFound here where a transaction
-    answers 263 there, because this server does not implement them at all (M6).
-    An honest difference, and it will go when they land.
+  - ~~**`create` inside a transaction**, which needs the catalog lock
+    exclusively — the one lock a design built on deferring writes cannot
+    defer.~~ **Closed, and the reasoning was backwards**: a transaction buffers
+    *intent*, and the commit already holds that lock. See the DDL entry below.
+  - ~~**`dbStats`/`collStats`** answer CommandNotFound here where a transaction
+    answers 263 there, because this server does not implement them at all.~~
+    **Closed by M6.** Both exist now and both are absent from the allowed list,
+    so they answer 263 with mongod's sentence. Measured on the way: the
+    `$collStats` *stage* answers 263 with a **different** sentence ("Stage not
+    supported inside of a multi-document transaction: $collStats"), which is
+    also the answer this engine needs — a pipeline inside a transaction reads
+    the merged view, and a `count` reporting the committed number while the
+    transaction held unapplied writes would be wrong in the direction nobody
+    checks.
 
 - **Two `find` divergences recorded since M4 are closed**, because the
   transaction suite is what finally sent them: a missing `filter` defaults to
@@ -1971,6 +1978,89 @@ has to be its own commit with its own re-recorded scorecard.
   *is* reproducible by hand, but not through `run.js`, which drives the real
   driver. So this row needs a raw-wire corpus, a fifth harness beside the four
   recorded ones. It is the largest unpriced item in M4.5.
+### M6 — what measuring the admin commands settled
+
+The row is closed: `dbStats`, `collStats`, the `$collStats` aggregation stage
+and `listDatabases`' options. `serverStatus`, `ping`, `buildInfo` and
+`dropDatabase` durability were already in place, the last of them with the
+drops that stopped resurrecting.
+
+**The row began by finding a bug that was not in it.** `collStats` takes a
+collection name, so the first question was what a collection-targeting command
+answers when the name is not a name — and the answer was that `{insert: "",
+documents: [...]}` **created a collection whose name was the empty string**,
+which `listCollections` then reported and no driver call could address again. A
+namespace that existed and could not be reached. mongod refuses it, and refuses
+it uniformly across thirteen commands where this server sent a generic BadValue.
+
+Two rules there, and the split is what only a comparison produces: a name that
+is the command's *own value* goes through namespace parsing (InvalidNamespace,
+naming the type it got or the database it managed to parse), while a *named
+field* — only `getMore.collection` — goes through the IDL first, so absent is
+IDLFailedToParse, non-string is **TypeMismatch** rather than InvalidNamespace,
+and only the empty string reaches the namespace check, with a third sentence
+again.
+
+**The same quotient, answered two ways, twice.** `dbStats` and `collStats` over
+one collection disagree about `avgObjSize` (33.333333333333336 versus 33) and
+about a scaled size (89 bytes at `scale: 1024` is 0.0869140625 versus 0). One
+keeps the remainder, the other integer-divides. They also disagree about a bad
+scale: `dbStats` refuses anything above 2^50, `collStats` parses an int and
+*saturates* at 2147483647. The unit test asserts the pair together, because the
+obvious tidy-up — one number path for both — would silently make one of them
+wrong.
+
+**`nameOnly` changes what the filter can see**, not just what comes back:
+`{nameOnly: true, filter: {empty: false}}` answers an empty list, because the
+entry being matched has only a `name` by then. `listDatabases` had been
+accepting and ignoring `nameOnly`, `filter` and `authorizedDatabases`, and
+answering from any database; `{filter: {name: "orders"}}` returning every
+database is the same class as the drops that resurrected — right-looking and
+undetectable.
+
+**`db.c.stats()` is not the `collStats` command.** In `mongosh` 2.x it is
+`[{$collStats: {storageStats: {}}}]`, so the command alone left the first thing
+a person types after connecting broken. The stage and the command share one
+emitter for that reason. The gate is `tests/e2e/mongosh-smoke.js`, run by the
+shell rather than the driver, and it passes 28/28 against mongod and 28/28 here.
+
+Recorded in `tests/spec/admin/` (58 pass, 1 deliberate red) with a README that
+explains what a corpus over storage figures can and cannot assert.
+
+**What still differs, and why:**
+
+- **`fsTotalSize` and `fsUsedSize` are not sent.** They are the filesystem's
+  free space, Zig 0.16 has no portable `statfs` (only the Linux syscall number,
+  no darwin binding), and a hand-declared struct whose layout is wrong yields a
+  plausible number for how much disk is left — the one class of wrong answer a
+  client cannot detect. One corpus case asserts the divergence rather than
+  fifteen carrying it.
+- **`wiredTiger` is not sent** inside `collStats` or `storageStats`: naming a
+  storage engine this server does not use would be the one lie in an otherwise
+  measured reply. `indexDetails` is sent empty, which says exactly that.
+- **`latencyStats` and `queryExecStats` are refused** (A6): no per-collection
+  latency histogram, no scan counters, and zeros there would say nothing has
+  ever read this collection.
+- **A `decimal128` scale is refused** with a sentence of this server's own,
+  because mongod's lists `decimal` among the types it accepts and sending that
+  while refusing one would contradict itself. decimal128 is stored and never
+  decoded here, as `$mod` already records.
+- **A bare `$collStats` over a namespace that does not exist, followed by other
+  stages**, is refused rather than answered without them: the walk reads
+  documents through a collection it does not have. Exotic, and refusing beats
+  silently dropping a stage.
+- **Unknown top-level fields are tolerated** where mongod answers
+  IDLUnknownField (40415). That is this server's standing stance, documented in
+  the `distinct` test and depended on by the upstream CRUD corpus (`comment` and
+  `rawData` arrive through that door), so being strict on three commands and
+  lenient on twenty would be worse than either. It is a *different* thing from
+  ignoring a known option, which is what this row fixed.
+- **`{aggregate: 1}` with a stage this server does not implement** answers
+  "Unrecognized pipeline stage name" where mongod would run it — `$documents` is
+  the real case. The database-level refusal names the stage that needed a
+  collection only when the stage is one this server has, precisely so it does
+  not claim a collection was the problem when it was not.
+
 - **M5 change streams**: resume-token design (log seq), live fan-out,
   durability of the resume point.
 - **C API**: exact surface (open/close, command exec, cursor iteration,

@@ -23,7 +23,7 @@ is under "Not (yet) implemented" below, because a transaction that differs from
 MongoDB's is worth a paragraph rather than a checkmark.
 
 The compatibility work is measured rather than asserted. Beside the pinned
-`mongodb/specifications` corpus there are six corpora written here, with every
+`mongodb/specifications` corpus there are seven corpora written here, with every
 expectation recorded from a real mongod 8.3.7 — see `tests/spec/*/README.md`,
 which also record what measuring settled and what still differs.
 
@@ -57,6 +57,14 @@ mongosh --port 27017
   `aggregate` (`$match`, `$sort`, `$skip`, `$limit`, `$project`, `$count`,
   `$group` with `$sum`), plus `create`/`drop`/`listCollections`/
   `listDatabases`/`dropDatabase`.
+- **Admin/ops**: `dbStats`, `collStats` and the `$collStats` aggregation
+  stage — which is what `db.c.stats()` sends in `mongosh` 2.x, so the shell's
+  stats calls work rather than the command alone; `listDatabases` with
+  `nameOnly`, `filter` and `authorizedDatabases` honoured; `serverStatus`,
+  `hostInfo`, `buildInfo`, `ping`. The sizes are the engine's own — live
+  document bytes, slab taken and not given back, and a page count per index —
+  and `tests/spec/admin/README.md` says which of them can be compared with
+  mongod's and which cannot.
 - **Query operators**: `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin`
   `$exists` `$regex` (hand-rolled engine: anchors, `.`, `* + ?`, character
   classes, groups, alternation, `i`/`s` options) `$not` `$and` `$or` `$nor`

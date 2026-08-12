@@ -6,7 +6,7 @@ original conversation's context — can work here safely and verifiably.
 ## What this is
 
 MultiforaDB: a lightweight, embedded, MongoDB-compatible document database
-in Zig 0.16. It speaks the MongoDB wire protocol (OP_MSG, maxWireVersion 8)
+in Zig 0.16. It speaks the MongoDB wire protocol (OP_MSG, maxWireVersion 9)
 so real drivers (`mongosh`, Node, PyMongo) connect over TCP. Everything
 lives in a single-file LZ4-block log with an in-memory engine, B+tree
 indexes, and TTL/unique/sparse/compound index support.
@@ -27,7 +27,8 @@ summary a new session needs before it can read anything else usefully):
 | M3 update operators + index types | done, including the leftovers §6 recorded |
 | M4 the honest standalone | done — `tests/spec/concerns/` 53/57, and the four reds are `readConcern: "snapshot"` on purpose (that corpus's README says why) |
 | M4.5 replica-set advertisement + transactions | **current** — retryable writes, the cluster clock, the advertisement and transactions have landed: optimistic, writes buffered until commit, read set validated there, upstream gate 18/9 from 8/75. What remains is recorded in PLAN §6 and is mostly one divergence — mongod detects conflicts eagerly from a snapshot, this detects them at commit — which needs MVCC rather than more of this work. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6 is the design it was built from |
-| M5-M9 change streams, admin, auth, collation, compression | not started, and refused honestly rather than half-answered |
+| M6 admin/ops commands | done — `tests/spec/admin/`, `tests/e2e/mongosh-smoke.js` |
+| M5, M7-M9 change streams, auth, collation, compression | not started, and refused honestly rather than half-answered |
 
 A construct this server does not implement is **refused**, never answered
 with an empty result — amendment A6, and the reason several corpora exist.
@@ -118,7 +119,7 @@ asserted.
 
 **The pinned suite is not the whole gate, and by now it is the smaller half.**
 It is upstream's crud+aggregate corpus, and it says nothing about most of what
-this server has been getting wrong — so six corpora live beside it, each with
+this server has been getting wrong — so seven corpora live beside it, each with
 inputs authored here and every expectation recorded from a real mongod:
 
 ```sh
@@ -127,6 +128,19 @@ node tests/spec/run.js --suite-dir tests/spec/positional   # $ / $[] / $[<id>] a
 node tests/spec/run.js --suite-dir tests/spec/operators    # update operators, filters, paths, batches
 node tests/spec/run.js --suite-dir tests/spec/indexes      # partial, hashed, directions, sorted reads
 node tests/spec/run.js --suite-dir tests/spec/concerns     # read/write concern judgement
+node tests/spec/run.js --suite-dir tests/spec/admin        # dbStats, collStats, $collStats, listDatabases
+```
+
+`tests/spec/admin/` is the one corpus that **masks values** — its commands
+report storage, and how many bytes a collection occupies is a fact about the
+engine rather than about behaviour. Its README says exactly what is masked and
+what is asserted exactly, and its single red is deliberate.
+
+M6's other gate is run by the **shell**, not the driver, because `db.c.stats()`
+is an aggregation in mongosh 2.x and a driver-level suite cannot see that:
+
+```sh
+mongosh --port 27020 --quiet --file tests/e2e/mongosh-smoke.js   # 28/28, and 28/28 against mongod
 ```
 
 `tests/spec/retryable/` has a harness of its own and **`--suite-dir` reports
