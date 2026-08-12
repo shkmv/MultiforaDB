@@ -331,6 +331,10 @@ pub const ErrorCode = enum(i32) {
     /// `Location40323`, measured on mongod 8.3.7: an array element that packs
     /// two stages into one document, where a pipeline stage is one field.
     location_stage_needs_one_field = 40323,
+    /// `Location40602`: `$collStats` anywhere but first in a pipeline.
+    location_stage_must_be_first = 40602,
+    /// `Location5447000`: a `$collStats` whose argument is not a document.
+    location_coll_stats_not_object = 5447000,
     /// `ImmutableField`, measured: what a pipeline-style update answers when a
     /// stage leaves the document with a different `_id` than it started with.
     immutable_field = 66,
@@ -2781,6 +2785,252 @@ fn cmd_db_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (free_storage) try reply.put("totalFreeStorageSize", scaled_value(s.free_storage, scale));
     try reply.put("scaleFactor", .{ .int64 = @intCast(scale) });
     try reply.put_ok();
+}
+
+/// The fields `collStats` reports about a collection that exists, in mongod's
+/// order and without `ns` or `ok`.
+///
+/// Shared with the `$collStats` aggregation stage, whose `storageStats`
+/// sub-document is exactly this list -- measured field for field. Sharing it is
+/// the point: two emitters would drift, and the stage is what `mongosh`'s
+/// `db.c.stats()` actually calls, so a drift would show up as the shell
+/// disagreeing with the command about the same collection.
+fn coll_stats_pairs(
+    arena: std.mem.Allocator,
+    coll: *const Collection,
+    scale: u64,
+) ![]bson.Pair {
+    const s = db.Engine.collection_stats(coll);
+    var out: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try out.append(arena, .{ .key = "size", .value = scaled_int(s.data_size, scale) });
+    try out.append(arena, .{ .key = "count", .value = number_value(s.doc_count) });
+    if (s.doc_count > 0) {
+        try out.append(arena, .{
+            .key = "avgObjSize",
+            .value = number_value(s.data_size / s.doc_count),
+        });
+    }
+    try out.append(arena, .{ .key = "numOrphanDocs", .value = .{ .int32 = 0 } });
+    try out.append(arena, .{ .key = "storageSize", .value = scaled_int(s.storage_size, scale) });
+    try out.append(arena, .{ .key = "freeStorageSize", .value = scaled_int(s.free_storage, scale) });
+    try out.append(arena, .{ .key = "capped", .value = .{ .bool = false } });
+    try out.append(arena, .{ .key = "nindexes", .value = .{ .int32 = @intCast(s.index_count) } });
+    try out.append(arena, .{ .key = "indexDetails", .value = .{ .doc = &.{} } });
+    try out.append(arena, .{ .key = "indexBuilds", .value = .{ .array = &.{} } });
+    try out.append(arena, .{ .key = "totalIndexSize", .value = scaled_int(s.index_bytes, scale) });
+    const sizes = try arena.alloc(bson.Pair, s.index_count);
+    sizes[0] = .{
+        .key = try arena.dupe(u8, coll.id_index.name),
+        .value = scaled_int(coll.id_index.stored_bytes(), scale),
+    };
+    for (coll.indexes.items, 1..) |ix, i| {
+        sizes[i] = .{
+            .key = try arena.dupe(u8, ix.name),
+            .value = scaled_int(ix.stored_bytes(), scale),
+        };
+    }
+    try out.append(arena, .{ .key = "indexSizes", .value = .{ .doc = sizes } });
+    try out.append(arena, .{
+        .key = "totalSize",
+        .value = scaled_int(s.storage_size + s.index_bytes, scale),
+    });
+    try out.append(arena, .{ .key = "scaleFactor", .value = .{ .int32 = @intCast(scale) } });
+    return out.items;
+}
+
+/// Which sections a `$collStats` spec asked for.
+const CollStatsSections = struct {
+    /// The scale factor, when `storageStats` was asked for at all.
+    storage: ?u64 = null,
+    count: bool = false,
+
+    fn any(self: CollStatsSections) bool {
+        return self.storage != null or self.count;
+    }
+
+    /// The section named in mongod's NamespaceNotFound sentence, which names the
+    /// *first* one it failed to retrieve.
+    fn first_name(self: CollStatsSections) []const u8 {
+        if (self.storage != null) return "storageStats";
+        return "count";
+    }
+};
+
+/// The document a `$collStats` stage produces. Null on a refusal already
+/// written.
+///
+/// `coll` is null when the namespace does not exist, which is where this stage
+/// and the `collStats` *command* part company: the command answers ok with
+/// zeros, and the stage answers NamespaceNotFound -- unless the spec asked for
+/// no section at all, in which case there is nothing it failed to retrieve and
+/// mongod answers the bare document for a namespace that is not there. All
+/// three measured.
+fn coll_stats_stage_doc(
+    ctx: *Context,
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    db_name: []const u8,
+    coll_name: []const u8,
+    coll: ?*const Collection,
+    sections: CollStatsSections,
+) !?*const bson.Document {
+    const ns = try std.fmt.allocPrint(arena, "{s}.{s}", .{ db_name, coll_name });
+    if (coll == null and sections.any()) {
+        const text = try std.fmt.allocPrint(
+            arena,
+            "Executor error during aggregate command on namespace: {s} :: caused by :: " ++
+                "Unable to retrieve {s} in $collStats stage :: caused by :: Collection [{s}] not found.",
+            .{ ns, sections.first_name(), ns },
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", text);
+        return null;
+    }
+    var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try pairs.append(arena, .{ .key = "ns", .value = .{ .string = ns } });
+    try pairs.append(arena, .{ .key = "host", .value = .{ .string = try arena.dupe(u8, ctx.me) } });
+    try pairs.append(arena, .{
+        .key = "localTime",
+        .value = .{ .datetime = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() },
+    });
+    // Measured: `storageStats` precedes `count` whatever order the spec named
+    // them in.
+    if (sections.storage) |scale| {
+        try pairs.append(arena, .{
+            .key = "storageStats",
+            .value = .{ .doc = try coll_stats_pairs(arena, coll.?, scale) },
+        });
+    }
+    if (sections.count) {
+        try pairs.append(arena, .{
+            .key = "count",
+            .value = number_value(db.Engine.collection_stats(coll.?).doc_count),
+        });
+    }
+    return try doc_from_pairs(arena, pairs.items);
+}
+
+/// The spec of a leading `$collStats` stage, or null if the first stage is
+/// something else.
+fn leading_coll_stats(stages: []const bson.Value) ?bson.Value {
+    if (stages.len == 0) return null;
+    const first = switch (stages[0]) {
+        .doc => |d| d,
+        else => return null,
+    };
+    if (first.len != 1) return null;
+    if (!std.mem.eql(u8, first[0].key, "$collStats")) return null;
+    return first[0].value;
+}
+
+/// A scalar rendered the way mongod's error sentences render one. Only the
+/// scalars appear in this message in practice; anything else gets its type name,
+/// which is the same choice the update refusals make about mongod's messages
+/// that embed rendered BSON.
+fn rendered_scalar(arena: std.mem.Allocator, v: bson.Value) ![]const u8 {
+    return switch (v) {
+        .int32 => |i| try std.fmt.allocPrint(arena, "{d}", .{i}),
+        .int64 => |i| try std.fmt.allocPrint(arena, "{d}", .{i}),
+        .double => |d| try std.fmt.allocPrint(arena, "{d}", .{d}),
+        .string => |s| try std.fmt.allocPrint(arena, "\"{s}\"", .{s}),
+        .bool => |b| if (b) "true" else "false",
+        .null => "null",
+        .array => "[ ]",
+        else => v.type_name(),
+    };
+}
+
+/// Parses a `$collStats` spec. Null on a refusal already written.
+fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections {
+    const arena = reply.arena_alloc();
+    const doc = switch (spec) {
+        .doc => |d| d,
+        else => {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "$collStats must take a nested object but found: $collStats: {s}",
+                .{try rendered_scalar(arena, spec)},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.location_coll_stats_not_object), "Location5447000", text);
+            return null;
+        },
+    };
+    var out: CollStatsSections = .{};
+    for (doc) |pair| {
+        if (std.mem.eql(u8, pair.key, "storageStats")) {
+            const sub = switch (pair.value) {
+                .doc => |d| d,
+                else => {
+                    try wrong_type_dynamic(reply, "$collStats.storageStats", pair.value, "object");
+                    return null;
+                },
+            };
+            // Its own `scale`, judged by collStats' rule -- the sentence mongod
+            // sends here is collStats', not dbStats'.
+            var scale: u64 = 1;
+            if (bson.get_pair(sub, "scale")) |v| {
+                if (v != .null) {
+                    const n = switch (v) {
+                        .int32 => |i| @as(f64, @floatFromInt(i)),
+                        .int64 => |i| @as(f64, @floatFromInt(i)),
+                        .double => |d| d,
+                        else => {
+                            try wrong_type_dynamic(reply, "$collStats.storageStats.scale", v, "number");
+                            return null;
+                        },
+                    };
+                    const truncated = std.math.trunc(n);
+                    if (!(truncated >= 1)) {
+                        const text = try std.fmt.allocPrint(
+                            arena,
+                            "BSON field 'scale' value must be >= 1, actual value '{d}'",
+                            .{@as(i64, @intFromFloat(truncated))},
+                        );
+                        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+                        return null;
+                    }
+                    const max_scale: f64 = std.math.maxInt(i32);
+                    scale = if (truncated > max_scale) std.math.maxInt(i32) else @intFromFloat(truncated);
+                }
+            }
+            out.storage = scale;
+        } else if (std.mem.eql(u8, pair.key, "count")) {
+            switch (pair.value) {
+                .doc => {},
+                else => {
+                    try wrong_type_dynamic(reply, "$collStats.count", pair.value, "object");
+                    return null;
+                },
+            }
+            out.count = true;
+        } else if (std.mem.eql(u8, pair.key, "latencyStats") or
+            std.mem.eql(u8, pair.key, "queryExecStats"))
+        {
+            // Refused rather than answered with zeros, which is amendment A6's
+            // rule: this server keeps no per-collection latency histogram and no
+            // scan counters, and a section full of zeros would say that nothing
+            // has ever read this collection -- a statement a client cannot tell
+            // apart from the truth.
+            const text = try std.fmt.allocPrint(
+                arena,
+                "$collStats {s} is a section this server does not implement. It is refused " ++
+                    "rather than answered, because zeros here would be indistinguishable from a " ++
+                    "collection nothing has touched.",
+                .{pair.key},
+            );
+            // BadValue, which is the code every other A6 refusal here carries.
+            try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+            return null;
+        } else {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "BSON field '$collStats.{s}' is an unknown field.",
+                .{pair.key},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            return null;
+        }
+    }
+    return out;
 }
 
 fn cmd_coll_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
@@ -5386,14 +5636,82 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // `db.aggregate(...)` hits, because a database-level aggregate names no
     // collection. MongoDB answers an aggregate over a missing collection with
     // an empty cursor.
+    // `$collStats` is a *source* stage: it generates a document instead of
+    // reading one, so it is parsed before the collection is looked up -- for it,
+    // a missing collection is not an empty result. What it produces is seeded
+    // into the materialized stream below, so every stage after it runs through
+    // the ordinary walk rather than a path of its own.
+    const stats_spec = leading_coll_stats(stages);
+    if (stats_spec != null and ctx.txn != null) {
+        // Measured against a single-node replica set: the *stage* is refused
+        // with a sentence of its own, where the `collStats` command inside a
+        // transaction says "Cannot run 'collStats' in a multi-document
+        // transaction." Same code, two sentences, and the difference is which
+        // of the two the client actually sent.
+        //
+        // It is also the answer this engine needs: a transaction's pipeline
+        // reads the merged view, and a `count` that reported the committed
+        // number while the transaction held unapplied writes would be wrong in
+        // the direction nobody checks.
+        return reply.put_error(
+            @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+            "OperationNotSupportedInTransaction",
+            "Stage not supported inside of a multi-document transaction: $collStats",
+        );
+    }
+    const stats_sections: ?CollStatsSections = if (stats_spec) |spec|
+        (try coll_stats_sections(reply, spec) orelse return)
+    else
+        null;
+
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
+        if (stats_sections) |sections| {
+            const arena = reply.arena_alloc();
+            const doc = try coll_stats_stage_doc(ctx, reply, arena, db_name, coll_name, null, sections) orelse
+                return;
+            // A bare `{$collStats: {}}` over a namespace that does not exist is
+            // the one shape that gets here, and this server cannot carry it
+            // through the stages that may follow: the walk below reads documents
+            // through a collection it does not have. Refused rather than
+            // answered without them -- ignoring a stage is how a pipeline
+            // silently means something else. PLAN §6 records it.
+            if (stages.len > 1) {
+                return bad_value(
+                    reply,
+                    "a $collStats pipeline over a namespace that does not exist supports no " ++
+                        "further stages in this server; the stages are refused rather than skipped",
+                );
+            }
+            const one = try arena.alloc(*const bson.Document, 1);
+            one[0] = doc;
+            try emit_first_batch(ctx, reply, db_name, coll_name, null, one, batch_size);
+            return reply.put_ok();
+        }
         try emit_first_batch(ctx, reply, db_name, coll_name, null, &.{}, batch_size);
         return reply.put_ok();
     };
+    // The stage's document, seeded into the stream. `in_trees` is the switch the
+    // pipeline already had for stages that must materialize; this arrives at it
+    // before the first stage instead of in the middle.
+    if (stats_sections) |sections| {
+        const arena = reply.arena_alloc();
+        const doc = try coll_stats_stage_doc(ctx, reply, arena, db_name, coll_name, coll, sections) orelse
+            return;
+        try trees.append(ctx.gpa, doc);
+        in_trees = true;
+        stages = stages[1..];
+    }
+
     // A leading $match is pushed down into an indexed candidate scan; the
     // stage is then dropped from the pipeline so it is not applied twice.
     var pushed_down: []const bson.Pair = &.{};
-    if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len > 0 and std.mem.eql(u8, stages[0].doc[0].key, "$match")) {
+    if (in_trees) {
+        // The stream is already materialized -- `$collStats` seeded it -- so
+        // there is nothing to push a `$match` down *into*. Without this guard a
+        // `$match` after `$collStats` would be answered by scanning the
+        // collection and would replace the stage's document with the documents
+        // it was reporting on.
+    } else if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len > 0 and std.mem.eql(u8, stages[0].doc[0].key, "$match")) {
         const filter = doc_arg(stages[0].doc[0].value) orelse return bad_value(reply, "$match requires a document");
         if (try refuse_filter(reply, filter)) return;
         _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
@@ -5604,6 +5922,16 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 .string => |s| s,
                 else => return bad_value(reply, "$count requires a string"),
             };
+        } else if (std.mem.eql(u8, stage_name, "$collStats")) {
+            // Reachable only when it is *not* first: a leading one was consumed
+            // above. mongod's sentence says exactly that, and it is not the
+            // "unrecognized stage" the else arm would otherwise send for a stage
+            // this server does implement.
+            return reply.put_error(
+                @intFromEnum(ErrorCode.location_stage_must_be_first),
+                "Location40602",
+                "$collStats is only valid as the first stage in a pipeline",
+            );
         } else {
             const msg_text = try std.fmt.allocPrint(reply.arena_alloc(), "Unrecognized pipeline stage name: '{s}'", .{stage_name});
             // 40324 is right for "unrecognized stage" but its name is not
@@ -11703,6 +12031,187 @@ test "collStats truncates what dbStats does not, and names every index" {
         "BSON field 'scale' value must be >= 1, actual value '0'",
         bson.get_pair(scale_reply.pairs.items, "errmsg").?.string,
     );
+}
+
+test "the $collStats stage answers what the command does, and differs where mongod differs" {
+    // `mongosh`'s `db.c.stats()` sends the *stage*, not the command, so the two
+    // have to agree about the same collection -- which is why they share
+    // `coll_stats_pairs`. This asserts the agreement, and the two places mongod
+    // deliberately disagrees with itself: a missing namespace is ok from the
+    // command and NamespaceNotFound from the stage, unless the stage asked for
+    // no section at all.
+    //
+    // Mutation check: give the stage its own emitter that reports `count` from
+    // anything but `doc_count` and the agreement assertion fails; drop the
+    // not-first arm and that case answers "Unrecognized pipeline stage name".
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
+    });
+
+    var ctx = tdb.ctx(io);
+    const Stage = struct {
+        fn run(c: *Context, coll_name: []const u8, spec: bson.Value, extra: []const bson.Value) !wire.Reply {
+            var pipeline: std.ArrayListUnmanaged(bson.Value) = .empty;
+            defer pipeline.deinit(testing.allocator);
+            const stage = try testing.allocator.alloc(bson.Pair, 1);
+            defer testing.allocator.free(stage);
+            stage[0] = .{ .key = "$collStats", .value = spec };
+            try pipeline.append(testing.allocator, .{ .doc = stage });
+            try pipeline.appendSlice(testing.allocator, extra);
+            var msg = try parse_fake_msg("aggregate", .{ .string = coll_name }, &.{
+                .{ .key = "pipeline", .value = .{ .array = pipeline.items } },
+                .{ .key = "cursor", .value = .{ .doc = &.{} } },
+            });
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+        fn first(reply: *const wire.Reply) []const bson.Pair {
+            const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+            const batch = bson.get_pair(cur, "firstBatch").?.array;
+            return batch[0].doc;
+        }
+    };
+
+    // storageStats is the command's reply, field for field.
+    {
+        var stage_reply = try Stage.run(&ctx, "c", .{ .doc = &.{
+            .{ .key = "storageStats", .value = .{ .doc = &.{} } },
+        } }, &.{});
+        defer stage_reply.deinit();
+        const doc = Stage.first(&stage_reply);
+        try testing.expectEqualStrings("test.c", bson.get_pair(doc, "ns").?.string);
+        try testing.expect(bson.get_pair(doc, "host") != null);
+        try testing.expect(bson.get_pair(doc, "localTime") != null);
+        const storage = bson.get_pair(doc, "storageStats").?.doc;
+
+        var cmd_reply = wire.Reply.init(testing.allocator);
+        defer cmd_reply.deinit();
+        var cmd_msg = try parse_fake_msg("collStats", .{ .string = "c" }, &.{});
+        defer cmd_msg.deinit();
+        try dispatch(&ctx, &cmd_msg, &cmd_reply);
+        const cmd = cmd_reply.pairs.items;
+        for ([_][]const u8{ "size", "count", "nindexes", "totalIndexSize", "totalSize", "storageSize" }) |field| {
+            try testing.expectEqual(
+                bson.get_pair(cmd, field).?.int32,
+                bson.get_pair(storage, field).?.int32,
+            );
+        }
+        // ...but the stage's document is not the command's reply: no `ok`, and
+        // the namespace lives at the top rather than inside the section.
+        try testing.expect(bson.get_pair(storage, "ns") == null);
+        try testing.expect(bson.get_pair(storage, "ok") == null);
+
+        // The `count` *section* is a second answer to the same question, and it
+        // has to agree with both. It is asserted separately because it is
+        // produced separately: a mutation that added one to it passed this test
+        // until this assertion existed.
+        var counted = try Stage.run(&ctx, "c", .{ .doc = &.{
+            .{ .key = "count", .value = .{ .doc = &.{} } },
+        } }, &.{});
+        defer counted.deinit();
+        try testing.expectEqual(
+            bson.get_pair(cmd, "count").?.int32,
+            bson.get_pair(Stage.first(&counted), "count").?.int32,
+        );
+        try testing.expectEqual(
+            bson.get_pair(storage, "count").?.int32,
+            bson.get_pair(Stage.first(&counted), "count").?.int32,
+        );
+    }
+
+    // A stage after it runs on the document it produced, through the ordinary
+    // walk -- so a `$match` that excludes it answers an empty batch rather than
+    // scanning the collection it was reporting on.
+    {
+        const match = [_]bson.Value{.{ .doc = &.{
+            .{ .key = "$match", .value = .{ .doc = &.{
+                .{ .key = "count", .value = .{ .doc = &.{
+                    .{ .key = "$gt", .value = .{ .int32 = 99 } },
+                } } },
+            } } },
+        } }};
+        var reply = try Stage.run(&ctx, "c", .{ .doc = &.{
+            .{ .key = "count", .value = .{ .doc = &.{} } },
+        } }, &match);
+        defer reply.deinit();
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+        try testing.expectEqual(@as(usize, 0), bson.get_pair(cur, "firstBatch").?.array.len);
+    }
+
+    // Not first: its own sentence, not the unrecognized-stage one.
+    {
+        var msg = try parse_fake_msg("aggregate", .{ .string = "c" }, &.{
+            .{ .key = "pipeline", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "$match", .value = .{ .doc = &.{} } }} },
+                .{ .doc = &.{.{ .key = "$collStats", .value = .{ .doc = &.{} } }} },
+            } } },
+            .{ .key = "cursor", .value = .{ .doc = &.{} } },
+        });
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqual(
+            @as(i32, @intFromEnum(ErrorCode.location_stage_must_be_first)),
+            bson.get_pair(reply.pairs.items, "code").?.int32,
+        );
+    }
+
+    // A namespace that does not exist: ok when nothing was asked for,
+    // NamespaceNotFound when something was -- where the *command* answers ok to
+    // both.
+    {
+        var bare = try Stage.run(&ctx, "nosuch", .{ .doc = &.{} }, &.{});
+        defer bare.deinit();
+        try testing.expectEqualStrings("test.nosuch", bson.get_pair(Stage.first(&bare), "ns").?.string);
+
+        var counted = try Stage.run(&ctx, "nosuch", .{ .doc = &.{
+            .{ .key = "count", .value = .{ .doc = &.{} } },
+        } }, &.{});
+        defer counted.deinit();
+        try testing.expectEqual(
+            @as(i32, @intFromEnum(ErrorCode.namespace_not_found)),
+            bson.get_pair(counted.pairs.items, "code").?.int32,
+        );
+
+        var cmd_reply = wire.Reply.init(testing.allocator);
+        defer cmd_reply.deinit();
+        var cmd_msg = try parse_fake_msg("collStats", .{ .string = "nosuch" }, &.{});
+        defer cmd_msg.deinit();
+        try dispatch(&ctx, &cmd_msg, &cmd_reply);
+        try testing.expectEqual(@as(f64, 1.0), bson.get_pair(cmd_reply.pairs.items, "ok").?.double);
+    }
+
+    // An unknown section is refused rather than ignored, and a section this
+    // server does not keep is refused rather than answered with zeros.
+    {
+        var unknown = try Stage.run(&ctx, "c", .{ .doc = &.{
+            .{ .key = "nosuch", .value = .{ .doc = &.{} } },
+        } }, &.{});
+        defer unknown.deinit();
+        try testing.expectEqual(
+            @as(i32, @intFromEnum(ErrorCode.idl_unknown_field)),
+            bson.get_pair(unknown.pairs.items, "code").?.int32,
+        );
+
+        var latency = try Stage.run(&ctx, "c", .{ .doc = &.{
+            .{ .key = "latencyStats", .value = .{ .doc = &.{} } },
+        } }, &.{});
+        defer latency.deinit();
+        try testing.expectEqual(
+            @as(i32, @intFromEnum(ErrorCode.bad_value)),
+            bson.get_pair(latency.pairs.items, "code").?.int32,
+        );
+    }
 }
 
 test "a collection name that is not a name is refused, and creates nothing" {
