@@ -1792,6 +1792,18 @@ pub const Engine = struct {
         return self.remove(db_name, coll_name, enc.items);
     }
 
+    /// Remove by an already-encoded `_id`. Public because a transaction buffers
+    /// the encoded key rather than the value: the document the key came from
+    /// belongs to a message that is long gone by the time the commit applies it.
+    pub fn remove_by_id_key(
+        self: *Engine,
+        db_name: []const u8,
+        coll_name: []const u8,
+        id_enc: []const u8,
+    ) !bool {
+        return self.remove(db_name, coll_name, id_enc);
+    }
+
     /// `id_enc` is `bson.encode_key` of the `_id`.
     fn remove(self: *Engine, db_name: []const u8, coll_name: []const u8, id_enc: []const u8) !bool {
         const db = self.dbs.get(db_name) orelse return false;

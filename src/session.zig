@@ -138,8 +138,10 @@ pub const Session = struct {
     ///
     /// Framed rather than structured because the namespace strings arrive in a
     /// message that dies with the command: each entry is
-    /// `[u16 db][u16 coll][u32 doc]` and their bytes, appended in the order
-    /// the client wrote them, which is the order they are applied in.
+    /// `[u8 kind][u16 db][u16 coll][u16 id][u32 doc]` and their bytes, appended
+    /// in the order the client wrote them, which is the order they are applied
+    /// in -- and, for a document written twice, the order that decides which
+    /// write wins.
     txn_writes: std.ArrayListUnmanaged(u8) = .empty,
     /// How many entries `txn_writes` holds, so a reply can count them without
     /// walking the frame.
@@ -192,20 +194,28 @@ pub const Session = struct {
     fn txn_buffer(
         self: *Session,
         gpa: std.mem.Allocator,
+        op: TxnOp,
         db_name: []const u8,
         coll_name: []const u8,
+        id_enc: []const u8,
         doc: []const u8,
     ) !void {
         assert_msg(self.busy, "a transaction write was buffered without checking the session out");
         assert_msg(self.txn_state == .open, "a transaction write was buffered outside an open transaction");
-        var head: [8]u8 = undefined;
-        std.mem.writeInt(u16, head[0..2], @intCast(db_name.len), .little);
-        std.mem.writeInt(u16, head[2..4], @intCast(coll_name.len), .little);
-        std.mem.writeInt(u32, head[4..8], @intCast(doc.len), .little);
-        try self.txn_writes.ensureUnusedCapacity(gpa, head.len + db_name.len + coll_name.len + doc.len);
+        var head: [11]u8 = undefined;
+        head[0] = @intFromEnum(op);
+        std.mem.writeInt(u16, head[1..3], @intCast(db_name.len), .little);
+        std.mem.writeInt(u16, head[3..5], @intCast(coll_name.len), .little);
+        std.mem.writeInt(u16, head[5..7], @intCast(id_enc.len), .little);
+        std.mem.writeInt(u32, head[7..11], @intCast(doc.len), .little);
+        try self.txn_writes.ensureUnusedCapacity(
+            gpa,
+            head.len + db_name.len + coll_name.len + id_enc.len + doc.len,
+        );
         self.txn_writes.appendSliceAssumeCapacity(&head);
         self.txn_writes.appendSliceAssumeCapacity(db_name);
         self.txn_writes.appendSliceAssumeCapacity(coll_name);
+        self.txn_writes.appendSliceAssumeCapacity(id_enc);
         self.txn_writes.appendSliceAssumeCapacity(doc);
         self.txn_write_count += 1;
     }
@@ -285,21 +295,34 @@ pub const Session = struct {
         bytes: []const u8,
         at: usize = 0,
 
-        pub const Entry = struct { db: []const u8, coll: []const u8, doc: []const u8 };
+        pub const Entry = struct {
+            op: TxnOp,
+            db: []const u8,
+            coll: []const u8,
+            /// `bson.encode_key` of the document's `_id`.
+            id: []const u8,
+            /// The whole document for an insert or a replace; empty for a
+            /// remove, which is named by its `_id` alone.
+            doc: []const u8,
+        };
 
         pub fn next(self: *TxnWrites) ?Entry {
-            if (self.at + 8 > self.bytes.len) return null;
-            const db_len = std.mem.readInt(u16, self.bytes[self.at..][0..2], .little);
-            const coll_len = std.mem.readInt(u16, self.bytes[self.at + 2 ..][0..2], .little);
-            const doc_len = std.mem.readInt(u32, self.bytes[self.at + 4 ..][0..4], .little);
-            var p = self.at + 8;
+            if (self.at + 11 > self.bytes.len) return null;
+            const op: TxnOp = @enumFromInt(self.bytes[self.at]);
+            const db_len = std.mem.readInt(u16, self.bytes[self.at + 1 ..][0..2], .little);
+            const coll_len = std.mem.readInt(u16, self.bytes[self.at + 3 ..][0..2], .little);
+            const id_len = std.mem.readInt(u16, self.bytes[self.at + 5 ..][0..2], .little);
+            const doc_len = std.mem.readInt(u32, self.bytes[self.at + 7 ..][0..4], .little);
+            var p = self.at + 11;
             const db_name = self.bytes[p .. p + db_len];
             p += db_len;
             const coll_name = self.bytes[p .. p + coll_len];
             p += coll_len;
+            const id_enc = self.bytes[p .. p + id_len];
+            p += id_len;
             const doc = self.bytes[p .. p + doc_len];
             self.at = p + doc_len;
-            return .{ .db = db_name, .coll = coll_name, .doc = doc };
+            return .{ .op = op, .db = db_name, .coll = coll_name, .id = id_enc, .doc = doc };
         }
     };
 
@@ -386,6 +409,21 @@ pub const Session = struct {
 /// which is what makes a retried `commitTransaction` safe and is the same
 /// reasoning the retryable writes beside it are built on. Aborting twice is
 /// NoSuchTransaction.
+/// What one buffered write does. A transaction cannot apply as it goes, so the
+/// three verbs the engine has are recorded and replayed at commit.
+pub const TxnOp = enum(u8) {
+    /// A document that did not exist: `engine.insert`.
+    insert = 0,
+    /// A document that did, with new contents under the same `_id`. Also what
+    /// an update inside a transaction produces -- the operators are applied
+    /// here and the *result* is buffered, because the engine has no way to
+    /// record "apply these operators later" and re-applying them at commit
+    /// would run them against a document that may have moved.
+    replace = 1,
+    /// A document that should no longer exist: `engine.remove_by_id`.
+    remove = 2,
+};
+
 pub const TxnState = enum {
     /// No transaction on this number. An operation carrying `autocommit`
     /// without having started one is NoSuchTransaction (251).
@@ -526,17 +564,19 @@ pub const Table = struct {
         self: *Table,
         io: std.Io,
         s: *Session,
+        op: TxnOp,
         db_name: []const u8,
         coll_name: []const u8,
+        id_enc: []const u8,
         doc: []const u8,
     ) !void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        const need = 8 + db_name.len + coll_name.len + doc.len;
+        const need = 11 + db_name.len + coll_name.len + id_enc.len + doc.len;
         if (self.used_bytes - s.charged + s.footprint() + need > self.budget_bytes) {
             return error.TooManySessions;
         }
-        try s.txn_buffer(self.gpa, db_name, coll_name, doc);
+        try s.txn_buffer(self.gpa, op, db_name, coll_name, id_enc, doc);
         self.recharge(s);
     }
 

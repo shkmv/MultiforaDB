@@ -1175,12 +1175,28 @@ fn transaction_step(
     // Answering either from committed state would be a transaction that reads
     // outside itself, which is not a weaker transaction but a different thing
     // wearing its name.
-    if (std.mem.eql(u8, cmd.name, "insert") or std.mem.eql(u8, cmd.name, "find")) return false;
+    // `findAndModify` is **not** on this list, and the reason is worth the line:
+    // it was, for one commit, and inside a transaction it wrote straight to the
+    // engine and survived the abort. It has its own write path rather than
+    // going through `update`'s, so letting it in without one gave a client
+    // `ok` for a write that was neither invisible nor undoable -- the exact lie
+    // every review of this milestone refused. Its transaction path is the next
+    // row, not this one.
+    const runs_in_txn = [_][]const u8{ "insert", "find", "update", "delete" };
+    for (runs_in_txn) |name| if (std.mem.eql(u8, cmd.name, name)) return false;
+    // What is left is DDL (`create`, `createIndexes`, `drop`) and the reads
+    // that do not go through `find`'s feed -- `count`, `distinct`, `aggregate`.
+    // The DDL half is not a gap that shrinks with more of the same work: it
+    // takes the catalog lock *exclusively*, which is the one lock a design
+    // built on deferring writes cannot defer, and it is the row the review's
+    // §2b flagged as a divergence waiting to happen.
     try reply.put_error(
         @intFromEnum(ErrorCode.illegal_operation),
         "IllegalOperation",
-        "this server executes inserts and finds inside a transaction: an update or a delete " ++
-            "needs the same read set a find records, which is the next row",
+        "this server executes inserts, finds, updates and deletes inside a transaction: " ++
+            "a DDL command needs the catalog lock exclusively, which a transaction that " ++
+            "defers its writes cannot hold, and the other reads do not yet consult the " ++
+            "transaction's own buffer",
     );
     return true;
 }
@@ -1227,9 +1243,19 @@ fn apply_transaction(ctx: *Context, s: *session.Session) !void {
     }
     var apply = s.txn_iter();
     while (apply.next()) |e| {
-        var doc = try bson.Document.parse(ctx.gpa, e.doc);
-        defer doc.deinit();
-        try ctx.engine.insert(e.db, e.coll, &doc, ctx.oid_gen);
+        switch (e.op) {
+            .insert => {
+                var doc = try bson.Document.parse(ctx.gpa, e.doc);
+                defer doc.deinit();
+                try ctx.engine.insert(e.db, e.coll, &doc, ctx.oid_gen);
+            },
+            .replace => {
+                var doc = try bson.Document.parse(ctx.gpa, e.doc);
+                defer doc.deinit();
+                _ = try ctx.engine.replace(e.db, e.coll, &doc, ctx.oid_gen);
+            },
+            .remove => _ = try ctx.engine.remove_by_id_key(e.db, e.coll, e.id),
+        }
     }
 }
 
@@ -2808,7 +2834,18 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (ctx.txn) |claim| {
             const bytes = try ctx.engine.serialize_with_id(doc, ctx.oid_gen);
             defer ctx.gpa.free(bytes);
-            try ctx.engine.sessions.txn_buffer(ctx.io, claim.session, db_name, coll_name, bytes);
+            var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+            defer id_arena.deinit();
+            const id = (try encoded_id(id_arena.allocator(), bytes)).?;
+            try ctx.engine.sessions.txn_buffer(
+                ctx.io,
+                claim.session,
+                .insert,
+                db_name,
+                coll_name,
+                id,
+                bytes,
+            );
             inserted += 1;
             continue;
         }
@@ -3216,25 +3253,20 @@ fn transaction_source(
     req: FindRequest,
 ) !cursor.Source {
     const reply_arena = reply.arena_alloc();
+    var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
+    try transaction_view(
+        ctx,
+        claim,
+        reply_arena,
+        req.db_name,
+        req.coll_name,
+        req.filter,
+        matched,
+        coll,
+        &view,
+    );
     var docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-
-    if (coll) |c| {
-        for (matched) |off| {
-            const bytes = c.doc_bytes(off);
-            try record_transaction_read(ctx, claim, req.db_name, req.coll_name, bytes);
-            try docs.append(reply_arena, try doc_tree_bytes(reply_arena, bytes));
-        }
-    }
-
-    // The transaction's own writes, filtered the same way. No read-set entry:
-    // a document this transaction wrote cannot conflict with itself.
-    var it = claim.session.txn_iter();
-    while (it.next()) |e| {
-        if (!std.mem.eql(u8, e.db, req.db_name)) continue;
-        if (!std.mem.eql(u8, e.coll, req.coll_name)) continue;
-        if (!try query.matches_bytes(ctx.gpa, req.filter, e.doc)) continue;
-        try docs.append(reply_arena, try doc_tree_bytes(reply_arena, e.doc));
-    }
+    for (view.items) |d| try docs.append(reply_arena, try doc_tree_bytes(reply_arena, d.bytes));
 
     if (shape.sort_keys.len > 0) {
         // Always the full sort, never the top-k shortcut: the overlay means the
@@ -3244,6 +3276,257 @@ fn transaction_source(
     const skip: usize = std.math.cast(usize, shape.skip) orelse std.math.maxInt(usize);
     const rest = if (skip < docs.items.len) docs.items[skip..] else &.{};
     return buffered_source(arena.allocator(), rest);
+}
+
+/// What one update statement inside a transaction was asked to do.
+const TxnUpdate = struct {
+    db: []const u8,
+    coll: []const u8,
+    filter: []const bson.Pair,
+    u_doc: []const bson.Pair,
+    u_pipeline: ?[]const bson.Value,
+    opts: update.Options,
+    multi: bool,
+    upsert: bool,
+    /// Committed candidates, already matched by the scan.
+    matched: []const u64,
+    diag: *update.Diagnostic,
+    fdiag: *query.FilterDiagnostic,
+    /// Where an upsert leaves the `_id` it minted, for the caller's `upserted`
+    /// array. Null stays null when the statement upserted nothing.
+    upserted: *?bson.Value,
+};
+
+/// An update inside a transaction: apply the operators now, buffer the result.
+///
+/// The operators run here rather than at commit for a reason worth stating: a
+/// buffered `{$inc: {n: 1}}` re-applied at commit would run against whatever
+/// the document had become by then, which is a different update from the one
+/// the client wrote. So the *result* is buffered, and whether the document it
+/// was computed from still exists is the read set's question.
+///
+/// Returns null when it has written an error reply.
+fn transaction_update(
+    ctx: *Context,
+    reply: *wire.Reply,
+    claim: TxnClaim,
+    req: TxnUpdate,
+) !?struct { matched: i64, modified: i64 } {
+    const arena = reply.arena_alloc();
+    var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
+    try transaction_view(
+        ctx,
+        claim,
+        arena,
+        req.db,
+        req.coll,
+        req.filter,
+        req.matched,
+        ctx.engine.get_collection(req.db, req.coll),
+        &view,
+    );
+
+    if (view.items.len == 0) {
+        if (!req.upsert) return .{ .matched = 0, .modified = 0 };
+        // The document an upsert would have inserted, buffered as an insert --
+        // which is what it is, and it makes `n`/`nModified` come out the way
+        // the non-transactional path reports them.
+        const new_doc = (try build_upsert_doc(
+            reply,
+            ctx,
+            req.filter,
+            req.u_doc,
+            req.u_pipeline,
+            req.opts,
+            req.diag,
+        )) orelse return null;
+        const bytes = try ctx.engine.serialize_with_id(new_doc, ctx.oid_gen);
+        defer ctx.gpa.free(bytes);
+        const id = (try encoded_id(arena, bytes)).?;
+        try ctx.engine.sessions.txn_buffer(ctx.io, claim.session, .insert, req.db, req.coll, id, bytes);
+        // Reported exactly as the non-transactional upsert reports itself:
+        // `n: 1`, `nModified: 0`, and an `upserted` entry naming the `_id` --
+        // measured on mongod, where a transaction changes none of that. The
+        // `_id` has to come from the serialized bytes rather than the tree,
+        // because that is where it was minted.
+        var stored = try bson.Document.parse(arena, bytes);
+        req.upserted.* = stored.get("_id") orelse bson.Value.null;
+        return .{ .matched = 1, .modified = 0 };
+    }
+
+    const limit: usize = if (req.multi) view.items.len else 1;
+    var modified: i64 = 0;
+    for (view.items[0..limit]) |d| {
+        const doc = try doc_tree_bytes(arena, d.bytes);
+        const copy = if (req.u_pipeline) |stages|
+            (try apply_update_pipeline(ctx, reply, stages, doc, null)) orelse return null
+        else blk: {
+            const c = try clone_doc(reply, doc);
+            update.apply(c, &.{ .arena = undefined, .pairs = req.u_doc }, req.opts) catch |err| {
+                try update_refusal_filter(reply, err, req.diag.*, req.fdiag.*);
+                return null;
+            };
+            break :blk c;
+        };
+        const bytes = try ctx.engine.serialize_with_id(copy, ctx.oid_gen);
+        defer ctx.gpa.free(bytes);
+        // `nModified` counts documents the update altered, and the comparison
+        // is the same one the storage layer makes for a non-transactional
+        // write: identical bytes are not a modification.
+        if (!std.mem.eql(u8, bytes, d.bytes)) modified += 1;
+        try ctx.engine.sessions.txn_buffer(
+            ctx.io,
+            claim.session,
+            .replace,
+            req.db,
+            req.coll,
+            d.id,
+            bytes,
+        );
+    }
+    return .{ .matched = @intCast(limit), .modified = modified };
+}
+
+/// A delete inside a transaction: every document its own view matches, buffered
+/// by `_id`.
+fn transaction_delete(
+    ctx: *Context,
+    reply: *wire.Reply,
+    claim: TxnClaim,
+    db_name: []const u8,
+    coll_name: []const u8,
+    filter: []const bson.Pair,
+    matched: []const u64,
+    limit_one: bool,
+) !i64 {
+    const arena = reply.arena_alloc();
+    var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
+    try transaction_view(
+        ctx,
+        claim,
+        arena,
+        db_name,
+        coll_name,
+        filter,
+        matched,
+        ctx.engine.get_collection(db_name, coll_name),
+        &view,
+    );
+    if (view.items.len == 0) return 0;
+    const limit: usize = if (limit_one) 1 else view.items.len;
+    for (view.items[0..limit]) |d| {
+        try ctx.engine.sessions.txn_buffer(
+            ctx.io,
+            claim.session,
+            .remove,
+            db_name,
+            coll_name,
+            d.id,
+            "",
+        );
+    }
+    return @intCast(limit);
+}
+
+/// One document as a transaction sees it.
+const ViewDoc = struct {
+    /// `bson.encode_key` of the `_id`, owned by the caller's arena.
+    id: []const u8,
+    bytes: []const u8,
+    /// Whether this document is in the engine. A committed one goes into the
+    /// read set; one the transaction wrote cannot conflict with itself.
+    committed: bool,
+};
+
+/// Every document in one namespace that a transaction can see and that matches
+/// `filter`: the committed ones with its own buffer applied over them, plus the
+/// documents the buffer added.
+///
+/// This is the merge the append-only overlay became once updates and deletes
+/// could be buffered. A buffered `replace` supersedes the committed document
+/// under the same `_id`; a buffered `remove` hides it; a buffered `insert`
+/// adds one. Later entries win over earlier ones, which is what makes two
+/// updates to one document inside a transaction mean the second.
+///
+/// The filter is applied *after* the buffer, not before: a document the
+/// transaction changed matches on what it changed it to, which is the whole
+/// point of reading your own writes.
+fn transaction_view(
+    ctx: *Context,
+    claim: TxnClaim,
+    arena: std.mem.Allocator,
+    db_name: []const u8,
+    coll_name: []const u8,
+    filter: []const bson.Pair,
+    matched: []const u64,
+    coll: ?*Collection,
+    out: *std.ArrayListUnmanaged(ViewDoc),
+) !void {
+    // Committed matches first, in the order the scan produced them.
+    if (coll) |c| {
+        for (matched) |off| {
+            const bytes = c.doc_bytes(off);
+            const id = try encoded_id(arena, bytes) orelse continue;
+            try out.append(arena, .{ .id = id, .bytes = bytes, .committed = true });
+        }
+    }
+
+    // Then the buffer, in write order, over the top.
+    var it = claim.session.txn_iter();
+    while (it.next()) |e| {
+        if (!std.mem.eql(u8, e.db, db_name)) continue;
+        if (!std.mem.eql(u8, e.coll, coll_name)) continue;
+        var found: ?usize = null;
+        for (out.items, 0..) |have, i| {
+            if (std.mem.eql(u8, have.id, e.id)) found = i;
+        }
+        switch (e.op) {
+            .remove => {
+                if (found) |i| _ = out.orderedRemove(i);
+            },
+            .insert, .replace => if (found) |i| {
+                out.items[i] = .{ .id = out.items[i].id, .bytes = e.doc, .committed = false };
+            } else {
+                try out.append(arena, .{
+                    .id = try arena.dupe(u8, e.id),
+                    .bytes = e.doc,
+                    .committed = false,
+                });
+            },
+        }
+    }
+
+    // Filter last, and drop what no longer matches -- a document the
+    // transaction changed out of the filter is not in its own view of it.
+    var w: usize = 0;
+    for (out.items) |d| {
+        if (!try query.matches_bytes(ctx.gpa, filter, d.bytes)) continue;
+        out.items[w] = d;
+        w += 1;
+    }
+    out.shrinkRetainingCapacity(w);
+
+    // Everything committed that survived is what this transaction is relying
+    // on, so it goes into the read set.
+    for (out.items) |d| {
+        if (!d.committed) continue;
+        try ctx.engine.sessions.txn_read(
+            ctx.io,
+            claim.session,
+            db_name,
+            coll_name,
+            d.id,
+            std.hash.XxHash3.hash(0, d.bytes),
+        );
+    }
+}
+
+/// `bson.encode_key` of a stored document's `_id`, in `arena`.
+fn encoded_id(arena: std.mem.Allocator, bytes: []const u8) !?[]const u8 {
+    const id_value = (try bson.get_at(arena, bytes, "_id")) orelse return null;
+    var enc: std.ArrayListUnmanaged(u8) = .empty;
+    try bson.encode_key(id_value, arena, &enc);
+    return enc.items;
 }
 
 /// Put one document the transaction read into its read set, keyed by `_id`.
@@ -3918,7 +4201,44 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
         var matched: std.ArrayListUnmanaged(u64) = .empty;
         defer matched.deinit(ctx.gpa);
-        _ = try scan_matching(ctx, db_name, coll_name, q, if (multi) 0 else 1, &matched);
+        // A transaction matches against its own view, so it cannot stop at the
+        // first committed match: the document it wants may be one this
+        // transaction itself changed into the filter, or one it changed out.
+        _ = try scan_matching(
+            ctx,
+            db_name,
+            coll_name,
+            q,
+            if (multi or ctx.txn != null) 0 else 1,
+            &matched,
+        );
+
+        if (ctx.txn) |claim| {
+            var upserted_id: ?bson.Value = null;
+            const counts = try transaction_update(ctx, reply, claim, .{
+                .db = db_name,
+                .coll = coll_name,
+                .filter = q,
+                .u_doc = u_doc,
+                .u_pipeline = u_pipeline,
+                .opts = opts,
+                .multi = multi,
+                .upsert = upsert,
+                .matched = matched.items,
+                .diag = &diag,
+                .fdiag = &fdiag,
+                .upserted = &upserted_id,
+            }) orelse return;
+            n_matched += counts.matched;
+            n_modified += counts.modified;
+            if (upserted_id) |id| {
+                const u = try reply.arena_alloc().alloc(bson.Pair, 2);
+                u[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
+                u[1] = .{ .key = "_id", .value = id };
+                try upserted.append(reply.arena_alloc(), .{ .key = "u", .value = .{ .doc = u } });
+            }
+            continue;
+        }
 
         if (matched.items.len == 0) {
             if (upsert) {
@@ -4074,7 +4394,29 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
         var matched: std.ArrayListUnmanaged(u64) = .empty;
         defer matched.deinit(ctx.gpa);
-        _ = try scan_matching(ctx, db_name, coll_name, q, if (limit == 1) 1 else 0, &matched);
+        // As for update: a transaction cannot stop at the first committed match,
+        // because its own buffer may have changed which documents match.
+        _ = try scan_matching(
+            ctx,
+            db_name,
+            coll_name,
+            q,
+            if (limit == 1 and ctx.txn == null) 1 else 0,
+            &matched,
+        );
+        if (ctx.txn) |claim| {
+            n_deleted += try transaction_delete(
+                ctx,
+                reply,
+                claim,
+                db_name,
+                coll_name,
+                q,
+                matched.items,
+                limit == 1,
+            );
+            continue;
+        }
         var removed: u32 = 0;
         if (ctx.engine.get_collection(db_name, coll_name)) |coll| {
             var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
@@ -8133,6 +8475,113 @@ test "a transaction reads its own writes, and a read that moved is a conflict" {
         &read_only,
         "admin",
     )) == null);
+}
+
+test "an update and a delete inside a transaction go through its own view" {
+    // The merge the append-only overlay became. A buffered replace supersedes
+    // the committed document, a buffered remove hides it, and the filter is
+    // applied *after* the buffer -- so a document this transaction changed
+    // matches on what it changed it to. Every row was measured against a
+    // single-node replica set; the whole probe of eight scenarios agrees.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "t", &.{
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "v", .value = .{ .int32 = 0 } } } },
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 2 } }, .{ .key = "v", .value = .{ .int32 = 0 } } } },
+    });
+
+    const uuid = [_]u8{0x9B} ** 16;
+    const lsid = bson.Value{ .doc = &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+    } };
+    const in_txn = [_]bson.Pair{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    const set_v9 = bson.Value{ .array = &.{.{ .doc = &.{
+        .{ .key = "q", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "u", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+            .{ .key = "v", .value = .{ .int32 = 9 } },
+        } } }} } },
+    } }} };
+
+    // Update one document and delete the other, inside one transaction.
+    try testing.expect((try run_for_code(&ctx, "update", .{ .string = "t" }, &(in_txn ++ [_]bson.Pair{
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+        .{ .key = "updates", .value = set_v9 },
+    }))) == null);
+    try testing.expect((try run_for_code(&ctx, "delete", .{ .string = "t" }, &(in_txn ++ [_]bson.Pair{
+        .{ .key = "deletes", .value = .{ .array = &.{.{ .doc = &.{
+            .{ .key = "q", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} } },
+            .{ .key = "limit", .value = .{ .int32 = 1 } },
+        } }} } },
+    }))) == null);
+
+    // Outside, nothing has happened at all.
+    try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "t"));
+
+    // Inside, the view is one document holding the new value: the replace
+    // superseded it and the remove hid the other.
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("find", .{ .string = "t" }, &(in_txn ++ [_]bson.Pair{
+            .{ .key = "filter", .value = .{ .doc = &.{} } },
+        }));
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const batch = bson.get_pair(bson.get_pair(reply.pairs.items, "cursor").?.doc, "firstBatch").?;
+        try testing.expectEqual(@as(usize, 1), batch.array.len);
+        var seen = bson.Document{ .arena = undefined, .pairs = batch.array[0].doc };
+        try testing.expectEqual(@as(i64, 1), seen.get("_id").?.int32);
+        try testing.expectEqual(@as(i64, 9), seen.get("v").?.int32);
+    }
+
+    // And a filter reading the *new* value finds it, which is what "the filter
+    // is applied after the buffer" means. Mutation check: filter before the
+    // buffer instead and this finds nothing.
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("find", .{ .string = "t" }, &(in_txn ++ [_]bson.Pair{
+            .{ .key = "filter", .value = .{ .doc = &.{.{ .key = "v", .value = .{ .int32 = 9 } }} } },
+        }));
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const batch = bson.get_pair(bson.get_pair(reply.pairs.items, "cursor").?.doc, "firstBatch").?;
+        try testing.expectEqual(@as(usize, 1), batch.array.len);
+    }
+
+    // Commit: both land together.
+    try testing.expect((try run_for_code_db(
+        &ctx,
+        "commitTransaction",
+        .{ .int32 = 1 },
+        &in_txn,
+        "admin",
+    )) == null);
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
+
+    // `findAndModify` has its own write path and no transaction one, so it is
+    // refused rather than allowed to write straight through. It *was* allowed
+    // for one commit, and it applied immediately and survived the abort.
+    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "findAndModify", .{ .string = "t" }, &.{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+        .{ .key = "query", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "update", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+            .{ .key = "v", .value = .{ .int32 = 77 } },
+        } } }} } },
+    })).?);
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
 }
 
 test "committing and aborting judge what they were handed, in mongod's order" {
