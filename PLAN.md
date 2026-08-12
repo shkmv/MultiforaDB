@@ -1489,6 +1489,53 @@ has to be its own commit with its own re-recorded scorecard.
   matcher no longer depends on it either way: an inequality against NaN is
   false whatever the rank says.
 
+- **M4.5 transactions — the first cut is in.** The lock model's review was
+  followed rather than re-argued: `Engine.LockSet` makes the `(db, coll)`
+  ordering structural (an unordered acquisition cannot be written, and the
+  always-on assertion between neighbours is the mechanical half), the state
+  hangs off the session table rather than a registry of its own, and the writes
+  buffer because §3 is right that there is nothing here to undo.
+
+  **The state machine was measured again and gained five rows the review did not
+  have**, all over raw OP_MSG because the driver owns `lsid` and `txnNumber`:
+  the two control commands only run against `admin` (13); *no* transaction
+  number is CommandFailed (125) where a number naming nothing is
+  NoSuchTransaction (251); **abort is not idempotent and commit is**;
+  `commitTransaction` accepts only `local` as a read concern while
+  `abortTransaction` accepts the three a transaction can be opened with; and
+  TransactionTooOld has two sentences for one code depending on whether the
+  command was a transaction or a retryable write.
+
+  The gate moved from **8 pass / 75 fail to 15 pass / 38 fail** of the 83 cases
+  that reach the server. **33 of the 38 are one row**: everything except
+  `insert` is refused inside a transaction, because a read owes a stable
+  snapshot this engine has no version chain to build and an update owes the
+  same snapshot to decide which documents it touches. Sixteen of those wear the
+  Node driver's substituted "does not support retryable writes" sentence, which
+  it prints for any IllegalOperation on a retryable write — the same
+  substitution that made the pre-implementation count look like two problems.
+
+  Still open, in the order they matter:
+  - **reads inside a transaction**, which is the read-set half of §5's design:
+    record what was read, validate it at commit, WriteConflict if it moved.
+    Measured on mongod and worth knowing before building it: mongod raises
+    WriteConflict **at the write**, not at the commit, because it holds a
+    snapshot and can see the document changed — so the same code arrives at a
+    different moment, and the transaction is dead from that point (a later
+    commit is 251 "has been aborted").
+  - **updates and deletes**, which need the same read set.
+  - **five cases where mongod refuses what this server accepts**, unmeasured so
+    far.
+  - **an error inside a transaction does not abort it here.** mongod aborts on
+    WriteConflict; this server leaves the transaction open and lets the client
+    abort. Recorded rather than guessed at.
+  - **`readConcern: snapshot` on `abortTransaction`** answers NotAReplicaSet
+    (123) here and 125 there — the same deliberate snapshot refusal the
+    concerns corpus is red on, reached through a command that does not read.
+  - DDL inside a transaction, which mongod accepts and this refuses; it needs
+    the catalog lock exclusively, which is the one lock the buffering design
+    cannot defer.
+
 - **`zig build test -Doptimize=ReleaseSafe` had not compiled since the pager
   grew its second backing.** `std.c.mprotect` takes a `*align(page_size_min)
   anyopaque` and `protect_range` handed it an `*anyopaque`, which is alignment
