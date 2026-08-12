@@ -581,7 +581,7 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters`, logical operators inside a filter included (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers, `$sort`'s full grammar included (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**); the update path's creation rules (**done**); key-pattern directions (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (69), `tests/spec/operators/` 0 fail (167) and `tests/spec/indexes/` 0 fail (78), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
 | M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **53/57** and red on purpose: re-recorded against a replica set once M4.5's advertisement landed, and the four remaining are `readConcern: snapshot`, which needs MVCC. That corpus's README says so; the pinned scorecard did not move, and §6 says why that was a surprise |
 | M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7); the retryable-write half is reviewed in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` and lands *with* the advertisement, not before it | a **raw-wire corpus** for retryable writes — 31 of the 35 upstream files need a failpoint and none runs on `single`, and the driver owns `txnNumber` so `run.js` cannot express a retry — then the 104 failpoint-free cases in `source/transactions/` |
-| M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
+| M5 | **Change streams** | **in progress.** The harness first (the suite could see nothing: no `createChangeStream`, and the corpus was not even fetched) — **done**; the design review, which retired this row's own parenthesis — **done**; the feed itself, published by the write path — **done**. Left: `$changeStream` in `aggregate`, the cursor that survives an empty batch, the waiting `getMore`, `postBatchResumeToken`, `resumeAfter`/`startAfter`, and drop→invalidate | of the 89 upstream cases, 27 are gated above the 4.4.0 this server reports and 38 need `configureFailPoint`; **24 are reachable and that is the number to move**. Baseline **0 pass / 21 fail**, recorded with a runner validated at 34/0 against mongod first |
 | M6 | **Admin/ops commands** | dbStats (**done**), collStats (**done**) and the `$collStats` stage beside it, which is what `db.c.stats()` actually sends (**done**); listDatabases' `nameOnly`/`filter`/`authorizedDatabases`, which were accepted and ignored (**done**); serverStatus, ping, buildInfo and dropDatabase durability were already in place — **the row is closed** | `tests/e2e/mongosh-smoke.js` **28/28, and 28/28 against mongod**; `tests/spec/admin/` 58 pass with one deliberate red (the filesystem fields, see §6); e2e green |
 | M7 | **Auth** | SCRAM-SHA-1/256, user management commands | auth spec suite (subset) green |
 | M8 | **Collation** | `simple` locale + hand-rolled subset (case-insensitive etc.) | collation spec suite (passing files) green |
@@ -2061,7 +2061,37 @@ explains what a corpus over storage figures can and cannot assert.
   collection only when the stage is one this server has, precisely so it does
   not claim a collection was the problem when it was not.
 
-- **M5 change streams**: resume-token design (log seq), live fan-out,
-  durability of the resume point.
+- **M5 change streams** — *reviewed, see
+  `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`.* The review retired this row's own
+  guess: **the feed cannot be log-seq based**, and not for a performance reason.
+  An insert, an update and a replace are all `upsert` in the log, carrying the
+  resulting document and nothing else — so which of the three happened cannot be
+  recovered from it, and what an update *changed* is simply not there. A feed
+  rebuilt from the log would emit every update as a replace with no
+  `updateDescription`: plausible, wrong, undetectable. Events are published by
+  the write path instead, which is also what makes the TTL sweeper, `$out` and a
+  transaction's commit publish for free.
+
+  What that costs, stated rather than hidden: the feed is memory, so a restart
+  empties it. mongod's window is its oplog's and answers ChangeStreamHistoryLost
+  (286) for a token outside it; this answers the same code for the same reason,
+  with a smaller window.
+
+  Measured facts that shaped it, none in the documentation: a change stream is
+  an **ordinary `aggregate` and an ordinary `getMore`** — no `tailable` flag, no
+  new command — and the tailability *is* that the cursor id survives an empty
+  batch; `postBatchResumeToken` rides every cursor reply including empty ones;
+  `invalidate` closes the stream and carries no `ns` at all; and projecting out
+  `_id` is ChangeStreamFatalError (280) at getMore time rather than at parse
+  time, because an event without a resume token is one a client cannot resume
+  past.
+
+  Still open, in the order they matter: `$changeStream` in `aggregate` and the
+  cursor source behind it; a `getMore` that waits **holding no lock** (a parked
+  reader holding the catalog lock stops every writer) and stays killable while
+  parked; `postBatchResumeToken` advancing past events a `$match` filtered out,
+  which is the subtlest thing in the row; drop → invalidate reaching streams
+  that are parked at the time; and the ring's capacity, which is a policy nobody
+  has data for and should become a flag rather than stay a constant.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
   error reporting) — after the compat milestones, on the D1 seam.
