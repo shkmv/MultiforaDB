@@ -2558,22 +2558,97 @@ fn cmd_connection_status(_: *Context, _: *wire.Message, reply: *wire.Reply) !voi
     try reply.put_ok();
 }
 
-fn cmd_list_databases(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    // **Only on `admin`.** Measured, and it used to answer from anywhere.
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "listDatabases requires $db");
+    if (!std.mem.eql(u8, db_name, "admin")) {
+        return reply.put_error(
+            @intFromEnum(ErrorCode.unauthorized),
+            "Unauthorized",
+            "listDatabases may only be run against the admin database.",
+        );
+    }
+
+    // Every one of these used to be accepted and ignored. `filter` is the one
+    // that mattered: a `{filter: {name: "x"}}` answered with *every* database is
+    // not a lenient parse, it is a wrong answer to the question asked -- and one
+    // the client cannot detect, because a list is a plausible answer to any
+    // filter.
+    const name_only = switch (msg.body.get("nameOnly") orelse bson.Value{ .bool = false }) {
+        .bool => |b| b,
+        .int32 => |i| i != 0,
+        .int64 => |i| i != 0,
+        .double => |d| d != 0,
+        else => |v| {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "BSON field 'listDatabases.nameOnly' is the wrong type '{s}', " ++
+                    "expected types '[decimal, bool, long, double, int]'",
+                .{v.type_name()},
+            );
+            return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+        },
+    };
+    if (msg.body.get("authorizedDatabases")) |v| switch (v) {
+        // Accepted and does nothing, which is the whole truth: this server has
+        // no authentication, so every database is an authorized one. Its
+        // *shape* is still judged, because a client that sends the wrong type
+        // has made a mistake either way.
+        .bool, .null => {},
+        else => return wrong_type_dynamic(reply, "listDatabases.authorizedDatabases", v, "bool"),
+    };
+    const filter: ?[]const bson.Pair = switch (msg.body.get("filter") orelse bson.Value.null) {
+        .doc => |d| if (d.len == 0) null else d,
+        .null => null,
+        else => |v| return wrong_type_dynamic(reply, "listDatabases.filter", v, "object"),
+    };
+    // Judged by the same rules a `find` filter is, so `{$nosuch: 1}` in it is
+    // refused with the same sentence rather than quietly matching nothing.
+    if (filter) |f| if (try refuse_filter(reply, f)) return;
+
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer names.deinit(ctx.gpa);
     try ctx.engine.database_names(&names);
 
-    const values = try reply.arena_alloc().alloc(bson.Value, names.items.len);
-    for (names.items, 0..) |n, i| {
-        const entry = try reply.arena_alloc().alloc(bson.Pair, 3);
-        entry[0] = .{ .key = "name", .value = .{ .string = try reply.arena_alloc().dupe(u8, n) } };
-        entry[1] = .{ .key = "sizeOnDisk", .value = .{ .double = 0 } };
-        entry[2] = .{ .key = "empty", .value = .{ .bool = true } };
-        values[i] = .{ .doc = entry };
+    const arena = reply.arena_alloc();
+    var entries: std.ArrayListUnmanaged(bson.Value) = .empty;
+    var total: u64 = 0;
+    for (names.items) |n| {
+        // **`nameOnly` does not merely trim the output -- it changes what the
+        // filter can see.** Measured: `{nameOnly: true, filter: {empty: false}}`
+        // answers an empty list on mongod, because the entry being matched has
+        // only a `name`. So the entry is built first and matched second, which
+        // is the only arrangement that reproduces it.
+        const pairs = if (name_only) blk: {
+            const p = try arena.alloc(bson.Pair, 1);
+            p[0] = .{ .key = "name", .value = .{ .string = try arena.dupe(u8, n) } };
+            break :blk p;
+        } else blk: {
+            const s = ctx.engine.database_stats_locked(n);
+            const size = s.storage_size + s.index_bytes;
+            const p = try arena.alloc(bson.Pair, 3);
+            p[0] = .{ .key = "name", .value = .{ .string = try arena.dupe(u8, n) } };
+            p[1] = .{ .key = "sizeOnDisk", .value = .{ .int64 = @intCast(size) } };
+            p[2] = .{ .key = "empty", .value = .{ .bool = ctx.engine.database_is_empty(n) } };
+            break :blk p;
+        };
+        if (filter) |f| {
+            const entry: bson.Document = .{ .arena = undefined, .pairs = pairs };
+            if (!try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = f }, &entry)) continue;
+        }
+        // Totalled from what is reported, so `totalSize` always accounts for
+        // exactly the entries beside it.
+        if (!name_only) total += @intCast(bson.get_pair(pairs, "sizeOnDisk").?.int64);
+        try entries.append(arena, .{ .doc = pairs });
     }
-    try reply.put("databases", .{ .array = values });
-    try reply.put("totalSize", .{ .int32 = 0 });
-    try reply.put("totalSizeMb", .{ .int32 = 0 });
+
+    try reply.put("databases", .{ .array = entries.items });
+    // Absent under `nameOnly`, which is measured and is the one place the reply
+    // loses a field rather than a value.
+    if (!name_only) {
+        try reply.put("totalSize", .{ .int64 = @intCast(total) });
+        try reply.put("totalSizeMb", .{ .int64 = @intCast(total / (1024 * 1024)) });
+    }
     try reply.put_ok();
 }
 
@@ -12212,6 +12287,123 @@ test "the $collStats stage answers what the command does, and differs where mong
             bson.get_pair(latency.pairs.items, "code").?.int32,
         );
     }
+}
+
+test "listDatabases honours the options it used to accept and ignore" {
+    // `{filter: {name: "x"}}` answered with *every* database. That is not a
+    // lenient parse -- it is a wrong answer to the question asked, and one the
+    // client cannot detect, because a list is a plausible answer to any filter.
+    //
+    // Mutation check: skip the `continue` that drops a non-matching entry and
+    // the filter assertions fail; keep `totalSize` under `nameOnly` and that
+    // assertion does.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
+    });
+
+    var ctx = tdb.ctx(io);
+    const List = struct {
+        fn run(c: *Context, extra: []const bson.Pair) !wire.Reply {
+            var msg = try parse_fake_msg_db("listDatabases", .{ .int32 = 1 }, extra, "admin");
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+    };
+
+    // The documents went to the `test` database, which is the one entry here.
+    {
+        var reply = try List.run(&ctx, &.{});
+        defer reply.deinit();
+        const dbs = bson.get_pair(reply.pairs.items, "databases").?.array;
+        try testing.expectEqual(@as(usize, 1), dbs.len);
+        const entry = dbs[0].doc;
+        try testing.expectEqualStrings("test", bson.get_pair(entry, "name").?.string);
+        // Real numbers, where these were a hardcoded `0.0` and `true`.
+        try testing.expect(bson.get_pair(entry, "sizeOnDisk").?.int64 > 0);
+        try testing.expectEqual(false, bson.get_pair(entry, "empty").?.bool);
+        try testing.expectEqual(
+            bson.get_pair(entry, "sizeOnDisk").?.int64,
+            bson.get_pair(reply.pairs.items, "totalSize").?.int64,
+        );
+    }
+
+    // A filter that matches nothing answers nothing.
+    {
+        var reply = try List.run(&ctx, &.{
+            .{ .key = "filter", .value = .{ .doc = &.{
+                .{ .key = "name", .value = .{ .string = "no_such_database" } },
+            } } },
+        });
+        defer reply.deinit();
+        try testing.expectEqual(@as(usize, 0), bson.get_pair(reply.pairs.items, "databases").?.array.len);
+    }
+    // ...and one that matches, matches.
+    {
+        var reply = try List.run(&ctx, &.{
+            .{ .key = "filter", .value = .{ .doc = &.{
+                .{ .key = "name", .value = .{ .string = "test" } },
+            } } },
+        });
+        defer reply.deinit();
+        try testing.expectEqual(@as(usize, 1), bson.get_pair(reply.pairs.items, "databases").?.array.len);
+    }
+
+    // `nameOnly` trims the entries *and* drops the two totals.
+    {
+        var reply = try List.run(&ctx, &.{
+            .{ .key = "nameOnly", .value = .{ .bool = true } },
+        });
+        defer reply.deinit();
+        const dbs = bson.get_pair(reply.pairs.items, "databases").?.array;
+        try testing.expectEqual(@as(usize, 1), dbs[0].doc.len);
+        try testing.expect(bson.get_pair(dbs[0].doc, "name") != null);
+        try testing.expect(bson.get_pair(reply.pairs.items, "totalSize") == null);
+        try testing.expect(bson.get_pair(reply.pairs.items, "totalSizeMb") == null);
+    }
+
+    // The rule nothing but a comparison produces: under `nameOnly` the filter
+    // is matched against an entry that has only a name, so a filter on `empty`
+    // matches nothing at all.
+    {
+        var reply = try List.run(&ctx, &.{
+            .{ .key = "nameOnly", .value = .{ .bool = true } },
+            .{ .key = "filter", .value = .{ .doc = &.{
+                .{ .key = "empty", .value = .{ .bool = false } },
+            } } },
+        });
+        defer reply.deinit();
+        try testing.expectEqual(@as(usize, 0), bson.get_pair(reply.pairs.items, "databases").?.array.len);
+    }
+
+    // A filter is judged the way a `find` filter is.
+    {
+        var reply = try List.run(&ctx, &.{
+            .{ .key = "filter", .value = .{ .doc = &.{
+                .{ .key = "name", .value = .{ .doc = &.{
+                    .{ .key = "$nosuch", .value = .{ .int32 = 1 } },
+                } } },
+            } } },
+        });
+        defer reply.deinit();
+        try testing.expectEqualStrings(
+            "unknown operator: $nosuch",
+            bson.get_pair(reply.pairs.items, "errmsg").?.string,
+        );
+    }
+
+    // And it runs only on `admin`.
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.unauthorized)),
+        try run_for_code(&ctx, "listDatabases", .{ .int32 = 1 }, &.{}),
+    );
 }
 
 test "a collection name that is not a name is refused, and creates nothing" {

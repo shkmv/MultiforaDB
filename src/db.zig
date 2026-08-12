@@ -2097,6 +2097,13 @@ pub const Engine = struct {
         while (it.next()) |entry| try out.append(self.gpa, entry.key_ptr.*);
     }
 
+    /// Whether a database holds no collections at all. `listDatabases` reports
+    /// it, and it is not the same question as holding no documents.
+    pub fn database_is_empty(self: *Engine, db_name: []const u8) bool {
+        const database = self.dbs.get(db_name) orelse return true;
+        return database.collections.count() == 0;
+    }
+
     pub fn collection_names(
         self: *Engine,
         db_name: []const u8,
@@ -2527,9 +2534,17 @@ pub const Engine = struct {
     /// which is what mongod answers, and `collections: 0` is how a caller tells
     /// that apart from an empty one.
     pub fn database_stats(self: *Engine, db_name: []const u8) DbStats {
-        var out: DbStats = .{};
         self.catalog_lock.lockSharedUncancelable(self.io);
         defer self.catalog_lock.unlockShared(self.io);
+        return self.database_stats_locked(db_name);
+    }
+
+    /// The same, for a caller that already holds the catalog lock -- which is
+    /// every command that declares one. Taking it twice from one fiber is not
+    /// safe to assume of an RwLock with a writer queued behind it, so the split
+    /// is the lock discipline rather than a convenience.
+    pub fn database_stats_locked(self: *Engine, db_name: []const u8) DbStats {
+        var out: DbStats = .{};
         const database = self.dbs.get(db_name) orelse return out;
         var it = database.collections.iterator();
         while (it.next()) |entry| {
