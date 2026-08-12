@@ -26,7 +26,7 @@ summary a new session needs before it can read anything else usefully):
 | M2 / M2.5 the aggregate surface and engine | done — `tests/spec/aggregate/` |
 | M3 update operators + index types | done, including the leftovers §6 recorded |
 | M4 the honest standalone | done — `tests/spec/concerns/` 53/57, and the four reds are `readConcern: "snapshot"` on purpose (that corpus's README says why) |
-| M4.5 replica-set advertisement + transactions | **current** — retryable writes, the cluster clock, the advertisement and transactions have landed: optimistic, writes buffered until commit, read set validated there, upstream gate 18/9 from 8/75. What remains is recorded in PLAN §6 and is mostly one divergence — mongod detects conflicts eagerly from a snapshot, this detects them at commit — which needs MVCC rather than more of this work. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6 is the design it was built from |
+| M4.5 replica-set advertisement + transactions | done, with one recorded divergence — retryable writes, the cluster clock, the advertisement and transactions have landed: optimistic, writes buffered until commit, read set validated there, upstream gate 18/9 from 8/75. What remains is recorded in PLAN §6 and is mostly one divergence — mongod detects conflicts eagerly from a snapshot, this detects them at commit — which needs MVCC rather than more of this work. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6 is the design it was built from |
 | M5 change streams | done — `src/feed.zig`, `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`; the upstream suite at 20 pass / 0 fail |
 | M6 admin/ops commands | done — `tests/spec/admin/`, `tests/e2e/mongosh-smoke.js` |
 | M7-M9 auth, collation, compression | not started, and refused honestly rather than half-answered |

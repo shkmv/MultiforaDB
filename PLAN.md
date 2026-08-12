@@ -2086,12 +2086,15 @@ explains what a corpus over storage figures can and cannot assert.
   time, because an event without a resume token is one a client cannot resume
   past.
 
-  Still open, in the order they matter: `$changeStream` in `aggregate` and the
-  cursor source behind it; a `getMore` that waits **holding no lock** (a parked
-  reader holding the catalog lock stops every writer) and stays killable while
-  parked; `postBatchResumeToken` advancing past events a `$match` filtered out,
-  which is the subtlest thing in the row; drop → invalidate reaching streams
-  that are parked at the time; and the ring's capacity, which is a policy nobody
+  **All of that landed** -- `$changeStream` and the cursor source behind it, a
+  `getMore` that waits holding no lock, `postBatchResumeToken` advancing past
+  events a `$match` filtered out, and drop → invalidate through the ring so a
+  parked reader is woken by the same mechanism that delivers to it. What is left
+  is smaller and named: `updateDescription` reports top-level paths where mongod
+  reports the dotted path inside a subdocument; `fullDocument: "updateLookup"`
+  is refused for want of a snapshot; `renameCollection` does not exist, so the
+  two `rename` cases skip (they skip against mongod too, for want of the
+  operation in the runner); and the ring's capacity, which is a policy nobody
   has data for and should become a flag rather than stay a constant.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
   error reporting) — after the compat milestones, on the D1 seam.
