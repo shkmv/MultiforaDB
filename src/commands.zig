@@ -4301,12 +4301,25 @@ fn transaction_view(
             .remove => {
                 if (found) |i| _ = out.orderedRemove(i);
             },
+            // **Copied, not aliased.** `e.doc` is a slice *into the session's
+            // transaction buffer*, and a caller that walks this view while
+            // buffering more writes -- `transaction_update` with `multi: true`
+            // is exactly that -- grows the buffer under its own feet. The
+            // failure it produced was not a wrong answer but an InvalidBson
+            // from parsing freed memory, and it depended on when the list
+            // happened to reallocate: six documents failed, eight passed,
+            // twelve failed again. A committed document needs no copy -- it
+            // lives in the slab, under the collection lock this holds.
             .insert, .replace => if (found) |i| {
-                out.items[i] = .{ .id = out.items[i].id, .bytes = e.doc, .committed = false };
+                out.items[i] = .{
+                    .id = out.items[i].id,
+                    .bytes = try arena.dupe(u8, e.doc),
+                    .committed = false,
+                };
             } else {
                 try out.append(arena, .{
                     .id = try arena.dupe(u8, e.id),
-                    .bytes = e.doc,
+                    .bytes = try arena.dupe(u8, e.doc),
                     .committed = false,
                 });
             },
@@ -12228,6 +12241,86 @@ test "a command with no collection name errors and holds no lock" {
     try dispatch_insert(&tdb, io, "after", &.{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
     });
+}
+
+test "a multi-update inside a transaction survives the buffer growing under it" {
+    // `transaction_view` handed out slices *into* the session's transaction
+    // buffer, and `transaction_update` with `multi: true` walks that view while
+    // buffering a replacement per document -- so the buffer reallocated under
+    // its own iteration and the next document was parsed out of freed memory.
+    //
+    // It surfaced as `InvalidBson` -> "internal error" from a `bulkWrite`, and
+    // it was not monotone in the number of documents: six failed, eight passed,
+    // twelve failed, because what matters is when the list happens to grow.
+    // That is why this uses enough documents to force several growths rather
+    // than the two that would read more clearly.
+    //
+    // Mutation check: alias `e.doc` again instead of copying it and this fails
+    // -- in ReleaseSafe on the parse, in ReleaseFast on whatever the allocator
+    // left behind.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const uuid = [_]u8{0x5C} ** 16;
+    const lsid = bson.Value{ .doc = &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+    } };
+    const in_txn = [_]bson.Pair{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+
+    var i: i32 = 1;
+    while (i <= 24) : (i += 1) {
+        const doc = [_]bson.Value{.{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = i } },
+            .{ .key = "pad", .value = .{ .string = "0123456789abcdef" } },
+        } }};
+        const extra = in_txn ++ [_]bson.Pair{
+            .{ .key = "documents", .value = .{ .array = &doc } },
+        };
+        const started = in_txn ++ [_]bson.Pair{
+            .{ .key = "startTransaction", .value = .{ .bool = true } },
+            .{ .key = "documents", .value = .{ .array = &doc } },
+        };
+        try testing.expectEqual(
+            @as(?i32, null),
+            try run_for_code(&ctx, "insert", .{ .string = "c" }, if (i == 1) &started else &extra),
+        );
+    }
+
+    // The update that walks all of them, buffering a replacement as it goes.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "update", .{ .string = "c" }, &(in_txn ++ [_]bson.Pair{
+        .{ .key = "updates", .value = .{ .array = &.{
+            .{ .doc = &.{
+                .{ .key = "q", .value = .{ .doc = &.{} } },
+                .{ .key = "u", .value = .{ .doc = &.{
+                    .{ .key = "$set", .value = .{ .doc = &.{.{ .key = "z", .value = .{ .int32 = 1 } }} } },
+                } } },
+                .{ .key = "multi", .value = .{ .bool = true } },
+            } },
+        } } },
+    })));
+    try testing.expectEqual(@as(?i32, null), try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &in_txn, "admin"));
+
+    // Every document landed, and every one carries the field the update set --
+    // which is the half that a use-after-realloc would have eaten silently.
+    var n: usize = 0;
+    const coll = tdb.engine.get_collection("test", "c").?;
+    var it = coll.id_index.iter();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (it.next()) |e| {
+        const doc = try bson.Document.parse(arena.allocator(), coll.doc_bytes(e.off));
+        try testing.expect(bson.get_pair(doc.pairs, "z") != null);
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 24), n);
 }
 
 test "dbStats reports the counters, and a delete moves the right one" {

@@ -369,7 +369,17 @@ function options(args, drop = []) {
     const o = {};
     for (const [k, v] of Object.entries(args || {})) {
         if (POSITIONAL.has(k) || drop.includes(k)) continue;
-        o[k] = NUMERIC_OPTIONS.has(k) ? numeric_option(v) : v;
+        // **`returnDocument` is `"Before"`/`"After"` in the corpus and
+        // `'before'`/`'after'` in the driver**, and the mismatch is silent: the
+        // driver compares against `'after'`, finds `"After"` is not it, and
+        // returns the document as it was -- which for an upsert that just
+        // created it is `null`. So `findOneAndUpdate` and `findOneAndReplace`
+        // failed with "expected a document, got null", and they failed the same
+        // way **against a real mongod**, which is what says the fault is here
+        // and not in the engine.
+        o[k] = k === 'returnDocument' && typeof v === 'string'
+            ? v.toLowerCase()
+            : (NUMERIC_OPTIONS.has(k) ? numeric_option(v) : v);
     }
     return Object.keys(o).length ? o : undefined;
 }

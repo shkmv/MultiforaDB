@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	237 pass	62 fail	188 skip	175 files	0 errored
+total	244 pass	55 fail	188 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -139,8 +139,8 @@ findOneAndReplace-hint-unacknowledged.json	2	0	2
 findOneAndReplace-hint.json	2	0	0
 findOneAndReplace-let.json	0	1	1
 findOneAndReplace-rawdata.json	1	0	1
-findOneAndReplace-upsert.json	2	2	0
-findOneAndReplace.json	4	2	0
+findOneAndReplace-upsert.json	4	0	0
+findOneAndReplace.json	6	0	0
 findOneAndUpdate-arrayFilters.json	3	0	0
 findOneAndUpdate-collation.json	0	1	0
 findOneAndUpdate-comment.json	2	0	1
@@ -152,7 +152,7 @@ findOneAndUpdate-hint.json	2	0	0
 findOneAndUpdate-let.json	0	1	1
 findOneAndUpdate-pipeline.json	1	0	0
 findOneAndUpdate-rawdata.json	1	0	1
-findOneAndUpdate.json	5	3	0
+findOneAndUpdate.json	8	0	0
 insertMany-comment.json	2	0	1
 insertMany-dots_and_dollars.json	3	1	1
 insertMany-rawdata.json	1	0	1
@@ -351,10 +351,6 @@ findOneAndReplace-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndReplace
 findOneAndReplace-let.json	SKIP	findOneAndReplace with let option	needs server >= 5.0
 findOneAndReplace-let.json	FAIL	findOneAndReplace with let option unsupported (server-side error)	findOneAndReplace: error message "$expr is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimple" does not contain "field 'let' is an unknown field"
 findOneAndReplace-rawdata.json	SKIP	findOneAndReplace with rawData option	needs server >= 8.2.0
-findOneAndReplace-upsert.json	FAIL	FindOneAndReplace when no documents match without id specified with upsert returning the document after modification	findOneAndReplace: expected a document, got null
-findOneAndReplace-upsert.json	FAIL	FindOneAndReplace when no documents match with id specified with upsert returning the document after modification	findOneAndReplace: expected a document, got null
-findOneAndReplace.json	FAIL	FindOneAndReplace when many documents match returning the document after modification	findOneAndReplace.x: expected 32, got 22
-findOneAndReplace.json	FAIL	FindOneAndReplace when one document matches returning the document after modification	findOneAndReplace.x: expected 32, got 22
 findOneAndUpdate-collation.json	FAIL	FindOneAndUpdate when many documents match with collation returning the document before modification	findOneAndUpdate: expected a document, got null
 findOneAndUpdate-comment.json	SKIP	findOneAndUpdate with comment - pre 4.4	needs server <= 4.2.99
 findOneAndUpdate-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
@@ -368,9 +364,6 @@ findOneAndUpdate-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndUpdate w
 findOneAndUpdate-let.json	SKIP	findOneAndUpdate with let option	needs server >= 5.0
 findOneAndUpdate-let.json	FAIL	findOneAndUpdate with let option unsupported (server-side error)	findOneAndUpdate: error message "$expr is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimple" does not contain "field 'let' is an unknown field"
 findOneAndUpdate-rawdata.json	SKIP	findOneAndUpdate with rawData option	needs server >= 8.2.0
-findOneAndUpdate.json	FAIL	FindOneAndUpdate when many documents match returning the document after modification	findOneAndUpdate.x: expected 23, got 22
-findOneAndUpdate.json	FAIL	FindOneAndUpdate when one document matches returning the document after modification	findOneAndUpdate.x: expected 23, got 22
-findOneAndUpdate.json	FAIL	FindOneAndUpdate when no documents match with upsert returning the document after modification	findOneAndUpdate: expected a document, got null
 insertMany-comment.json	SKIP	insertMany with comment - pre 4.4	needs server <= 4.2.99
 insertMany-dots_and_dollars.json	SKIP	Inserting document with top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
 insertMany-dots_and_dollars.json	FAIL	Inserting document with top-level dollar-prefixed key on pre-5.0 server yields server-side error	insertMany: expected an error, the operation succeeded
