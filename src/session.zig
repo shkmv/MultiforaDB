@@ -144,6 +144,26 @@ pub const Session = struct {
     /// How many entries `txn_writes` holds, so a reply can count them without
     /// walking the frame.
     txn_write_count: u32 = 0,
+    /// What an open transaction has *read*, so the commit can tell whether any
+    /// of it moved underneath.
+    ///
+    /// This is §5's optimistic half: nothing is locked while the transaction
+    /// runs, and at commit every document it read is compared against what is
+    /// there now. A document that changed is a WriteConflict; one that did not
+    /// is proof the transaction's reasoning still holds.
+    ///
+    /// Identity and a hash, not the bytes: `[u16 db][u16 coll][u16 id][u64
+    /// hash]` and their bytes, where the hash is XxHash3 of the stored
+    /// document. Keeping the bytes would make the read set as large as the
+    /// documents read, and the only question asked of it is "is this still what
+    /// it was".
+    ///
+    /// **Deliberately a superset of what was returned**: every document the
+    /// scan *matched* is recorded, not only the page that came back. A read set
+    /// that is too large produces a conflict that need not have happened; one
+    /// that is too small misses a real one. Slow beats wrong, which is the same
+    /// trade `index.zig`'s candidate rule makes.
+    txn_reads: std.ArrayListUnmanaged(u8) = .empty,
     /// Sorted by `stmt_id`, so a lookup is a binary search and the sortedness
     /// itself is an assertion. Usually appended to in order; a client naming its
     /// own `stmtIds` may not.
@@ -157,11 +177,12 @@ pub const Session = struct {
         self.statements.deinit(gpa);
         self.docs.deinit(gpa);
         self.txn_writes.deinit(gpa);
+        self.txn_reads.deinit(gpa);
     }
 
     fn footprint(self: *const Session) u64 {
         return self.statements.capacity * @sizeOf(Statement) +
-            self.docs.capacity + self.txn_writes.capacity;
+            self.docs.capacity + self.txn_writes.capacity + self.txn_reads.capacity;
     }
 
     /// Buffer one write for an open transaction. Call it through
@@ -187,6 +208,76 @@ pub const Session = struct {
         self.txn_writes.appendSliceAssumeCapacity(coll_name);
         self.txn_writes.appendSliceAssumeCapacity(doc);
         self.txn_write_count += 1;
+    }
+
+    /// Record one document this transaction read. Idempotent on `(db, coll,
+    /// id)`: reading the same document twice records it once, and the *first*
+    /// hash is the one kept -- what the transaction saw when it started
+    /// reasoning about the document is what has to still be true.
+    fn txn_read(
+        self: *Session,
+        gpa: std.mem.Allocator,
+        db_name: []const u8,
+        coll_name: []const u8,
+        id_enc: []const u8,
+        hash: u64,
+    ) !void {
+        assert_msg(self.busy, "a transaction read was recorded without checking the session out");
+        var it = self.read_iter();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.db, db_name) and
+                std.mem.eql(u8, e.coll, coll_name) and
+                std.mem.eql(u8, e.id, id_enc)) return;
+        }
+        var head: [6]u8 = undefined;
+        std.mem.writeInt(u16, head[0..2], @intCast(db_name.len), .little);
+        std.mem.writeInt(u16, head[2..4], @intCast(coll_name.len), .little);
+        std.mem.writeInt(u16, head[4..6], @intCast(id_enc.len), .little);
+        var hash_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &hash_bytes, hash, .little);
+        try self.txn_reads.ensureUnusedCapacity(
+            gpa,
+            head.len + db_name.len + coll_name.len + id_enc.len + hash_bytes.len,
+        );
+        self.txn_reads.appendSliceAssumeCapacity(&head);
+        self.txn_reads.appendSliceAssumeCapacity(db_name);
+        self.txn_reads.appendSliceAssumeCapacity(coll_name);
+        self.txn_reads.appendSliceAssumeCapacity(id_enc);
+        self.txn_reads.appendSliceAssumeCapacity(&hash_bytes);
+    }
+
+    /// Walk the read set.
+    pub const TxnReads = struct {
+        bytes: []const u8,
+        at: usize = 0,
+
+        pub const Entry = struct {
+            db: []const u8,
+            coll: []const u8,
+            id: []const u8,
+            hash: u64,
+        };
+
+        pub fn next(self: *TxnReads) ?Entry {
+            if (self.at + 6 > self.bytes.len) return null;
+            const db_len = std.mem.readInt(u16, self.bytes[self.at..][0..2], .little);
+            const coll_len = std.mem.readInt(u16, self.bytes[self.at + 2 ..][0..2], .little);
+            const id_len = std.mem.readInt(u16, self.bytes[self.at + 4 ..][0..2], .little);
+            var p = self.at + 6;
+            const db_name = self.bytes[p .. p + db_len];
+            p += db_len;
+            const coll_name = self.bytes[p .. p + coll_len];
+            p += coll_len;
+            const id_enc = self.bytes[p .. p + id_len];
+            p += id_len;
+            const hash = std.mem.readInt(u64, self.bytes[p..][0..8], .little);
+            self.at = p + 8;
+            return .{ .db = db_name, .coll = coll_name, .id = id_enc, .hash = hash };
+        }
+    };
+
+    pub fn read_iter(self: *const Session) TxnReads {
+        return .{ .bytes = self.txn_reads.items };
     }
 
     /// Walk the buffer in the order it was written.
@@ -222,6 +313,7 @@ pub const Session = struct {
     pub fn txn_clear(self: *Session) void {
         self.txn_writes.clearRetainingCapacity();
         self.txn_write_count = 0;
+        self.txn_reads.clearRetainingCapacity();
     }
 
     /// Where `stmt_id` sits, or where it would be inserted.
@@ -445,6 +537,29 @@ pub const Table = struct {
             return error.TooManySessions;
         }
         try s.txn_buffer(self.gpa, db_name, coll_name, doc);
+        self.recharge(s);
+    }
+
+    /// Record one document an open transaction read, charged against the
+    /// table's budget. A transaction that reads past it is refused: a read set
+    /// this cannot hold is a validation it cannot perform, and performing none
+    /// while answering `ok` is the shape §5 refuses.
+    pub fn txn_read(
+        self: *Table,
+        io: std.Io,
+        s: *Session,
+        db_name: []const u8,
+        coll_name: []const u8,
+        id_enc: []const u8,
+        hash: u64,
+    ) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const need = 14 + db_name.len + coll_name.len + id_enc.len;
+        if (self.used_bytes - s.charged + s.footprint() + need > self.budget_bytes) {
+            return error.TooManySessions;
+        }
+        try s.txn_read(self.gpa, db_name, coll_name, id_enc, hash);
         self.recharge(s);
     }
 

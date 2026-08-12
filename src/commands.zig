@@ -347,6 +347,12 @@ pub const ErrorCode = enum(i32) {
     command_failed = 125,
     transaction_committed = 256,
     conflicting_operation_in_progress = 117,
+    /// What a transaction gets when something it read moved underneath it.
+    /// mongod raises this **at the write**, because it holds a snapshot and can
+    /// see the document change; this server has no snapshot and raises it at
+    /// the commit, from the read set. Same code, later moment -- recorded in
+    /// PLAN §6 rather than papered over.
+    write_conflict = 112,
     /// `QueryFeatureNotAllowed`, measured: what `$expr` inside `arrayFilters`
     /// answers, where `$where` and `$text` in the same position answer 2.
     query_feature_not_allowed = 224,
@@ -1076,6 +1082,21 @@ fn transaction_step(
             .open => {
                 if (committing) {
                     apply_transaction(ctx, s) catch |err| {
+                        if (err == error.WriteConflict) {
+                            // The transaction is dead, which is mongod's answer
+                            // too: after a conflict, a later commit on the same
+                            // number is NoSuchTransaction "has been aborted".
+                            s.txn_state = .aborted;
+                            ctx.engine.sessions.txn_clear(ctx.io, s);
+                            try put_transient_error(
+                                reply,
+                                .write_conflict,
+                                "WriteConflict",
+                                "a document this transaction read was changed by another " ++
+                                    "write before it committed",
+                            );
+                            return true;
+                        }
                         // The transaction is over either way: what it buffered
                         // is either in the engine or gone, and neither leaves
                         // it open. Reported rather than swallowed -- a client
@@ -1154,13 +1175,12 @@ fn transaction_step(
     // Answering either from committed state would be a transaction that reads
     // outside itself, which is not a weaker transaction but a different thing
     // wearing its name.
-    if (std.mem.eql(u8, cmd.name, "insert")) return false;
+    if (std.mem.eql(u8, cmd.name, "insert") or std.mem.eql(u8, cmd.name, "find")) return false;
     try reply.put_error(
         @intFromEnum(ErrorCode.illegal_operation),
         "IllegalOperation",
-        "this server executes only inserts inside a transaction: an operation that reads " ++
-            "committed state owes a snapshot it has no version chain to build, and " ++
-            "answering one from outside the transaction would not be a transaction",
+        "this server executes inserts and finds inside a transaction: an update or a delete " ++
+            "needs the same read set a find records, which is the next row",
     );
     return true;
 }
@@ -1174,6 +1194,11 @@ fn transaction_step(
 /// already applied stay -- so it is reported as it is rather than as a clean
 /// abort, and `tests/spec/transactions/` has the case.
 fn apply_transaction(ctx: *Context, s: *session.Session) !void {
+    // A transaction that wrote nothing has nothing to validate *for*: there is
+    // no write whose correctness depended on what it read, so a document that
+    // moved underneath changes no outcome. mongod commits these too -- it does
+    // not validate reads at all -- so the cheap answer and the compatible one
+    // agree here.
     if (s.txn_write_count == 0) return;
     var set = db.Engine.LockSet.init(ctx.engine, true);
     var it = s.txn_iter();
@@ -1189,6 +1214,17 @@ fn apply_transaction(ctx: *Context, s: *session.Session) !void {
 
     try set.acquire();
     defer set.release();
+    // Validate before applying anything, and under the locks: between the
+    // check and the write nothing else may commit, which is what makes the
+    // answer still true when the write lands. This is §5's optimistic half --
+    // the transaction took no lock while it ran, so the proof that its
+    // reasoning survived is here.
+    var reads = s.read_iter();
+    while (reads.next()) |e| {
+        const now = ctx.engine.get_doc(e.db, e.coll, e.id);
+        const unchanged = now != null and std.hash.XxHash3.hash(0, now.?) == e.hash;
+        if (!unchanged) return error.WriteConflict;
+    }
     var apply = s.txn_iter();
     while (apply.next()) |e| {
         var doc = try bson.Document.parse(ctx.gpa, e.doc);
@@ -1210,17 +1246,35 @@ fn txn_committed(reply: *wire.Reply, number: i64) !void {
     );
 }
 
+/// A transaction error the driver is expected to retry the whole transaction
+/// for. Measured: mongod attaches `errorLabels: ["TransientTransactionError"]`
+/// to both WriteConflict and NoSuchTransaction, and that label is the whole
+/// retry protocol -- without it a driver hands the error to the application
+/// instead of running the transaction again.
+///
+/// It matters more here than there, because this server's conflict detection is
+/// *stricter* than mongod's: it validates what a transaction read, where
+/// mongod holds a snapshot and only conflicts write-against-write. A refusal
+/// mongod would not have made is safe exactly as long as the driver retries it.
+fn put_transient_error(
+    reply: *wire.Reply,
+    code: ErrorCode,
+    name: []const u8,
+    message: []const u8,
+) !void {
+    try reply.put_error(@intFromEnum(code), name, message);
+    const labels = try reply.arena_alloc().alloc(bson.Value, 1);
+    labels[0] = .{ .string = "TransientTransactionError" };
+    try reply.put("errorLabels", .{ .array = labels });
+}
+
 fn txn_aborted(reply: *wire.Reply, number: i64) !void {
     const text = try std.fmt.allocPrint(
         reply.arena_alloc(),
         "Transaction with {{ txnNumber: {d} }} has been aborted.",
         .{number},
     );
-    return reply.put_error(
-        @intFromEnum(ErrorCode.no_such_transaction),
-        "NoSuchTransaction",
-        text,
-    );
+    return put_transient_error(reply, .no_such_transaction, "NoSuchTransaction", text);
 }
 
 fn no_such_transaction(ctx: *Context, reply: *wire.Reply, msg: *wire.Message, number: i64) !void {
@@ -1232,11 +1286,7 @@ fn no_such_transaction(ctx: *Context, reply: *wire.Reply, msg: *wire.Message, nu
         "Given transaction number {d} does not match any in-progress transactions on session {s}.",
         .{ number, uuid },
     );
-    return reply.put_error(
-        @intFromEnum(ErrorCode.no_such_transaction),
-        "NoSuchTransaction",
-        text,
-    );
+    return put_transient_error(reply, .no_such_transaction, "NoSuchTransaction", text);
 }
 
 /// Hand the session back. Idempotent, because dispatch's error path and its
@@ -2883,7 +2933,17 @@ fn source_keepable(source: cursor.Source) bool {
 fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "find requires $db");
     const coll_name = str_arg(msg.body.get("find")) orelse return bad_value(reply, "find requires a collection name");
-    const filter = doc_arg(msg.body.get("filter")) orelse return bad_value(reply, "filter must be a document");
+    // A missing `filter` is `{}` -- measured, and recorded in PLAN §6 as a
+    // divergence since M4: this answered BadValue where mongod defaults it. It
+    // surfaced through the transaction suite, which sends `find` without one.
+    // A `filter` that is present and not a document is still an error.
+    const filter = if (msg.body.get("filter")) |f| doc_arg(f) orelse {
+        // TypeMismatch, not BadValue, and the field path is the IDL request
+        // type's -- `find` names `FindCommandRequest` where every other command
+        // names itself, which this file already reproduces for `readConcern`.
+        // The other half of the same PLAN §6 row.
+        return wrong_type_dynamic(reply, "FindCommandRequest.filter", f, "object");
+    } else &.{};
     if (try refuse_filter(reply, filter)) return;
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const proj_pairs = doc_arg(msg.body.get("projection"));
@@ -3010,7 +3070,12 @@ fn find_feed(
     defer if (plan_opt) |*p| p.deinit(ctx.gpa);
     const plan: ?*const index.Plan = if (plan_opt) |*p| p else null;
 
-    if (coll) |c| {
+    // A transaction's `find` cannot stream: the answer is the committed matches
+    // *plus* this transaction's own unapplied writes, and a resumable walk over
+    // index offsets has nowhere to put a document that is not in the index yet.
+    // So it materializes, which is the same arm a sort no index provides takes.
+    if (coll != null and ctx.txn == null) {
+        const c = coll.?;
         if (stream_shape(c, plan, req.sort_keys)) |st| {
             var feed = Feed{ .source = .{ .stream = st }, .remaining_limit = remaining };
             feed.scan = open_scan(c, &feed.source.stream);
@@ -3053,13 +3118,27 @@ fn find_feed(
     if (coll == null) {
         assert_msg(matched.items.len == 0, "find matched in a collection that does not exist");
     }
-    const source = try find_source(reply, arena, coll, matched.items, .{
+    const shape = SourceShape{
         .sort_keys = req.sort_keys,
         .index_sorted = index_sorted,
         .skip = req.skip,
         .page_end = page_end,
         .closes_here = req.closes_here,
-    });
+    };
+    if (ctx.txn) |claim| {
+        const source = try transaction_source(
+            ctx,
+            reply,
+            arena,
+            coll,
+            matched.items,
+            shape,
+            claim,
+            req,
+        );
+        return .{ .source = source, .remaining_limit = remaining };
+    }
+    const source = try find_source(reply, arena, coll, matched.items, shape);
     return .{ .source = source, .remaining_limit = remaining };
 }
 
@@ -3112,6 +3191,83 @@ fn find_source(
     }
     const rest = if (skip < tree_docs.items.len) tree_docs.items[skip..] else &.{};
     return buffered_source(arena.allocator(), rest);
+}
+
+/// What a `find` inside a transaction answers: the committed matches, plus the
+/// transaction's own writes that match the same filter.
+///
+/// Additive, because only inserts are buffered -- an insert cannot hide or
+/// change a committed document, so the overlay never has to remove one. The
+/// moment updates and deletes join the buffer this becomes a merge, and the
+/// comment is here so that is a deliberate step rather than a surprise.
+///
+/// Every committed match is recorded in the read set on the way past. Recorded
+/// here rather than in `scan_planned` because this is the one place that knows
+/// the read belongs to a transaction *and* still has the bytes: a hash needs
+/// the document, and by the time a batch is filled the offsets are gone.
+fn transaction_source(
+    ctx: *Context,
+    reply: *wire.Reply,
+    arena: *std.heap.ArenaAllocator,
+    coll: ?*Collection,
+    matched: []const u64,
+    shape: SourceShape,
+    claim: TxnClaim,
+    req: FindRequest,
+) !cursor.Source {
+    const reply_arena = reply.arena_alloc();
+    var docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+
+    if (coll) |c| {
+        for (matched) |off| {
+            const bytes = c.doc_bytes(off);
+            try record_transaction_read(ctx, claim, req.db_name, req.coll_name, bytes);
+            try docs.append(reply_arena, try doc_tree_bytes(reply_arena, bytes));
+        }
+    }
+
+    // The transaction's own writes, filtered the same way. No read-set entry:
+    // a document this transaction wrote cannot conflict with itself.
+    var it = claim.session.txn_iter();
+    while (it.next()) |e| {
+        if (!std.mem.eql(u8, e.db, req.db_name)) continue;
+        if (!std.mem.eql(u8, e.coll, req.coll_name)) continue;
+        if (!try query.matches_bytes(ctx.gpa, req.filter, e.doc)) continue;
+        try docs.append(reply_arena, try doc_tree_bytes(reply_arena, e.doc));
+    }
+
+    if (shape.sort_keys.len > 0) {
+        // Always the full sort, never the top-k shortcut: the overlay means the
+        // list is not the one `page_end` was computed against.
+        try query.sort_docs(reply_arena, docs.items, shape.sort_keys);
+    }
+    const skip: usize = std.math.cast(usize, shape.skip) orelse std.math.maxInt(usize);
+    const rest = if (skip < docs.items.len) docs.items[skip..] else &.{};
+    return buffered_source(arena.allocator(), rest);
+}
+
+/// Put one document the transaction read into its read set, keyed by `_id`.
+fn record_transaction_read(
+    ctx: *Context,
+    claim: TxnClaim,
+    db_name: []const u8,
+    coll_name: []const u8,
+    bytes: []const u8,
+) !void {
+    var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer id_arena.deinit();
+    const id_value = (try bson.get_at(id_arena.allocator(), bytes, "_id")) orelse return;
+    var id_enc: std.ArrayListUnmanaged(u8) = .empty;
+    defer id_enc.deinit(ctx.gpa);
+    try bson.encode_key(id_value, ctx.gpa, &id_enc);
+    try ctx.engine.sessions.txn_read(
+        ctx.io,
+        claim.session,
+        db_name,
+        coll_name,
+        id_enc.items,
+        std.hash.XxHash3.hash(0, bytes),
+    );
 }
 
 /// Serialize `pairs` into `arena`. A cursor cannot keep the parsed form: those
@@ -7853,6 +8009,130 @@ test "a retryable write the table cannot remember is refused, not applied" {
         .{ .key = "documents", .value = docs },
     }));
     try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "cap"));
+}
+
+test "a transaction reads its own writes, and a read that moved is a conflict" {
+    // The two halves of the read row. Reading inside a transaction answers the
+    // committed documents *plus* the transaction's own unapplied ones, and what
+    // it read goes into a read set the commit checks -- which is this server's
+    // stand-in for a snapshot it has no version chain to build.
+    //
+    // The conflict is deliberately *stricter* than mongod, which holds a
+    // snapshot and conflicts only write-against-write: a transaction that
+    // merely read a document someone else changed commits there and is refused
+    // here. Safe because the refusal carries `TransientTransactionError`, which
+    // is what makes a driver run the whole transaction again.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "t", &.{
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "v", .value = .{ .int32 = 0 } } } },
+    });
+
+    const uuid = [_]u8{0x7A} ** 16;
+    const lsid = bson.Value{ .doc = &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+    } };
+    const in_txn = [_]bson.Pair{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+
+    // Open, buffer a second document, and read: both come back, and the
+    // committed one is now in the read set.
+    try testing.expect((try run_for_code(&ctx, "insert", .{ .string = "t" }, &(in_txn ++ [_]bson.Pair{
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+        .{ .key = "documents", .value = .{ .array = &.{
+            .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
+        } } },
+    }))) == null);
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("find", .{ .string = "t" }, &(in_txn ++ [_]bson.Pair{
+            .{ .key = "filter", .value = .{ .doc = &.{} } },
+            .{ .key = "sort", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+        }));
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const batch = bson.get_pair(bson.get_pair(reply.pairs.items, "cursor").?.doc, "firstBatch").?;
+        try testing.expectEqual(@as(usize, 2), batch.array.len);
+        try testing.expectEqual(@as(i64, 1), batch.array[0].doc[0].value.int32);
+        try testing.expectEqual(@as(i64, 2), batch.array[1].doc[0].value.int32);
+    }
+    // Outside the transaction there is still one.
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
+
+    // Someone else changes the document the transaction read, and the commit
+    // refuses -- with the label that makes a driver retry.
+    try testing.expect((try run_for_code(&ctx, "update", .{ .string = "t" }, &.{
+        .{ .key = "updates", .value = .{ .array = &.{.{ .doc = &.{
+            .{ .key = "q", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "u", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+                .{ .key = "v", .value = .{ .int32 = 77 } },
+            } } }} } },
+        } }} } },
+    })) == null);
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg_db("commitTransaction", .{ .int32 = 1 }, &in_txn, "admin");
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqual(@as(i64, 112), bson.get_pair(reply.pairs.items, "code").?.int32);
+        const labels = bson.get_pair(reply.pairs.items, "errorLabels").?;
+        try testing.expectEqual(@as(usize, 1), labels.array.len);
+        try testing.expectEqualStrings("TransientTransactionError", labels.array[0].string);
+    }
+    // The buffered document did not land, and the transaction is dead.
+    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
+    try testing.expectEqual(@as(i32, 251), (try run_for_code_db(
+        &ctx,
+        "commitTransaction",
+        .{ .int32 = 1 },
+        &in_txn,
+        "admin",
+    )).?);
+
+    // A transaction that wrote nothing has nothing whose correctness depended
+    // on the read, so a document that moved underneath does not stop it --
+    // mongod commits these too, for the different reason that it never
+    // validates reads at all.
+    const read_only = [_]bson.Pair{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("find", .{ .string = "t" }, &(read_only ++ [_]bson.Pair{
+            .{ .key = "startTransaction", .value = .{ .bool = true } },
+            .{ .key = "filter", .value = .{ .doc = &.{} } },
+        }));
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+    }
+    try testing.expect((try run_for_code(&ctx, "update", .{ .string = "t" }, &.{
+        .{ .key = "updates", .value = .{ .array = &.{.{ .doc = &.{
+            .{ .key = "q", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "u", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+                .{ .key = "v", .value = .{ .int32 = 99 } },
+            } } }} } },
+        } }} } },
+    })) == null);
+    try testing.expect((try run_for_code_db(
+        &ctx,
+        "commitTransaction",
+        .{ .int32 = 1 },
+        &read_only,
+        "admin",
+    )) == null);
 }
 
 test "committing and aborting judge what they were handed, in mongod's order" {
