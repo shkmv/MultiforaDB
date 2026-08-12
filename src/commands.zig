@@ -1188,7 +1188,7 @@ fn transaction_step(
     // have to move together.
     const runs_in_txn = [_][]const u8{
         "insert",   "find",      "update",        "delete",
-        "distinct", "aggregate", "findAndModify",
+        "distinct", "aggregate", "findAndModify", "create",
         // A cursor opened inside a transaction is continued inside it --
         // measured, mongod allows this. It works here for a reason worth
         // naming: a transaction's `find` answers from a *snapshot* source
@@ -1297,6 +1297,10 @@ fn apply_transaction(ctx: *Context, s: *session.Session) !void {
                 _ = try ctx.engine.replace(e.db, e.coll, &doc, ctx.oid_gen);
             },
             .remove => _ = try ctx.engine.remove_by_id_key(e.db, e.coll, e.id),
+            // Already created by the loop above, which makes every namespace
+            // the transaction touched exist before the locks are taken. This
+            // arm is what makes a `create` with no writes still create.
+            .create => {},
         }
     }
 }
@@ -2525,6 +2529,34 @@ fn cmd_list_collections(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !
 fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "create requires $db");
     const coll_name = str_arg(msg.body.get("create")) orelse return bad_value(reply, "create requires a collection name");
+    if (ctx.txn) |claim| {
+        // **Inside a transaction an existing namespace is an error**, where
+        // outside one `create` is idempotent and answers `ok` -- on mongod as
+        // well as here. Measured, and it is the sort of rule only a comparison
+        // produces: nothing about a transaction suggests that the same command
+        // should become stricter inside one.
+        if (ctx.engine.get_collection(db_name, coll_name) != null) {
+            return reply.put_error(
+                @intFromEnum(ErrorCode.namespace_exists),
+                "NamespaceExists",
+                "Collection already exists.",
+            );
+        }
+        // The intent, not the collection. `apply_transaction` creates every
+        // namespace the transaction touched under the catalog lock it takes for
+        // the commit -- so the DDL that "cannot be deferred" is deferred by
+        // never running here at all.
+        try ctx.engine.sessions.txn_buffer(
+            ctx.io,
+            claim.session,
+            .create,
+            db_name,
+            coll_name,
+            "",
+            "",
+        );
+        return reply.put_ok();
+    }
     _ = try ctx.engine.get_or_create_collection(db_name, coll_name);
     try reply.put_ok();
 }
@@ -3555,6 +3587,8 @@ fn transaction_view(
             if (std.mem.eql(u8, have.id, e.id)) found = i;
         }
         switch (e.op) {
+            // A namespace, not a document: nothing to merge into a view of one.
+            .create => {},
             .remove => {
                 if (found) |i| _ = out.orderedRemove(i);
             },

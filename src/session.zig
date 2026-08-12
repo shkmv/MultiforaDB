@@ -422,6 +422,12 @@ pub const TxnOp = enum(u8) {
     replace = 1,
     /// A document that should no longer exist: `engine.remove_by_id`.
     remove = 2,
+    /// A namespace that should exist. Carries neither a document nor an `_id`:
+    /// `create` inside a transaction buffers the *intent*, which is what makes
+    /// it possible at all -- the objection to DDL in a transaction is that it
+    /// takes the catalog lock exclusively, and a buffered intent takes no lock
+    /// until the commit already holds that one.
+    create = 3,
 };
 
 pub const TxnState = enum {
