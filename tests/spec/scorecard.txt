@@ -288,13 +288,13 @@ create-null-ids.json	FAIL	inserting _id with type null via insertMany	countDocum
 create-null-ids.json	FAIL	inserting _id with type null via bulkWrite	countDocuments: expected 1, got 0
 create-null-ids.json	SKIP	inserting _id with type null via clientBulkWrite	needs server >= 8.0
 db-aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
-db-aggregate-rawdata.json	FAIL	Aggregate with rawData option on less than 8.2.0 - ignore argument	MongoServerError: command requires a collection name
+db-aggregate-rawdata.json	FAIL	Aggregate with rawData option on less than 8.2.0 - ignore argument	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
 db-aggregate-write-readPreference.json	SKIP	Database-level aggregate with $out includes read preference for 5.0+ server	needs server >= 5.0
-db-aggregate-write-readPreference.json	FAIL	Database-level aggregate with $out omits read preference for pre-5.0 server	MongoServerError: command requires a collection name
+db-aggregate-write-readPreference.json	FAIL	Database-level aggregate with $out omits read preference for pre-5.0 server	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
 db-aggregate-write-readPreference.json	SKIP	Database-level aggregate with $merge includes read preference for 5.0+ server	needs server >= 5.0
-db-aggregate-write-readPreference.json	FAIL	Database-level aggregate with $merge omits read preference for pre-5.0 server	MongoServerError: command requires a collection name
-db-aggregate.json	FAIL	Aggregate with $listLocalSessions	MongoServerError: command requires a collection name
-db-aggregate.json	FAIL	Aggregate with $listLocalSessions and allowDiskUse	MongoServerError: command requires a collection name
+db-aggregate-write-readPreference.json	FAIL	Database-level aggregate with $merge omits read preference for pre-5.0 server	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
+db-aggregate.json	FAIL	Aggregate with $listLocalSessions	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
+db-aggregate.json	FAIL	Aggregate with $listLocalSessions and allowDiskUse	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
 deleteMany-collation.json	FAIL	DeleteMany when many documents match with collation	deleteMany.deletedCount: expected 2, got 0
 deleteMany-comment.json	SKIP	deleteMany with comment - pre 4.4	needs server <= 4.2.99
 deleteMany-hint-serverError.json	SKIP	*	needs server <= 4.3.3
