@@ -73,6 +73,7 @@ filters.json           28 pass   0 fail   0 skip
 brackets.json          25 pass   0 fail   0 skip
 projection.json         9 pass   0 fail   0 skip
 types.json             31 pass   0 fail   0 skip
+batches.json            6 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -148,6 +149,8 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `$mod: [0, ...]` | "divisor cannot be 0"; one element, three, or a string each get their own sentence |
 | a malformed **operand** | refused before the scan, like `$push`'s modifiers — eight of them: `$pop`, `$pullAll`, `$addToSet`'s `$each`, `$currentDate`, `$inc`, `$mul`, `$rename` |
 | a non-numeric *field* under `$inc` | still judged where it is applied — that one needs the document |
+| `ordered` (**default true**) | an ordered batch **stops at its first failing statement**; an unordered one runs the rest |
+| a malformed statement in a batch | `ok: 1` with a per-statement `writeErrors` entry, not a command error |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline

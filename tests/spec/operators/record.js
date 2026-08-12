@@ -191,7 +191,7 @@ async function record(client, name, src) {
 }
 
 async function invoke(coll, name, args) {
-    const { filter, update, replacement, fieldName, ...rest } = args;
+    const { filter, update, replacement, fieldName, documents, requests, ...rest } = args;
     void fieldName;
     switch (name) {
         case 'updateOne':
@@ -210,6 +210,14 @@ async function invoke(coll, name, args) {
         // rather than to one command, so a case about one has to be able to
         // ask several -- which is why these are here and the file is not only
         // about update operators any more.
+        // The batch shapes. `ordered` lives in `rest`, which is the whole point
+        // of these: an ordered batch stops at its first failure.
+        case 'insertMany':
+            return pick(await coll.insertMany(documents, rest), ['insertedCount']);
+        case 'bulkWrite':
+            return pick(await coll.bulkWrite(requests, rest), [
+                'insertedCount', 'matchedCount', 'modifiedCount', 'deletedCount', 'upsertedCount',
+            ]);
         case 'find':
             return await coll.find(filter, rest).toArray();
         case 'countDocuments':

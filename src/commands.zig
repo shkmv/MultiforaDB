@@ -2412,6 +2412,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (try r.begin(ctx, reply, msg, "insert", docs.len, 0)) return;
     }
 
+    const ordered = ordered_arg(msg);
     var inserted: i64 = 0;
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer write_errors.deinit(reply.arena_alloc());
@@ -2456,6 +2457,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 ),
                 else => return err,
             }
+            if (ordered) break;
         }
     }
 
@@ -3317,6 +3319,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (try r.begin(ctx, reply, msg, "update", specs.len, 0)) return;
     }
 
+    const ordered = ordered_arg(msg);
     var n_matched: i64 = 0;
     var n_modified: i64 = 0;
     var upserted: std.ArrayListUnmanaged(bson.Pair) = .empty;
@@ -3356,7 +3359,17 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
         }
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
-        if (try refuse_filter(reply, q)) return;
+        // A malformed statement is *this statement's* error: the ones around
+        // it still run, and under `ordered: false` so do the ones after it.
+        // Answering a command error instead lost the good statements too.
+        {
+            const mark = reply.pairs.items.len;
+            if (try refuse_filter(reply, q)) {
+                try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
+                if (ordered) break;
+                continue;
+            }
+        }
         // `u` is a document of operators, a replacement document, or an array
         // of aggregation stages. The third is a different machine from the
         // first two and stays separate all the way down.
@@ -3405,7 +3418,13 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // an array filter the update never uses is refused even when the whole
         // command was a no-op. Both measured.
         if (u_pipeline == null) {
-            update.validate(u_doc, opts) catch |err| return update_refusal_filter(reply, err, diag, fdiag);
+            update.validate(u_doc, opts) catch |err| {
+                const mark = reply.pairs.items.len;
+                try update_refusal_filter(reply, err, diag, fdiag);
+                try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
+                if (ordered) break;
+                continue;
+            };
         } else if (opts.array_filters.len > 0) {
             // Not "ignored": an identifier a pipeline cannot spell would be a
             // silently different update from the one the client wrote.
@@ -3473,14 +3492,14 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, copy) } };
                     put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, copy));
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
-                    continue;
+                    break;
                 },
                 error.HashedArray => {
                     try write_errors.append(
                         reply.arena_alloc(),
                         try hashed_array_write_error(reply, si),
                     );
-                    continue;
+                    break;
                 },
                 else => return err,
             };
@@ -3536,6 +3555,7 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (try r.begin(ctx, reply, msg, "delete", specs.len, 0)) return;
     }
 
+    const ordered = ordered_arg(msg);
     var n_deleted: i64 = 0;
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer write_errors.deinit(reply.arena_alloc());
@@ -3543,7 +3563,14 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // by the dispatch epilogue once the collection lock is released.
     for (specs, 0..) |*spec, si| {
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
-        if (try refuse_filter(reply, q)) return;
+        {
+            const mark = reply.pairs.items.len;
+            if (try refuse_filter(reply, q)) {
+                try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
+                if (ordered) break;
+                continue;
+            }
+        }
         const limit = int_value(spec.get("limit")) orelse 1;
 
         if (ctx.retry) |*r| {
@@ -6368,6 +6395,35 @@ fn refuse_filter(reply: *wire.Reply, filter: []const bson.Pair) !bool {
     return false;
 }
 
+/// One statement's refusal, moved out of the reply and into a `writeErrors`
+/// entry.
+///
+/// mongod answers a malformed statement with `ok: 1` and a per-statement
+/// entry, not with a command error: the statements around it still run, and
+/// under `ordered: false` so do the ones after it. This server answered a
+/// command error, so a batch holding one bad statement lost the good ones
+/// too -- a data difference, not only a shape one.
+///
+/// Rendered by running the *same* refusal path and then taking its `code` and
+/// `errmsg` back off the reply, so the two shapes cannot drift apart: there is
+/// one place that knows what a bad update says.
+fn take_write_error(reply: *wire.Reply, mark: usize, statement: usize) !bson.Value {
+    var code: i32 = @intFromEnum(ErrorCode.bad_value);
+    var errmsg: []const u8 = "";
+    for (reply.pairs.items[mark..]) |p| {
+        if (std.mem.eql(u8, p.key, "code") and p.value == .int32) code = p.value.int32;
+        if (std.mem.eql(u8, p.key, "errmsg") and p.value == .string) errmsg = p.value.string;
+    }
+    // The strings live in the reply's own arena, so they outlive this
+    // truncation; only the pairs pointing at them go away.
+    reply.pairs.shrinkRetainingCapacity(mark);
+    const e = try reply.arena_alloc().alloc(bson.Pair, 3);
+    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(statement) } };
+    e[1] = .{ .key = "code", .value = .{ .int32 = code } };
+    e[2] = .{ .key = "errmsg", .value = .{ .string = errmsg } };
+    return .{ .doc = e };
+}
+
 /// The reply a refused filter gets. Most of these are BadValue; `$type` has
 /// two that are not, measured -- an empty array of types is FailedToParse and
 /// a bool operand is TypeMismatch.
@@ -6458,6 +6514,18 @@ fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]con
         .mod_divisor_not_number => "malformed mod, divisor not a number",
         .mod_divisor_zero => "divisor cannot be 0",
     };
+}
+
+/// A write command's `ordered` flag, which defaults to **true** -- every
+/// driver's `insertMany` and `bulkWrite` send an ordered batch unless told
+/// otherwise.
+///
+/// An ordered batch stops at its first failing statement; an unordered one
+/// runs the rest. This server ignored the field entirely and always ran the
+/// rest, so an ordered `insertMany` that hit a duplicate key still wrote every
+/// document after it -- a difference in the *data*, not in the reply.
+fn ordered_arg(msg: *wire.Message) bool {
+    return bool_arg(msg.body.get("ordered")) orelse true;
 }
 
 fn doc_arg(v: ?bson.Value) ?[]const bson.Pair {
@@ -6968,7 +7036,11 @@ test "insert counts only successful inserts" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    // documents: [{_id:1}, {_id:1} (dup), {_id:2}] → n: 2 + one writeError.
+    // documents: [{_id:1}, {_id:1} (dup), {_id:2}] → n: **1** and one
+    // writeError. The batch is ordered (that is the default, and this message
+    // sends no `ordered` field), so it stops at the duplicate and never
+    // reaches `{_id: 2}`. Measured on mongod 8.3.7; this test asserted n: 2
+    // for as long as `ordered` was ignored.
     const docs = [_]bson.Value{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
@@ -6981,7 +7053,7 @@ test "insert counts only successful inserts" {
     });
     defer msg.deinit();
     try dispatch(&ctx, &msg, &reply);
-    try testing.expectEqual(@as(i64, 2), bson.get_pair(reply.pairs.items, "n").?.int32);
+    try testing.expectEqual(@as(i64, 1), bson.get_pair(reply.pairs.items, "n").?.int32);
     const errors = bson.get_pair(reply.pairs.items, "writeErrors").?;
     try testing.expectEqual(@as(usize, 1), errors.array.len);
     const first = errors.array[0].doc[0];
@@ -7039,6 +7111,15 @@ fn run_for_code_db(
     defer msg.deinit();
     try dispatch(ctx, &msg, &reply);
     if (bson.get_pair(reply.pairs.items, "code")) |c| return c.int32;
+    // A write command reports a refused *statement* in `writeErrors` beside
+    // `ok: 1` -- mongod's shape, and this server's since batches learned to
+    // survive one bad statement. The code a caller is asking about is the
+    // same code either way.
+    if (bson.get_pair(reply.pairs.items, "writeErrors")) |we| {
+        if (we.array.len > 0) {
+            if (bson.get_pair(we.array[0].doc, "code")) |c| return c.int32;
+        }
+    }
     try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
     return null;
 }
@@ -8231,8 +8312,12 @@ test "unique index constraint returns 11000 through insert and update" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "email", .value = .{ .string = "b@x.io" } } } },
     };
     var ctx = tdb.ctx(io);
+    // Unordered, so all three documents are attempted: the second half of this
+    // test needs `_id: 3` to exist, and an ordered batch stops at the
+    // duplicate before reaching it.
     var msg = try parse_fake_msg("insert", .{ .string = "users" }, &.{
         .{ .key = "documents", .value = .{ .array = &docs } },
+        .{ .key = "ordered", .value = .{ .bool = false } },
     });
     defer msg.deinit();
     var reply = wire.Reply.init(testing.allocator);
@@ -8289,8 +8374,12 @@ test "an array under a hashed index fails its own document and no other" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "a", .value = .{ .int32 = 8 } } } },
     };
     var ctx = tdb.ctx(io);
+    // Unordered on purpose: what this test is about is that one bad document
+    // does not sink the ones around it, and an *ordered* batch stops at the
+    // first failure by design -- so the claim is only observable here.
     var msg = try parse_fake_msg("insert", .{ .string = "evt" }, &.{
         .{ .key = "documents", .value = .{ .array = &docs } },
+        .{ .key = "ordered", .value = .{ .bool = false } },
     });
     defer msg.deinit();
     var reply = wire.Reply.init(testing.allocator);
