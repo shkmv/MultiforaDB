@@ -1175,14 +1175,13 @@ fn transaction_step(
     // Answering either from committed state would be a transaction that reads
     // outside itself, which is not a weaker transaction but a different thing
     // wearing its name.
-    // `findAndModify` is **not** on this list, and the reason is worth the line:
-    // it was, for one commit, and inside a transaction it wrote straight to the
-    // engine and survived the abort. It has its own write path rather than
-    // going through `update`'s, so letting it in without one gave a client
-    // `ok` for a write that was neither invisible nor undoable -- the exact lie
-    // every review of this milestone refused. Its transaction path is the next
-    // row, not this one.
-    const runs_in_txn = [_][]const u8{ "insert", "find", "update", "delete" };
+    // Adding a name here is a claim that the command's writes go through the
+    // transaction's buffer. `findAndModify` was on this list once *without*
+    // that being true -- it has its own write path, so inside a transaction it
+    // wrote straight to the engine, answered `ok` and survived the abort. It is
+    // back because its three write points now buffer; the list and the code
+    // have to move together.
+    const runs_in_txn = [_][]const u8{ "insert", "find", "update", "delete", "findAndModify" };
     for (runs_in_txn) |name| if (std.mem.eql(u8, cmd.name, name)) return false;
     // What is left is DDL (`create`, `createIndexes`, `drop`) and the reads
     // that do not go through `find`'s feed -- `count`, `distinct`, `aggregate`.
@@ -3428,6 +3427,38 @@ fn transaction_delete(
     return @intCast(limit);
 }
 
+/// Buffer one write for the transaction this command belongs to, taking the
+/// `_id` from the document itself.
+///
+/// `findAndModify` is the caller: it has three write points and its own reply
+/// to build around them, so routing it through `transaction_update` would mean
+/// teaching that function to return document images. Buffering in place keeps
+/// the branch structure -- and the reply -- exactly as the non-transactional
+/// path has it.
+fn buffer_txn_write(
+    ctx: *Context,
+    claim: TxnClaim,
+    op: session.TxnOp,
+    db_name: []const u8,
+    coll_name: []const u8,
+    doc: *const bson.Document,
+) !void {
+    const bytes = try ctx.engine.serialize_with_id(doc, ctx.oid_gen);
+    defer ctx.gpa.free(bytes);
+    var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer id_arena.deinit();
+    const id = (try encoded_id(id_arena.allocator(), bytes)).?;
+    try ctx.engine.sessions.txn_buffer(
+        ctx.io,
+        claim.session,
+        op,
+        db_name,
+        coll_name,
+        id,
+        if (op == .remove) "" else bytes,
+    );
+}
+
 /// One document as a transaction sees it.
 const ViewDoc = struct {
     /// `bson.encode_key` of the `_id`, owned by the caller's arena.
@@ -4520,7 +4551,16 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     // findAndModify reads and rewrites the document, so materialize the
     // (usually tiny) match set as trees in the reply arena.
     var matched_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-    for (matched.items) |off| try matched_docs.append(arena, try doc_tree(arena, coll, off));
+    if (ctx.txn) |claim| {
+        // The transaction's own view, so the document this modifies may be one
+        // the transaction itself wrote or changed into the filter -- and the
+        // one it deleted is not there to be found.
+        var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
+        try transaction_view(ctx, claim, arena, db_name, coll_name, q, matched.items, coll, &view);
+        for (view.items) |d| try matched_docs.append(arena, try doc_tree_bytes(arena, d.bytes));
+    } else {
+        for (matched.items) |off| try matched_docs.append(arena, try doc_tree(arena, coll, off));
+    }
     if (sort_keys.len > 0) {
         try query.sort_docs(arena, matched_docs.items, sort_keys);
     }
@@ -4546,11 +4586,15 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
             image = try fam_image_bytes(reply, value, upserted_id);
             if (try r.reserve_doc(ctx, reply, image.len)) return;
         }
-        ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
-            error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
-            error.HashedArray => return hashed_array_error(reply),
-            else => return err,
-        };
+        if (ctx.txn) |claim| {
+            try buffer_txn_write(ctx, claim, .insert, db_name, coll_name, new_doc);
+        } else {
+            ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
+                error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
+                error.HashedArray => return hashed_array_error(reply),
+                else => return err,
+            };
+        }
         n = 1;
     } else if (target != null and remove) {
         n = 1;
@@ -4560,7 +4604,11 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
             image = try fam_image_bytes(reply, value, null);
             if (try r.reserve_doc(ctx, reply, image.len)) return;
         }
-        _ = try ctx.engine.remove_by_id(db_name, coll_name, target.?.get("_id") orelse unreachable);
+        if (ctx.txn) |claim| {
+            try buffer_txn_write(ctx, claim, .remove, db_name, coll_name, target.?);
+        } else {
+            _ = try ctx.engine.remove_by_id(db_name, coll_name, target.?.get("_id") orelse unreachable);
+        }
     } else if (target != null and do_update) {
         const before = try bson.copy_pairs(arena, target.?.pairs);
         const copy = if (u_pipeline) |stages|
@@ -4580,10 +4628,14 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         // which distinguishes a no-op, so whether it wrote is not needed here.
         // It has no writeErrors array either, so a document a hashed index
         // cannot take is a command error here rather than a per-write one.
-        _ = ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
-            error.HashedArray => return hashed_array_error(reply),
-            else => return err,
-        };
+        if (ctx.txn) |claim| {
+            try buffer_txn_write(ctx, claim, .replace, db_name, coll_name, copy);
+        } else {
+            _ = ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
+                error.HashedArray => return hashed_array_error(reply),
+                else => return err,
+            };
+        }
         n = 1;
         updated_existing = true;
     } else if (ctx.retry) |*r| {
@@ -4597,7 +4649,15 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     var leo: std.ArrayListUnmanaged(bson.Pair) = .empty;
     defer leo.deinit(arena);
     try leo.append(arena, .{ .key = "n", .value = .{ .int32 = n } });
-    try leo.append(arena, .{ .key = "updatedExisting", .value = .{ .bool = updated_existing } });
+    // A `remove` sends no `updatedExisting` at all -- measured, and it is the
+    // shape rather than the value: an update that matched nothing still sends
+    // `updatedExisting: false`, so this is not "false is omitted", it is "a
+    // remove does not answer that question". Found by comparing the
+    // transactional path against mongod, and it was wrong on the plain path
+    // too.
+    if (!remove) {
+        try leo.append(arena, .{ .key = "updatedExisting", .value = .{ .bool = updated_existing } });
+    }
     if (upserted_id) |id| try leo.append(arena, .{ .key = "upserted", .value = id });
     try reply.put("value", value);
     try reply.put("lastErrorObject", .{ .doc = try leo.toOwnedSlice(arena) });
@@ -8568,20 +8628,44 @@ test "an update and a delete inside a transaction go through its own view" {
     )) == null);
     try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
 
-    // `findAndModify` has its own write path and no transaction one, so it is
-    // refused rather than allowed to write straight through. It *was* allowed
-    // for one commit, and it applied immediately and survived the abort.
-    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "findAndModify", .{ .string = "t" }, &.{
+    // `findAndModify` buffers too, and the assertion that matters is the one
+    // that caught it writing straight through: after the abort the document is
+    // untouched. It was allowed into a transaction for one commit *without* a
+    // buffered write path, and it applied immediately and survived the abort.
+    const fam = [_]bson.Pair{
         .{ .key = "lsid", .value = lsid },
         .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
         .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    try testing.expect((try run_for_code(&ctx, "findAndModify", .{ .string = "t" }, &(fam ++ [_]bson.Pair{
         .{ .key = "startTransaction", .value = .{ .bool = true } },
         .{ .key = "query", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
         .{ .key = "update", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
             .{ .key = "v", .value = .{ .int32 = 77 } },
         } } }} } },
-    })).?);
-    try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
+    }))) == null);
+    try testing.expect((try run_for_code_db(
+        &ctx,
+        "abortTransaction",
+        .{ .int32 = 1 },
+        &fam,
+        "admin",
+    )) == null);
+    {
+        // Still 9, the value the committed transaction left: the aborted
+        // findAndModify wrote nothing.
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("find", .{ .string = "t" }, &.{
+            .{ .key = "filter", .value = .{ .doc = &.{} } },
+        });
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const batch = bson.get_pair(bson.get_pair(reply.pairs.items, "cursor").?.doc, "firstBatch").?;
+        try testing.expectEqual(@as(usize, 1), batch.array.len);
+        var seen = bson.Document{ .arena = undefined, .pairs = batch.array[0].doc };
+        try testing.expectEqual(@as(i64, 9), seen.get("v").?.int32);
+    }
 }
 
 test "committing and aborting judge what they were handed, in mongod's order" {
