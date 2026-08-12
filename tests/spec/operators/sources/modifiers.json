@@ -7,82 +7,338 @@
     "is one message covering several different questions.",
     "A `{b: 1, $set: {...}}` case was authored and then removed: the driver",
     "rejects it before it reaches a server, so there is no server answer to",
-    "record and a case with no `errorCode` would assert nothing."
+    "record and a case with no `errorCode` would assert nothing.",
+    "The trailing block judges operands against a filter that matches *nothing*: mongod parses the whole update document before it looks for a match, so a malformed operand is an error either way. This server answered ok: 1 with n: 0."
   ],
-  "documents": [{ "_id": 1, "a": 1, "t": [1, 2] }],
+  "documents": [
+    {
+      "_id": 1,
+      "a": 1,
+      "t": [
+        1,
+        2
+      ]
+    }
+  ],
   "cases": [
     {
       "description": "an unknown modifier",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$bogus": { "a": 1 } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$bogus": {
+            "a": 1
+          }
+        }
+      }
     },
     {
       "description": "an unknown modifier beside a known one",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$set": { "b": 1 }, "$bogus": { "a": 1 } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$set": {
+            "b": 1
+          },
+          "$bogus": {
+            "a": 1
+          }
+        }
+      }
     },
     {
       "description": "a known modifier whose argument is not a document",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$set": 1 } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$set": 1
+        }
+      }
     },
     {
       "description": "an empty argument to a known modifier",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$set": {} } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$set": {}
+        }
+      }
     },
     {
       "description": "a data field after an operator",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$set": { "c": 1 }, "b": 1 } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$set": {
+            "c": 1
+          },
+          "b": 1
+        }
+      }
     },
     {
       "description": "two operators writing the same field",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$set": { "a": 2 }, "$inc": { "a": 1 } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$set": {
+            "a": 2
+          },
+          "$inc": {
+            "a": 1
+          }
+        }
+      }
     },
     {
       "description": "$inc on a non-numeric field",
-      "documents": [{ "_id": 1, "a": "x" }],
+      "documents": [
+        {
+          "_id": 1,
+          "a": "x"
+        }
+      ],
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$inc": { "a": 1 } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$inc": {
+            "a": 1
+          }
+        }
+      }
     },
     {
       "description": "$inc by a non-numeric operand",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$inc": { "a": "x" } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$inc": {
+            "a": "x"
+          }
+        }
+      }
     },
     {
       "description": "$push onto a non-array field",
-      "documents": [{ "_id": 1, "t": 5 }],
+      "documents": [
+        {
+          "_id": 1,
+          "t": 5
+        }
+      ],
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$push": { "t": 1 } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$push": {
+            "t": 1
+          }
+        }
+      }
     },
     {
       "description": "$pull on a non-array field",
-      "documents": [{ "_id": 1, "t": 5 }],
+      "documents": [
+        {
+          "_id": 1,
+          "t": 5
+        }
+      ],
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$pull": { "t": 1 } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$pull": {
+            "t": 1
+          }
+        }
+      }
     },
     {
       "description": "$unset of a field that is not there",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$unset": { "gone": "" } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$unset": {
+            "gone": ""
+          }
+        }
+      }
     },
     {
       "description": "$rename onto a field that already exists",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$rename": { "a": "t" } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$rename": {
+            "a": "t"
+          }
+        }
+      }
     },
     {
       "description": "$rename of a field that is not there",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$rename": { "gone": "b" } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$rename": {
+            "gone": "b"
+          }
+        }
+      }
     },
     {
       "description": "an update that writes nothing still reports a match",
       "operation": "updateOne",
-      "arguments": { "filter": {}, "update": { "$set": { "a": 1 } } }
+      "arguments": {
+        "filter": {},
+        "update": {
+          "$set": {
+            "a": 1
+          }
+        }
+      }
+    },
+    {
+      "description": "$pop by something that is not 1 or -1, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$pop": {
+            "t": 5
+          }
+        }
+      }
+    },
+    {
+      "description": "$pop by a string, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$pop": {
+            "t": "x"
+          }
+        }
+      }
+    },
+    {
+      "description": "$pullAll by a non-array, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$pullAll": {
+            "t": 5
+          }
+        }
+      }
+    },
+    {
+      "description": "$addToSet $each by a non-array, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$addToSet": {
+            "t": {
+              "$each": 5
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "$currentDate by a number, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$currentDate": {
+            "t": 5
+          }
+        }
+      }
+    },
+    {
+      "description": "$currentDate with a bad $type, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$currentDate": {
+            "t": {
+              "$type": "bogus"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "$inc by a non-number, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$inc": {
+            "t": "x"
+          }
+        }
+      }
+    },
+    {
+      "description": "$mul by a non-number, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$mul": {
+            "t": "x"
+          }
+        }
+      }
+    },
+    {
+      "description": "$rename to a non-string, against a filter matching nothing",
+      "operation": "updateOne",
+      "arguments": {
+        "filter": {
+          "_id": 999
+        },
+        "update": {
+          "$rename": {
+            "t": 5
+          }
+        }
+      }
     }
   ]
 }

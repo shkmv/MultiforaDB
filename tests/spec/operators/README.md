@@ -65,7 +65,7 @@ Recorded against mongod 8.3.7. Green:
 array-ops.json         26 pass   0 fail   0 skip
 pipeline.json          23 pass   0 fail   0 skip
 current-date.json      11 pass   0 fail   0 skip
-modifiers.json         14 pass   0 fail   0 skip
+modifiers.json         23 pass   0 fail   0 skip
 numeric.json           21 pass   0 fail   0 skip
 push-modifiers.json    36 pass   0 fail   0 skip
 paths.json             27 pass   0 fail   0 skip
@@ -146,6 +146,8 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `$type: []` | **FailedToParse (9)**, and `$type: true` is **TypeMismatch (14)** — the two refusals here that are not BadValue |
 | `$mod` | exactly two numbers, both **truncated** toward zero, remainder signed like the dividend |
 | `$mod: [0, ...]` | "divisor cannot be 0"; one element, three, or a string each get their own sentence |
+| a malformed **operand** | refused before the scan, like `$push`'s modifiers — eight of them: `$pop`, `$pullAll`, `$addToSet`'s `$each`, `$currentDate`, `$inc`, `$mul`, `$rename` |
+| a non-numeric *field* under `$inc` | still judged where it is applied — that one needs the document |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline

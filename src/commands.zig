@@ -5877,6 +5877,11 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "The source field for $rename may not be dynamic: {s}",
             .{diag.path},
         )),
+        error.RenameDestinationNotString => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "The 'to' field for $rename must be a string: {s}",
+            .{diag.path},
+        )),
         error.RenameDynamicDestination => return bad_value(reply, try std.fmt.allocPrint(
             arena,
             "The destination field for $rename may not be dynamic: {s}",

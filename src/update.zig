@@ -129,6 +129,10 @@ pub const UpdateError = error{
     /// path names an element rather than a field.
     RenameDynamicSource,
     RenameDynamicDestination,
+    /// `$rename` whose destination is not a field name at all. Measured:
+    /// mongod refuses it before the scan, where this server accepted it and
+    /// renamed nothing.
+    RenameDestinationNotString,
     OutOfMemory,
 };
 
@@ -302,6 +306,14 @@ pub fn validate(update: []const bson.Pair, opts: Options) UpdateError!void {
         const pull = std.mem.eql(u8, op.key, "$pull");
         for (ops) |p| {
             try note_written(&written, p.key, opts);
+            // Every operand shape that can be judged without a document is
+            // judged here, for the reason `$push`'s modifiers already were:
+            // mongod parses the whole update before it looks for a match, so
+            // `{$pop: {a: 5}}` against a filter matching nothing is still an
+            // error where this server answered ok: 1 with n: 0. Eight shapes,
+            // measured; the rules are the ones `apply` enforces when a
+            // document *is* matched, which is why they name the same errors.
+            try validate_operand(op.key, p, opts);
             // A `$pull` condition is a query, and an unknown operator in one
             // used to remove nothing and answer ok -- the update-side spelling
             // of the same silent wrong answer `find` had.
@@ -339,6 +351,67 @@ pub fn validate(update: []const bson.Pair, opts: Options) UpdateError!void {
         if (f.used) continue;
         note(opts.diag, "", f.ident);
         return error.UnusedArrayFilter;
+    }
+}
+
+/// The operand shapes an operator refuses whatever document it is handed.
+///
+/// Deliberately only the document-independent half: `$inc` against a
+/// non-numeric *field* needs the document and stays where it is applied, while
+/// `$inc` by a non-numeric *operand* is wrong before anything is read. The
+/// same split mongod makes.
+fn validate_operand(op_name: []const u8, p: bson.Pair, opts: Options) UpdateError!void {
+    const Op = enum { pop, pull_all, add_to_set, current_date, inc, mul, rename, other };
+    const which: Op = if (std.mem.eql(u8, op_name, "$pop"))
+        .pop
+    else if (std.mem.eql(u8, op_name, "$pullAll"))
+        .pull_all
+    else if (std.mem.eql(u8, op_name, "$addToSet"))
+        .add_to_set
+    else if (std.mem.eql(u8, op_name, "$currentDate"))
+        .current_date
+    else if (std.mem.eql(u8, op_name, "$inc"))
+        .inc
+    else if (std.mem.eql(u8, op_name, "$mul"))
+        .mul
+    else if (std.mem.eql(u8, op_name, "$rename"))
+        .rename
+    else
+        .other;
+    switch (which) {
+        .other => {},
+        .pop => {
+            if (!p.value.is_number()) {
+                note(opts.diag, p.key, "");
+                return error.BadPopArgument;
+            }
+            const n = p.value.as_f128();
+            if (n != 1 and n != -1) {
+                note(opts.diag, p.key, "");
+                return error.BadPopArgument;
+            }
+        },
+        .pull_all => if (p.value != .array) {
+            if (opts.diag) |d| d.* = .{ .path = p.key, .other = p.value.type_name() };
+            return error.PullAllNeedsArray;
+        },
+        .add_to_set => if (each_of(p.value)) |each| {
+            if (each != .array) {
+                note(opts.diag, p.key, "$addToSet");
+                return error.BadEach;
+            }
+        },
+        .current_date => _ = try current_date_kind(p.value, opts, p.key),
+        // The operator's own name travels with the refusal: mongod says
+        // "increment" for one and "multiply" for the other.
+        .inc, .mul => if (!p.value.is_number()) {
+            note(opts.diag, p.key, op_name);
+            return error.NotNumericOperand;
+        },
+        .rename => if (p.value != .string) {
+            note(opts.diag, p.key, "");
+            return error.RenameDestinationNotString;
+        },
     }
 }
 
