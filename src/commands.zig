@@ -335,6 +335,10 @@ pub const ErrorCode = enum(i32) {
     /// What a resume point outside the change feed's window owes. mongod's
     /// window is its oplog's; this one is memory, so a restart empties it.
     change_stream_history_lost = 286,
+    /// An event that cannot carry its resume token past a pipeline. Fatal to
+    /// the stream, and raised when an event flows rather than when the stage is
+    /// parsed.
+    change_stream_fatal_error = 280,
     /// `Location40602`: `$collStats` anywhere but first in a pipeline.
     location_stage_must_be_first = 40602,
     /// `Location5447000`: a `$collStats` whose argument is not a document.
@@ -4833,6 +4837,73 @@ fn change_cursor_doc(
     return c;
 }
 
+/// Apply the stages a change stream carries -- a `$match` and a `$project` --
+/// to a batch of events, and turn them into reply values. Null on a refusal
+/// already written.
+///
+/// **Projecting `_id` away is fatal to the stream, at read time rather than at
+/// parse time.** Measured: mongod accepts the pipeline and then kills the
+/// stream when the first event flows through it, because an event without a
+/// resume token is one the client cannot resume past. So the check is here,
+/// where the projected event is in hand, and not where the stage was parsed.
+fn shape_events(
+    ctx: *Context,
+    reply: *wire.Reply,
+    docs: []const []const u8,
+    filter: []const bson.Pair,
+    proj: ?[]const bson.Pair,
+) !?[]bson.Value {
+    const arena = reply.arena_alloc();
+    var out: std.ArrayListUnmanaged(bson.Value) = .empty;
+    for (docs) |raw| {
+        const ev = try bson.Document.parse(arena, raw);
+        if (filter.len > 0) {
+            if (!try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = filter }, &ev)) continue;
+        }
+        if (proj) |pp| {
+            // The **aggregate** `$project`, not `find`'s: a change stream's
+            // pipeline is a pipeline, so `{optype: "$operationType"}` renames a
+            // field and `{newField: "literal"}` adds one. Sharing the walk's own
+            // `compile_rewrite`/`apply_rewrite` is what keeps the two from
+            // drifting -- and a find-projection here silently dropped every
+            // computed field, which reads as an event missing its fields.
+            const rewrite = try compile_rewrite(ctx, reply, arena, "$project", .{ .doc = pp }) orelse return null;
+            var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            const ev_ptr = &ev;
+            const ec: EvalCtx = .{ .arena = arena, .coll = null, .src = .{ .docs = (&ev_ptr)[0..1] }, .i = 0 };
+            apply_rewrite(ec, rewrite, &ev, &built, ctx.gpa) catch |err| {
+                try report_eval_error(reply, err);
+                return null;
+            };
+            if (built.items.len == 0) continue;
+            const projected: struct { items: []const bson.Pair } = .{ .items = built.items[0].pairs };
+            if (bson.get_pair(projected.items, "_id") == null) {
+                try reply.put_error(
+                    @intFromEnum(ErrorCode.change_stream_fatal_error),
+                    "ChangeStreamFatalError",
+                    "Encountered an event whose _id field, which contains the resume token, was " ++
+                        "modified by the pipeline. Modifying the _id field of an event makes it " ++
+                        "impossible to resume the stream from that point. Only transformations " ++
+                        "that retain the unmodified _id field are allowed.",
+                );
+                // **The label is the contract, not the code.** A driver retries
+                // a change stream on any error it does not recognise as final;
+                // without this label it would reopen the stream, hit the same
+                // pipeline, and loop. `TransientTransactionError` is the same
+                // mechanism on the transaction side.
+                const labels = try reply.arena_alloc().alloc(bson.Value, 1);
+                labels[0] = .{ .string = "NonResumableChangeStreamError" };
+                try reply.put("errorLabels", .{ .array = labels });
+                return null;
+            }
+            try out.append(arena, .{ .doc = projected.items });
+            continue;
+        }
+        try out.append(arena, .{ .doc = ev.pairs });
+    }
+    return out.items;
+}
+
 /// Turn serialized events into reply values.
 fn change_values(reply: *wire.Reply, docs: []const []const u8) ![]bson.Value {
     const out = try reply.arena_alloc().alloc(bson.Value, docs.len);
@@ -4943,17 +5014,52 @@ fn run_change_stream(
 ) !void {
     const spec = try change_stream_spec(ctx, reply, stages[0].doc[0].value) orelse return;
 
-    // Stages after `$changeStream` filter *events*. Refused rather than
-    // ignored: a `$match` that was dropped would hand the client every event it
-    // asked not to see, and a `$project` that was dropped would hand it fields
-    // it removed -- both are answers that look right. PLAN §6 records it as the
-    // next piece of this row rather than a gap in it.
-    if (stages.len > 1) {
-        return bad_value(
-            reply,
-            "a stage after $changeStream is not implemented by this server; it is refused rather " ++
-                "than ignored, because a filter that is dropped shows the client events it asked not to see",
-        );
+    // Stages after `$changeStream` filter and shape *events*, not documents --
+    // and they have to keep doing it on every later `getMore`, so they are
+    // stored on the cursor rather than applied once. `$match` and `$project`
+    // are exactly the cursor's existing `filter_bytes` and `proj_bytes`, which
+    // is why they need no new state.
+    //
+    // Anything else is refused rather than ignored: a stage that was silently
+    // dropped would hand the client events it asked not to see, or fields it
+    // removed -- both are answers that look right.
+    var post_filter: []const bson.Pair = &.{};
+    var post_proj: ?[]const bson.Pair = null;
+    for (stages[1..]) |stage_v| {
+        const stage = switch (stage_v) {
+            .doc => |d| d,
+            else => return bad_value(reply, "pipeline stages must be documents"),
+        };
+        if (stage.len != 1) {
+            return reply.put_error(
+                @intFromEnum(ErrorCode.location_stage_needs_one_field),
+                "Location40323",
+                "A pipeline stage specification object must contain exactly one field.",
+            );
+        }
+        const name = stage[0].key;
+        if (std.mem.eql(u8, name, "$match")) {
+            const f = doc_arg(stage[0].value) orelse return bad_value(reply, "$match requires a document");
+            if (try refuse_filter(reply, f)) return;
+            post_filter = f;
+        } else if (std.mem.eql(u8, name, "$project")) {
+            post_proj = doc_arg(stage[0].value) orelse
+                return bad_value(reply, "$project requires a document");
+        } else {
+            // The walk's own sentence for a stage this server does not have, so
+            // a change stream and an ordinary pipeline answer an unknown stage
+            // the same way.
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Unrecognized pipeline stage name: '{s}'",
+                .{name},
+            );
+            return reply.put_error(
+                @intFromEnum(ErrorCode.location_unrecognized_stage),
+                "Location40324",
+                text,
+            );
+        }
     }
 
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
@@ -4978,6 +5084,7 @@ fn run_change_stream(
         @memcpy(source.change.coll_buf[0..c.len], c);
         source.change.coll_len = @intCast(c.len);
     }
+    const shaped = try shape_events(ctx, reply, batch.docs, post_filter, post_proj) orelse return;
     const ns_name = coll_name orelse "$cmd.aggregate";
     // **Never closed on an empty batch**, which is the whole of tailability
     // here. The one exception is an invalidate, below.
@@ -4985,6 +5092,8 @@ fn run_change_stream(
         .ns = .{ .db = db_name, .coll = ns_name },
         .layout_epoch = 0,
         .batch_size = batch_size,
+        .filter_bytes = serialize_pairs(arena.allocator(), post_filter) catch "",
+        .proj_bytes = if (post_proj) |pp| (serialize_pairs(arena.allocator(), pp) catch "") else "",
         .source = source,
     });
     owned = cursor_id != 0;
@@ -4995,7 +5104,7 @@ fn run_change_stream(
         cursor_id,
         ns,
         "firstBatch",
-        try change_values(reply, batch.docs),
+        shaped,
         batch.next,
     ) });
     try reply.put_ok();
@@ -7787,6 +7896,10 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // even exist, and the layout-epoch check below is about documents moving,
     // which cannot invalidate a position in a feed.
     if (c.source == .change) {
+        // The stages this stream carries, read here rather than below: the
+        // ordinary path's `cursor_query` runs after a collection check that a
+        // change stream must not make.
+        const q = try cursor_query(reply, c);
         const cs = &c.source.change;
         const scope: feed_mod.Feed.Scope = .{ .db = cs.scope_db(), .coll = cs.scope_coll() };
         const want = cursor.batch_target(req.batch_size orelse c.batch_size, false) orelse 101;
@@ -7824,7 +7937,7 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (batch.invalidated) 0 else id,
             ns_str,
             "nextBatch",
-            try change_values(reply, batch.docs),
+            try shape_events(ctx, reply, batch.docs, q.filter, q.proj) orelse return,
             batch.next,
         ) });
         return reply.put_ok();

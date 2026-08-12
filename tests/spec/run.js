@@ -765,7 +765,12 @@ function verifyEvents(expectEvents, entities) {
     for (const spec of expectEvents) {
         const type = spec.eventType || 'command';
         if (type !== 'command') throw new Unsupported(`${type} events`);
-        if (spec.ignoreExtraEvents) throw new Unsupported('ignoreExtraEvents');
+        // `ignoreExtraEvents` makes the expectation a *prefix* of what was
+        // observed rather than the whole of it. Implemented rather than skipped
+        // because a change stream's client emits commands the case does not
+        // care about -- the `killCursors` a closed stream sends, for one -- and
+        // seven cases were skipping on it against mongod as well as here.
+        const prefixOnly = spec.ignoreExtraEvents === true;
         const buf = entities.events.get(spec.client);
         // Not treated as an empty list: a client that never subscribed and a
         // client that saw nothing are the same thing to a comparison and very
@@ -773,7 +778,7 @@ function verifyEvents(expectEvents, entities) {
         // that would quietly pass the 23 empty-list cases.
         if (!buf) fail(`events ${spec.client}`, 'the client entity is not observing command events');
         const expected = spec.events || [];
-        if (expected.length !== buf.length) {
+        if (prefixOnly ? expected.length > buf.length : expected.length !== buf.length) {
             fail(`events ${spec.client}`, `expected ${expected.length} events, observed ${buf.length}` +
                 ` [${buf.map((e) => `${e.kind}:${e.ev.commandName}`).join(', ')}]`);
         }

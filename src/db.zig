@@ -1759,11 +1759,19 @@ pub const Engine = struct {
         // counts a document as modified only if the update altered it, so
         // `$set: {x: 11}` on a document already holding `x: 11` is matched and
         // not modified.
+        // Kept for the change event below: after the write the old bytes are
+        // garbage in the slab, and a watcher's `updateDescription` is the one
+        // thing that cannot be recomputed from anything that survives.
+        var old_copy: ?[]u8 = null;
+        defer if (old_copy) |b| self.gpa.free(b);
         if (mode != .insert) {
             if (coll.id_index.lookup_exact(id_enc)) |old_off| {
-                if (std.mem.eql(u8, coll.doc_bytes(old_off), doc_bytes)) return .unchanged;
+                const old_bytes = coll.doc_bytes(old_off);
+                if (std.mem.eql(u8, old_bytes, doc_bytes)) return .unchanged;
+                if (mode == .update) old_copy = self.gpa.dupe(u8, old_bytes) catch null;
             }
         }
+        const old_bytes_for_diff = old_copy;
 
         // 2. Unique-index checks, _id_ included; a rejected write never
         //    reaches the log. `_id` uniqueness used to be a `docs.contains`
@@ -1827,6 +1835,21 @@ pub const Engine = struct {
         // is still held, so an event can never describe a write a concurrent
         // reader cannot yet see, and two writers cannot interleave their events
         // out of order.
+        // **What an update changed**, computed here because this is the only
+        // place that still holds both documents: the log has the new one and
+        // the old bytes are about to be evicted. `updatedFields` carries every
+        // path whose value differs, `removedFields` every path that is gone;
+        // both are dotted, which is how mongod names a nested change.
+        //
+        // Only for `.update`: a replacement's event carries the whole document
+        // instead, and computing a diff for it would be work nobody reads.
+        var desc: std.ArrayListUnmanaged(u8) = .empty;
+        defer desc.deinit(self.gpa);
+        if (mode == .update) {
+            if (old_bytes_for_diff) |old_bytes| {
+                self.build_update_description(old_bytes, doc_bytes, &desc) catch desc.clearRetainingCapacity();
+            }
+        }
         // `{_id: <value>}`, which is every event's `documentKey`. Built here
         // rather than in the feed because this frame is the only place that
         // still has the parsed value.
@@ -1842,7 +1865,8 @@ pub const Engine = struct {
             .db = db_name,
             .coll = coll_name,
             .document_key = key_doc.items,
-            .full_document = doc_bytes,
+            .full_document = if (mode == .update) &.{} else doc_bytes,
+            .update_description = desc.items,
             .cluster_time = self.clock.read(self.io),
             .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         });
@@ -2645,6 +2669,47 @@ pub const Engine = struct {
         self.catalog_lock.lockSharedUncancelable(self.io);
         defer self.catalog_lock.unlockShared(self.io);
         return self.database_stats_locked(db_name);
+    }
+
+    /// `{updatedFields: {...}, removedFields: [...], truncatedArrays: []}` for
+    /// two versions of one document. Top-level paths only: a nested change is
+    /// reported as the whole subdocument having changed, where mongod reports
+    /// the dotted path inside it. Recorded in PLAN §6 -- it is a coarser answer,
+    /// never a wrong one, and a client that re-reads the field sees the same
+    /// value either way.
+    fn build_update_description(
+        self: *Engine,
+        old_bytes: []const u8,
+        new_bytes: []const u8,
+        out: *std.ArrayListUnmanaged(u8),
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const old_doc = try bson.Document.parse(a, old_bytes);
+        const new_doc = try bson.Document.parse(a, new_bytes);
+
+        var updated: std.ArrayListUnmanaged(bson.Pair) = .empty;
+        for (new_doc.pairs) |p| {
+            const before = bson.get_pair(old_doc.pairs, p.key);
+            if (before == null or bson.compare(before.?, p.value) != .eq) {
+                try updated.append(a, p);
+            }
+        }
+        var removed: std.ArrayListUnmanaged(bson.Value) = .empty;
+        for (old_doc.pairs) |p| {
+            if (bson.get_pair(new_doc.pairs, p.key) == null) {
+                try removed.append(a, .{ .string = p.key });
+            }
+        }
+        const pairs = try a.alloc(bson.Pair, 3);
+        pairs[0] = .{ .key = "updatedFields", .value = .{ .doc = updated.items } };
+        pairs[1] = .{ .key = "removedFields", .value = .{ .array = removed.items } };
+        // Always present and always empty: this engine never truncates an array
+        // in place, so there is nothing to report and mongod sends the field
+        // regardless.
+        pairs[2] = .{ .key = "truncatedArrays", .value = .{ .array = &.{} } };
+        try bson.write_doc(pairs, self.gpa, out);
     }
 
     /// The same, for a caller that already holds the catalog lock -- which is
