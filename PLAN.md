@@ -1506,11 +1506,11 @@ has to be its own commit with its own re-recorded scorecard.
   TransactionTooOld has two sentences for one code depending on whether the
   command was a transaction or a retryable write.
 
-  The gate moved from **8 pass / 75 fail to 16 pass / 25 fail** of the cases
-  that reach the server. What remains is 16 DDL and the reads that do not go
-  through `find`'s feed — `count`, `distinct`, `aggregate` — plus 4 cases where
-  mongod refuses what this server accepts. Of those, the DDL half is the one
-  that does not shrink with more of the same work: everything except
+  The gate moved from **8 pass / 75 fail to 18 pass / 12 fail** of the cases
+  that reach the server. What remains is small and mixed: `create` inside a
+  transaction (below), a handful where mongod refuses what this server accepts,
+  and a few single cases not yet measured. The `create` row is the one that does
+  not shrink with more of the same work: everything except
   `insert` is refused inside a transaction, because a read owes a stable
   snapshot this engine has no version chain to build and an update owes the
   same snapshot to decide which documents it touches. Sixteen of those wear the
@@ -1572,6 +1572,29 @@ has to be its own commit with its own re-recorded scorecard.
   not answer that question". Wrong on the plain path since M1, and found only
   because a transaction made someone diff the two replies field by field.
 
+  **`distinct` and `aggregate` landed last**, and measuring that row changed
+  what the work was three times over. **`count` is refused, not implemented**:
+  mongod answers 263 for the legacy `count` inside a transaction, and a driver's
+  `countDocuments` sends an `aggregate`, which is allowed. And the refusal *code*
+  was wrong for the whole class — this server sent IllegalOperation where mongod
+  sends **263 OperationNotSupportedInTransaction**, which it also sends for
+  `ping`, `hello`, `listCollections`, `killCursors` and `collStats`; the code is
+  not about DDL, it is "this command does not run in a transaction".
+
+  Two more holes closed there, both the same shape as the `findAndModify` one:
+  **`$out`/`$merge` inside a transaction was accepted**, and its write goes
+  through `pending_write`, which the dispatch epilogue applies after the locks
+  are released and whether or not the transaction commits. And the pipeline's
+  buffered documents **skipped the pushed-down `$match`** — a leading `$match`
+  is pushed into the candidate scan and dropped from the pipeline, so by the
+  time the buffer was merged the filter existed nowhere, and an aggregate saw
+  documents its own `$match` excluded.
+
+  `getMore` belongs inside a transaction and works, because a transaction's
+  `find` answers from a snapshot source holding serialized documents — the
+  cursor is self-contained and resuming it needs neither the buffer nor the
+  slab.
+
   Still open, in the order they matter:
   - **five cases where mongod refuses what this server accepts**, unmeasured so
     far.
@@ -1586,12 +1609,13 @@ has to be its own commit with its own re-recorded scorecard.
   - **`readConcern: snapshot` on `abortTransaction`** answers NotAReplicaSet
     (123) here and 125 there — the same deliberate snapshot refusal the
     concerns corpus is red on, reached through a command that does not read.
-  - **`count`, `distinct` and `aggregate` inside a transaction**, which do not
-    go through `find`'s feed and so do not see the buffer. They are refused
-    rather than answered from committed state.
-  - DDL inside a transaction, which mongod accepts and this refuses; it needs
-    the catalog lock exclusively, which is the one lock the buffering design
-    cannot defer.
+  - **`create` inside a transaction**, which mongod allows and this refuses with
+    the class's own code. It needs the catalog lock exclusively, which is the one
+    lock a design built on deferring writes cannot defer — §2b called it a
+    divergence waiting to happen, and it is the one that arrived.
+  - **`dbStats`/`collStats`** answer CommandNotFound here where a transaction
+    answers 263 there, because this server does not implement them at all (M6).
+    An honest difference, and it will go when they land.
 
 - **Two `find` divergences recorded since M4 are closed**, because the
   transaction suite is what finally sent them: a missing `filter` defaults to
