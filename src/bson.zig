@@ -68,8 +68,8 @@ pub const Value = union(enum) {
             .timestamp => 0x11,
             .int64 => 0x12,
             .decimal128 => 0x13,
-            .min_key => 0xFF, // not serializable; rank only
-            .max_key => 0x7F, // not serializable; rank only
+            .min_key => 0xFF,
+            .max_key => 0x7F,
             .opaque_val => |o| o.kind,
         };
     }
@@ -308,6 +308,14 @@ fn parse_value(p: Parser, tag: u8, idx: *usize) ParseError!Value {
             break :blk .{ .datetime = v };
         },
         0x0A => .null,
+        // Zero-length values, and the two ends of the type order. They have
+        // always had a rank here -- `compare` puts them below and above
+        // everything -- and no way in: a document holding one answered
+        // InvalidBson, which drops the connection. A client sends them
+        // (`{a: {$gte: MinKey}}` is how you ask for "any type"), so they are
+        // values, not internal sentinels.
+        0x7F => .max_key,
+        0xFF => .min_key,
         0x0B => .{ .regex = .{
             .pattern = try parse_cstring(p, idx),
             .options = try parse_cstring(p, idx),
@@ -423,7 +431,7 @@ pub fn skip_value(bytes: []const u8, idx: *usize, tag: u8) error{InvalidBson}!vo
         0x13 => idx.* += 16,
         0x07 => idx.* += 12,
         0x08 => idx.* += 1,
-        0x0A, 0x06 => {},
+        0x0A, 0x06, 0x7F, 0xFF => {},
         0x02, 0x0D, 0x0E => {
             try ensure_available(bytes, idx.*, 4);
             idx.* += 4 + std.mem.readInt(u32, bytes[idx.*..][0..4], .little);
@@ -525,6 +533,8 @@ pub fn read_value(
             return .{ .datetime = v };
         },
         0x0A => return .null,
+        0x7F => return .max_key,
+        0xFF => return .min_key,
         0x0B => {
             const pattern = element_key(bytes, idx) orelse return error.InvalidBson;
             const options = element_key(bytes, idx) orelse return error.InvalidBson;
@@ -611,7 +621,6 @@ pub fn get_at(
 pub const SerializeError = error{
     BsonTooLarge,
     BsonNulInKey,
-    BsonNotSerializable,
     OutOfMemory,
 };
 
@@ -668,7 +677,10 @@ pub fn write_value(
         },
         .decimal128 => |d| try out.appendSlice(gpa, &d),
         .opaque_val => |o| try out.appendSlice(gpa, o.data),
-        .min_key, .max_key => return error.BsonNotSerializable,
+        // Both are a tag byte and nothing else, which `write_doc` has already
+        // written. Refusing to serialize them was the other half of their
+        // never being parsed.
+        .min_key, .max_key => {},
     }
 }
 
@@ -1111,6 +1123,11 @@ test "document round-trip" {
         .{ .key = "sub", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
         .{ .key = "ts", .value = .{ .timestamp = 42 } },
         .{ .key = "oid", .value = .{ .object_id = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 } } },
+        // Two tag bytes and no payload. Both had a rank in `compare` and no
+        // way through the parser, so a document holding one answered
+        // InvalidBson -- which the server turns into a dropped connection.
+        .{ .key = "lo", .value = .min_key },
+        .{ .key = "hi", .value = .max_key },
     }, testing.allocator, &out);
 
     var doc = try Document.parse(testing.allocator, out.items);
@@ -1129,6 +1146,12 @@ test "document round-trip" {
     try testing.expectEqual(@as(i64, 1), doc.get("sub").?.doc[0].value.int32);
     try testing.expectEqual(@as(u64, 42), doc.get("ts").?.timestamp);
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, &doc.get("oid").?.object_id);
+    try testing.expect(doc.get("lo").? == .min_key);
+    try testing.expect(doc.get("hi").? == .max_key);
+    // And the ranks they have always had, now reachable from the wire: below
+    // and above every other value, `null` included.
+    try testing.expectEqual(std.math.Order.lt, compare(.min_key, .null));
+    try testing.expectEqual(std.math.Order.gt, compare(.max_key, .{ .string = "z" }));
 }
 
 test "array and nested doc round-trip" {
