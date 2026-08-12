@@ -289,13 +289,33 @@ pub const Feed = struct {
         return self.next_seq - 1;
     }
 
-    /// Park until an event newer than `from` arrives or the deadline passes.
-    /// Holds nothing but its own mutex, and never the caller's locks.
+    /// Park until an event newer than `from` arrives or the budget runs out.
+    ///
+    /// **Polled rather than waited on a condition**, and the reason is the
+    /// standard library rather than taste: `std.Io.Condition` in Zig 0.16 has
+    /// `wait` and `waitUncancelable` and no timed form, and a change stream's
+    /// `getMore` must come back whether or not anything is ever written -- a
+    /// plain `wait` on a quiet server parks the client's fiber until the next
+    /// write, which may be never. So this sleeps in slices and re-checks, which
+    /// costs one wakeup per slice on an idle stream and bounds the wait exactly.
+    ///
+    /// It holds **no lock at all** while sleeping: the feed's own mutex is
+    /// taken and dropped around each check. A reader parked while holding the
+    /// catalog lock stops every writer, which is the deadlock the M4 lock work
+    /// exists to prevent.
     pub fn wait(self: *Feed, io: std.Io, from: u64, timeout_ns: u64) void {
-        self.mutex.lock(io) catch return;
+        const slice_ns: u64 = 10 * std.time.ns_per_ms;
+        var waited: u64 = 0;
+        while (waited < timeout_ns) : (waited += slice_ns) {
+            if (self.has_after(io, from)) return;
+            std.Io.sleep(io, .fromNanoseconds(@intCast(slice_ns)), .awake) catch return;
+        }
+    }
+
+    fn has_after(self: *Feed, io: std.Io, from: u64) bool {
+        self.mutex.lock(io) catch return true;
         defer self.mutex.unlock(io);
-        if (self.next_seq > from + 1) return;
-        self.ready.timedWait(io, &self.mutex, timeout_ns) catch {};
+        return self.next_seq > from + 1;
     }
 
     // -- the resume token ---------------------------------------------------

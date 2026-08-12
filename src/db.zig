@@ -1666,6 +1666,24 @@ pub const Engine = struct {
         return self.upsert(db_name, coll_name, doc, oid_gen, .replace);
     }
 
+    /// The same write, told to a watcher as an `update`.
+    ///
+    /// The engine cannot tell the two apart -- a document with these bytes
+    /// replaces the one that was there either way -- but a change stream must,
+    /// because `update` and `replace` are different `operationType`s and a
+    /// client acts on them differently. So the verb comes from the caller, which
+    /// is the only place that knows whether operators or a whole document did
+    /// it.
+    pub fn update_in_place(
+        self: *Engine,
+        db_name: []const u8,
+        coll_name: []const u8,
+        doc: *const bson.Document,
+        oid_gen: *bson.ObjectIdGen,
+    ) !Written {
+        return self.upsert(db_name, coll_name, doc, oid_gen, .update);
+    }
+
     /// One document's built entries for one index, tracked so a failure
     /// anywhere before the log append frees them all.
     const Built = struct {
@@ -1682,7 +1700,14 @@ pub const Engine = struct {
         coll_name: []const u8,
         doc: *const bson.Document,
         oid_gen: *bson.ObjectIdGen,
-        mode: enum { insert, replace },
+        /// The verb a *watcher* is told, which is finer than the write needs:
+        /// `.replace` and `.update` are one operation here and two
+        /// `operationType`s on a change stream. Everything below therefore asks
+        /// `!= .insert` rather than `== .replace` -- an update overwrites an
+        /// existing document exactly as a replacement does, and reading the
+        /// comparison the other way silently turned every operator update into
+        /// an insert that failed on a duplicate `_id`.
+        mode: feed_mod.Verb,
     ) !Written {
         const coll = try self.get_or_create_collection(db_name, coll_name);
         const doc_bytes = try self.serialize_with_id(doc, oid_gen);
@@ -1734,7 +1759,7 @@ pub const Engine = struct {
         // counts a document as modified only if the update altered it, so
         // `$set: {x: 11}` on a document already holding `x: 11` is matched and
         // not modified.
-        if (mode == .replace) {
+        if (mode != .insert) {
             if (coll.id_index.lookup_exact(id_enc)) |old_off| {
                 if (std.mem.eql(u8, coll.doc_bytes(old_off), doc_bytes)) return .unchanged;
             }
@@ -1750,7 +1775,7 @@ pub const Engine = struct {
         //    same-_id collision this must catch. For a replace it is the
         //    document's *current* slab offset, since that is what its existing
         //    entries carry -- the new offset does not exist yet.
-        const exclude: ?u64 = if (mode == .replace) coll.id_index.lookup_exact(id_enc) else null;
+        const exclude: ?u64 = if (mode != .insert) coll.id_index.lookup_exact(id_enc) else null;
         for (built_list.items) |*b| {
             if (!b.ix.unique) continue;
             b.ix.check_unique(b.built.entries.items, exclude) catch {
@@ -1781,7 +1806,7 @@ pub const Engine = struct {
         try self.log_append(.upsert, db_name, coll_name, doc_bytes);
 
         // 6. Replace drops the old document (and its index entries).
-        if (mode == .replace) self.evict_doc(coll, id_enc);
+        if (mode != .insert) self.evict_doc(coll, id_enc);
 
         // 7. Publish the document and its entries: copy the bytes into the
         //    slab and record the offset. Infallible from here.
@@ -1809,10 +1834,11 @@ pub const Engine = struct {
         defer key_doc.deinit(self.gpa);
         bson.write_doc(&[_]bson.Pair{.{ .key = "_id", .value = id_value }}, self.gpa, &key_doc) catch {};
         self.feed.publish(self.io, .{
-            .verb = switch (mode) {
-                .insert => .insert,
-                .replace => .replace,
-            },
+            // The verb is the *command's*, not the engine's: an update whose
+            // operators produced these bytes and a replacement that produced
+            // the same bytes are one write here and two different events to a
+            // watcher, and only the caller knows which happened.
+            .verb = mode,
             .db = db_name,
             .coll = coll_name,
             .document_key = key_doc.items,
@@ -1923,6 +1949,31 @@ pub const Engine = struct {
         const removed = db.collections.fetchRemove(coll_name) orelse return false;
         self.free_collection(removed.value);
         self.gpa.free(removed.key);
+        // **Two events, and the second one closes every stream on this
+        // namespace.** `drop` carries an `ns` and no `documentKey`;
+        // `invalidate` carries neither. Measured -- nothing about the two
+        // suggests the asymmetry.
+        //
+        // The invalidate is an entry in the feed rather than a flag on a
+        // cursor, which is what makes it reach a reader that is parked in
+        // `getMore` right now: waking it is the same mechanism as delivering a
+        // document to it.
+        const ct = self.clock.read(self.io);
+        const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.feed.publish(self.io, .{
+            .verb = .drop,
+            .db = db_name,
+            .coll = coll_name,
+            .cluster_time = ct,
+            .wall_ms = wall,
+        });
+        self.feed.publish(self.io, .{
+            .verb = .invalidate,
+            .db = db_name,
+            .coll = coll_name,
+            .cluster_time = ct,
+            .wall_ms = wall,
+        });
         // A cursor on this namespace is already safe -- it holds names, so its
         // next getMore finds nothing to lock -- but reaping here frees the slots
         // now instead of at the idle timeout, and keeps the open-cursor metric

@@ -11,6 +11,7 @@ const query = @import("query.zig");
 const update = @import("update.zig");
 const index = @import("index.zig");
 const cursor = @import("cursor.zig");
+const feed_mod = @import("feed.zig");
 const session = @import("session.zig");
 const clock = @import("clock.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
@@ -331,6 +332,9 @@ pub const ErrorCode = enum(i32) {
     /// `Location40323`, measured on mongod 8.3.7: an array element that packs
     /// two stages into one document, where a pipeline stage is one field.
     location_stage_needs_one_field = 40323,
+    /// What a resume point outside the change feed's window owes. mongod's
+    /// window is its oplog's; this one is memory, so a restart empties it.
+    change_stream_history_lost = 286,
     /// `Location40602`: `$collStats` anywhere but first in a pipeline.
     location_stage_must_be_first = 40602,
     /// `Location5447000`: a `$collStats` whose argument is not a document.
@@ -4572,6 +4576,10 @@ fn peek_bytes(
     feed: *Feed,
 ) !?[]const u8 {
     switch (feed.source) {
+        // A change stream never reaches this walk: its `getMore` reads the
+        // change feed directly, because an event is not a document in a
+        // collection and there is nothing here to re-filter it against.
+        .change => return null,
         // A snapshot of documents that already matched, and that nothing can
         // mutate underneath us -- so it is not re-filtered.
         .buffered => |*b| {
@@ -4609,6 +4617,12 @@ fn peek_bytes(
 
 fn consume_one(feed: *Feed) void {
     switch (feed.source) {
+        // A change stream is read from the feed, never from this walk:
+        // `peek_bytes` answers null for it, so nothing is ever consumed. An
+        // assertion rather than `unreachable`, which is undefined behaviour in
+        // ReleaseFast -- the one build where being wrong about this would be
+        // silent.
+        .change => assert_msg(false, "a change-stream cursor reached the document walk"),
         .buffered => |*b| b.next += 1,
         .offsets => |*o| o.next += 1,
         .stream => |*st| {
@@ -4775,6 +4789,218 @@ fn fill_batch(
 /// Every "could not" path degrades to `id: 0` rather than to an error: the
 /// client then has the batch it was given and no cursor, which is precisely how
 /// this server behaved before cursors existed.
+// ---------------------------------------------------------------------------
+// Change streams
+//
+// A change stream is an ordinary `aggregate` and an ordinary `getMore`
+// (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §1). What is new is three things:
+// the cursor id survives an empty batch, every cursor reply carries a
+// `postBatchResumeToken`, and an `invalidate` closes the stream.
+// ---------------------------------------------------------------------------
+
+/// How long a `getMore` on a change stream parks before answering an empty
+/// batch. mongod's default await is a second; answering immediately is correct
+/// but makes every driver spin `next()` at full speed, burning a core per idle
+/// stream.
+const change_stream_await_ns: u64 = 1_000 * std.time.ns_per_ms;
+
+/// `{_data: "<token>"}` for a feed position.
+fn resume_token(ctx: *Context, reply: *wire.Reply, seq: u64) ![]const bson.Pair {
+    const pairs = try reply.arena_alloc().alloc(bson.Pair, 1);
+    pairs[0] = .{ .key = "_data", .value = .{ .string = try ctx.engine.feed.token(reply.arena_alloc(), seq) } };
+    return pairs;
+}
+
+/// The cursor document a change stream answers with. Unlike `cursor_doc` it
+/// carries `postBatchResumeToken`, which rides **every** reply including an
+/// empty first one -- it is how a client that has seen no events still knows
+/// where it is, and it is what lets a filtered stream resume past events it was
+/// never shown.
+fn change_cursor_doc(
+    ctx: *Context,
+    reply: *wire.Reply,
+    cursor_id: i64,
+    ns: []const u8,
+    batch_key: []const u8,
+    docs: []const bson.Value,
+    at: u64,
+) ![]const bson.Pair {
+    const c = try reply.arena_alloc().alloc(bson.Pair, 4);
+    c[0] = .{ .key = batch_key, .value = .{ .array = docs } };
+    c[1] = .{ .key = "postBatchResumeToken", .value = .{ .doc = try resume_token(ctx, reply, at) } };
+    c[2] = .{ .key = "id", .value = .{ .int64 = cursor_id } };
+    c[3] = .{ .key = "ns", .value = .{ .string = ns } };
+    return c;
+}
+
+/// Turn serialized events into reply values.
+fn change_values(reply: *wire.Reply, docs: []const []const u8) ![]bson.Value {
+    const out = try reply.arena_alloc().alloc(bson.Value, docs.len);
+    for (docs, 0..) |raw, i| {
+        out[i] = .{ .doc = (try bson.Document.parse(reply.arena_alloc(), raw)).pairs };
+    }
+    return out;
+}
+
+/// `ChangeStreamHistoryLost`, which is what a resume point outside the window
+/// owes. mongod's window is its oplog's; this one is memory and a restart
+/// empties it, which the README says.
+fn history_lost(reply: *wire.Reply) !void {
+    return reply.put_error(
+        @intFromEnum(ErrorCode.change_stream_history_lost),
+        "ChangeStreamHistoryLost",
+        "Resume of change stream was not possible, as the resume point may no longer be in the oplog.",
+    );
+}
+
+/// The `$changeStream` stage's own options.
+const ChangeSpec = struct {
+    at: u64,
+    /// Whether the position came from a token the client handed back.
+    resumed: bool = false,
+};
+
+/// Parses `{$changeStream: {...}}`. Null on a refusal already written.
+fn change_stream_spec(ctx: *Context, reply: *wire.Reply, spec: bson.Value) !?ChangeSpec {
+    const doc = switch (spec) {
+        .doc => |d| d,
+        else => {
+            try bad_value(reply, "$changeStream must take a nested object");
+            return null;
+        },
+    };
+    var out: ChangeSpec = .{ .at = ctx.engine.feed.head_seq(ctx.io) };
+    for (doc) |pair| {
+        if (std.mem.eql(u8, pair.key, "resumeAfter") or std.mem.eql(u8, pair.key, "startAfter")) {
+            const token_doc = switch (pair.value) {
+                .doc => |d| d,
+                else => {
+                    try wrong_type_dynamic(reply, "$changeStream.resumeAfter", pair.value, "object");
+                    return null;
+                },
+            };
+            const data = str_arg(bson.get_pair(token_doc, "_data")) orelse {
+                try bad_value(reply, "resume token must contain a string '_data' field");
+                return null;
+            };
+            // A token this process never issued -- from another server, or from
+            // before a restart -- is history lost rather than a silent restart
+            // from now, which would hand the client a stream missing everything
+            // it was resuming for.
+            out.at = ctx.engine.feed.parse_token(data) orelse {
+                try history_lost(reply);
+                return null;
+            };
+            out.resumed = true;
+        } else if (std.mem.eql(u8, pair.key, "fullDocument")) {
+            const mode = str_arg(pair.value) orelse {
+                try wrong_type_dynamic(reply, "$changeStream.fullDocument", pair.value, "string");
+                return null;
+            };
+            if (std.mem.eql(u8, mode, "default")) continue;
+            // **Refused rather than answered with the current document.**
+            // `updateLookup` means the document *as of the event*, which needs
+            // the snapshot this engine has no version chain for; answering with
+            // what the document is now would be a lie about a value at a point
+            // in time, and a client cannot tell the two apart (amendment A6).
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "$changeStream fullDocument '{s}' is not implemented by this server. It is refused " ++
+                    "rather than answered with the document's current value, which would be a " ++
+                    "different document than the event describes.",
+                .{mode},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+            return null;
+        } else if (std.mem.eql(u8, pair.key, "allChangesForCluster") or
+            std.mem.eql(u8, pair.key, "showExpandedEvents"))
+        {
+            // Accepted and inert: the first is how a client-wide watch spells
+            // its scope (which the namespace already carries here), and the
+            // second asks for events this server does not emit at all.
+            continue;
+        } else {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "BSON field '$changeStream.{s}' is an unknown field.",
+                .{pair.key},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            return null;
+        }
+    }
+    return out;
+}
+
+/// The whole of `aggregate` when the pipeline opens with `$changeStream`.
+fn run_change_stream(
+    ctx: *Context,
+    reply: *wire.Reply,
+    db_name: []const u8,
+    coll_name: ?[]const u8,
+    stages: []const bson.Value,
+    batch_size: ?u32,
+) !void {
+    const spec = try change_stream_spec(ctx, reply, stages[0].doc[0].value) orelse return;
+
+    // Stages after `$changeStream` filter *events*. Refused rather than
+    // ignored: a `$match` that was dropped would hand the client every event it
+    // asked not to see, and a `$project` that was dropped would hand it fields
+    // it removed -- both are answers that look right. PLAN §6 records it as the
+    // next piece of this row rather than a gap in it.
+    if (stages.len > 1) {
+        return bad_value(
+            reply,
+            "a stage after $changeStream is not implemented by this server; it is refused rather " ++
+                "than ignored, because a filter that is dropped shows the client events it asked not to see",
+        );
+    }
+
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    var owned = false;
+    defer if (!owned) arena.deinit();
+
+    const scope: feed_mod.Feed.Scope = .{
+        .db = if (coll_name == null and std.mem.eql(u8, db_name, "admin")) null else db_name,
+        .coll = coll_name,
+    };
+    const batch = ctx.engine.feed.read(ctx.io, reply.arena_alloc(), spec.at, scope, cursor.batch_target(batch_size, true) orelse 101) catch |err| switch (err) {
+        error.HistoryLost => return history_lost(reply),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+
+    var source: cursor.Source = .{ .change = .{ .at = batch.next } };
+    if (scope.db) |d| {
+        @memcpy(source.change.db_buf[0..d.len], d);
+        source.change.db_len = @intCast(d.len);
+    }
+    if (scope.coll) |c| {
+        @memcpy(source.change.coll_buf[0..c.len], c);
+        source.change.coll_len = @intCast(c.len);
+    }
+    const ns_name = coll_name orelse "$cmd.aggregate";
+    // **Never closed on an empty batch**, which is the whole of tailability
+    // here. The one exception is an invalidate, below.
+    const cursor_id = if (batch.invalidated) 0 else open_cursor(ctx, arena, .{
+        .ns = .{ .db = db_name, .coll = ns_name },
+        .layout_epoch = 0,
+        .batch_size = batch_size,
+        .source = source,
+    });
+    owned = cursor_id != 0;
+    const ns = try format_namespace(reply, db_name, ns_name);
+    try reply.put("cursor", .{ .doc = try change_cursor_doc(
+        ctx,
+        reply,
+        cursor_id,
+        ns,
+        "firstBatch",
+        try change_values(reply, batch.docs),
+        batch.next,
+    ) });
+    try reply.put_ok();
+}
+
 fn open_cursor(ctx: *Context, arena: std.heap.ArenaAllocator, spec: cursor.OpenSpec) i64 {
     var owned = arena;
     return ctx.engine.cursors.open(ctx.io, now_ms(ctx), owned, spec) catch |err| switch (err) {
@@ -5098,7 +5324,17 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     return update_refusal(reply, err, diag);
                 break :blk c;
             };
-            const written = ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
+            // A replacement document is a `replace` to a watcher; operators and
+            // a pipeline are an `update`. The engine cannot tell -- both store
+            // a document -- so the verb is decided here, where it is known.
+            // Operators and a pipeline both make an `update`; a bare
+            // replacement document makes a `replace`. `u_doc[0].key` starting
+            // with `$` is exactly the distinction the update path already draws.
+            const is_update = u_pipeline != null or (u_doc.len > 0 and u_doc[0].key.len > 0 and u_doc[0].key[0] == '$');
+            const written = (if (is_update)
+                ctx.engine.update_in_place(db_name, coll_name, copy, ctx.oid_gen)
+            else
+                ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen)) catch |err| switch (err) {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
                     const e = try reply.arena_alloc().alloc(bson.Pair, 5);
                     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
@@ -5655,6 +5891,23 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // stage that can run without a collection. The order is measured: mongod
     // answers a missing `pipeline` and a bad `cursor.batchSize` *before* this,
     // which is why those two are parsed above.
+    // `$changeStream` is a source stage like `$collStats`, and it is handled
+    // before the collection is looked up for the same reason: a stream over a
+    // namespace that does not exist yet is legal -- the collection may be
+    // created while the client is watching.
+    if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len == 1 and
+        std.mem.eql(u8, stages[0].doc[0].key, "$changeStream"))
+    {
+        if (ctx.txn != null) {
+            return reply.put_error(
+                @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+                "OperationNotSupportedInTransaction",
+                "Stage not supported inside of a multi-document transaction: $changeStream",
+            );
+        }
+        return run_change_stream(ctx, reply, db_name, maybe_coll, stages, batch_size);
+    }
+
     const coll_name = maybe_coll orelse return db_level_refusal(reply, stages);
 
     // countDocuments() reaches us as [{$match: F}?, {$group: {_id: <literal>,
@@ -7529,6 +7782,53 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // again, so keeping it would only occupy a slot until the idle sweep.
     var done = false;
     defer ctx.engine.cursors.release(ctx.io, c, now_ms(ctx), done);
+
+    // A change stream reads the feed, not the collection: its namespace may not
+    // even exist, and the layout-epoch check below is about documents moving,
+    // which cannot invalidate a position in a feed.
+    if (c.source == .change) {
+        const cs = &c.source.change;
+        const scope: feed_mod.Feed.Scope = .{ .db = cs.scope_db(), .coll = cs.scope_coll() };
+        const want = cursor.batch_target(req.batch_size orelse c.batch_size, false) orelse 101;
+        var batch = ctx.engine.feed.read(ctx.io, reply.arena_alloc(), cs.at, scope, want) catch |err| switch (err) {
+            error.HistoryLost => {
+                done = true;
+                return history_lost(reply);
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        // **Parked holding nothing.** The catalog and collection locks were
+        // released before the handler ran for a read of this shape, and the
+        // feed's own mutex is taken and dropped inside `wait` -- a reader
+        // parked while holding the catalog lock stops every writer, which is
+        // the deadlock the M4 lock work exists to prevent.
+        if (batch.docs.len == 0) {
+            ctx.engine.feed.wait(ctx.io, cs.at, change_stream_await_ns);
+            batch = ctx.engine.feed.read(ctx.io, reply.arena_alloc(), cs.at, scope, want) catch |err| switch (err) {
+                error.HistoryLost => {
+                    done = true;
+                    return history_lost(reply);
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+        cs.at = batch.next;
+        // The one moment a change-stream cursor closes. Everything else --
+        // including an empty batch -- keeps the id, which is what "tailable"
+        // means on this wire.
+        if (batch.invalidated) done = true;
+        const ns_str = try format_namespace(reply, c.ns().db, c.ns().coll);
+        try reply.put("cursor", .{ .doc = try change_cursor_doc(
+            ctx,
+            reply,
+            if (batch.invalidated) 0 else id,
+            ns_str,
+            "nextBatch",
+            try change_values(reply, batch.docs),
+            batch.next,
+        ) });
+        return reply.put_ok();
+    }
 
     const coll = ctx.engine.get_collection(db_name, coll_name);
     if (cursor_still_valid(c, coll)) |why| {

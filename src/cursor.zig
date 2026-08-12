@@ -120,6 +120,30 @@ pub const Source = union(enum) {
     /// stable backing store to point at: a sort no index provides, and
     /// aggregate/listCollections/listIndexes output.
     buffered: struct { docs: []const []const u8, next: u32 = 0 },
+    /// A position in the change feed, plus the scope it watches. The fourth
+    /// source, and the only one that is **never exhausted**: a change stream's
+    /// cursor id survives an empty batch, where every other cursor here closes
+    /// the moment it runs dry. That difference is the whole of "tailable" on
+    /// the wire (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §1).
+    ///
+    /// `db`/`coll` empty mean "everything": a `client.watch()` watches the
+    /// deployment, a `db.watch()` one database. They are kept here rather than
+    /// read from the cursor's namespace because that namespace is what the
+    /// *reply* names, and for a whole-deployment stream the two differ.
+    change: struct {
+        at: u64,
+        db_len: u8 = 0,
+        db_buf: [ns_db_max]u8 = undefined,
+        coll_len: u8 = 0,
+        coll_buf: [ns_coll_max]u8 = undefined,
+
+        pub fn scope_db(self: *const @This()) ?[]const u8 {
+            return if (self.db_len == 0) null else self.db_buf[0..self.db_len];
+        }
+        pub fn scope_coll(self: *const @This()) ?[]const u8 {
+            return if (self.coll_len == 0) null else self.coll_buf[0..self.coll_len];
+        }
+    },
 };
 
 /// A resumable index scan. Every field is a value; nothing here is a pointer
