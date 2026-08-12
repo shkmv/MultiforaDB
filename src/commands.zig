@@ -2553,6 +2553,7 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "find requires $db");
     const coll_name = str_arg(msg.body.get("find")) orelse return bad_value(reply, "find requires a collection name");
     const filter = doc_arg(msg.body.get("filter")) orelse return bad_value(reply, "filter must be a document");
+    if (try refuse_filter(reply, filter)) return;
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const proj_pairs = doc_arg(msg.body.get("projection"));
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
@@ -3355,6 +3356,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
         }
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
+        if (try refuse_filter(reply, q)) return;
         // `u` is a document of operators, a replacement document, or an array
         // of aggregation stages. The third is a different machine from the
         // first two and stays separate all the way down.
@@ -3386,7 +3388,9 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         }
 
         var diag: update.Diagnostic = .{};
+        var fdiag: query.FilterDiagnostic = .{};
         const opts = update.Options{
+            .filter_diag = &fdiag,
             .array_filters = try parse_array_filters(
                 reply,
                 spec.get("arrayFilters"),
@@ -3401,7 +3405,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // an array filter the update never uses is refused even when the whole
         // command was a no-op. Both measured.
         if (u_pipeline == null) {
-            update.validate(u_doc, opts) catch |err| return update_refusal(reply, err, diag);
+            update.validate(u_doc, opts) catch |err| return update_refusal_filter(reply, err, diag, fdiag);
         } else if (opts.array_filters.len > 0) {
             // Not "ignored": an identifier a pipeline cannot spell would be a
             // silently different update from the one the client wrote.
@@ -3539,6 +3543,7 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // by the dispatch epilogue once the collection lock is released.
     for (specs, 0..) |*spec, si| {
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
+        if (try refuse_filter(reply, q)) return;
         const limit = int_value(spec.get("limit")) orelse 1;
 
         if (ctx.retry) |*r| {
@@ -3605,6 +3610,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     const coll_name = str_arg(msg.body.get("findAndModify")) orelse return bad_value(reply, "findAndModify requires a collection name");
 
     const q = doc_arg(msg.body.get("query")) orelse &.{};
+    if (try refuse_filter(reply, q)) return;
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const remove = bool_arg(msg.body.get("remove")) orelse false;
     const do_update = msg.body.get("update") != null;
@@ -3624,7 +3630,9 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     }
 
     var diag: update.Diagnostic = .{};
+    var fdiag: query.FilterDiagnostic = .{};
     const opts = update.Options{
+        .filter_diag = &fdiag,
         .array_filters = try parse_array_filters(
             reply,
             msg.body.get("arrayFilters"),
@@ -3644,7 +3652,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         if (do_update and doc_arg(msg.body.get("update")) == null) {
             return bad_value(reply, "update must be a document");
         }
-        update.validate(u_doc, opts) catch |err| return update_refusal(reply, err, diag);
+        update.validate(u_doc, opts) catch |err| return update_refusal_filter(reply, err, diag, fdiag);
     } else if (opts.array_filters.len > 0) {
         return failed_to_parse(reply, "arrayFilters may not be specified for pipeline-style updates");
     }
@@ -3784,6 +3792,7 @@ fn cmd_count(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "count requires $db");
     const coll_name = str_arg(msg.body.get("count")) orelse return bad_value(reply, "count requires a collection name");
     const q = doc_arg(msg.body.get("query")) orelse &.{};
+    if (try refuse_filter(reply, q)) return;
     // `count` takes skip and limit like `find` does, and ignoring them was a
     // silent wrong answer for `countDocuments(f, {limit})`.
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
@@ -3848,6 +3857,7 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         .null => &.{},
         else => return distinct_wrong_type(reply, "query", query_value, "object"),
     };
+    if (try refuse_filter(reply, filter)) return;
 
     // An absent collection -- or database -- is an empty set, not an error.
     // Measured, and the same answer `aggregate` gives.
@@ -3933,6 +3943,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // matching document and then throwing them all away, so recognize the
     // shape and answer it from a counting scan instead.
     if (try count_only_pipeline(reply, stages)) |shape| {
+        // The fast path answers the filter without going through the branch
+        // below that judges one, so it judges its own -- countDocuments() is
+        // how a driver spells `count`, and a `$bogus` in it must not be the
+        // one shape that still answers zero.
+        if (try refuse_filter(reply, shape.filter)) return;
         const n = try scan_matching(ctx, db_name, coll_name, shape.filter, 0, null);
         // No documents means no groups at all, not a group holding zero —
         // same as the general path, which builds groups per document.
@@ -3985,6 +4000,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // stage is then dropped from the pipeline so it is not applied twice.
     if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len > 0 and std.mem.eql(u8, stages[0].doc[0].key, "$match")) {
         const filter = doc_arg(stages[0].doc[0].value) orelse return bad_value(reply, "$match requires a document");
+        if (try refuse_filter(reply, filter)) return;
         _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
         stages = stages[1..];
     } else {
@@ -4010,6 +4026,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         const stage_name = stage[0].key;
         if (std.mem.eql(u8, stage_name, "$match")) {
             const filter = doc_arg(stage[0].value) orelse return bad_value(reply, "$match requires a document");
+            if (try refuse_filter(reply, filter)) return;
             if (!in_trees) {
                 var kept: std.ArrayListUnmanaged(u64) = .empty;
                 defer kept.deinit(ctx.gpa);
@@ -5799,6 +5816,18 @@ fn clone_doc(reply: *wire.Reply, doc: *const bson.Document) !*bson.Document {
 /// mongod wraps the refusals it only reaches with a document in hand in
 /// `Plan executor error during update :: caused by :: `. That prefix is
 /// dropped here: it names a mongod component this server does not have.
+fn update_refusal_filter(
+    reply: *wire.Reply,
+    err: anyerror,
+    diag: update.Diagnostic,
+    fdiag: query.FilterDiagnostic,
+) !void {
+    if (err == error.BadPullCondition) {
+        return bad_value(reply, try filter_message(reply.arena_alloc(), fdiag));
+    }
+    return update_refusal(reply, err, diag);
+}
+
 fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !void {
     const arena = reply.arena_alloc();
     switch (err) {
@@ -6312,6 +6341,85 @@ fn parse_sort_keys(reply: *wire.Reply, value: ?bson.Value) ![]const query.SortKe
         };
     }
     return out;
+}
+
+/// Judge a filter before anything is scanned, writing the error reply and
+/// returning true when it is refused.
+///
+/// Every command that takes a filter calls this, which is the point: the
+/// refusals it carries are the shared query path's, not one command's, and the
+/// bug it closes read the same way through all six -- `{x: {$bogus: 1}}`
+/// answered `ok: 1` with nothing in it.
+///
+/// mongod's codes here are uniformly BadValue; the sentences are not, and each
+/// one below was read off 8.3.7 rather than composed.
+fn refuse_filter(reply: *wire.Reply, filter: []const bson.Pair) !bool {
+    var diag: query.FilterDiagnostic = .{};
+    query.validate_filter(filter, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.BadFilter => {
+            try bad_value(reply, try filter_message(reply.arena_alloc(), diag));
+            return true;
+        },
+    };
+    return false;
+}
+
+/// The sentence a refused filter carries. Shared by every command's filter and
+/// by `$pull`'s condition, which is one too.
+fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]const u8 {
+    return switch (diag.kind) {
+                .unknown => try std.fmt.allocPrint(
+                    arena,
+                    "unknown operator: {s}",
+                    .{diag.operator},
+                ),
+                .unknown_top_level => try std.fmt.allocPrint(
+                    arena,
+                    "unknown top level operator: {s}. If you have a field name that starts " ++
+                        "with a '$' symbol, consider using $getField or $setField.",
+                    .{diag.operator},
+                ),
+                // No mongod counterpart: it answers these, and this server
+                // cannot. Saying so is amendment A6's rule -- the alternative
+                // is the empty result that made this whole class invisible.
+                .unsupported => try std.fmt.allocPrint(
+                    arena,
+                    "{s} is a MongoDB query operator this server does not implement. It is " ++
+                        "refused rather than answered, because an unimplemented operator that " ++
+                        "matched nothing would be indistinguishable from a query with no matches.",
+                    .{diag.operator},
+                ),
+                .operand_not_array => try std.fmt.allocPrint(
+                    arena,
+                    "{s} argument must be an array",
+                    .{diag.operator},
+                ),
+                .operand_empty_array => try std.fmt.allocPrint(
+                    arena,
+                    "{s} argument must be a non-empty array",
+                    .{diag.operator},
+                ),
+                .branch_not_document => try std.fmt.allocPrint(
+                    arena,
+                    "{s} argument's entries must be objects",
+                    .{diag.operator},
+                ),
+                .not_operand => "$not argument must be a regex or an object",
+                .in_needs_array => try std.fmt.allocPrint(
+                    arena,
+                    "{s} needs an array",
+                    .{diag.operator},
+                ),
+        .all_needs_array => "$all needs an array",
+        .size_needs_number => "Failed to parse $size. Expected a number",
+        .regex_needs_string => "$regex has to be a string",
+        .regex_operand => try std.fmt.allocPrint(
+            arena,
+            "Can't have RegEx as arg to non-equality predicate over field '{s}'.",
+            .{diag.field},
+        ),
+    };
 }
 
 fn doc_arg(v: ?bson.Value) ?[]const bson.Pair {

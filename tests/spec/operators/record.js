@@ -191,7 +191,8 @@ async function record(client, name, src) {
 }
 
 async function invoke(coll, name, args) {
-    const { filter, update, replacement, ...rest } = args;
+    const { filter, update, replacement, fieldName, ...rest } = args;
+    void fieldName;
     switch (name) {
         case 'updateOne':
             return pick(await coll.updateOne(filter, update, rest), UPDATE_KEYS);
@@ -203,6 +204,22 @@ async function invoke(coll, name, args) {
             const r = await coll.findOneAndUpdate(filter, update, rest);
             // Driver 5+ returns the document itself; 4.x wrapped it in
             // `{value}`. run.js tolerates both the same way.
+            return r && typeof r === 'object' && 'value' in r && 'ok' in r ? r.value : r;
+        }
+        // The read side. A filter's refusals belong to the shared query path
+        // rather than to one command, so a case about one has to be able to
+        // ask several -- which is why these are here and the file is not only
+        // about update operators any more.
+        case 'find':
+            return await coll.find(filter, rest).toArray();
+        case 'countDocuments':
+            return await coll.countDocuments(filter, rest);
+        case 'distinct':
+            return await coll.distinct(args.fieldName, filter ?? {}, rest);
+        case 'deleteMany':
+            return pick(await coll.deleteMany(filter, rest), ['deletedCount']);
+        case 'findOneAndDelete': {
+            const r = await coll.findOneAndDelete(filter, rest);
             return r && typeof r === 'object' && 'value' in r && 'ok' in r ? r.value : r;
         }
         default:

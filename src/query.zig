@@ -14,6 +14,228 @@ const bson = @import("bson.zig");
 /// input — but it must still be a possible error, not a panic.
 pub const QueryError = error{ OutOfMemory, InvalidBson };
 
+// ---------------------------------------------------------------------------
+// Filter validation
+// ---------------------------------------------------------------------------
+
+/// What a refused filter was refused for, so the reply can say which operator
+/// and why. Borrowed from the filter document, which outlives the call.
+pub const FilterDiagnostic = struct {
+    operator: []const u8 = "",
+    /// The field the operator sits under, for the one sentence that names it.
+    field: []const u8 = "",
+    kind: Kind = .unknown,
+
+    /// One per sentence mongod has, measured on 8.3.7. They are a kind rather
+    /// than an error set because they share a code (BadValue) and differ only
+    /// in what they say; `commands.zig` renders them beside its other
+    /// messages.
+    pub const Kind = enum {
+        /// A `$`-name that is no operator at all.
+        unknown,
+        /// The same at the top level of a filter, where mongod's sentence is
+        /// longer and points at `$getField`.
+        unknown_top_level,
+        /// An operator mongod implements and this server does not. Refused
+        /// rather than answered, which is amendment A6's rule: a construct
+        /// the engine cannot honour must not come back as "no matches".
+        unsupported,
+        operand_not_array,
+        operand_empty_array,
+        branch_not_document,
+        not_operand,
+        in_needs_array,
+        all_needs_array,
+        size_needs_number,
+        regex_needs_string,
+        /// A regex as the operand of `$lt`/`$lte`/`$gt`/`$gte`. There is no
+        /// order on patterns, so mongod refuses it rather than comparing the
+        /// pattern's text -- which is what this server did, silently.
+        regex_operand,
+    };
+};
+
+pub const FilterError = error{ BadFilter, OutOfMemory };
+
+/// How deep a filter's logical operators may nest. Well past anything a
+/// driver sends, and a bound is what a walk over client input owes.
+const max_filter_depth = 32;
+
+/// Operators mongod implements at the top level of a filter and this server
+/// does not. Named rather than lumped in with the unknowns because the
+/// difference is real: a client using one of these wrote valid MongoDB.
+const unsupported_top_level = [_][]const u8{
+    "$expr", "$where", "$text", "$jsonSchema", "$sampleRate", "$alwaysTrue", "$alwaysFalse",
+};
+
+/// The same for operators that sit under a field name.
+const unsupported_field_ops = [_][]const u8{
+    "$type",         "$mod",          "$bitsAllSet",  "$bitsAnySet",
+    "$bitsAllClear", "$bitsAnyClear", "$geoWithin",   "$geoIntersects",
+    "$near",         "$nearSphere",   "$maxDistance", "$minDistance",
+    "$jsonSchema",   "$expr",         "$rand",
+};
+
+fn named_in(list: []const []const u8, name: []const u8) bool {
+    for (list) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+/// Refuse every filter this engine cannot answer *as asked*, before it is run
+/// against a single document.
+///
+/// The bug this exists for: an operator the matcher did not recognise matched
+/// nothing, so `{x: {$bogus: 1}}` answered `ok: 1` with an empty result on
+/// `find`, `count`, `distinct` and `aggregate` alike — a typo, a malformed
+/// operand and a real MongoDB feature this server lacks were all reported as
+/// "no documents match", which is an answer a client cannot tell from the
+/// truth. mongod refuses all three, and refuses them at *parse* time: an
+/// unknown operator is an error over an empty collection too.
+///
+/// Judging it here rather than in the matcher is what keeps the hot path
+/// unchanged — `matches` still cannot fail on a filter that got this far —
+/// and it is the same shape `update.validate` has for update documents.
+pub fn validate_filter(filter: []const bson.Pair, diag: *FilterDiagnostic) FilterError!void {
+    return validate_filter_doc(filter, diag, 0);
+}
+
+fn validate_filter_doc(
+    pairs: []const bson.Pair,
+    diag: *FilterDiagnostic,
+    depth: usize,
+) FilterError!void {
+    if (depth >= max_filter_depth) return refuse(diag, "", .unsupported);
+    for (pairs) |p| {
+        if (p.key.len == 0 or p.key[0] != '$') {
+            diag.field = p.key;
+            try validate_predicate(p.value, diag, depth);
+            continue;
+        }
+        if (std.mem.eql(u8, p.key, "$and") or
+            std.mem.eql(u8, p.key, "$or") or
+            std.mem.eql(u8, p.key, "$nor"))
+        {
+            for (try logical_branches(p, diag)) |branch| {
+                try validate_filter_doc(branch.doc, diag, depth + 1);
+            }
+            continue;
+        }
+        // Carries no predicate and never has: mongod parses it and ignores it.
+        if (std.mem.eql(u8, p.key, "$comment")) continue;
+        if (named_in(&unsupported_top_level, p.key)) return refuse(diag, p.key, .unsupported);
+        return refuse(diag, p.key, .unknown_top_level);
+    }
+}
+
+/// The value under a field name: an operator document, or data to compare.
+fn validate_predicate(value: bson.Value, diag: *FilterDiagnostic, depth: usize) FilterError!void {
+    const ops = is_operator_doc(value) orelse return;
+    for (ops) |p| try validate_operator(p.key, p.value, diag, depth);
+}
+
+fn validate_operator(
+    name: []const u8,
+    operand: bson.Value,
+    diag: *FilterDiagnostic,
+    depth: usize,
+) FilterError!void {
+    if (depth >= max_filter_depth) return refuse(diag, name, .unsupported);
+    switch (parse_op(name)) {
+        .eq, .ne, .exists, .options => {},
+        .gt, .gte, .lt, .lte => if (operand == .regex) {
+            const field = diag.field;
+            const e = refuse(diag, name, .regex_operand);
+            diag.field = field;
+            return e;
+        },
+        .in, .nin => if (operand != .array) return refuse(diag, name, .in_needs_array),
+        .all => if (operand != .array) return refuse(diag, name, .all_needs_array),
+        .size => if (!operand.is_number()) return refuse(diag, name, .size_needs_number),
+        .regex => switch (operand) {
+            .string, .regex => {},
+            else => return refuse(diag, name, .regex_needs_string),
+        },
+        // `$not` negates one field's predicate, so its operand is that
+        // predicate: an operator document or a regex, never a value.
+        .not => switch (operand) {
+            .regex => {},
+            .doc => |sub| {
+                if (sub.len == 0 or !all_operator_keys(sub)) return refuse(diag, name, .not_operand);
+                for (sub) |p| try validate_operator(p.key, p.value, diag, depth + 1);
+            },
+            else => return refuse(diag, name, .not_operand),
+        },
+        // `$elemMatch` takes either a set of operators about the element
+        // itself or a whole filter about the element's fields.
+        .elem_match => switch (operand) {
+            .doc => |sub| {
+                if (is_operator_doc(operand)) |ops| {
+                    for (ops) |p| try validate_operator(p.key, p.value, diag, depth + 1);
+                } else {
+                    try validate_filter_doc(sub, diag, depth + 1);
+                }
+            },
+            else => return refuse(diag, name, .not_operand),
+        },
+        .unknown => {
+            if (named_in(&unsupported_field_ops, name)) return refuse(diag, name, .unsupported);
+            return refuse(diag, name, .unknown);
+        },
+    }
+}
+
+/// `$pull`'s condition, which is a query about one element and is parsed with
+/// **both** grammars at once: `{$gt: 5}` is a field-level operator applied to
+/// the element, `{$or: [...]}` is a top-level one applied to it as a document,
+/// and `{b: 1}` is a filter over its fields. All three measured on 8.3.7 --
+/// and an unknown name there gets the *top-level* sentence even though a
+/// field-level operator would have been accepted in the same position.
+pub fn validate_pull_condition(condition: bson.Value, diag: *FilterDiagnostic) FilterError!void {
+    const pairs = switch (condition) {
+        .doc => |d| d,
+        // A plain value is an equality against the element.
+        else => return,
+    };
+    if (pairs.len == 0 or !all_operator_keys(pairs)) return validate_filter_doc(pairs, diag, 0);
+    for (pairs) |p| {
+        if (std.mem.eql(u8, p.key, "$and") or
+            std.mem.eql(u8, p.key, "$or") or
+            std.mem.eql(u8, p.key, "$nor"))
+        {
+            for (try logical_branches(p, diag)) |branch| {
+                try validate_filter_doc(branch.doc, diag, 1);
+            }
+            continue;
+        }
+        if (parse_op(p.key) != .unknown) {
+            try validate_operator(p.key, p.value, diag, 1);
+            continue;
+        }
+        if (named_in(&unsupported_field_ops, p.key) or named_in(&unsupported_top_level, p.key)) {
+            return refuse(diag, p.key, .unsupported);
+        }
+        return refuse(diag, p.key, .unknown_top_level);
+    }
+}
+
+/// A logical operator's branches, with the three shapes mongod refuses
+/// refused. The same three sentences an `arrayFilters` entry gets, because it
+/// is the same parser there.
+fn logical_branches(p: bson.Pair, diag: *FilterDiagnostic) FilterError![]const bson.Value {
+    const branches = switch (p.value) {
+        .array => |a| a,
+        else => return refuse(diag, p.key, .operand_not_array),
+    };
+    if (branches.len == 0) return refuse(diag, p.key, .operand_empty_array);
+    for (branches) |b| if (b != .doc) return refuse(diag, p.key, .branch_not_document);
+    return branches;
+}
+
+fn refuse(diag: *FilterDiagnostic, operator: []const u8, kind: FilterDiagnostic.Kind) FilterError {
+    diag.* = .{ .operator = operator, .field = diag.field, .kind = kind };
+    return error.BadFilter;
+}
+
 pub fn matches(
     gpa: std.mem.Allocator,
     filter: *const bson.Document,
@@ -52,6 +274,10 @@ fn match_top_level(
         }
         return want_and;
     }
+    // Carries no predicate: mongod parses it, ignores it, and matches. Reading
+    // it as an unknown top-level operator made `{a: 3, $comment: "x"}` match
+    // nothing at all.
+    if (std.mem.eql(u8, op, "$comment")) return true;
     if (std.mem.eql(u8, op, "$nor")) {
         const filters = switch (value) {
             .array => |arr| arr,
@@ -72,6 +298,21 @@ fn match_top_level(
 /// True when every key is a `$`-prefixed operator. The one definition of
 /// what an operator document looks like — filters, $elemMatch, $pull and
 /// upsert-document construction all ask this question.
+/// True when every key is an operator this file matches *against a value* --
+/// `$gt`, `$in`, `$size` and the rest, but not `$and`/`$or`/`$nor`, which take
+/// whole filters and so are about a document rather than a value.
+///
+/// `$pull` is the caller: its condition may be either, and which one it is
+/// decides whether the operators apply to the element itself or to its fields.
+pub fn all_field_operator_keys(pairs: []const bson.Pair) bool {
+    if (pairs.len == 0) return false;
+    for (pairs) |p| {
+        if (p.key.len == 0 or p.key[0] != '$') return false;
+        if (parse_op(p.key) == .unknown) return false;
+    }
+    return true;
+}
+
 pub fn all_operator_keys(pairs: []const bson.Pair) bool {
     if (pairs.len == 0) return false;
     for (pairs) |p| {
@@ -82,12 +323,25 @@ pub fn all_operator_keys(pairs: []const bson.Pair) bool {
 
 /// The operator pairs of a `{$op: ...}` value, or null if it is not one. An
 /// empty document counts as an (vacuously satisfied) operator document.
+/// The operator document under a field, or null when the value is data.
+///
+/// An **empty** document is data: `{a: {}}` asks for a field holding the empty
+/// document, and mongod answers it that way. Reading it as a vacuous operator
+/// list made it match every document in the collection, this file's most
+/// literal version of the bug this whole area had — no predicate, so nothing
+/// to fail.
 fn is_operator_doc(value: bson.Value) ?[]const bson.Pair {
     const pairs = switch (value) {
         .doc => |p| p,
         else => return null,
     };
-    if (pairs.len > 0 and !all_operator_keys(pairs)) return null;
+    // **The first key decides**, which is the rule an update document already
+    // follows here (`update.is_replacement`) and the rule mongod applies to a
+    // predicate: `{$gt: 1, b: 2}` is operators, and `b` is then an unknown one;
+    // `{b: 2, $gt: 1}` is a document to compare against, matching nothing.
+    // Requiring *every* key to be `$`-prefixed made the first of those a silent
+    // no-match instead of the error mongod answers.
+    if (pairs.len == 0 or pairs[0].key.len == 0 or pairs[0].key[0] != '$') return null;
     return pairs;
 }
 
@@ -260,6 +514,10 @@ fn match_top_level_bytes(
         }
         return want_and;
     }
+    // Ignored, as above: the two matchers have to agree about it or a filter
+    // holding one would answer differently through an index than through a
+    // scan.
+    if (std.mem.eql(u8, op, "$comment")) return true;
     if (std.mem.eql(u8, op, "$nor")) {
         const filters = switch (value) {
             .array => |arr| arr,
@@ -1203,6 +1461,135 @@ const testing = std.testing;
 
 fn doc_of(pairs: []const bson.Pair) bson.Document {
     return .{ .arena = undefined, .pairs = pairs };
+}
+
+test "a filter this engine cannot answer is refused, not answered with nothing" {
+    // The bug in one table: every row used to be `ok: 1` with an empty result,
+    // through `find`, `count`, `distinct`, `delete`, `update` and `$match`
+    // alike -- a typo, a malformed operand and a real MongoDB operator this
+    // server lacks all reported themselves as "no documents match".
+    //
+    // Mutation check: drop the `validate_filter` call from `refuse_filter` and
+    // 22 cases of `tests/spec/operators/filters.json` go red.
+    const Case = struct { what: []const u8, filter: []const bson.Pair, kind: FilterDiagnostic.Kind };
+    const cases = [_]Case{
+        .{ .what = "$bogus under a field", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$bogus", .value = .{ .int32 = 1 } }} } },
+        } },
+        .{ .what = "$bogus at the top", .kind = .unknown_top_level, .filter = &.{
+            .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+        } },
+        // A field name among the operators is an unknown operator: the *first*
+        // key decides what the document is, exactly as it does for an update.
+        .{ .what = "a field among operators", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$gt", .value = .{ .int32 = 1 } },
+                .{ .key = "b", .value = .{ .int32 = 2 } },
+            } } },
+        } },
+        .{ .what = "$mod, which mongod has", .kind = .unsupported, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$mod", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = 1 } } } },
+            } } },
+        } },
+        .{ .what = "$expr at the top", .kind = .unsupported, .filter = &.{
+            .{ .key = "$expr", .value = .{ .doc = &.{} } },
+        } },
+        .{ .what = "$and: 5", .kind = .operand_not_array, .filter = &.{
+            .{ .key = "$and", .value = .{ .int32 = 5 } },
+        } },
+        .{ .what = "$or: []", .kind = .operand_empty_array, .filter = &.{
+            .{ .key = "$or", .value = .{ .array = &.{} } },
+        } },
+        .{ .what = "$nor: [5]", .kind = .branch_not_document, .filter = &.{
+            .{ .key = "$nor", .value = .{ .array = &.{.{ .int32 = 5 }} } },
+        } },
+        .{ .what = "$not: 5", .kind = .not_operand, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$not", .value = .{ .int32 = 5 } }} } },
+        } },
+        .{ .what = "$in: 5", .kind = .in_needs_array, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .int32 = 5 } }} } },
+        } },
+        .{ .what = "$size: \"x\"", .kind = .size_needs_number, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$size", .value = .{ .string = "x" } }} } },
+        } },
+        .{ .what = "$regex: 5", .kind = .regex_needs_string, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .int32 = 5 } }} } },
+        } },
+        // No order on patterns, so there is nothing for a comparison to mean.
+        .{ .what = "$lt: /re/", .kind = .regex_operand, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$lt", .value = .{ .regex = .{ .pattern = "x", .options = "" } } },
+            } } },
+        } },
+        // Nesting: the refusal has to reach through the logical operators.
+        .{ .what = "$bogus inside $or", .kind = .unknown, .filter = &.{
+            .{ .key = "$or", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "a", .value = .{ .doc = &.{
+                    .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+                } } }} },
+            } } },
+        } },
+        .{ .what = "$bogus inside $elemMatch", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$elemMatch", .value = .{ .doc = &.{
+                .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+            } } }} } },
+        } },
+        .{ .what = "$bogus inside $not", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$not", .value = .{ .doc = &.{
+                .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+            } } }} } },
+        } },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.what});
+        var diag: FilterDiagnostic = .{};
+        try testing.expectError(error.BadFilter, validate_filter(c.filter, &diag));
+        try testing.expectEqual(c.kind, diag.kind);
+    }
+
+    // And the shapes that are legal stay legal, including the two that look
+    // like operators and are not.
+    const ok = [_][]const bson.Pair{
+        &.{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 1 } }} } }},
+        // An empty document is a value to compare against.
+        &.{.{ .key = "a", .value = .{ .doc = &.{} } }},
+        // A field name first makes the whole thing data.
+        &.{.{ .key = "a", .value = .{ .doc = &.{
+            .{ .key = "b", .value = .{ .int32 = 2 } },
+            .{ .key = "$gt", .value = .{ .int32 = 1 } },
+        } } }},
+        // Carries no predicate, and mongod ignores it.
+        &.{.{ .key = "$comment", .value = .{ .string = "why" } }},
+        &.{.{ .key = "$and", .value = .{ .array = &.{
+            .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} },
+        } } }},
+    };
+    for (ok) |f| {
+        var diag: FilterDiagnostic = .{};
+        try validate_filter(f, &diag);
+    }
+}
+
+test "a $pull condition is judged with both grammars" {
+    // Measured on mongod 8.3.7: `{$gt: 5}` is a field-level operator applied to
+    // the element, `{$or: [...]}` is a top-level one applied to it as a
+    // document, `{b: 1}` is a filter over its fields -- and an unknown name
+    // gets the *top-level* sentence even where a field-level operator would
+    // have been accepted.
+    const gt: bson.Value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 5 } }} };
+    const or_: bson.Value = .{ .doc = &.{.{ .key = "$or", .value = .{ .array = &.{
+        .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} },
+    } } }} };
+    const fields: bson.Value = .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} };
+    for ([_]bson.Value{ gt, or_, fields, .{ .int32 = 5 } }) |c| {
+        var diag: FilterDiagnostic = .{};
+        try validate_pull_condition(c, &diag);
+    }
+    var diag: FilterDiagnostic = .{};
+    const bogus: bson.Value = .{ .doc = &.{.{ .key = "$bogus", .value = .{ .int32 = 1 } }} };
+    try testing.expectError(error.BadFilter, validate_pull_condition(bogus, &diag));
+    try testing.expectEqual(FilterDiagnostic.Kind.unknown_top_level, diag.kind);
 }
 
 test "basic filters" {

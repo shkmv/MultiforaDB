@@ -33,6 +33,10 @@ pub const UpdateError = error{
     BadPopArgument,
     /// `$pullAll` by something that is not an array of values.
     PullAllNeedsArray,
+    /// `$pull` handed a condition the query engine refuses. The condition is a
+    /// query, so it is judged by the query engine's rules and reported with
+    /// its vocabulary -- `opts.filter_diag` carries which.
+    BadPullCondition,
     /// `$each` that is not an array.
     BadEach,
     /// A name that is not in the operator table. mongod's `FailedToParse` (9),
@@ -172,6 +176,11 @@ pub const Options = struct {
     /// `ttl_sweep` and the cursor sweep already use.
     now_ms: i64 = 0,
     diag: ?*Diagnostic = null,
+    /// Where a refused `$pull` condition writes what was wrong with it. A
+    /// second diagnostic because it is a *filter*'s vocabulary, not an
+    /// update's, and `commands.zig` renders it with the same table every other
+    /// refused filter goes through.
+    filter_diag: ?*query.FilterDiagnostic = null,
 };
 
 const max_path_segments = 16;
@@ -290,8 +299,19 @@ pub fn validate(update: []const bson.Pair, opts: Options) UpdateError!void {
         };
         const rename = std.mem.eql(u8, op.key, "$rename");
         const push = std.mem.eql(u8, op.key, "$push");
+        const pull = std.mem.eql(u8, op.key, "$pull");
         for (ops) |p| {
             try note_written(&written, p.key, opts);
+            // A `$pull` condition is a query, and an unknown operator in one
+            // used to remove nothing and answer ok -- the update-side spelling
+            // of the same silent wrong answer `find` had.
+            if (pull) {
+                var fd: query.FilterDiagnostic = .{};
+                query.validate_pull_condition(p.value, opts.filter_diag orelse &fd) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.BadFilter => return error.BadPullCondition,
+                };
+            }
             // `$push`'s modifiers are judged here, not where they are applied:
             // mongod parses the whole update document before it looks for a
             // document, so `{$each: [], $sort: {}}` against a filter that
@@ -1732,21 +1752,27 @@ fn unset_path(
 fn pull_matches(arena: std.mem.Allocator, condition: bson.Value, elem: bson.Value) bool {
     switch (condition) {
         .doc => |cond_pairs| {
+            // Field-level operators apply to the **element itself**:
+            // `$pull: {a: {$gt: 1}}` removes every element above 1, and the
+            // elements of `[1, 2]` are numbers, not documents. This branch used
+            // to require the element to be a document and then look up a field
+            // named after the operator with its `$` cut off -- `$gt` read as
+            // the field `gt` -- so the documented form of `$pull` removed
+            // nothing at all and answered ok.
+            if (query.all_field_operator_keys(cond_pairs)) {
+                for (cond_pairs) |p| {
+                    if (!(query.value_matches_operator(arena, p.key, p.value, elem) catch false)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // Anything else -- a set of fields, or a logical operator over
+            // them -- is a filter about the element as a document.
             const elem_doc = switch (elem) {
                 .doc => |pairs| pairs,
                 else => return false,
             };
-            if (query.all_operator_keys(cond_pairs)) {
-                // Operator condition against the element's value at each
-                // operator's field — treat element doc as the doc.
-                var ok = true;
-                for (cond_pairs) |p| {
-                    const actuals = bson.get_pair(elem_doc, p.key[1..]);
-                    const a: bson.Value = actuals orelse .null;
-                    if (!(query.value_matches_operator(arena, p.key, p.value, a) catch false)) ok = false;
-                }
-                return ok;
-            }
             return (query.matches(arena, &.{ .arena = undefined, .pairs = cond_pairs }, &.{ .arena = undefined, .pairs = elem_doc }) catch false);
         },
         else => return bson.compare(condition, elem) == .eq,

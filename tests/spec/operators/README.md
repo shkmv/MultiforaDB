@@ -69,6 +69,7 @@ modifiers.json         14 pass   0 fail   0 skip
 numeric.json           21 pass   0 fail   0 skip
 push-modifiers.json    36 pass   0 fail   0 skip
 paths.json             27 pass   0 fail   0 skip
+filters.json           28 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -119,6 +120,14 @@ None of this is guessable, and several rows contradict the obvious reading:
 | the same below an index **past the end** of an array | a legal creation — the nulls it pads with are made, not found |
 | a numeric segment below an array element that is an array | indexes the inner array, padding it if need be |
 | `$unset` and `$setOnInsert` below a scalar | no-op — they do not create, so they do not refuse |
+| an unknown operator in a filter | **BadValue (2)**, at parse time — an error over an empty collection too |
+| the same at a filter's top level | a longer sentence, pointing at `$getField` |
+| a malformed operand (`$in: 5`, `$size: "x"`, `$not: 5`, `$and: []`) | refused, each with its own sentence |
+| a regex as the operand of `$lt`/`$gt` | refused — there is no order on patterns |
+| `{a: {}}` | a *value* to compare against, not an empty set of operators |
+| which document is operators | **the first key decides**, as it does for an update document |
+| `$comment` | parsed and ignored at the top level; an unknown operator under a field |
+| a `$pull` condition | takes both grammars — `{$gt: 1}` against the element, `{$or: [...]}` against it as a document |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline
