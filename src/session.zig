@@ -428,6 +428,12 @@ pub const TxnOp = enum(u8) {
     /// takes the catalog lock exclusively, and a buffered intent takes no lock
     /// until the commit already holds that one.
     create = 3,
+    /// An index to build. Carries the spec document; the `_id` slot is unused.
+    ///
+    /// Only ever on a namespace the transaction itself creates -- which is
+    /// mongod's rule, and the reason it is allowed at all: a new collection is
+    /// empty, so there is nothing to scan under a lock.
+    create_index = 4,
 };
 
 pub const TxnState = enum {

@@ -816,7 +816,14 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (ns) |n| {
         // Write commands may create the collection on first use; the catalog
         // lock is upgraded to exclusive for that, then restored to shared.
-        const create = cmd.kind == .write and cmd.locks.catalog == .shared;
+        //
+        // **Never inside a transaction.** A namespace created here exists
+        // whether or not the transaction commits: an aborted transaction that
+        // inserted into a new collection left the collection behind, and
+        // `createIndexes` saw its own target as pre-existing and refused. The
+        // transaction creates what it touches in `apply_transaction`, under the
+        // catalog lock the commit already takes.
+        const create = cmd.kind == .write and cmd.locks.catalog == .shared and ctx.txn == null;
         if (try ctx.engine.lock_collection(n.db, n.coll, cmd.locks.coll == .exclusive, create)) |c| {
             coll = c;
         }
@@ -1188,7 +1195,7 @@ fn transaction_step(
     // have to move together.
     const runs_in_txn = [_][]const u8{
         "insert",   "find",      "update",        "delete",
-        "distinct", "aggregate", "findAndModify", "create",
+        "distinct", "aggregate", "findAndModify", "create", "createIndexes",
         // A cursor opened inside a transaction is continued inside it --
         // measured, mongod allows this. It works here for a reason worth
         // naming: a transaction's `find` answers from a *snapshot* source
@@ -1227,6 +1234,11 @@ fn transaction_step(
     // is not.
     return try not_in_transaction(reply, cmd.name);
 }
+
+/// Discard a `bool` a caller has no use for. `not_in_transaction` answers
+/// "stop" to `transaction_step`, and a handler that calls it has already
+/// stopped by returning.
+fn void_from(_: bool) void {}
 
 /// mongod's refusal for a command that has no meaning inside a transaction.
 fn not_in_transaction(reply: *wire.Reply, name: []const u8) !bool {
@@ -1301,6 +1313,11 @@ fn apply_transaction(ctx: *Context, s: *session.Session) !void {
             // the transaction touched exist before the locks are taken. This
             // arm is what makes a `create` with no writes still create.
             .create => {},
+            .create_index => {
+                var spec = try bson.Document.parse(ctx.gpa, e.doc);
+                defer spec.deinit();
+                _ = try ctx.engine.create_index(e.db, e.coll, &spec);
+            },
         }
     }
 }
@@ -2601,6 +2618,38 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     };
 
     const existed = ctx.engine.get_collection(db_name, coll_name) != null;
+    if (ctx.txn) |claim| {
+        // **Only on a namespace this transaction itself brings into being.**
+        // Measured: mongod allows `createIndexes` inside a transaction on a
+        // collection created in it or on one that does not exist, and refuses
+        // it with 263 on a pre-existing one. The rule follows from what an
+        // index build costs -- a new collection is empty, so there is nothing
+        // to scan under a lock, which is the whole objection to DDL here.
+        if (existed) return void_from(try not_in_transaction(reply, "createIndexes"));
+        var num: i32 = 1; // the implicit `_id_`
+        for (indexes) |spec_v| {
+            const spec = switch (spec_v) {
+                .doc => |p| p,
+                else => return bad_value(reply, "indexes must be documents"),
+            };
+            const bytes = try serialize_pairs(reply.arena_alloc(), spec);
+            try ctx.engine.sessions.txn_buffer(
+                ctx.io,
+                claim.session,
+                .create_index,
+                db_name,
+                coll_name,
+                "",
+                bytes,
+            );
+            num += 1;
+        }
+        try reply.put("numIndexesBefore", .{ .int32 = 1 });
+        try reply.put("numIndexesAfter", .{ .int32 = num });
+        try reply.put("createdCollectionAutomatically", .{ .bool = true });
+        try reply.put("commitQuorum", .{ .string = "votingMembers" });
+        return reply.put_ok();
+    }
     const coll = try ctx.engine.get_or_create_collection(db_name, coll_name);
     const num_before: i32 = @intCast(coll.indexes.items.len + 1); // + the _id_ index
 
@@ -3587,8 +3636,9 @@ fn transaction_view(
             if (std.mem.eql(u8, have.id, e.id)) found = i;
         }
         switch (e.op) {
-            // A namespace, not a document: nothing to merge into a view of one.
-            .create => {},
+            // A namespace or an index, not a document: nothing to merge into a
+            // view of one.
+            .create, .create_index => {},
             .remove => {
                 if (found) |i| _ = out.orderedRemove(i);
             },
@@ -4624,7 +4674,13 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     // Without a sort, only the first match is ever used.
     _ = try scan_matching(ctx, db_name, coll_name, q, if (sort_keys.len > 0) 0 else 1, &matched);
     const arena = reply.arena_alloc();
-    const coll = ctx.engine.get_collection(db_name, coll_name) orelse return;
+    // Optional, and it has to be: dispatch no longer creates a namespace for a
+    // write command inside a transaction, so an upsert into a collection that
+    // does not exist yet reaches here with nothing to read. This was a bare
+    // `return` -- a reply with no `ok` at all, which a driver reports as
+    // `MongoServerError: n/a`, and which the aggregate path above carries a
+    // paragraph about for the same reason.
+    const coll = ctx.engine.get_collection(db_name, coll_name);
     // findAndModify reads and rewrites the document, so materialize the
     // (usually tiny) match set as trees in the reply arena.
     var matched_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
@@ -4635,8 +4691,8 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
         try transaction_view(ctx, claim, arena, db_name, coll_name, q, matched.items, coll, &view);
         for (view.items) |d| try matched_docs.append(arena, try doc_tree_bytes(arena, d.bytes));
-    } else {
-        for (matched.items) |off| try matched_docs.append(arena, try doc_tree(arena, coll, off));
+    } else if (coll) |c| {
+        for (matched.items) |off| try matched_docs.append(arena, try doc_tree(arena, c, off));
     }
     if (sort_keys.len > 0) {
         try query.sort_docs(arena, matched_docs.items, sort_keys);
