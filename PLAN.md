@@ -579,7 +579,7 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M2 | **The `aggregate` command surface** | `$out` and `$merge` (7 of the 13 failures), and refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6). The other 6 failures are blocked on M2.5, M4 and M8 — see `docs/M2_DESIGN_REVIEW.md` §7 | `aggregate-*.json`: 0 fail among the 7 reachable cases |
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
 | M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters`, logical operators inside a filter included (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers, `$sort`'s full grammar included (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**); the update path's creation rules (**done**); key-pattern directions (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (69), `tests/spec/operators/` 0 fail (167) and `tests/spec/indexes/` 0 fail (78), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
-| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **57/57**, recorded from a standalone mongod 8.3.7; the pinned scorecard did not move, and §6 says why that was a surprise |
+| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **53/57** and red on purpose: re-recorded against a replica set once M4.5's advertisement landed, and the four remaining are `readConcern: snapshot`, which needs MVCC. That corpus's README says so; the pinned scorecard did not move, and §6 says why that was a surprise |
 | M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7); the retryable-write half is reviewed in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` and lands *with* the advertisement, not before it | a **raw-wire corpus** for retryable writes — 31 of the 35 upstream files need a failpoint and none runs on `single`, and the driver owns `txnNumber` so `run.js` cannot express a retry — then the 104 failpoint-free cases in `source/transactions/` |
 | M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
 | M6 | **Admin/ops commands** | dbStats, collStats, serverStatus, ping, buildInfo, listDatabases filters, dropDatabase durability (log it) | mongosh UX smoke; e2e green |
@@ -1408,6 +1408,44 @@ has to be its own commit with its own re-recorded scorecard.
   missing. So the corpus guards soundness and the unit test on `plan()` is the
   only thing that can see the feature work at all. A read path with no
   `explain` has no third option.
+
+- **A dropped collection came back on the next open, with its documents.**
+  Neither `drop` nor `dropDatabase` wrote a log record, so replay rebuilt the
+  namespace from the records that preceded the drop. The README listed it as a
+  known limitation and a unit test asserted it, citing the README -- which is
+  how a bug this size survives in a repository that measures everything else:
+  it had been written down, so it stopped being looked at. Two record types
+  (6 and 7) carrying only their header's namespace; replay applies them in log
+  order, so a collection re-created after a drop keeps what was written after
+  it and loses what came before.
+
+- **`ordered` was read by nobody, and a malformed statement failed the whole
+  batch.** Two rules a write batch has. `ordered` defaults to true -- every
+  driver's `insertMany` and `bulkWrite` send it -- and means the batch stops
+  at its first failing statement; this server ran the rest, which is a
+  difference in the data an application keeps. And a malformed statement was
+  answered with a command error where mongod answers `ok: 1` with a
+  per-statement `writeErrors` entry, so the good statements were lost with the
+  bad one. Both measured by diffing the surviving *documents*, not the replies.
+
+- **`$type` and `$mod` are implemented.** They were the two operators on the
+  refused list that a real client actually sends. `$type`'s alias table is
+  mongod's, and the numbers in it are the BSON tag bytes, so the table is the
+  implementation; its refusals do not share a code (an empty array of types is
+  FailedToParse, a bool operand is TypeMismatch). `$mod` truncates both sides
+  toward zero and takes the remainder's sign from the dividend. Implementing
+  `$type` moved the pinned scorecard 234 -> 237, the first movement in this
+  stretch. Still refused, and now the whole list: `$expr`, `$where`, `$text`,
+  `$jsonSchema`, the `$bits*` family, the geo family, `$alwaysTrue`/`False`,
+  `$rand`, `$sampleRate`.
+
+- **Eight more operands are judged before the scan**, finishing the class
+  `$push`'s modifiers started: `$pop`, `$pullAll`, `$addToSet`'s `$each`,
+  `$currentDate`, `$inc`, `$mul` and `$rename`'s destination. The split is
+  mongod's and it is the interesting part -- `$inc` by a non-numeric *operand*
+  is wrong before anything is read, `$inc` against a non-numeric *field* is
+  not. `$rename` to a non-string turned out to be accepted and silently do
+  nothing.
 
 - **Four more silent wrong answers, found while closing the two query rows.**
   Each was `ok: 1` with an answer no client could tell from the truth, and
