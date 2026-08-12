@@ -4429,11 +4429,11 @@ fn apply_pending_write(ctx: *Context, pending: PendingWrite) !void {
     try ctx.engine.lock();
     defer ctx.engine.unlock();
     if (pending.mode == .replace) {
-        // `$out` means "the target holds this and nothing else".
-        _ = ctx.engine.drop_collection(pending.db, pending.coll) catch |err| switch (err) {
-            error.NamespaceNotFound => {},
-            else => return err,
-        };
+        // `$out` means "the target holds this and nothing else". A missing
+        // target is not an error here -- `drop_collection` answers false --
+        // and the drop is logged now, so an `$out` that replaced a collection
+        // survives the next open the same way it survives this one.
+        _ = try ctx.engine.drop_collection(pending.db, pending.coll);
     }
     for (pending.docs) |d| {
         // The pairs belong to the reply's arena; this Document is only a
