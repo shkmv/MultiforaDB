@@ -639,6 +639,15 @@ const command_table = [_]Command{
     // each collection's in turn, because a database spans collections and two of
     // their locks may never be held at once.
     .{ .name = "dbStats", .kind = .read, .handler = cmd_db_stats },
+    // `collStats` targets one namespace, so dispatch judges the name and holds
+    // the collection lock -- the opposite arrangement from `dbStats`, for the
+    // opposite reason.
+    .{
+        .name = "collStats",
+        .kind = .read,
+        .locks = .{ .catalog = .shared, .coll = .shared },
+        .handler = cmd_coll_stats,
+    },
     .{ .name = "listDatabases", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_databases },
     .{ .name = "listCollections", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_collections },
     // Writes: the target collection exclusively; create/drop take the
@@ -2624,6 +2633,15 @@ fn scaled_value(v: u64, scale: u64) bson.Value {
     return .{ .double = @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(scale)) };
 }
 
+/// A size divided by the scale factor, **truncated** -- which is what
+/// `collStats` does where `dbStats` keeps the remainder. 89 bytes at
+/// `scale: 1024` is 0 here and 0.0869140625 there, and at `scale: 2.5` (which
+/// truncates to 2) it is 44 here and 44.5 there. The same asymmetry as
+/// `avgObjSize`, in the same pair of commands, and measured the same way.
+fn scaled_int(v: u64, scale: u64) bson.Value {
+    return number_value(v / scale);
+}
+
 /// Which command is asking for a scale factor. They disagree about what an
 /// out-of-range one is, and the disagreement is measured rather than chosen:
 /// `dbStats` refuses anything above 2^50, while `collStats` parses its `scale`
@@ -2762,6 +2780,89 @@ fn cmd_db_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("totalSize", scaled_value(s.storage_size + s.index_bytes, scale));
     if (free_storage) try reply.put("totalFreeStorageSize", scaled_value(s.free_storage, scale));
     try reply.put("scaleFactor", .{ .int64 = @intCast(scale) });
+    try reply.put_ok();
+}
+
+fn cmd_coll_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "collStats requires $db");
+    // Judged by dispatch, which also holds this collection's lock shared -- so
+    // the counters below are read under it and `coll` cannot be dropped
+    // underneath them.
+    const coll_name = str_arg(msg.body.get("collStats")).?;
+    const scale = try stats_scale(reply, msg, .coll_stats) orelse return;
+    const arena = reply.arena_alloc();
+    const ns = try std.fmt.allocPrint(arena, "{s}.{s}", .{ db_name, coll_name });
+
+    const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
+        // **A collection that does not exist answers ok**, not
+        // NamespaceNotFound -- measured, and it is the sort of thing only a
+        // comparison settles. It answers a *smaller* document: no `capped`, no
+        // `avgObjSize`, no `freeStorageSize`, no `indexBuilds`. The absence of
+        // `capped` is the only thing distinguishing this reply from an empty
+        // collection's, since every number is zero in both. mongod's field
+        // order here differs from the populated one too, and is reproduced.
+        //
+        // The `$collStats` *aggregation stage* answers NamespaceNotFound for
+        // the same namespace. Two commands, one question, two answers; see
+        // `run_coll_stats_stage`.
+        try reply.put("ns", .{ .string = ns });
+        try reply.put("size", .{ .int32 = 0 });
+        try reply.put("count", .{ .int32 = 0 });
+        try reply.put("numOrphanDocs", .{ .int32 = 0 });
+        try reply.put("storageSize", .{ .int32 = 0 });
+        try reply.put("totalSize", .{ .int32 = 0 });
+        try reply.put("nindexes", .{ .int32 = 0 });
+        try reply.put("totalIndexSize", .{ .int32 = 0 });
+        try reply.put("indexDetails", .{ .doc = &.{} });
+        try reply.put("indexSizes", .{ .doc = &.{} });
+        try reply.put("scaleFactor", .{ .int32 = @intCast(scale) });
+        return reply.put_ok();
+    };
+
+    const s = db.Engine.collection_stats(coll);
+    try reply.put("ns", .{ .string = ns });
+    try reply.put("size", scaled_int(s.data_size, scale));
+    try reply.put("count", number_value(s.doc_count));
+    // **Truncated to an integer, where `dbStats` reports the same quotient as a
+    // double**, and omitted entirely when the collection holds nothing -- both
+    // measured. Neither is scaled.
+    if (s.doc_count > 0) {
+        try reply.put("avgObjSize", number_value(s.data_size / s.doc_count));
+    }
+    // No sharding here, so no orphans -- 0 is the true answer rather than a
+    // placeholder.
+    try reply.put("numOrphanDocs", .{ .int32 = 0 });
+    try reply.put("storageSize", scaled_int(s.storage_size, scale));
+    try reply.put("freeStorageSize", scaled_int(s.free_storage, scale));
+    // Capped collections are not implemented, and `false` is what this
+    // collection is rather than a stand-in for the answer.
+    try reply.put("capped", .{ .bool = false });
+    try reply.put("nindexes", .{ .int32 = @intCast(s.index_count) });
+    // mongod fills this with per-index storage-engine details. There is no
+    // WiredTiger here to describe, and an empty document says exactly that --
+    // where the `wiredTiger` section mongod sends beside it is omitted
+    // altogether, because naming a storage engine this server does not use
+    // would be the one lie in an otherwise measured reply.
+    try reply.put("indexDetails", .{ .doc = &.{} });
+    // Index builds are synchronous here, so none can be in progress while this
+    // reply is being written.
+    try reply.put("indexBuilds", .{ .array = &.{} });
+    try reply.put("totalIndexSize", scaled_int(s.index_bytes, scale));
+    // Every index, `_id_` included, which is how `nindexes` counts them.
+    const sizes = try arena.alloc(bson.Pair, s.index_count);
+    sizes[0] = .{
+        .key = try arena.dupe(u8, coll.id_index.name),
+        .value = scaled_int(coll.id_index.stored_bytes(), scale),
+    };
+    for (coll.indexes.items, 1..) |ix, i| {
+        sizes[i] = .{
+            .key = try arena.dupe(u8, ix.name),
+            .value = scaled_int(ix.stored_bytes(), scale),
+        };
+    }
+    try reply.put("indexSizes", .{ .doc = sizes });
+    try reply.put("totalSize", scaled_int(s.storage_size + s.index_bytes, scale));
+    try reply.put("scaleFactor", .{ .int32 = @intCast(scale) });
     try reply.put_ok();
 }
 
@@ -11458,6 +11559,149 @@ test "dbStats reports the counters, and a delete moves the right one" {
         try run_for_code(&ctx, "dbStats", .{ .int32 = 1 }, &.{
             .{ .key = "scale", .value = .{ .string = "x" } },
         }),
+    );
+}
+
+test "collStats truncates what dbStats does not, and names every index" {
+    // The asymmetry is measured, not chosen: over the same collection,
+    // `dbStats` reports `avgObjSize` as an unrounded double and `collStats`
+    // truncates it, and the same holds for a scaled size. Asserting it here
+    // means a later tidy-up that unifies the two number paths -- the obvious
+    // refactor -- fails instead of quietly making one of them wrong.
+    //
+    // Mutation check: use `scaled_value` in `cmd_coll_stats` (i.e. undo the
+    // truncation) and the scaled-size assertion fails on the type; leave `_id_`
+    // out of `indexSizes` and the nindexes assertion fails.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+
+    // Documents of unequal size, so the average has a remainder to keep or
+    // throw away.
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "a", .value = .{ .string = "0123456789" } },
+        } },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 3 } },
+            .{ .key = "a", .value = .{ .string = "0" } },
+        } },
+    });
+    {
+        var ctx = tdb.ctx(io);
+        try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "createIndexes", .{ .string = "c" }, &.{
+            .{ .key = "indexes", .value = .{ .array = &.{
+                .{ .doc = &.{
+                    .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
+                    .{ .key = "name", .value = .{ .string = "a_1" } },
+                } },
+            } } },
+        }));
+    }
+
+    var ctx = tdb.ctx(io);
+    var msg = try parse_fake_msg("collStats", .{ .string = "c" }, &.{});
+    defer msg.deinit();
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    try dispatch(&ctx, &msg, &reply);
+    const p = reply.pairs.items;
+    try testing.expectEqual(@as(f64, 1.0), bson.get_pair(p, "ok").?.double);
+    try testing.expectEqualStrings("test.c", bson.get_pair(p, "ns").?.string);
+    try testing.expectEqual(@as(i32, 3), bson.get_pair(p, "count").?.int32);
+    const size = bson.get_pair(p, "size").?.int32;
+
+    // Truncated: an integer even though the division has a remainder.
+    const avg = bson.get_pair(p, "avgObjSize").?;
+    try testing.expect(avg == .int32);
+    try testing.expectEqual(@divTrunc(size, 3), avg.int32);
+
+    // Two indexes, `_id_` and `a_1`, and `indexSizes` names both -- so a client
+    // reading it can account for all of `totalIndexSize`.
+    const nindexes = bson.get_pair(p, "nindexes").?.int32;
+    try testing.expectEqual(@as(i32, 2), nindexes);
+    const sizes = bson.get_pair(p, "indexSizes").?.doc;
+    try testing.expectEqual(@as(usize, @intCast(nindexes)), sizes.len);
+    try testing.expect(bson.get_pair(sizes, "_id_") != null);
+    try testing.expect(bson.get_pair(sizes, "a_1") != null);
+    var summed: i64 = 0;
+    for (sizes) |entry| summed += entry.value.int32;
+    try testing.expectEqual(summed, bson.get_pair(p, "totalIndexSize").?.int32);
+    // `totalSize` is the documents plus the indexes.
+    try testing.expectEqual(
+        bson.get_pair(p, "storageSize").?.int32 + bson.get_pair(p, "totalIndexSize").?.int32,
+        bson.get_pair(p, "totalSize").?.int32,
+    );
+    // Not a WiredTiger deployment, and the reply does not pretend otherwise.
+    try testing.expect(bson.get_pair(p, "wiredTiger") == null);
+    try testing.expect(bson.get_pair(p, "capped").?.bool == false);
+
+    // The same quotient from `dbStats`, which does not truncate. One of the two
+    // must be a double whenever the division has a remainder.
+    {
+        var db_msg = try parse_fake_msg("dbStats", .{ .int32 = 1 }, &.{});
+        defer db_msg.deinit();
+        var db_reply = wire.Reply.init(testing.allocator);
+        defer db_reply.deinit();
+        try dispatch(&ctx, &db_msg, &db_reply);
+        const dbp = db_reply.pairs.items;
+        const objects = bson.get_pair(dbp, "objects").?.int64;
+        const data = bson.get_pair(dbp, "dataSize").?.int32;
+        if (@rem(data, objects) != 0) {
+            try testing.expect(bson.get_pair(dbp, "avgObjSize").? == .double);
+        }
+    }
+
+    // A scaled size is truncated to an integer here, where `dbStats` answers a
+    // double for the same bytes.
+    {
+        var s_msg = try parse_fake_msg("collStats", .{ .string = "c" }, &.{
+            .{ .key = "scale", .value = .{ .int32 = 1024 } },
+        });
+        defer s_msg.deinit();
+        var s_reply = wire.Reply.init(testing.allocator);
+        defer s_reply.deinit();
+        try dispatch(&ctx, &s_msg, &s_reply);
+        const sp = s_reply.pairs.items;
+        try testing.expectEqual(@as(i32, 1024), bson.get_pair(sp, "scaleFactor").?.int32);
+        const scaled = bson.get_pair(sp, "size").?;
+        try testing.expect(scaled == .int32);
+        try testing.expectEqual(@divTrunc(size, 1024), scaled.int32);
+    }
+
+    // A collection that was never created answers ok with zeros, and is told
+    // apart from an empty one by the *absence* of `capped`.
+    {
+        var m_msg = try parse_fake_msg("collStats", .{ .string = "nosuch" }, &.{});
+        defer m_msg.deinit();
+        var m_reply = wire.Reply.init(testing.allocator);
+        defer m_reply.deinit();
+        try dispatch(&ctx, &m_msg, &m_reply);
+        const mp = m_reply.pairs.items;
+        try testing.expectEqual(@as(f64, 1.0), bson.get_pair(mp, "ok").?.double);
+        try testing.expectEqual(@as(i32, 0), bson.get_pair(mp, "count").?.int32);
+        try testing.expectEqual(@as(i32, 0), bson.get_pair(mp, "nindexes").?.int32);
+        try testing.expect(bson.get_pair(mp, "capped") == null);
+        try testing.expect(bson.get_pair(mp, "avgObjSize") == null);
+        try testing.expect(bson.get_pair(mp, "freeStorageSize") == null);
+    }
+
+    // And the scale argument is judged with collStats' own sentence, which is
+    // not the one dbStats sends.
+    var scale_reply = wire.Reply.init(testing.allocator);
+    defer scale_reply.deinit();
+    var scale_msg = try parse_fake_msg("collStats", .{ .string = "c" }, &.{
+        .{ .key = "scale", .value = .{ .double = 0.5 } },
+    });
+    defer scale_msg.deinit();
+    try dispatch(&ctx, &scale_msg, &scale_reply);
+    try testing.expectEqualStrings(
+        "BSON field 'scale' value must be >= 1, actual value '0'",
+        bson.get_pair(scale_reply.pairs.items, "errmsg").?.string,
     );
 }
 
