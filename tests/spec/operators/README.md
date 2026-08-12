@@ -71,6 +71,7 @@ push-modifiers.json    36 pass   0 fail   0 skip
 paths.json             27 pass   0 fail   0 skip
 filters.json           28 pass   0 fail   0 skip
 brackets.json          25 pass   0 fail   0 skip
+projection.json         9 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -135,6 +136,9 @@ None of this is guessable, and several rows contradict the obvious reading:
 | a comparison against NaN | matches nothing; `$lte`/`$gte` match a stored NaN, because they include equality |
 | `$not` over a comparison | keeps the types the comparison never looked at — the complement is over *every* document |
 | equality and sorting | **not** bracketed: both still use the whole canonical order |
+| `{_id: 1}` as a whole projection | an **inclusion** of only `_id` — the `_id` flag decides when nothing else is named |
+| `{_id: 0}` as a whole projection | an exclusion of `_id`, keeping everything else |
+| `{}` | the whole document |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline

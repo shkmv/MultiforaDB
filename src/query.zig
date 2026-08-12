@@ -1361,8 +1361,17 @@ pub fn project(
         inclusion = if (inclusion == null) flag else inclusion;
     }
 
-    // {_id: 0} alone means "drop _id, keep everything else".
-    const include = if (non_id_count > 0) (inclusion orelse true) else false;
+    // With no other field named, `_id`'s own flag decides which kind of
+    // projection this is: `{_id: 0}` drops it and keeps everything else,
+    // `{_id: 1}` keeps *only* it. Reading the second as an exclusion -- which
+    // is what "no non-`_id` field, so exclusion" did -- returned every field
+    // except the one that was asked for, exactly inverting it. An empty
+    // projection stays an exclusion of nothing, which is the whole document.
+    const include = blk: {
+        if (non_id_count > 0) break :blk (inclusion orelse true);
+        if (bson.get_pair(proj.pairs, "_id")) |idv| break :blk truthy(idv);
+        break :blk false;
+    };
     if (include) {
         // Inclusion list: _id unless excluded, plus listed paths.
         var include_id = true;

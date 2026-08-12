@@ -1,0 +1,61 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "Which kind of projection a document is. `{_id: 1}` -- an inclusion naming",
+    "only `_id` -- came back as everything *except* `_id`, the exact inverse of",
+    "what was asked, because the kind was decided by looking at the non-`_id`",
+    "fields alone and there were none.",
+    "",
+    "Found while writing a probe for the filter work: the probe projected",
+    "`{_id: 1}` to compare result sets by id and got documents with no `_id` in",
+    "them."
+  ],
+  "documents": [{ "_id": 1, "a": 5, "b": 6 }],
+  "cases": [
+    {
+      "description": "an inclusion naming only _id",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "_id": 1 } }
+    },
+    {
+      "description": "the same spelled with true",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "_id": true } }
+    },
+    {
+      "description": "an exclusion naming only _id",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "_id": 0 } }
+    },
+    {
+      "description": "an empty projection is the whole document",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": {} }
+    },
+    {
+      "description": "an inclusion naming _id and a field",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "_id": 1, "a": 1 } }
+    },
+    {
+      "description": "an inclusion that drops _id",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "_id": 0, "a": 1 } }
+    },
+    {
+      "description": "an exclusion of _id and a field",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "_id": 0, "a": 0 } }
+    },
+    {
+      "description": "an inclusion naming one field",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "a": 1 } }
+    },
+    {
+      "description": "an exclusion naming one field",
+      "operation": "find",
+      "arguments": { "filter": {}, "projection": { "a": 0 } }
+    }
+  ]
+}
