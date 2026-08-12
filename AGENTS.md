@@ -127,8 +127,22 @@ node tests/spec/run.js --suite-dir tests/spec/positional   # $ / $[] / $[<id>] a
 node tests/spec/run.js --suite-dir tests/spec/operators    # update operators, filters, paths, batches
 node tests/spec/run.js --suite-dir tests/spec/indexes      # partial, hashed, directions, sorted reads
 node tests/spec/run.js --suite-dir tests/spec/concerns     # read/write concern judgement
-node tests/spec/run.js --suite-dir tests/spec/retryable    # retryable writes, raw wire
 ```
+
+`tests/spec/retryable/` has a harness of its own and **`--suite-dir` reports
+0/0 for it** -- the official driver owns `lsid` and `txnNumber`, so it is the
+one component that will not replay a retry on request, and the corpus drives
+raw wire instead:
+
+```sh
+node tests/spec/retryable/run.js      # 22 cases
+node tests/spec/retryable/crash.js    # the session table across a kill -9
+```
+
+`tests/spec/concerns/` is **53/57 and red on purpose**: the four are
+`readConcern: snapshot`, which needs MVCC. Its README says which reds are
+refusals rather than gaps -- worth reading before treating a red there as a
+regression.
 
 Each directory's README says what it measures and what recording it settled.
 `record.js` in each regenerates the expectations against a mongod you point it
