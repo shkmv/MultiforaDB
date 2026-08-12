@@ -1409,6 +1409,48 @@ has to be its own commit with its own re-recorded scorecard.
   only thing that can see the feature work at all. A read path with no
   `explain` has no third option.
 
+- **Four more silent wrong answers, found while closing the two query rows.**
+  Each was `ok: 1` with an answer no client could tell from the truth, and
+  none of them was what the probe went looking for:
+  - **`{a: MinKey()}` dropped the connection.** minKey and maxKey had a rank
+    in `compare` and no way through the parser, so a document holding either
+    answered InvalidBson — and the server's answer to a message it cannot
+    parse is to close the socket. They are values a client sends, not
+    sentinels the engine invents for its own comparisons.
+  - **`$pull: {a: {$gt: 1}}` removed nothing.** The operator branch required
+    the element to be a document and then looked up a field named after the
+    operator with its `$` cut off, so `$gt` read as the field `gt`. The
+    documented form of `$pull` over an array of numbers matched no element.
+  - **`{projection: {_id: 1}}` returned every field *except* `_id`.** The kind
+    of projection was decided from the non-`_id` fields alone, and with none
+    it fell through to "exclusion" — where `_id`, being named, was then
+    excluded. The exact complement of what was asked for, on the projection
+    every id-only read uses.
+  - **`{a: {}}` matched every document.** Read as an empty list of operators
+    it had nothing to check; it is a value to compare against.
+
+  Worth stating as a class rather than four bugs: all four were found by
+  running the same request against both servers and diffing, three of them
+  while building a probe for something else. None was reachable from the
+  pinned corpus, and the corpora that now cover them are the ones this
+  repository writes itself.
+
+- **What is still refused rather than answered in a filter**, and therefore
+  what a client sees as an error where mongod returns documents: `$type`,
+  `$mod`, the `$bits*` family, `$expr`, `$where`, `$text`, `$jsonSchema`, the
+  geo family, `$alwaysTrue`/`$alwaysFalse`, `$rand`, `$sampleRate`. `$type`
+  and `$mod` are the two a real client is likely to send and the two that are
+  small enough to implement in an afternoon; the rest are features. Amendment
+  A6 is why they are refusals: the alternative is the empty result that hid
+  this whole class.
+
+- **NaN sorts above every number here and below every number on mongod.**
+  Measured beside the bracketing work and left alone, because it is a
+  `compare` question rather than a matcher one and `encode_key` is downstream
+  of `compare` — the index's byte order would have to move with it. The
+  matcher no longer depends on it either way: an inequality against NaN is
+  false whatever the rank says.
+
 - **`zig build test -Doptimize=ReleaseSafe` had not compiled since the pager
   grew its second backing.** `std.c.mprotect` takes a `*align(page_size_min)
   anyopaque` and `protect_range` handed it an `*anyopaque`, which is alignment
@@ -1513,7 +1555,18 @@ has to be its own commit with its own re-recorded scorecard.
     `{a: null}` here and not there, `{a: {$lte: null}}` misses the documents
     it should match, and `{a: {$not: {$gt: 5}}}` excludes `{a: []}` and
     `{a: {b: 1}}`. One root cause, four visible divergences, and it is in the
-    shared query path so it is one fix for every command.
+    shared query path so it is one fix for every command. — **Closed.** All
+    four held up and the measurement added three: `minKey`/`maxKey` operands
+    are *outside* the brackets and compare against every type (which is what
+    `{a: {$gte: MinKey()}}` is for); a missing field is a null to `$lte` and
+    `$gte` as well as to `$eq`, so the M3 rule was drawn one line too narrow;
+    and NaN follows IEEE rather than the canonical order, so every inequality
+    against it is false and only the equality-inclusive two match a stored
+    one. The planner needed one matching change and it is the only part that
+    could have lost documents: a sparse index must be declined for a
+    `minKey`/`maxKey` bound as it already was for a null one, because both
+    reach a document that has no field at all. `tests/spec/operators/
+    brackets.json`, 25 cases.
   - **A dotted path through an empty array is treated as absent.**
     `{"a.b": null}` now matches `{a: []}` here and does not on mongod: an
     array traversed with no elements yields no values, which mongod does not
@@ -1580,7 +1633,22 @@ has to be its own commit with its own re-recorded scorecard.
     This is the same class as M2's six silent wrong answers — a typo'd
     operator reads as "no matches" — and it lives in the shared query path, so
     it is one fix for every command rather than one per command. It predates
-    `distinct` and is not in its commit for that reason.
+    `distinct` and is not in its commit for that reason. — **Closed, and it
+    was three bugs wearing one coat**: an unknown *name*, an operand the
+    operator cannot take (`$in: 5`, `$size: "x"`, `$and: []`, a regex handed
+    to `$lt`), and a real MongoDB operator this server lacks. Twelve of
+    sixteen probe rows, every one of them "no documents match". Judged at
+    parse time by `query.validate_filter`, which is what mongod does — an
+    unknown operator is an error over an empty collection too — and wired into
+    every command that takes a filter, the `countDocuments` fast path
+    included. The unimplemented operators are *refused* rather than answered,
+    which is amendment A6's rule and a deliberate, visible divergence;
+    `tests/spec/operators/filters.json` therefore records the refusals and
+    leaves those to this list. Three rules the measurement settled: **the
+    first key decides** whether a document is operators or data (as it already
+    does for an update document), `{a: {}}` is a *value* and matched every
+    document in the collection when read as an empty operator list, and
+    `$comment` is parsed and ignored.
   - **A non-string collection name is `BadValue` where mongod says
     `InvalidNamespace` (73).** Dispatch refuses it while resolving the lock
     target, before any handler runs, so this is one answer for the whole
