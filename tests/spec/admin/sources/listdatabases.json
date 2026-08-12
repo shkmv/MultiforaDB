@@ -1,0 +1,87 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "",
+    "This server accepted `nameOnly`, `filter` and `authorizedDatabases` and",
+    "ignored all three, which made `{filter: {name: 'orders'}}` answer with every",
+    "database -- a wrong answer a client cannot detect, since a list is a",
+    "plausible answer to any filter.",
+    "",
+    "The *names* in the reply cannot be compared: mongod carries admin, config",
+    "and local, and this server has none of them. So every case here filters to",
+    "the corpus's own database, and `record.js` keeps only that entry -- which",
+    "is also why the `nameOnly` + `filter: {empty: ...}` case is the interesting",
+    "one: it answers nothing on either server, for a reason no reading of the",
+    "documentation would give."
+  ],
+  "documents": [
+    { "_id": 1, "a": "0123456789" },
+    { "_id": 2 }
+  ],
+  "cases": [
+    {
+      "description": "an entry names the database, its size and whether it is empty",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": { "name": "admin-corpus" } } } }]
+    },
+    {
+      "description": "nameOnly trims the entry to a name and drops the two totals",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "nameOnly": true, "filter": { "name": "admin-corpus" } } } }]
+    },
+    {
+      "description": "nameOnly as a number",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "nameOnly": 1, "filter": { "name": "admin-corpus" } } } }]
+    },
+    {
+      "description": "nameOnly false keeps them",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "nameOnly": 0, "filter": { "name": "admin-corpus" } } } }]
+    },
+    {
+      "description": "a filter that matches nothing answers nothing",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": { "name": "no_such_database" } } } }]
+    },
+    {
+      "description": "a filter on empty, which the entry carries",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": { "name": "admin-corpus", "empty": false } } } }]
+    },
+    {
+      "description": "a filter on sizeOnDisk",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": { "name": "admin-corpus", "sizeOnDisk": { "$gt": 0 } } } } }]
+    },
+    {
+      "description": "a regex filter",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": { "name": { "$regex": "^admin-corpus$" } } } } }]
+    },
+    {
+      "description": "under nameOnly the filter sees only the name, so a filter on empty matches nothing",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "nameOnly": true, "filter": { "name": "admin-corpus", "empty": false } } } }]
+    },
+    {
+      "description": "an empty filter document is no filter at all",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": {} } } }]
+    },
+    {
+      "description": "a filter that is not a document",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": 5 } } }]
+    },
+    {
+      "description": "an unknown operator in the filter is refused, not answered empty",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "filter": { "name": { "$nosuch": 1 } } } } }]
+    },
+    {
+      "description": "nameOnly that is not a bool or a number",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "nameOnly": "x" } } }]
+    },
+    {
+      "description": "authorizedDatabases is accepted",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "authorizedDatabases": true, "filter": { "name": "admin-corpus" } } } }]
+    },
+    {
+      "description": "authorizedDatabases that is not a bool",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "listDatabases": 1, "authorizedDatabases": "x" } } }]
+    },
+    {
+      "description": "run against a database that is not admin",
+      "ops": [{ "name": "runCommandOnCorpusDb", "arguments": { "command": { "listDatabases": 1 } } }]
+    }
+  ]
+}

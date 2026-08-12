@@ -1,0 +1,79 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "",
+    "`mongosh`'s `db.c.stats()` is this stage, not the `collStats` command, so",
+    "the shell disagreeing with the command about the same collection is a real",
+    "failure mode -- which is why one emitter produces both.",
+    "",
+    "The stage and the command answer a missing namespace differently, and the",
+    "bare spec is a third answer again. All three are here."
+  ],
+  "documents": [
+    { "_id": 1, "a": "0123456789" },
+    { "_id": 2 },
+    { "_id": 3, "a": "0" }
+  ],
+  "cases": [
+    {
+      "description": "a bare spec names the namespace and retrieves nothing",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": {} }] } }]
+    },
+    {
+      "description": "the count section",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "count": {} } }] } }]
+    },
+    {
+      "description": "the storageStats section is the command's reply",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "storageStats": {} } }] } }]
+    },
+    {
+      "description": "both sections, in mongod's order rather than the spec's",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "count": {}, "storageStats": {} } }] } }]
+    },
+    {
+      "description": "storageStats takes a scale of its own",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "storageStats": { "scale": 1024 } } }] } }]
+    },
+    {
+      "description": "a scale of zero is refused with collStats' sentence",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "storageStats": { "scale": 0 } } }] } }]
+    },
+    {
+      "description": "a following stage runs on the document the stage produced",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "count": {} } }, { "$project": { "count": 1, "_id": 0 } }] } }]
+    },
+    {
+      "description": "a following match that excludes it answers nothing",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "count": {} } }, { "$match": { "count": { "$gt": 99 } } }] } }]
+    },
+    {
+      "description": "anywhere but first",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$match": {} }, { "$collStats": {} }] } }]
+    },
+    {
+      "description": "a spec that is not a document",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": 1 }] } }]
+    },
+    {
+      "description": "a section that is not a document",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "count": 1 } }] } }]
+    },
+    {
+      "description": "an unknown section",
+      "ops": [{ "name": "aggregate", "arguments": { "pipeline": [{ "$collStats": { "nosuch": {} } }] } }]
+    },
+    {
+      "description": "a bare spec over a namespace that does not exist answers ok",
+      "ops": [{ "name": "aggregateMissing", "arguments": { "pipeline": [{ "$collStats": {} }] } }]
+    },
+    {
+      "description": "asking for a section over one that does not exist does not",
+      "ops": [{ "name": "aggregateMissing", "arguments": { "pipeline": [{ "$collStats": { "count": {} } }] } }]
+    },
+    {
+      "description": "and the storageStats section names itself in the sentence",
+      "ops": [{ "name": "aggregateMissing", "arguments": { "pipeline": [{ "$collStats": { "storageStats": {} } }] } }]
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "",
+    "`dbStats` reports counters, so most of what it answers is storage-specific:",
+    "how many *bytes* a collection occupies depends on the engine, and no",
+    "comparison across two of them means anything. What does compare is the",
+    "field set, the BSON types, the counters (`collections`, `objects`,",
+    "`indexes`), `dataSize` -- which is the sum of the documents' own BSON sizes",
+    "and came out byte-identical -- and every refusal. Those are what these",
+    "cases assert; record.js masks the rest by type.",
+    "",
+    "The two fields this server does not send at all, `fsUsedSize` and",
+    "`fsTotalSize`, are asserted in one dedicated case rather than in all of",
+    "them, so the divergence is stated once instead of smeared over the suite."
+  ],
+  "documents": [
+    { "_id": 1, "a": "0123456789" },
+    { "_id": 2 },
+    { "_id": 3, "a": "0" }
+  ],
+  "cases": [
+    {
+      "description": "the field set and the counters",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1 } } }]
+    },
+    {
+      "description": "a scale factor divides the sizes and leaves the counters alone",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": 1024 } } }]
+    },
+    {
+      "description": "freeStorage adds three fields",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "freeStorage": 1 } } }]
+    },
+    {
+      "description": "freeStorage 0 adds none of them",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "freeStorage": 0 } } }]
+    },
+    {
+      "description": "a fractional scale is truncated, so 1.5 means 1",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": 1.5 } } }]
+    },
+    {
+      "description": "an explicit null scale means no scaling",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": null } } }]
+    },
+    {
+      "description": "a scale of zero is refused",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": 0 } } }]
+    },
+    {
+      "description": "a scale that truncates to zero is refused for being zero",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": 0.5 } } }]
+    },
+    {
+      "description": "a negative scale is refused",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": -1 } } }]
+    },
+    {
+      "description": "a scale above 2^50 is refused, where collStats saturates",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": 2251799813685248 } } }]
+    },
+    {
+      "description": "a scale of exactly 2^50 is accepted",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": 1125899906842624 } } }]
+    },
+    {
+      "description": "a scale that is not a number",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": "x" } } }]
+    },
+    {
+      "description": "a bool scale, which is not one of the numeric types",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1, "scale": true } } }]
+    },
+    {
+      "description": "the command's own value is ignored, whatever it is",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": "anything" } } }]
+    },
+    {
+      "description": "mongod reports the filesystem and this server does not",
+      "_comment": [
+        "A deliberate red. Zig 0.16 has no portable statfs -- only the Linux",
+        "syscall number, no darwin binding -- and a hand-declared struct whose",
+        "layout is wrong reports a plausible number for how much disk is left,",
+        "which is the one kind of wrong answer a client cannot detect. The",
+        "README says so; this case is where the suite says so."
+      ],
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "dbStats": 1 } } }],
+      "keep_filesystem_fields": true
+    }
+  ]
+}

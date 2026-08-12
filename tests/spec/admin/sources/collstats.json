@@ -1,0 +1,80 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "",
+    "The cases that matter here are the ones where `collStats` disagrees with",
+    "`dbStats` about the same quotient: `avgObjSize` is truncated to an int here",
+    "and left as a double there, and a scaled size is integer-divided here and",
+    "keeps its remainder there. Both are asserted on numbers that compare across",
+    "engines -- `size` is the sum of the documents' own BSON sizes.",
+    "",
+    "The other half is the missing-namespace rule: `ok` with a *smaller*",
+    "document, told apart from an empty collection only by the absence of",
+    "`capped`."
+  ],
+  "documents": [
+    { "_id": 1, "a": "0123456789" },
+    { "_id": 2 },
+    { "_id": 3, "a": "0" }
+  ],
+  "cases": [
+    {
+      "description": "the field set, the count and the truncated average",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll" } } }]
+    },
+    {
+      "description": "an index is counted and named in indexSizes",
+      "ops": [
+        { "name": "createIndex", "arguments": { "keys": { "a": 1 } } },
+        { "name": "runCommand", "arguments": { "command": { "collStats": "coll" } } }
+      ]
+    },
+    {
+      "description": "a scaled size is integer-divided, where dbStats keeps the remainder",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll", "scale": 1024 } } }]
+    },
+    {
+      "description": "a fractional scale truncates before it divides",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll", "scale": 2.5 } } }]
+    },
+    {
+      "description": "a scale above int32 saturates rather than being refused",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll", "scale": 2251799813685248 } } }]
+    },
+    {
+      "description": "a scale of zero is refused with collStats' own sentence",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll", "scale": 0 } } }]
+    },
+    {
+      "description": "the refusal quotes the truncated value, not the one sent",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll", "scale": 0.5 } } }]
+    },
+    {
+      "description": "a negative scale",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll", "scale": -1 } } }]
+    },
+    {
+      "description": "a scale that is not a number",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "coll", "scale": "x" } } }]
+    },
+    {
+      "description": "a collection that does not exist answers ok, without capped",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "no_such_collection" } } }]
+    },
+    {
+      "description": "an emptied collection has capped, which is what tells it apart",
+      "ops": [
+        { "name": "deleteMany", "arguments": { "filter": {} } },
+        { "name": "runCommand", "arguments": { "command": { "collStats": "coll" } } }
+      ]
+    },
+    {
+      "description": "a collection name that is not a string",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": 1 } } }]
+    },
+    {
+      "description": "an empty collection name",
+      "ops": [{ "name": "runCommand", "arguments": { "command": { "collStats": "" } } }]
+    }
+  ]
+}
