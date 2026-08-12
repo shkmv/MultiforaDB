@@ -63,6 +63,32 @@ const builtin = @import("builtin");
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
 
+/// How the data file is made addressable.
+///
+/// `.mmap` is the real thing and the only supported deployment: MAP_SHARED over
+/// the file, so a store lands in the page cache and `msync` publishes a range of
+/// it. Everything else in this file is written against that contract.
+///
+/// `.buffer` satisfies the same contract eagerly -- one heap allocation stands in
+/// for the mapping, and `flush_range` pwrites the range that `msync` would have
+/// published. It exists for wasm32, which has neither mmap nor an MMU: linear
+/// memory *is* the address space, so there is nothing to map a file into.
+///
+/// The substitution is exact rather than approximate, and the reason is worth
+/// stating because it is the whole argument for doing it this way. Nothing here
+/// depends on writeback of a range it never flushed: `sync` flushes
+/// [0, allocated_bytes) and `publish` flushes the watermark slot explicitly, and
+/// recovery is `image + replay(seq > watermark)` under either backing. If
+/// anything `.buffer` is the stricter of the two -- losing the process loses
+/// every page no `publish` covered, which is exactly the power-loss case the step
+/// ordering in `publish` exists for and exactly the case a `kill -9` cannot
+/// produce (see `track_dirty` below).
+///
+/// It is not a deployment. A browser tab is a demonstration surface; nothing
+/// about `.buffer` is a durability guarantee.
+const Backing = enum { mmap, buffer };
+const backing: Backing = if (builtin.cpu.arch.isWasm()) .buffer else .mmap;
+
 /// Test-only: record which pages have been written since the last sync, so a
 /// test can simulate the one failure a `kill -9` cannot produce -- writeback
 /// that never happened.
@@ -86,7 +112,12 @@ const track_dirty = builtin.is_test;
 ///
 /// Off in ReleaseFast so the hot path keeps no extra syscall, on everywhere
 /// else. One mprotect per checkpoint over one range is the whole cost.
-const protect_stable = builtin.mode != .ReleaseFast;
+///
+/// Also off under `.buffer` backing, and not as a concession: page protection is
+/// a property of a mapping, and there is no mapping there to protect. Leaving it
+/// nominally on would report `protect_ok = false` forever, which is the same
+/// weaker test build with a misleading name on it.
+const protect_stable = builtin.mode != .ReleaseFast and backing == .mmap;
 
 pub const page_shift: u6 = 12;
 pub const page_size: usize = 1 << page_shift;
@@ -119,7 +150,17 @@ const grow_chunk_pages: u32 = 2048; // 8 MiB
 /// Address space reserved by default. Reserved, not committed: a PROT_NONE
 /// anonymous NORESERVE mapping is one VMA and zero pages. Sized for the
 /// tens-of-GB target (D3) with room to spare.
-pub const default_reserve_bytes: usize = 64 << 30;
+///
+/// Under `.buffer` backing the reservation is not free: it is a real allocation,
+/// inside a linear memory that wasm32 caps at 4 GiB, so it is a ceiling rather
+/// than headroom -- and 64 GiB does not even fit in a 32-bit `usize`. 256 MiB is
+/// far more than a lesson needs, and reaching the end of it produces
+/// `DatabaseTooLarge` from `grow_to`, which is the existing honest failure rather
+/// than a new one.
+pub const default_reserve_bytes: usize = switch (backing) {
+    .mmap => 64 << 30,
+    .buffer => 256 << 20,
+};
 
 comptime {
     assert(page_size == 4096);
@@ -371,8 +412,8 @@ pub const Pager = struct {
         const existing_len = try file.length(io);
         if (existing_len == 0) created = true;
 
-        const reserve = try reserve_address_space(opts.reserve_bytes);
-        errdefer std.posix.munmap(reserve);
+        const reserve = try reserve_address_space(gpa, opts.reserve_bytes);
+        errdefer release_address_space(gpa, reserve);
 
         var self: Pager = .{
             .gpa = gpa,
@@ -449,7 +490,7 @@ pub const Pager = struct {
         self.free_hold.deinit(self.gpa);
         self.free_pending.deinit(self.gpa);
         if (track_dirty) self.dirty.deinit(self.gpa);
-        std.posix.munmap(self.reserve);
+        release_address_space(self.gpa, self.reserve);
         self.file.close(self.io);
         self.gpa.free(self.path);
     }
@@ -871,16 +912,41 @@ pub const Pager = struct {
 
     // -- durability ---------------------------------------------------------
 
+    /// Publish `[start, end)` of the image to the file.
+    ///
+    /// Under `.mmap` the bytes are already in the page cache and this is the
+    /// barrier that orders them against what comes next. Under `.buffer` the
+    /// bytes have been nowhere but the heap and this is the write itself. Either
+    /// way the postcondition callers rely on is the same one: on return, that
+    /// range is in the file. The caller still has to `file.sync` for the inode.
+    ///
+    /// Callers pass the range they *mean*, in bytes. Widening it to `map_align` is
+    /// done here, in the one arm that needs it: `msync` requires a page-aligned
+    /// address, and that is a property of the mapping rather than of the data.
+    /// Rounding at the call sites instead put the same arithmetic in three places
+    /// and leaked it into a backing with no such constraint -- which is how
+    /// publishing a 32-byte header came to write 64 KiB.
+    fn flush_range(self: *Pager, start: usize, end: usize) !void {
+        assert(start <= end);
+        assert(end <= self.reserve.len);
+        if (end == start) return;
+        switch (backing) {
+            .mmap => {
+                const lo = std.mem.alignBackward(usize, start, map_align);
+                const hi = @min(std.mem.alignForward(usize, end, map_align), self.reserve.len);
+                try std.posix.msync(@alignCast(self.reserve[lo..hi]), std.posix.MSF.SYNC);
+            },
+            .buffer => try self.file.writePositionalAll(self.io, self.reserve[start..end], start),
+        }
+    }
+
     /// Flush every allocated page and the inode. Only the checkpoint calls
     /// this: between checkpoints dirty pages may sit in the page cache
     /// indefinitely, because recovery is `image + replay(seq > watermark)` and
     /// the image's pages are never written *differently*. That is what keeps
     /// the write path at exactly one fsync — the WAL's (PLAN amendment A1).
     pub fn sync(self: *Pager) !void {
-        const len = std.mem.alignForward(usize, @intCast(self.allocated_bytes()), map_align);
-        if (len > 0) {
-            try std.posix.msync(self.reserve[0..len], std.posix.MSF.SYNC);
-        }
+        try self.flush_range(0, @intCast(self.allocated_bytes()));
         try self.file.sync(self.io);
         if (track_dirty) {
             self.dirty_lock.lockUncancelable(self.io);
@@ -902,8 +968,7 @@ pub const Pager = struct {
         // can tell the difference between a belt that is working and one that is
         // silently doing nothing. std.posix has no mprotect wrapper in Zig 0.16,
         // hence the libc call.
-        const rc = std.c.mprotect(@ptrCast(@alignCast(self.reserve.ptr + first)), end - first, .{ .READ = true });
-        self.protect_ok = rc == 0;
+        self.protect_ok = self.protect_range(first, end, .read_only);
     }
 
     /// Lift the protection over a range that is about to leave the image --
@@ -912,7 +977,35 @@ pub const Pager = struct {
         if (!protect_stable) return;
         const first = std.mem.alignBackward(usize, @as(usize, first_page) << page_shift, map_align);
         const end = std.mem.alignForward(usize, @as(usize, first_page + pages) << page_shift, map_align);
-        _ = std.c.mprotect(@ptrCast(@alignCast(self.reserve.ptr + first)), end - first, .{ .READ = true, .WRITE = true });
+        _ = self.protect_range(first, end, .read_write);
+    }
+
+    /// Set hardware protection over `[first, end)`, reporting whether it took.
+    ///
+    /// Behind a `switch` on `backing` rather than an early return so the `.buffer`
+    /// build never analyses the libc call at all: `std.c.mprotect` drags in a
+    /// libc dependency that a freestanding wasm link has no way to satisfy.
+    const ProtectMode = enum { read_only, read_write };
+
+    fn protect_range(self: *Pager, first: usize, end: usize, mode: ProtectMode) bool {
+        switch (backing) {
+            .mmap => {
+                const prot: std.c.PROT = switch (mode) {
+                    .read_only => .{ .READ = true },
+                    .read_write => .{ .READ = true, .WRITE = true },
+                };
+                // `map_align` is the alignment `std.c.mprotect` demands, and
+                // annotating it here is what carries it through: an
+                // `*anyopaque` is align 1, so declaring the pointer that way
+                // threw the reservation's alignment away and the call would not
+                // compile. Both callers align `first` to `map_align` before
+                // asking, so the cast is sound rather than hopeful.
+                const base: [*]align(map_align) u8 = @alignCast(self.reserve.ptr + first);
+                const ptr: *align(map_align) anyopaque = @ptrCast(base);
+                return std.c.mprotect(ptr, end - first, prot) == 0;
+            },
+            .buffer => return false,
+        }
     }
 
     /// Test-only: overwrite, in the *file*, every page written since the last
@@ -990,15 +1083,37 @@ pub const Pager = struct {
 
         const off: usize = @as(usize, self.mapped_pages) << page_shift;
         const len: usize = @intCast(new_len - (@as(u64, self.mapped_pages) << page_shift));
-        _ = try std.posix.mmap(
-            @alignCast(self.reserve.ptr + off),
-            len,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .SHARED, .FIXED = true },
-            self.file.handle,
-            off,
-        );
+        try self.map_file_range(off, len);
         self.mapped_pages = new_pages;
+    }
+
+    /// Make `[off, off + len)` of the file readable and writable at
+    /// `reserve[off..]`. The file is already long enough to cover it: `grow_to`
+    /// extends first, and that order is the point.
+    ///
+    /// Under `.buffer` the mapping cannot be established, only imitated, so the
+    /// file's current contents are read in. A range past the end of what the file
+    /// actually holds reads short, and the remainder is zeroed -- which is what a
+    /// mapping over a freshly extended (sparse) file would have shown. On the
+    /// growth path that is the entire range; on open it is the part of an existing
+    /// database that the chunking rounded up to.
+    fn map_file_range(self: *Pager, off: usize, len: usize) !void {
+        switch (backing) {
+            .mmap => _ = try std.posix.mmap(
+                @alignCast(self.reserve.ptr + off),
+                len,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .SHARED, .FIXED = true },
+                self.file.handle,
+                off,
+            ),
+            .buffer => {
+                const dest = self.reserve[off..][0..len];
+                const got = try self.file.readPositionalAll(self.io, dest, off);
+                assert(got <= len);
+                @memset(dest[got..], 0);
+            },
+        }
     }
 
     fn file_pages_bytes(self: *const Pager) u64 {
@@ -1146,9 +1261,7 @@ pub const Pager = struct {
         std.mem.writeInt(u64, b[wm_hashed_len..][0..8], header_hash(b[0..wm_hashed_len]), .little);
 
         const off = @as(usize, slot) << page_shift;
-        const end = std.mem.alignForward(usize, off + page_size, map_align);
-        const start = std.mem.alignBackward(usize, off, map_align);
-        try std.posix.msync(@alignCast(self.reserve[start..end]), std.posix.MSF.SYNC);
+        try self.flush_range(off, off + page_size);
         try self.file.sync(self.io);
         // Deliberately does *not* clear the dirty record. After a correct
         // publish the only page left in it is this slot, which this msync just
@@ -1335,6 +1448,25 @@ pub const Pager = struct {
 
     // -- header -------------------------------------------------------------
 
+    /// Identify the file, and make that identification reach the file immediately.
+    ///
+    /// The flush is not belt and braces, and it is the one place the two backings
+    /// were *not* interchangeable until it existed. Under `.mmap` a store into a
+    /// MAP_SHARED page is already visible to anything that later reads the file --
+    /// same page cache -- so the header was legible from the moment it was written,
+    /// with no `msync` involved. Under `.buffer` an unflushed page has been nowhere
+    /// but the heap.
+    ///
+    /// That gap is reachable and not obscure. A database created and then lost
+    /// before its first checkpoint -- no publish, so `sync` never ran -- came back
+    /// with a zeroed header and `error.InvalidDataFile`, which ground rule 4 says
+    /// must never happen: the database must always open. Everything *else* written
+    /// before a publish is legitimately disposable, because with no watermark the
+    /// log is the whole truth and replay rebuilds the slab and the trees from it.
+    /// The header is the exception, because it is what makes the file readable at
+    /// all rather than something the log can reconstruct.
+    ///
+    /// One page, once, when the file is created.
     fn write_header(self: *Pager) !void {
         const h = self.page_mut(page_header);
         @memset(h, 0);
@@ -1343,6 +1475,7 @@ pub const Pager = struct {
         h[5] = page_shift;
         std.mem.writeInt(u128, h[8..24], self.uuid, .little);
         std.mem.writeInt(u64, h[24..32], header_hash(h[0..header_hashed_len]), .little);
+        try self.flush_range(0, page_size);
     }
 
     fn read_header(self: *Pager) !void {
@@ -1369,25 +1502,51 @@ fn header_hash(b: []const u8) u64 {
 /// NORESERVE is one VMA and zero pages, and is not charged even under strict
 /// overcommit. Nothing is mapped to the file yet, so nothing here can fault.
 ///
+/// Under `.buffer` there is no such thing as reserving without committing, so
+/// this is the commitment: one zeroed allocation, which is what a fresh
+/// anonymous mapping reads as anyway.
+///
 /// Halves on refusal rather than failing outright, so a container with a tight
 /// address-space limit still opens — with a smaller ceiling, which `grow_to`
-/// reports as DatabaseTooLarge if it is ever actually reached.
-fn reserve_address_space(want: usize) ![]align(map_align) u8 {
+/// reports as DatabaseTooLarge if it is ever actually reached. The floor is a
+/// proportion of the request rather than a fixed 1 GiB: under `.buffer` the
+/// request itself may be well under that, and halving from 256 MiB down to 1 GiB
+/// never terminates.
+fn reserve_address_space(gpa: std.mem.Allocator, want: usize) ![]align(map_align) u8 {
+    const floor = @min(@as(usize, 1) << 30, std.mem.alignForward(usize, want, map_align));
     var len = std.mem.alignForward(usize, want, map_align);
     while (true) {
-        if (std.posix.mmap(
+        if (reserve_once(gpa, len)) |m| {
+            return m;
+        } else |err| {
+            if (len <= floor) return err;
+            len /= 2;
+        }
+    }
+}
+
+fn reserve_once(gpa: std.mem.Allocator, len: usize) ![]align(map_align) u8 {
+    switch (backing) {
+        .mmap => return std.posix.mmap(
             null,
             len,
             .{}, // PROT_NONE
             .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true },
             -1,
             0,
-        )) |m| {
-            return m;
-        } else |err| {
-            if (len <= 1 << 30) return err;
-            len /= 2;
-        }
+        ),
+        .buffer => {
+            const buf = try gpa.alignedAlloc(u8, comptime .fromByteUnits(map_align), len);
+            @memset(buf, 0);
+            return buf;
+        },
+    }
+}
+
+fn release_address_space(gpa: std.mem.Allocator, reserve: []align(map_align) u8) void {
+    switch (backing) {
+        .mmap => std.posix.munmap(reserve),
+        .buffer => gpa.free(reserve),
     }
 }
 
@@ -2369,4 +2528,54 @@ test "an empty file is treated as absent, not as corruption" {
     }
     tp.pager = try Pager.open(testing.allocator, io, path, .{ .uuid = 7, .reserve_bytes = 64 << 20 });
     try testing.expect(tp.pg().fresh);
+}
+
+test "a created file is identifiable before it has ever been synced" {
+    // The header has to be *in the file* as soon as the file exists, not merely in
+    // whatever stands in for the mapping. A database created and then lost before
+    // its first checkpoint -- no publish, so `sync` never ran -- must still open.
+    //
+    // Honest about its own reach: **this test cannot fail under `.mmap`**, because a
+    // MAP_SHARED store is already visible to a reader of the file and the header is
+    // in it whether or not anything flushed. Mutation-checked and confirmed vacuous
+    // here -- removing the flush from `write_header` leaves the native suite green.
+    //
+    // It is kept for two reasons: it states the requirement at the code it applies
+    // to, and it would still catch `write_header` being dropped or reordered, which
+    // breaks both backings. The guard that actually bites is in
+    // web/tools/shim-test.js, which runs the `.buffer` backing; the bug this
+    // describes was found there, as `error.InvalidDataFile` from a browser tab after
+    // killing a database that had never checkpointed.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tp = try TmpPager.init(io, 64 << 20);
+    defer tp.deinit();
+    const path = try testing.allocator.dupe(u8, tp.path);
+    defer testing.allocator.free(path);
+
+    // Nothing is written, nothing is synced, and the pager is abandoned rather than
+    // closed cleanly -- the pages are simply dropped, as a power loss would.
+    tp.close();
+
+    // Read the header out of the file itself, bypassing the pager entirely: asking
+    // the pager would let a value that never left memory answer for one on disk.
+    var head: [32]u8 = undefined;
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+        defer f.close(io);
+        const got = try f.readPositionalAll(io, &head, 0);
+        try testing.expectEqual(@as(usize, 32), got);
+    }
+    try testing.expectEqual(magic, std.mem.readInt(u32, head[0..4], .little));
+    try testing.expectEqual(format_version, head[4]);
+    try testing.expectEqual(@as(u128, 7), std.mem.readInt(u128, head[8..24], .little));
+
+    // And the pager agrees, which is the property a caller actually depends on.
+    tp.pager = try Pager.open(testing.allocator, io, path, .{
+        .uuid = 7,
+        .reserve_bytes = 64 << 20,
+    });
+    try testing.expect(!tp.pg().fresh);
 }

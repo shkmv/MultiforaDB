@@ -55,6 +55,13 @@ pub const record_type_index_drop: u8 = 4;
 /// collections -- so its `db` and `coll` are empty and `apply_record` is the
 /// only thing that reads its payload.
 pub const record_type_session: u8 = 5;
+/// A dropped collection, and a dropped database. Neither used to be logged at
+/// all, so a drop was announced to the client and then undone by the next
+/// replay: the collection came back with every document in it. The record
+/// carries only the namespace -- `coll` is empty for a database drop, which is
+/// what tells the two apart on the way back in.
+pub const record_type_drop_collection: u8 = 6;
+pub const record_type_drop_database: u8 = 7;
 
 pub const header_len: usize = 24; // per-record: len + hash + seq + type + reserved
 pub const block_header_len: usize = 16; // block: total + hash + codec + reserved
@@ -404,6 +411,20 @@ pub const Log = struct {
         seq: u64,
     ) !void {
         try self.append(record_type_index_drop, db, coll, doc, seq);
+    }
+
+    /// A namespace that no longer exists. The payload is an empty document:
+    /// the namespace in the header is the whole record, and `coll` being empty
+    /// is what makes it a database drop rather than a collection one.
+    pub fn append_drop(
+        self: *Log,
+        db: []const u8,
+        coll: []const u8,
+        doc: []const u8,
+        seq: u64,
+    ) !void {
+        const rtype = if (coll.len == 0) record_type_drop_database else record_type_drop_collection;
+        try self.append(rtype, db, coll, doc, seq);
     }
 
     fn append(

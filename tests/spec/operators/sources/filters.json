@@ -1,0 +1,178 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "What a *filter* may be. Every case here answered `ok: 1` with an empty",
+    "result before: an operator this server had never heard of, an operator it",
+    "has but handed the wrong operand, and a real MongoDB operator it does not",
+    "implement all reported themselves as 'no documents match'.",
+    "",
+    "That is the worst shape a wrong answer can take -- a client cannot tell it",
+    "from the truth -- and it lived in the shared query path, so `find`,",
+    "`count`, `distinct`, `delete`, `update`, `findAndModify` and `$match` all",
+    "said it. PLAN §6 recorded it against `distinct` and noted it was one fix",
+    "for every command.",
+    "",
+    "The cases whose expectation is an error are recorded from mongod; the",
+    "operators mongod implements and this server does not are NOT here, because",
+    "mongod answers those and a corpus that recorded the answer would be red",
+    "forever. They are refused deliberately (amendment A6) and written down in",
+    "PLAN §6 instead.",
+    "",
+    "`{$regex: 5}` was authored here and removed: EJSON reads `$regex` as a",
+    "BSONRegExp wrapper, so the case cannot survive the round trip through the",
+    "recorded file. The README warns about exactly this collision. A unit test",
+    "in query.zig covers that refusal instead."
+  ],
+  "documents": [
+    { "_id": 1, "a": 3, "s": "x" },
+    { "_id": 2, "a": 7, "s": "y" },
+    { "_id": 3, "a": [1, 2] },
+    { "_id": 4 }
+  ],
+  "cases": [
+    {
+      "description": "an unknown operator under a field",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$bogus": 1 } } }
+    },
+    {
+      "description": "an unknown operator at the top level",
+      "operation": "find",
+      "arguments": { "filter": { "$bogus": 1 } }
+    },
+    {
+      "description": "an unknown operator inside $or",
+      "operation": "find",
+      "arguments": { "filter": { "$or": [{ "a": { "$bogus": 1 } }] } }
+    },
+    {
+      "description": "an unknown operator inside $not",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$not": { "$bogus": 1 } } } }
+    },
+    {
+      "description": "an unknown operator inside $elemMatch",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$elemMatch": { "$bogus": 1 } } } }
+    },
+    {
+      "description": "an unknown operator beside a known one",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": 1, "$bogus": 1 } } }
+    },
+    {
+      "_comment": ["The first key decides: with `$gt` first this is operators, and `b` is one of them."],
+      "description": "a field name among the operators",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": 1, "b": 2 } } }
+    },
+    {
+      "_comment": ["With the field name first it is a document to compare against, and matches nothing."],
+      "description": "an operator among the field names",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "b": 2, "$gt": 1 } } }
+    },
+    {
+      "description": "an empty document is a value, not an empty set of operators",
+      "operation": "find",
+      "arguments": { "filter": { "a": {} } }
+    },
+    {
+      "description": "$and handed something that is not an array",
+      "operation": "find",
+      "arguments": { "filter": { "$and": 5 } }
+    },
+    {
+      "description": "$and handed an empty array",
+      "operation": "find",
+      "arguments": { "filter": { "$and": [] } }
+    },
+    {
+      "description": "$nor handed an empty array",
+      "operation": "find",
+      "arguments": { "filter": { "$nor": [] } }
+    },
+    {
+      "description": "$or handed an array of non-documents",
+      "operation": "find",
+      "arguments": { "filter": { "$or": [5] } }
+    },
+    {
+      "description": "$not handed a value",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$not": 5 } } }
+    },
+    {
+      "description": "$in handed something that is not an array",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$in": 5 } } }
+    },
+    {
+      "description": "$nin handed something that is not an array",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$nin": 5 } } }
+    },
+    {
+      "description": "$size handed something that is not a number",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$size": "x" } } }
+    },
+    {
+      "_comment": ["Parsed and ignored -- it carries no predicate, and reading it as an unknown operator made the whole filter match nothing."],
+      "description": "$comment beside a predicate",
+      "operation": "find",
+      "arguments": { "filter": { "a": 3, "$comment": "why" } }
+    },
+    {
+      "description": "$comment alone",
+      "operation": "find",
+      "arguments": { "filter": { "$comment": "why" } }
+    },
+    {
+      "description": "$comment under a field is not the top-level one",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$comment": "why" } } }
+    },
+    {
+      "description": "an unknown operator is refused by count as well",
+      "operation": "countDocuments",
+      "arguments": { "filter": { "a": { "$bogus": 1 } } }
+    },
+    {
+      "description": "an unknown operator is refused by distinct as well",
+      "operation": "distinct",
+      "arguments": { "fieldName": "a", "filter": { "a": { "$bogus": 1 } } }
+    },
+    {
+      "description": "an unknown operator is refused by deleteMany as well",
+      "operation": "deleteMany",
+      "arguments": { "filter": { "a": { "$bogus": 1 } } }
+    },
+    {
+      "description": "an unknown operator is refused by updateMany as well",
+      "operation": "updateMany",
+      "arguments": { "filter": { "a": { "$bogus": 1 } }, "update": { "$set": { "z": 1 } } }
+    },
+    {
+      "description": "an unknown operator is refused by findOneAndDelete as well",
+      "operation": "findOneAndDelete",
+      "arguments": { "filter": { "a": { "$bogus": 1 } } }
+    },
+    {
+      "description": "an unknown operator in a $pull condition",
+      "operation": "updateOne",
+      "arguments": { "filter": { "_id": 3 }, "update": { "$pull": { "a": { "$bogus": 1 } } } }
+    },
+    {
+      "_comment": ["A $pull condition takes both grammars: a field-level operator and a top-level one."],
+      "description": "a comparison in a $pull condition",
+      "operation": "updateOne",
+      "arguments": { "filter": { "_id": 3 }, "update": { "$pull": { "a": { "$gt": 1 } } } }
+    },
+    {
+      "description": "a logical operator in a $pull condition",
+      "operation": "updateOne",
+      "arguments": { "filter": { "_id": 3 }, "update": { "$pull": { "a": { "$or": [{ "b": 1 }] } } } }
+    }
+  ]
+}

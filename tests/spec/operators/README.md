@@ -65,9 +65,15 @@ Recorded against mongod 8.3.7. Green:
 array-ops.json         26 pass   0 fail   0 skip
 pipeline.json          23 pass   0 fail   0 skip
 current-date.json      11 pass   0 fail   0 skip
-modifiers.json         14 pass   0 fail   0 skip
+modifiers.json         23 pass   0 fail   0 skip
 numeric.json           21 pass   0 fail   0 skip
-push-modifiers.json    21 pass   0 fail   0 skip
+push-modifiers.json    36 pass   0 fail   0 skip
+paths.json             27 pass   0 fail   0 skip
+filters.json           28 pass   0 fail   0 skip
+brackets.json          25 pass   0 fail   0 skip
+projection.json         9 pass   0 fail   0 skip
+types.json             31 pass   0 fail   0 skip
+batches.json            6 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -100,6 +106,9 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `$pullAll` with a non-array argument | BadValue (2) |
 | `$push` modifiers without `$each` | **not modifiers at all** — `{$slice: 1}` is pushed as a value |
 | `$push` modifier order | insert at `$position`, then `$sort` the whole array, then `$slice` |
+| a `$sort` pattern | may name **any number** of fields, dotted ones included, and ties fall through to the next |
+| a `$sort` direction | exactly 1 or -1 — `2` is refused, where a *key pattern* takes it as a direction |
+| a malformed `$push` modifier | refused **before the scan**: a filter matching nothing is still an error |
 | `$position` negative | counted from the end |
 | `$currentDate` with `false` | still writes a date; the boolean's value is ignored |
 | `$currentDate` with anything but a bool or `{$type: date\|timestamp}` | BadValue (2) |
@@ -110,6 +119,38 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `$match`, `$group`, `$sort`, `$unwind` in an update | InvalidOptions (72) — real stages, refused *here* |
 | a name that is no stage at all | 40324; two stages in one array element, 40323 |
 | `arrayFilters` beside a pipeline | FailedToParse (9) |
+| a numeric segment over a **missing** field | creates a *document* keyed `"0"` — a path never brings an array into being |
+| a segment below a scalar, a null, or an array element that is one | PathNotViable (28), for every operator that creates |
+| the same below an index **past the end** of an array | a legal creation — the nulls it pads with are made, not found |
+| a numeric segment below an array element that is an array | indexes the inner array, padding it if need be |
+| `$unset` and `$setOnInsert` below a scalar | no-op — they do not create, so they do not refuse |
+| an unknown operator in a filter | **BadValue (2)**, at parse time — an error over an empty collection too |
+| the same at a filter's top level | a longer sentence, pointing at `$getField` |
+| a malformed operand (`$in: 5`, `$size: "x"`, `$not: 5`, `$and: []`) | refused, each with its own sentence |
+| a regex as the operand of `$lt`/`$gt` | refused — there is no order on patterns |
+| `{a: {}}` | a *value* to compare against, not an empty set of operators |
+| which document is operators | **the first key decides**, as it does for an update document |
+| `$comment` | parsed and ignored at the top level; an unknown operator under a field |
+| a `$pull` condition | takes both grammars — `{$gt: 1}` against the element, `{$or: [...]}` against it as a document |
+| `$lt`/`$lte`/`$gt`/`$gte` | **type-bracketed** — only values of the operand's own type, never the whole BSON order |
+| `{a: {$lte: null}}` and `{a: {$gte: null}}` | match an explicit null **and** a missing field; the strict two match nothing |
+| `{a: {$gte: MinKey()}}` | matches everything, missing fields included — minKey and maxKey are outside the brackets |
+| a comparison against NaN | matches nothing; `$lte`/`$gte` match a stored NaN, because they include equality |
+| `$not` over a comparison | keeps the types the comparison never looked at — the complement is over *every* document |
+| equality and sorting | **not** bracketed: both still use the whole canonical order |
+| `{_id: 1}` as a whole projection | an **inclusion** of only `_id` — the `_id` flag decides when nothing else is named |
+| `{_id: 0}` as a whole projection | an exclusion of `_id`, keeping everything else |
+| `{}` | the whole document |
+| `$type` | an alias, a numeric code, or an array of either; `"number"` covers every numeric type, decimal included |
+| `$type: "null"` | the explicit null only — a missing field is not one |
+| `$type: 0` | refused, and the sentence tells you to use `{$exists: false}` |
+| `$type: []` | **FailedToParse (9)**, and `$type: true` is **TypeMismatch (14)** — the two refusals here that are not BadValue |
+| `$mod` | exactly two numbers, both **truncated** toward zero, remainder signed like the dividend |
+| `$mod: [0, ...]` | "divisor cannot be 0"; one element, three, or a string each get their own sentence |
+| a malformed **operand** | refused before the scan, like `$push`'s modifiers — eight of them: `$pop`, `$pullAll`, `$addToSet`'s `$each`, `$currentDate`, `$inc`, `$mul`, `$rename` |
+| a non-numeric *field* under `$inc` | still judged where it is applied — that one needs the document |
+| `ordered` (**default true**) | an ordered batch **stops at its first failing statement**; an unordered one runs the rest |
+| a malformed statement in a batch | `ok: 1` with a per-statement `writeErrors` entry, not a command error |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline

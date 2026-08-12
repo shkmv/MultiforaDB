@@ -12,6 +12,7 @@
 const std = @import("std");
 const bson = @import("bson.zig");
 const query = @import("query.zig");
+const assert = @import("assert.zig").assert;
 
 pub const UpdateError = error{
     ImmutableId,
@@ -32,6 +33,10 @@ pub const UpdateError = error{
     BadPopArgument,
     /// `$pullAll` by something that is not an array of values.
     PullAllNeedsArray,
+    /// `$pull` handed a condition the query engine refuses. The condition is a
+    /// query, so it is judged by the query engine's rules and reported with
+    /// its vocabulary -- `opts.filter_diag` carries which.
+    BadPullCondition,
     /// `$each` that is not an array.
     BadEach,
     /// A name that is not in the operator table. mongod's `FailedToParse` (9),
@@ -47,9 +52,26 @@ pub const UpdateError = error{
     /// `$currentDate` handed something that is neither a bool nor a document.
     BadCurrentDateOperand,
     /// A `$push` modifier that is unknown, or whose operand is not what it
-    /// takes: `$slice`/`$position` want a number, `$sort` a number or a
-    /// one-field document.
+    /// takes: `$slice` and `$position` want a number.
     BadPushModifier,
+    /// `$push`'s `$sort` handed something that is neither a number nor a
+    /// document. mongod has six sentences for a bad `$sort` and they are six
+    /// errors here, because each names a different mistake and a client
+    /// reading one of them is being told which.
+    BadPushSortOperand,
+    /// `$sort: <n>` where `n` is not exactly 1 or -1. `2` is refused, where a
+    /// *key pattern* would take it as a direction -- measured, and the two
+    /// rules genuinely differ.
+    BadPushSortWhole,
+    /// `$sort: {}`. A sort pattern names fields; an empty one names none.
+    EmptySortPattern,
+    /// `$sort: {"": 1}`.
+    EmptySortField,
+    /// `$sort: {"p..q": 1}` or `{"p.": 1}` -- a dotted field with an empty
+    /// part. Distinct from `EmptySortField`: mongod names the offending field.
+    DottedSortFieldEmptyPart,
+    /// `$sort: {a: <n>}` where `n` is not exactly 1 or -1.
+    BadSortElementValue,
     /// A path segment that is not a field to create: a non-numeric name
     /// applied to an array, or any name applied to a scalar element a
     /// positional segment selected. mongod's `PathNotViable`.
@@ -75,6 +97,23 @@ pub const UpdateError = error{
     EmptyArrayFilter,
     /// An array filter whose top-level fields name two different identifiers.
     MultipleArrayFilterIdentifiers,
+    /// A `$`-prefixed name at the top of an array filter that is no operator
+    /// at all. mongod's sentence names it and suggests `$getField`; `$not` has
+    /// a sentence of its own pointing at `$nor`.
+    UnknownArrayFilterOperator,
+    /// `$expr`, `$where` or `$text` in an array filter: real operators, refused
+    /// *here*. `$expr` answers 224 where the other two answer 2 -- measured,
+    /// and the reason the name travels with the error.
+    ArrayFilterOperatorNotAllowed,
+    /// `$and`/`$or`/`$nor` in an array filter handed something that is not an
+    /// array, an empty one, or an array holding a non-document. Three
+    /// sentences, one per mistake, each naming the operator.
+    ArrayFilterOperandNotArray,
+    ArrayFilterOperandEmpty,
+    ArrayFilterBranchNotDocument,
+    /// Logical operators nested deeper than this file walks. mongod has its own
+    /// (much larger) depth limit; this is a bound, not a rule copied from it.
+    ArrayFilterTooDeep,
     /// A positional segment whose array is absent from the document. Array
     /// updates address what is there; unlike `$set` on a plain path, they do
     /// not bring it into being.
@@ -90,6 +129,10 @@ pub const UpdateError = error{
     /// path names an element rather than a field.
     RenameDynamicSource,
     RenameDynamicDestination,
+    /// `$rename` whose destination is not a field name at all. Measured:
+    /// mongod refuses it before the scan, where this server accepted it and
+    /// renamed nothing.
+    RenameDestinationNotString,
     OutOfMemory,
 };
 
@@ -137,6 +180,11 @@ pub const Options = struct {
     /// `ttl_sweep` and the cursor sweep already use.
     now_ms: i64 = 0,
     diag: ?*Diagnostic = null,
+    /// Where a refused `$pull` condition writes what was wrong with it. A
+    /// second diagnostic because it is a *filter*'s vocabulary, not an
+    /// update's, and `commands.zig` renders it with the same table every other
+    /// refused filter goes through.
+    filter_diag: ?*query.FilterDiagnostic = null,
 };
 
 const max_path_segments = 16;
@@ -254,8 +302,36 @@ pub fn validate(update: []const bson.Pair, opts: Options) UpdateError!void {
             return error.ModifierNeedsFields;
         };
         const rename = std.mem.eql(u8, op.key, "$rename");
+        const push = std.mem.eql(u8, op.key, "$push");
+        const pull = std.mem.eql(u8, op.key, "$pull");
         for (ops) |p| {
             try note_written(&written, p.key, opts);
+            // Every operand shape that can be judged without a document is
+            // judged here, for the reason `$push`'s modifiers already were:
+            // mongod parses the whole update before it looks for a match, so
+            // `{$pop: {a: 5}}` against a filter matching nothing is still an
+            // error where this server answered ok: 1 with n: 0. Eight shapes,
+            // measured; the rules are the ones `apply` enforces when a
+            // document *is* matched, which is why they name the same errors.
+            try validate_operand(op.key, p, opts);
+            // A `$pull` condition is a query, and an unknown operator in one
+            // used to remove nothing and answer ok -- the update-side spelling
+            // of the same silent wrong answer `find` had.
+            if (pull) {
+                var fd: query.FilterDiagnostic = .{};
+                query.validate_pull_condition(p.value, opts.filter_diag orelse &fd) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.BadFilter => return error.BadPullCondition,
+                };
+            }
+            // `$push`'s modifiers are judged here, not where they are applied:
+            // mongod parses the whole update document before it looks for a
+            // document, so `{$each: [], $sort: {}}` against a filter that
+            // matches nothing is still an error. Measured, and the reason a
+            // no-match update used to answer ok: 1 to a malformed `$sort`.
+            if (push and each_of(p.value) != null) {
+                _ = try parse_push_modifiers(p.value.doc, opts, p.key);
+            }
             if (rename and p.value == .string) try note_written(&written, p.value.string, opts);
             if (rename) {
                 if (has_positional(p.key)) {
@@ -275,6 +351,67 @@ pub fn validate(update: []const bson.Pair, opts: Options) UpdateError!void {
         if (f.used) continue;
         note(opts.diag, "", f.ident);
         return error.UnusedArrayFilter;
+    }
+}
+
+/// The operand shapes an operator refuses whatever document it is handed.
+///
+/// Deliberately only the document-independent half: `$inc` against a
+/// non-numeric *field* needs the document and stays where it is applied, while
+/// `$inc` by a non-numeric *operand* is wrong before anything is read. The
+/// same split mongod makes.
+fn validate_operand(op_name: []const u8, p: bson.Pair, opts: Options) UpdateError!void {
+    const Op = enum { pop, pull_all, add_to_set, current_date, inc, mul, rename, other };
+    const which: Op = if (std.mem.eql(u8, op_name, "$pop"))
+        .pop
+    else if (std.mem.eql(u8, op_name, "$pullAll"))
+        .pull_all
+    else if (std.mem.eql(u8, op_name, "$addToSet"))
+        .add_to_set
+    else if (std.mem.eql(u8, op_name, "$currentDate"))
+        .current_date
+    else if (std.mem.eql(u8, op_name, "$inc"))
+        .inc
+    else if (std.mem.eql(u8, op_name, "$mul"))
+        .mul
+    else if (std.mem.eql(u8, op_name, "$rename"))
+        .rename
+    else
+        .other;
+    switch (which) {
+        .other => {},
+        .pop => {
+            if (!p.value.is_number()) {
+                note(opts.diag, p.key, "");
+                return error.BadPopArgument;
+            }
+            const n = p.value.as_f128();
+            if (n != 1 and n != -1) {
+                note(opts.diag, p.key, "");
+                return error.BadPopArgument;
+            }
+        },
+        .pull_all => if (p.value != .array) {
+            if (opts.diag) |d| d.* = .{ .path = p.key, .other = p.value.type_name() };
+            return error.PullAllNeedsArray;
+        },
+        .add_to_set => if (each_of(p.value)) |each| {
+            if (each != .array) {
+                note(opts.diag, p.key, "$addToSet");
+                return error.BadEach;
+            }
+        },
+        .current_date => _ = try current_date_kind(p.value, opts, p.key),
+        // The operator's own name travels with the refusal: mongod says
+        // "increment" for one and "multiply" for the other.
+        .inc, .mul => if (!p.value.is_number()) {
+            note(opts.diag, p.key, op_name);
+            return error.NotNumericOperand;
+        },
+        .rename => if (p.value != .string) {
+            note(opts.diag, p.key, "");
+            return error.RenameDestinationNotString;
+        },
     }
 }
 
@@ -348,22 +485,55 @@ fn prefix_of(a: []const u8, b: []const u8) ?[]const u8 {
     return short;
 }
 
-/// Read each array filter's identifier off its top-level field names.
+/// What a name at the top of an array filter is, before anything is bound.
+///
+/// The whole point of the table is that an array filter is a *query*, and a
+/// query's top level may hold operators as well as fields. This file used to
+/// read the identifier off top-level names alone, which made every one of
+/// these a `BadArrayFilterIdentifier` -- including the three mongod descends
+/// into to find the identifier written inside them.
+const FilterKey = enum {
+    /// A field name. The identifier is the part before its first dot.
+    field,
+    /// `$and`/`$or`/`$nor`: walked into, and kept in the predicate.
+    logical,
+    /// `$comment`: carries no identifier and no meaning. mongod ignores it --
+    /// measured, beside a field that does bind one -- so it is dropped rather
+    /// than handed to a matcher that has never heard of it.
+    comment,
+    /// A real operator that this context refuses: `$expr`, `$where`, `$text`.
+    not_allowed,
+    /// Everything else `$`-prefixed.
+    unknown,
+};
+
+fn classify_filter_key(key: []const u8) FilterKey {
+    if (key.len == 0 or key[0] != '$') return .field;
+    const logical = [_][]const u8{ "$and", "$or", "$nor" };
+    for (logical) |name| if (std.mem.eql(u8, key, name)) return .logical;
+    if (std.mem.eql(u8, key, "$comment")) return .comment;
+    const not_allowed = [_][]const u8{ "$expr", "$where", "$text" };
+    for (not_allowed) |name| if (std.mem.eql(u8, key, name)) return .not_allowed;
+    return .unknown;
+}
+
+/// How deep `$and`/`$or`/`$nor` may nest in one array filter. mongod's own
+/// limit is far larger; this is a bound so the walk below cannot recurse on
+/// client input without one, and no filter anybody writes comes near it.
+const max_filter_depth = 16;
+
+/// Read each array filter's identifier off the field names it holds, at the
+/// top level or inside a logical operator.
 ///
 /// `{"i.b": 3}` binds `i`; `{"i.b": 3, "i.c": 1}` also binds `i` and is legal;
-/// `{"i.b": 3, "j.b": 1}` names two and is not. Measured, all four.
+/// `{"i.b": 3, "j.b": 1}` names two and is not. Measured, all four -- and
+/// measured again for the operators: `{$or: [{"i.b": 3}]}` binds `i` from
+/// inside the branch, and `{$or: [{"i.b": 3}, {"j.b": 7}]}` is the same
+/// two-identifier refusal a flat one would be.
 fn bind_array_filters(opts: Options) UpdateError!void {
     for (opts.array_filters) |*f| {
         var ident: ?[]const u8 = null;
-        for (f.pairs) |p| {
-            const name = p.key[0 .. std.mem.indexOfScalar(u8, p.key, '.') orelse p.key.len];
-            if (ident) |first| {
-                if (std.mem.eql(u8, first, name)) continue;
-                if (opts.diag) |d| d.* = .{ .segment = first, .other = name };
-                return error.MultipleArrayFilterIdentifiers;
-            }
-            ident = name;
-        }
+        try scan_filter_idents(f.pairs, opts, &ident, 0);
         const name = ident orelse return error.EmptyArrayFilter;
         if (!valid_identifier(name)) {
             note(opts.diag, "", name);
@@ -378,6 +548,69 @@ fn bind_array_filters(opts: Options) UpdateError!void {
             return error.DuplicateArrayFilter;
         }
     }
+}
+
+/// One level of the identifier walk: field names bind, logical operators are
+/// descended into, everything else is refused with the sentence mongod uses.
+///
+/// Recursive, bounded by `max_filter_depth`. The file's other tree walks are
+/// iterative; this one follows `query.zig`, which recurses through the same
+/// three operators when it evaluates them, and the bound is what a recursion
+/// on client input owes.
+fn scan_filter_idents(
+    pairs: []const bson.Pair,
+    opts: Options,
+    ident: *?[]const u8,
+    depth: usize,
+) UpdateError!void {
+    if (depth >= max_filter_depth) return error.ArrayFilterTooDeep;
+    for (pairs) |p| switch (classify_filter_key(p.key)) {
+        .comment => continue,
+        .not_allowed => {
+            note(opts.diag, "", p.key);
+            return error.ArrayFilterOperatorNotAllowed;
+        },
+        .unknown => {
+            note(opts.diag, "", p.key);
+            return error.UnknownArrayFilterOperator;
+        },
+        .logical => {
+            for (try filter_branches(p, opts)) |branch| {
+                try scan_filter_idents(branch.doc, opts, ident, depth + 1);
+            }
+        },
+        .field => {
+            const name = p.key[0 .. std.mem.indexOfScalar(u8, p.key, '.') orelse p.key.len];
+            if (ident.*) |first| {
+                if (std.mem.eql(u8, first, name)) continue;
+                if (opts.diag) |d| d.* = .{ .segment = first, .other = name };
+                return error.MultipleArrayFilterIdentifiers;
+            }
+            ident.* = name;
+        },
+    };
+}
+
+/// A logical operator's branches, with the three shapes mongod refuses refused.
+/// Every element is known to be a `.doc` on return, which is what lets
+/// `rewrite_filter` walk the same tree without re-checking it.
+fn filter_branches(p: bson.Pair, opts: Options) UpdateError![]const bson.Value {
+    const branches = switch (p.value) {
+        .array => |a| a,
+        else => {
+            note(opts.diag, "", p.key);
+            return error.ArrayFilterOperandNotArray;
+        },
+    };
+    if (branches.len == 0) {
+        note(opts.diag, "", p.key);
+        return error.ArrayFilterOperandEmpty;
+    }
+    for (branches) |b| if (b != .doc) {
+        note(opts.diag, "", p.key);
+        return error.ArrayFilterBranchNotDocument;
+    };
+    return branches;
 }
 
 /// Whether an update document is a *replacement* rather than a set of
@@ -483,7 +716,7 @@ const Walk = struct {
             .all => for (arr, 0..) |elem, k| try self.element(elem, k, i),
             .filtered => |fi| {
                 const f = self.opts.array_filters[fi];
-                const pred = try rewrite_keys(self.arena, f.pairs, f.ident.len);
+                const pred = try rewrite_filter(self.arena, f.pairs, f.ident.len, 0);
                 for (arr, 0..) |elem, k| {
                     if (matches_element(self.arena, .{ .wrapped = pred }, elem)) {
                         try self.element(elem, k, i);
@@ -507,7 +740,7 @@ const Walk = struct {
             .literal => |lit| switch (elem) {
                 .doc, .array => {},
                 else => {
-                    note(self.opts.diag, self.path.text, lit);
+                    refuse_path(self.opts.diag, self.path.text, lit, elem);
                     return error.PathNotViable;
                 },
             },
@@ -634,6 +867,51 @@ fn rewrite_keys(
         };
     }
     return out;
+}
+
+/// An array filter's predicate, re-pointed onto `elem_key` through whatever
+/// logical operators it was written with.
+///
+/// `{$or: [{"i.b": 3}]}` becomes `{$or: [{"e.b": 3}]}`, which the matcher
+/// already knows how to answer -- `query.match_top_level` walks the same three
+/// operators. Only the leaf field names move; the operators are copied through.
+///
+/// `bind_array_filters` has already walked this tree and refused every shape
+/// that is not an array of documents, so the two `assert`s here are checking a
+/// established fact rather than validating input.
+fn rewrite_filter(
+    arena: std.mem.Allocator,
+    pairs: []const bson.Pair,
+    prefix_len: usize,
+    depth: usize,
+) UpdateError![]const bson.Pair {
+    assert(depth < max_filter_depth);
+    var out: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try out.ensureTotalCapacity(arena, pairs.len);
+    for (pairs) |p| switch (classify_filter_key(p.key)) {
+        // Carried no meaning to mongod and carries none here. Kept, it would
+        // reach a matcher that reads an unknown `$`-name as "no match".
+        .comment => continue,
+        .logical => {
+            assert(p.value == .array);
+            const branches = p.value.array;
+            const copies = try arena.alloc(bson.Value, branches.len);
+            for (branches, 0..) |b, i| {
+                assert(b == .doc);
+                copies[i] = .{ .doc = try rewrite_filter(arena, b.doc, prefix_len, depth + 1) };
+            }
+            out.appendAssumeCapacity(.{ .key = p.key, .value = .{ .array = copies } });
+        },
+        .field => out.appendAssumeCapacity(.{
+            .key = try std.mem.concat(arena, u8, &.{ elem_key, p.key[prefix_len..] }),
+            .value = p.value,
+        }),
+        // Refused while binding. Asserted rather than left `unreachable`,
+        // which in this project's default ReleaseFast build is a promise to
+        // the optimizer instead of a check.
+        .not_allowed, .unknown => assert(false),
+    };
+    return out.items;
 }
 
 /// The query's predicates about elements of the array at `prefix`.
@@ -918,8 +1196,12 @@ const PushModifiers = struct {
     each: []const bson.Value,
     /// Where the new elements go. Negative counts back from the end.
     position: ?i64 = null,
-    /// Ascending/descending over whole elements, or a document naming a field
-    /// of them.
+    /// Ascending/descending over whole elements, or a document naming the
+    /// fields of them to order by. Held as it was written: `check_push_sort`
+    /// has already refused every shape `sort_elements` cannot read, so the
+    /// comparison re-reads the operand rather than a parsed copy of it -- which
+    /// is what lets a sort pattern hold any number of fields without this file
+    /// allocating one.
     sort: ?bson.Value = null,
     /// Keep the first n, or with a negative n the last -n. Applied last, and
     /// on its own it truncates without adding anything.
@@ -949,6 +1231,7 @@ fn parse_push_modifiers(spec: []const bson.Pair, opts: Options, path: []const u8
             continue;
         }
         if (std.mem.eql(u8, p.key, "$sort")) {
+            try check_push_sort(p.value, opts);
             m.sort = p.value;
             continue;
         }
@@ -986,7 +1269,7 @@ fn op_push(
             };
             if (mods) |m| {
                 try insert_each(arena, &items, m);
-                if (m.sort) |key| try sort_elements(items.items, key);
+                if (m.sort) |key| sort_elements(items.items, key);
                 if (m.slice) |n| {
                     const kept = slice_range(items.items.len, n);
                     std.mem.copyForwards(bson.Value, items.items[0..kept.len], kept.of(items.items));
@@ -1033,16 +1316,69 @@ fn slice_range(len: usize, n: i64) struct {
     return .{ .start = len - keep, .len = keep };
 }
 
-/// `$sort: 1` orders whole elements; `$sort: {a: 1}` orders on a field of
-/// them, which is only meaningful when they are documents -- an element that
-/// is not one, or that lacks the field, sorts as null, the same rank a missing
-/// field has everywhere else here.
-const ElementSort = struct {
-    path: ?[]const u8,
-    descending: bool,
+/// Everything `$sort` refuses, judged without a document.
+///
+/// It runs from `parse_push_modifiers`, which `validate` calls before the scan,
+/// so a malformed `$sort` is refused whether or not the update matched
+/// anything -- which is what mongod does, measured: `{$sort: {}}` against a
+/// filter matching no document is still an error.
+///
+/// mongod's rule for a direction is *not* a key pattern's: `$sort: 2` is
+/// refused where `createIndex({a: 2})` is accepted. Six sentences, measured on
+/// 8.3.7, and the pair that differ by one character (`The $sort element value`
+/// for the whole-element form, `The sort element value` for a field of one) are
+/// two of them.
+fn check_push_sort(key: bson.Value, opts: Options) UpdateError!void {
+    const pairs = switch (key) {
+        .doc => |d| d,
+        else => {
+            if (!key.is_number()) return error.BadPushSortOperand;
+            if (!is_sort_direction(key)) return error.BadPushSortWhole;
+            return;
+        },
+    };
+    if (pairs.len == 0) return error.EmptySortPattern;
+    for (pairs) |p| {
+        if (p.key.len == 0) return error.EmptySortField;
+        if (has_empty_part(p.key)) {
+            note(opts.diag, "", p.key);
+            return error.DottedSortFieldEmptyPart;
+        }
+        if (!is_sort_direction(p.value)) return error.BadSortElementValue;
+    }
+}
 
-    fn key_of(self: ElementSort, v: bson.Value) bson.Value {
-        const path = self.path orelse return v;
+/// A `$sort` direction: exactly 1 or -1, in any numeric type. `1.0` and a
+/// `long` 1 are both accepted -- measured, and the reason the test is on the
+/// value rather than on the tag.
+fn is_sort_direction(v: bson.Value) bool {
+    if (!v.is_number()) return false;
+    const n = v.as_f128();
+    return n == 1 or n == -1;
+}
+
+/// Whether a dotted path has an empty segment: `p..q`, `p.`, `.q`. An empty
+/// *whole* name is `EmptySortField` and is tested before this.
+fn has_empty_part(path: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, path, '.') == null) return false;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |seg| if (seg.len == 0) return true;
+    return false;
+}
+
+/// `$sort: 1` orders whole elements; `$sort: {a: 1, b: -1}` orders on fields of
+/// them, in the order written, which is only meaningful when they are
+/// documents -- an element that is not one, or that lacks the field, sorts as
+/// null, the same rank a missing field has everywhere else here.
+///
+/// The operand is read as it was written rather than parsed into a list of
+/// keys: a pattern may name any number of fields, and re-reading a handful of
+/// pairs per comparison is what keeps that unbounded without an allocation.
+/// `check_push_sort` has already refused everything this cannot read.
+const ElementSort = struct {
+    key: bson.Value,
+
+    fn value_at(path: []const u8, v: bson.Value) bson.Value {
         const sub = switch (v) {
             .doc => |d| d,
             else => return .null,
@@ -1053,23 +1389,27 @@ const ElementSort = struct {
     }
 
     fn less(self: ElementSort, a: bson.Value, b: bson.Value) bool {
-        const order = bson.compare(self.key_of(a), self.key_of(b));
-        return if (self.descending) order == .gt else order == .lt;
+        switch (self.key) {
+            .doc => |pairs| {
+                for (pairs) |p| {
+                    const order = bson.compare(value_at(p.key, a), value_at(p.key, b));
+                    if (order == .eq) continue;
+                    return if (is_descending(p.value)) order == .gt else order == .lt;
+                }
+                // Equal on every key: `std.mem.sort` is stable, so the two keep
+                // the order they had. mongod's does too -- measured.
+                return false;
+            },
+            else => {
+                const order = bson.compare(a, b);
+                return if (is_descending(self.key)) order == .gt else order == .lt;
+            },
+        }
     }
 };
 
-fn sort_elements(items: []bson.Value, key: bson.Value) UpdateError!void {
-    const spec: ElementSort = switch (key) {
-        .doc => |pairs| blk: {
-            if (pairs.len != 1) return error.BadPushModifier;
-            break :blk .{ .path = pairs[0].key, .descending = is_descending(pairs[0].value) };
-        },
-        else => blk: {
-            if (!key.is_number()) return error.BadPushModifier;
-            break :blk .{ .path = null, .descending = is_descending(key) };
-        },
-    };
-    std.mem.sort(bson.Value, items, spec, ElementSort.less);
+fn sort_elements(items: []bson.Value, key: bson.Value) void {
+    std.mem.sort(bson.Value, items, ElementSort{ .key = key }, ElementSort.less);
 }
 
 fn is_descending(v: bson.Value) bool {
@@ -1326,66 +1666,119 @@ fn set_path(
         return;
     }
     const idx = find_pair(pairs.items, segs[0]) orelse {
-        const is_array = parse_index(segs[1]) != null;
-        try pairs.append(arena, .{ .key = try arena.dupe(u8, segs[0]), .value = if (is_array) .{ .array = &.{} } else .{ .doc = &.{} } });
-        return set_path(arena, pairs, segs, value, path, diag);
+        try pairs.append(arena, .{
+            .key = try arena.dupe(u8, segs[0]),
+            .value = try create_path(arena, segs[1..], value),
+        });
+        return;
     };
-    switch (pairs.items[idx].value) {
+    pairs.items[idx].value = try set_in_value(
+        arena,
+        pairs.items[idx].value,
+        segs[1..],
+        value,
+        path,
+        diag,
+    );
+}
+
+/// The value a path names when nothing along it exists yet: nested documents,
+/// one per segment, however the segments are spelled.
+///
+/// **A numeric segment does not make an array.** `$set: {"z.0.b": 1}` on a
+/// document with no `z` writes `{z: {"0": {b: 1}}}` on mongod, not
+/// `{z: [{b: 1}]}` -- measured, and this file wrote the array. Nothing in an
+/// update path ever brings an array into being; a path only ever *descends*
+/// into one that is already there. The old rule read the next segment and
+/// guessed, so `{"scores.0": 90}` on a fresh document produced a shape the
+/// client never asked for and every later read of `scores.0` agreed with,
+/// which is what made it invisible.
+fn create_path(
+    arena: std.mem.Allocator,
+    segs: []const []const u8,
+    value: bson.Value,
+) UpdateError!bson.Value {
+    var built = value;
+    var i = segs.len;
+    while (i > 0) {
+        i -= 1;
+        const pair = try arena.alloc(bson.Pair, 1);
+        pair[0] = .{ .key = try arena.dupe(u8, segs[i]), .value = built };
+        built = .{ .doc = pair };
+    }
+    return built;
+}
+
+/// Write `value` at `segs` below `current`, returning what `current` becomes.
+///
+/// The rule mongod enforces and this file did not: **a path descends into a
+/// document or an array, and through nothing else.** A segment below a scalar
+/// -- a number, a string, a bool, or an explicit null -- is `PathNotViable`,
+/// and the document is left alone. This file replaced whatever it found with
+/// a document, so `$set: {"y.a.b": 1}` on `y: {a: 7}` answered ok: 1 having
+/// silently destroyed the 7.
+///
+/// Padding is the exception that makes this more than "refuse a non-document":
+/// `$set: {"y.3.b": 1}` on a two-element array *is* a legal creation, and the
+/// nulls it appends are created rather than found. So the test is not on the
+/// element's type alone but on whether the index existed a moment ago.
+fn set_in_value(
+    arena: std.mem.Allocator,
+    current: bson.Value,
+    segs: []const []const u8,
+    value: bson.Value,
+    path: []const u8,
+    diag: ?*Diagnostic,
+) UpdateError!bson.Value {
+    assert(segs.len >= 1);
+    switch (current) {
         .doc => |sub| {
             var sub_pairs = try copy_to_list(bson.Pair, arena, sub);
             defer sub_pairs.deinit(arena);
-            try set_path(arena, &sub_pairs, segs[1..], value, path, diag);
-            pairs.items[idx].value = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
+            try set_path(arena, &sub_pairs, segs, value, path, diag);
+            return .{ .doc = try sub_pairs.toOwnedSlice(arena) };
         },
         .array => |arr| {
-            const index = parse_index(segs[1]) orelse {
+            const index = parse_index(segs[0]) orelse {
                 // A non-numeric segment under an array is never a field to
                 // create. This branch used to read "treat as non-array:
                 // replace with a doc" and did exactly that -- `y.nope.b`
                 // turned `y: [{b: 3}]` into `y: {nope: {b: 2}}`, discarding
-                // every element and answering ok: 1. mongod refuses with
-                // PathNotViable and leaves the document alone.
+                // every element and answering ok: 1.
                 //
                 // The positional spellings took this same branch and are the
                 // reason it was found; they are refused earlier, by
                 // `reject_positional`. What reaches here is the rest of the
                 // class: a plain field name, and a `$`-prefixed one that is
                 // not positional.
-                note(diag, path, segs[1]);
+                refuse_path(diag, path, segs[0], current);
                 return error.PathNotViable;
             };
             var items = try copy_to_list(bson.Value, arena, arr);
             defer items.deinit(arena);
-            if (index >= items.items.len) {
-                try items.appendNTimes(arena, .null, index + 1 - items.items.len);
-            }
-            if (segs.len == 2) {
-                items.items[index] = value;
-            } else {
-                switch (items.items[index]) {
-                    .doc => |sub| {
-                        var sub_pairs = try copy_to_list(bson.Pair, arena, sub);
-                        defer sub_pairs.deinit(arena);
-                        try set_path(arena, &sub_pairs, segs[2..], value, path, diag);
-                        items.items[index] = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
-                    },
-                    else => {
-                        var sub_pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
-                        defer sub_pairs.deinit(arena);
-                        try set_path(arena, &sub_pairs, segs[2..], value, path, diag);
-                        items.items[index] = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
-                    },
-                }
-            }
-            pairs.items[idx].value = .{ .array = try items.toOwnedSlice(arena) };
+            const existed = index < items.items.len;
+            if (!existed) try items.appendNTimes(arena, .null, index + 1 - items.items.len);
+            items.items[index] = if (segs.len == 1)
+                value
+            else if (existed)
+                try set_in_value(arena, items.items[index], segs[1..], value, path, diag)
+            else
+                try create_path(arena, segs[1..], value);
+            return .{ .array = try items.toOwnedSlice(arena) };
         },
         else => {
-            var sub_pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
-            defer sub_pairs.deinit(arena);
-            try set_path(arena, &sub_pairs, segs[1..], value, path, diag);
-            pairs.items[idx].value = .{ .doc = try sub_pairs.toOwnedSlice(arena) };
+            refuse_path(diag, path, segs[0], current);
+            return error.PathNotViable;
         },
     }
+}
+
+/// Name the segment that could not be created and what was in its way. mongod
+/// renders the offending element itself ("Cannot create field 'b' in element
+/// {a: 7}"); nothing here formats a BSON value as text, so the type is what
+/// the sentence carries instead.
+fn refuse_path(diag: ?*Diagnostic, path: []const u8, segment: []const u8, blocker: bson.Value) void {
+    if (diag) |d| d.* = .{ .path = path, .segment = segment, .other = blocker.type_name() };
 }
 
 fn unset_path(
@@ -1432,21 +1825,27 @@ fn unset_path(
 fn pull_matches(arena: std.mem.Allocator, condition: bson.Value, elem: bson.Value) bool {
     switch (condition) {
         .doc => |cond_pairs| {
+            // Field-level operators apply to the **element itself**:
+            // `$pull: {a: {$gt: 1}}` removes every element above 1, and the
+            // elements of `[1, 2]` are numbers, not documents. This branch used
+            // to require the element to be a document and then look up a field
+            // named after the operator with its `$` cut off -- `$gt` read as
+            // the field `gt` -- so the documented form of `$pull` removed
+            // nothing at all and answered ok.
+            if (query.all_field_operator_keys(cond_pairs)) {
+                for (cond_pairs) |p| {
+                    if (!(query.value_matches_operator(arena, p.key, p.value, elem) catch false)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // Anything else -- a set of fields, or a logical operator over
+            // them -- is a filter about the element as a document.
             const elem_doc = switch (elem) {
                 .doc => |pairs| pairs,
                 else => return false,
             };
-            if (query.all_operator_keys(cond_pairs)) {
-                // Operator condition against the element's value at each
-                // operator's field — treat element doc as the doc.
-                var ok = true;
-                for (cond_pairs) |p| {
-                    const actuals = bson.get_pair(elem_doc, p.key[1..]);
-                    const a: bson.Value = actuals orelse .null;
-                    if (!(query.value_matches_operator(arena, p.key, p.value, a) catch false)) ok = false;
-                }
-                return ok;
-            }
             return (query.matches(arena, &.{ .arena = undefined, .pairs = cond_pairs }, &.{ .arena = undefined, .pairs = elem_doc }) catch false);
         },
         else => return bson.compare(condition, elem) == .eq,
@@ -1599,9 +1998,13 @@ test "$set nested creation and _id protection" {
     const a = bson.get_pair(doc.pairs, "a").?;
     const b = bson.get_pair(a.doc, "b").?;
     try testing.expectEqual(@as(i64, 42), bson.get_pair(b.doc, "c").?.int32);
-    const arr = bson.get_pair(doc.pairs, "arr").?.array;
-    try testing.expectEqual(@as(usize, 2), arr.len);
-    try testing.expectEqualStrings("x", arr[1].string);
+    // A numeric segment over a field that does not exist creates a *document*
+    // keyed "1", not a two-element array. Measured on mongod 8.3.7; this test
+    // asserted the array until the measurement, which is what an untested
+    // guess looks like once something checks it.
+    const arr = bson.get_pair(doc.pairs, "arr").?;
+    try testing.expect(arr == .doc);
+    try testing.expectEqualStrings("x", bson.get_pair(arr.doc, "1").?.string);
 
     try testing.expectError(error.ImmutableId, apply(&doc, &doc_of(&.{
         .{ .key = "$set", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} } },
@@ -2044,6 +2447,77 @@ test "an array filter names exactly one identifier, spelled the one legal way" {
     }
 }
 
+test "an array filter's identifier is found inside a logical operator" {
+    // An array filter is a query, and a query's top level may hold `$and`,
+    // `$or` and `$nor`. This file read the identifier off top-level field
+    // names only, so every one of these was refused as a bad identifier --
+    // where mongod descends and finds the `i` written inside the branch.
+    //
+    // Mutation check: classify the three as unknown operators and both halves
+    // go red, the write and the selection alike.
+    var doc = try array_doc(testing.allocator);
+    defer doc.arena.deinit();
+    var wrapped = [_]ArrayFilter{.{ .pairs = &.{.{ .key = "$or", .value = .{ .array = &.{
+        .{ .doc = &.{.{ .key = "i.b", .value = .{ .int32 = 3 } }} },
+    } } }} }};
+    try apply_set(&doc, "y.$[i].b", .{ .int32 = 2 }, .{ .array_filters = &wrapped });
+    const y = doc.get("y").?.array;
+    // Only the element the branch selected moved.
+    try testing.expectEqual(@as(i32, 2), y[0].doc[0].value.int32);
+    try testing.expectEqual(@as(i32, 1), y[1].doc[0].value.int32);
+}
+
+test "a logical operator in an array filter is refused the way mongod refuses it" {
+    var doc = try array_doc(testing.allocator);
+    defer doc.arena.deinit();
+    var diag: Diagnostic = .{};
+    const branch = bson.Value{ .doc = &.{.{ .key = "i.b", .value = .{ .int32 = 3 } }} };
+    const cases = [_]struct { want: anyerror, pairs: []const bson.Pair }{
+        // Two identifiers, one of them inside a branch: the same refusal a flat
+        // filter naming two would get.
+        .{ .want = error.MultipleArrayFilterIdentifiers, .pairs = &.{
+            .{ .key = "$or", .value = .{ .array = &.{
+                branch,
+                .{ .doc = &.{.{ .key = "j.b", .value = .{ .int32 = 7 } }} },
+            } } },
+        } },
+        // A branch that names nothing leaves the whole filter binding nothing.
+        .{ .want = error.EmptyArrayFilter, .pairs = &.{
+            .{ .key = "$or", .value = .{ .array = &.{.{ .doc = &.{} }} } },
+        } },
+        .{ .want = error.ArrayFilterOperandNotArray, .pairs = &.{
+            .{ .key = "$and", .value = branch },
+        } },
+        .{ .want = error.ArrayFilterOperandEmpty, .pairs = &.{
+            .{ .key = "$and", .value = .{ .array = &.{} } },
+        } },
+        .{ .want = error.ArrayFilterBranchNotDocument, .pairs = &.{
+            .{ .key = "$nor", .value = .{ .array = &.{.{ .int32 = 5 }} } },
+        } },
+        .{ .want = error.UnknownArrayFilterOperator, .pairs = &.{
+            .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+        } },
+        .{ .want = error.ArrayFilterOperatorNotAllowed, .pairs = &.{
+            .{ .key = "$where", .value = .{ .string = "true" } },
+        } },
+        // `$comment` carries no identifier, so a filter holding only it binds
+        // nothing -- which is mongod's answer, measured.
+        .{ .want = error.EmptyArrayFilter, .pairs = &.{
+            .{ .key = "$comment", .value = .{ .string = "x" } },
+        } },
+    };
+    for (cases) |case| {
+        var f = [_]ArrayFilter{.{ .pairs = case.pairs }};
+        try testing.expectError(case.want, apply_set(
+            &doc,
+            "y.$[i].b",
+            .{ .int32 = 2 },
+            .{ .array_filters = &f, .diag = &diag },
+        ));
+    }
+    try expect_y_untouched(&doc);
+}
+
 test "$ writes the one element the query matched" {
     // The operator that needs something the document alone does not hold.
     var doc = try doc_with(testing.allocator, &.{
@@ -2203,6 +2677,89 @@ test "a numeric segment still addresses an array element" {
     try testing.expectEqual(@as(i32, 7), y.array[0].doc[0].value.int32);
     try testing.expect(y.array[2] == .null);
     try testing.expectEqual(@as(i32, 8), y.array[3].doc[0].value.int32);
+}
+
+test "a path creates documents, and a numeric segment does not make an array" {
+    // Measured on mongod 8.3.7: `$set: {"z.0.b": 1}` on a document with no `z`
+    // writes `{z: {"0": {b: 1}}}`. Nothing in an update path brings an array
+    // into being -- a path only ever descends into one already there.
+    //
+    // Mutation check: build an array whenever the segment parses as an index,
+    // which is what this file did, and both halves go red.
+    var doc = try doc_with(testing.allocator, &.{.{ .key = "_id", .value = .{ .int32 = 1 } }});
+    defer doc.arena.deinit();
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "$set", .value = .{ .doc = &.{
+            .{ .key = "z.0.b", .value = .{ .int32 = 1 } },
+            .{ .key = "w.2", .value = .{ .int32 = 5 } },
+        } } },
+    }), .{});
+    const z = doc.get("z").?;
+    try testing.expect(z == .doc);
+    try testing.expectEqual(@as(i32, 1), bson.get_pair(z.doc[0].value.doc, "b").?.int32);
+    const w = doc.get("w").?;
+    try testing.expect(w == .doc);
+    try testing.expectEqualStrings("2", w.doc[0].key);
+}
+
+test "a path descends through documents and arrays, and through nothing else" {
+    // The other half of the same walk. A scalar with more path below it is
+    // PathNotViable wherever it sits -- a document's field, an array's
+    // element, at any depth -- and the document is left alone. This file
+    // replaced whatever it found with a document and answered ok: 1.
+    //
+    // Mutation check: restore that branch and every case here goes red.
+    const cases = [_]struct { doc: []const bson.Pair, path: []const u8 }{
+        .{ .doc = &.{.{ .key = "y", .value = .{ .int32 = 7 } }}, .path = "y.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .null }}, .path = "y.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .int32 = 7 } }}, .path = "y.b.c" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .doc = &.{
+            .{ .key = "a", .value = .{ .int32 = 7 } },
+        } } }}, .path = "y.a.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .array = &.{.null} } }}, .path = "y.0.b" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .array = &.{.{ .string = "ab" }} } }}, .path = "y.0.1" },
+        .{ .doc = &.{.{ .key = "y", .value = .{ .array = &.{
+            .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } },
+        } } }}, .path = "y.0.b" },
+    };
+    for (cases) |case| {
+        var doc = try doc_with(testing.allocator, case.doc);
+        defer doc.arena.deinit();
+        var diag: Diagnostic = .{};
+        try testing.expectError(error.PathNotViable, apply(&doc, &doc_of(&.{
+            .{ .key = "$set", .value = .{ .doc = &.{
+                .{ .key = case.path, .value = .{ .int32 = 9 } },
+            } } },
+        }), .{ .diag = &diag }));
+        // The refusal names what was in the way, which is the whole of the
+        // message a client reads.
+        try testing.expect(diag.other.len > 0);
+    }
+}
+
+test "an array inside an array is indexed, not replaced" {
+    // `y.0.1` on `y: [[1, 2]]` writes the inner array's element 1. This file
+    // turned the inner array into `{1: 9}` -- the same silent destruction as
+    // the scalar case, one level down.
+    var doc = try doc_with(testing.allocator, &.{
+        .{ .key = "y", .value = .{ .array = &.{
+            .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } },
+        } } },
+    });
+    defer doc.arena.deinit();
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "$set", .value = .{ .doc = &.{
+            .{ .key = "y.0.1", .value = .{ .int32 = 9 } },
+            .{ .key = "y.0.3", .value = .{ .int32 = 8 } },
+        } } },
+    }), .{});
+    const inner = doc.get("y").?.array[0];
+    try testing.expect(inner == .array);
+    try testing.expectEqual(@as(usize, 4), inner.array.len);
+    try testing.expectEqual(@as(i32, 1), inner.array[0].int32);
+    try testing.expectEqual(@as(i32, 9), inner.array[1].int32);
+    try testing.expect(inner.array[2] == .null);
+    try testing.expectEqual(@as(i32, 8), inner.array[3].int32);
 }
 
 test "a replacement is not a path, so it is not refused" {
@@ -2627,6 +3184,92 @@ test "a $push modifier that is not one, or is handed the wrong thing, is refused
         ));
     }
     try testing.expectEqual(@as(usize, 1), doc.get("t").?.array.len);
+}
+
+test "a $sort pattern may name several fields, and ties fall through to the next" {
+    // The measured shape: `{x: 1, y: -1}` orders on `x` first and breaks its
+    // ties on `y` the other way. Mutation check: refuse a pattern with more
+    // than one field, as this file did, and every case here is an error
+    // instead -- which is what mongod accepts and answered.
+    var doc = try doc_with(testing.allocator, &.{
+        .{ .key = "t", .value = .{ .array = &.{
+            .{ .doc = &.{ .{ .key = "x", .value = .{ .int32 = 2 } }, .{ .key = "y", .value = .{ .int32 = 1 } } } },
+            .{ .doc = &.{ .{ .key = "x", .value = .{ .int32 = 1 } }, .{ .key = "y", .value = .{ .int32 = 1 } } } },
+            .{ .doc = &.{ .{ .key = "x", .value = .{ .int32 = 1 } }, .{ .key = "y", .value = .{ .int32 = 2 } } } },
+        } } },
+    });
+    defer doc.arena.deinit();
+    try apply(&doc, &doc_of(&.{
+        .{ .key = "$push", .value = .{ .doc = &.{.{ .key = "t", .value = .{ .doc = &.{
+            .{ .key = "$each", .value = .{ .array = &.{} } },
+            .{ .key = "$sort", .value = .{ .doc = &.{
+                .{ .key = "x", .value = .{ .int32 = 1 } },
+                .{ .key = "y", .value = .{ .int32 = -1 } },
+            } } },
+        } } }} } },
+    }), .{});
+    const t = doc.get("t").?.array;
+    try testing.expectEqual(@as(usize, 3), t.len);
+    const want = [3][2]i32{ .{ 1, 2 }, .{ 1, 1 }, .{ 2, 1 } };
+    for (t, want) |v, pair| {
+        try testing.expectEqual(pair[0], v.doc[0].value.int32);
+        try testing.expectEqual(pair[1], v.doc[1].value.int32);
+    }
+}
+
+test "$sort refuses every shape mongod refuses, each with its own error" {
+    // Six sentences on 8.3.7, so six errors here. The pair worth keeping apart
+    // is `$sort: 2` and a key pattern's `{a: 2}`: the first is refused and the
+    // second is a direction, which is not a rule anyone would guess.
+    var doc = try doc_with(testing.allocator, &.{
+        .{ .key = "t", .value = .{ .array = &.{.{ .int32 = 1 }} } },
+    });
+    defer doc.arena.deinit();
+    const bad = [_]struct { want: anyerror, sort: bson.Value }{
+        .{ .want = error.BadPushSortOperand, .sort = .{ .string = "x" } },
+        .{ .want = error.BadPushSortWhole, .sort = .{ .int32 = 2 } },
+        .{ .want = error.EmptySortPattern, .sort = .{ .doc = &.{} } },
+        .{ .want = error.EmptySortField, .sort = .{ .doc = &.{
+            .{ .key = "", .value = .{ .int32 = 1 } },
+        } } },
+        .{ .want = error.DottedSortFieldEmptyPart, .sort = .{ .doc = &.{
+            .{ .key = "p..q", .value = .{ .int32 = 1 } },
+        } } },
+        .{ .want = error.BadSortElementValue, .sort = .{ .doc = &.{
+            .{ .key = "x", .value = .{ .int32 = 1 } },
+            .{ .key = "y", .value = .{ .int32 = 0 } },
+        } } },
+    };
+    for (bad) |case| {
+        const spec = [2]bson.Pair{
+            .{ .key = "$each", .value = .{ .array = &.{} } },
+            .{ .key = "$sort", .value = case.sort },
+        };
+        const arg = [1]bson.Pair{.{ .key = "t", .value = .{ .doc = &spec } }};
+        const u = doc_of(&.{.{ .key = "$push", .value = .{ .doc = &arg } }});
+        try testing.expectError(case.want, apply(&doc, &u, .{}));
+        // And refused by `validate` too, which is what makes it observable on
+        // an update that matches no document at all.
+        try testing.expectError(case.want, validate(u.pairs, .{}));
+    }
+    try testing.expectEqual(@as(usize, 1), doc.get("t").?.array.len);
+}
+
+test "a $sort direction is exactly 1 or -1, in any numeric type" {
+    // `1.0` and a `long` 1 are directions; `0.5` and `-2` are not. The test is
+    // on the value rather than the tag because mongod's is.
+    const ok = [_]bson.Value{
+        .{ .int32 = 1 },    .{ .int32 = -1 },
+        .{ .double = 1.0 }, .{ .double = -1.0 },
+        .{ .int64 = 1 },    .{ .int64 = -1 },
+    };
+    for (ok) |v| try testing.expect(is_sort_direction(v));
+    const not = [_]bson.Value{
+        .{ .int32 = 0 },    .{ .int32 = 2 },
+        .{ .double = 0.5 }, .{ .double = -2.0 },
+        .{ .string = "1" }, .null,
+    };
+    for (not) |v| try testing.expect(!is_sort_direction(v));
 }
 
 test "$setOnInsert writes only on the branch that inserts" {

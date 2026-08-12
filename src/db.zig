@@ -41,7 +41,19 @@ const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
 /// off whatever is left of the one before it.
 const slab_run_min_pages: u32 = slab_extent_pages / 8;
 
-const LogKind = enum { upsert, delete, index_create, index_drop, session };
+/// The five bytes of an empty BSON document, for the records whose whole
+/// content is the namespace in their header.
+const empty_doc = [_]u8{ 5, 0, 0, 0, 0 };
+
+const LogKind = enum {
+    upsert,
+    delete,
+    index_create,
+    index_drop,
+    session,
+    drop_collection,
+    drop_database,
+};
 
 /// Dead bytes in one `map_align` window. The window is the unit of reclamation
 /// -- a whole system page is the smallest thing `mark_appendable` and
@@ -1392,6 +1404,7 @@ pub const Engine = struct {
             .index_create => try self.log.append_index_create(db, coll, doc, self.seq),
             .index_drop => try self.log.append_index_drop(db, coll, doc, self.seq),
             .session => try self.log.append_session(doc, self.seq),
+            .drop_collection, .drop_database => try self.log.append_drop(db, coll, doc, self.seq),
         }
     }
 
@@ -1737,6 +1750,13 @@ pub const Engine = struct {
 
     pub fn drop_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) !bool {
         const db = self.dbs.getPtr(db_name) orelse return false;
+        if (!db.collections.contains(coll_name)) return false;
+        // Logged *before* the namespace goes, so a drop the client was told
+        // about survives the next open. Nothing was logged at all before this,
+        // and the consequence was as bad as it sounds: replay rebuilt the
+        // collection from the records still in the log and handed back every
+        // document, indexes included. `dropDatabase` did the same.
+        try self.log_append(.drop_collection, db_name, coll_name, &empty_doc);
         const removed = db.collections.fetchRemove(coll_name) orelse return false;
         self.free_collection(removed.value);
         self.gpa.free(removed.key);
@@ -1748,7 +1768,27 @@ pub const Engine = struct {
         return true;
     }
 
+    /// The two halves of a drop that replay needs and the command path does
+    /// not: no log record (the record being replayed *is* the drop) and no
+    /// cursor reaping (a replay has no cursors to reap).
+    fn drop_collection_replay(self: *Engine, db_name: []const u8, coll_name: []const u8) bool {
+        const db = self.dbs.getPtr(db_name) orelse return false;
+        const removed = db.collections.fetchRemove(coll_name) orelse return false;
+        self.free_collection(removed.value);
+        self.gpa.free(removed.key);
+        return true;
+    }
+
+    fn drop_database_replay(self: *Engine, db_name: []const u8) bool {
+        var removed = self.dbs.fetchRemove(db_name) orelse return false;
+        self.free_db(&removed.value);
+        self.gpa.free(removed.key);
+        return true;
+    }
+
     pub fn drop_database(self: *Engine, db_name: []const u8) !bool {
+        if (!self.dbs.contains(db_name)) return false;
+        try self.log_append(.drop_database, db_name, "", &empty_doc);
         var removed = self.dbs.fetchRemove(db_name) orelse return false;
         self.free_db(&removed.value);
         self.gpa.free(removed.key);
@@ -2658,7 +2698,15 @@ pub const Engine = struct {
             // `catalog_version` stays 1. That is also why hashed is *not* a
             // sixth bit in the flags byte below -- hashed belongs to a
             // component, and a compound index may hold one beside range ones.
-            try out.append(gpa, @intFromEnum(k.kind));
+            const stored = k.stored_kind();
+            try out.append(gpa, @intFromEnum(stored));
+            // A fourth value, and the format stays version 1 by the same
+            // argument the third used: no file written before this could hold
+            // it, and one written after only does when a client asked for a
+            // direction that is not +/-1. The eight bytes are the number
+            // itself -- the sign is the direction, and the value exists so
+            // `listIndexes` can hand back what was written.
+            if (stored == .unusual) try put_u64(gpa, out, @bitCast(k.direction));
         }
         var flags: u8 = 0;
         if (ix.unique) flags |= 1;
@@ -2877,10 +2925,27 @@ pub const Engine = struct {
         while (built < nkeys) : (built += 1) {
             const path = try r.read_bytes();
             const kind_byte = try r.read_byte();
-            if (kind_byte > @intFromEnum(index.KeyKind.hashed)) return error.CorruptCatalog;
-            const kind: index.KeyKind = @enumFromInt(kind_byte);
-            if (kind == .hashed) hashed += 1;
-            keys[built] = .{ .path = try gpa.dupe(u8, path), .kind = kind };
+            if (kind_byte > @intFromEnum(index.KeyKind.unusual)) return error.CorruptCatalog;
+            const stored: index.KeyKind = @enumFromInt(kind_byte);
+            if (stored == .hashed) hashed += 1;
+            const direction: f64 = switch (stored) {
+                .descending => -1,
+                .unusual => @bitCast(try r.read_u64()),
+                else => 1,
+            };
+            // A stored direction of zero or NaN never left `key_component`, so
+            // a file holding one is damaged rather than old.
+            if (stored == .unusual and (direction == 0 or std.math.isNan(direction))) {
+                return error.CorruptCatalog;
+            }
+            keys[built] = .{
+                .path = try gpa.dupe(u8, path),
+                .kind = if (stored == .unusual)
+                    (if (direction < 0) .descending else .ascending)
+                else
+                    stored,
+                .direction = direction,
+            };
         }
         // The two rules `parse_spec` enforces, restated against the file:
         // `Index.init` asserts both, and this reader swaps its keys in behind
@@ -3278,6 +3343,18 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
                     );
                 };
             }
+            return;
+        },
+        // A drop, replayed: the namespace goes, and it goes *after* whatever
+        // records preceded it in the log, which is what makes the order the
+        // answer -- a collection created again after a drop keeps the records
+        // written after the drop and loses the ones before it.
+        storage.record_type_drop_collection => {
+            _ = self.drop_collection_replay(record.db, record.coll);
+            return;
+        },
+        storage.record_type_drop_database => {
+            _ = self.drop_database_replay(record.db);
             return;
         },
         storage.record_type_index_drop => {
@@ -3738,6 +3815,59 @@ test "an index created after the checkpoint indexes the documents that predate i
         seen[idx] = true;
     }
     try testing.expect(seen[0] and seen[1] and seen[2]);
+}
+
+test "an index direction that is not 1 or -1 survives the catalog" {
+    // `{a: 2}` is a legal index spec on mongod, which echoes the 2 back from
+    // `listIndexes`. Keeping it means the catalog storing the number, and it
+    // does that behind a fourth value of the per-component kind byte -- so a
+    // file written before this reads back exactly as it did, and
+    // `catalog_version` stays 1.
+    //
+    // A checkpoint on purpose: without one the reopen replays the log, which
+    // carries the spec document itself and would prove nothing about the
+    // catalog. Mutation check: write `@intFromEnum(k.kind)` as this used to
+    // and the direction comes back 1, red on the last two expectations.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        try engine.lock();
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer bytes.deinit(gpa);
+        try bson.write_doc(&.{
+            .{ .key = "key", .value = .{ .doc = &.{
+                .{ .key = "k", .value = .{ .double = -2.5 } },
+            } } },
+            .{ .key = "name", .value = .{ .string = "k_2" } },
+        }, gpa, &bytes);
+        var spec = try bson.Document.parse(gpa, bytes.items);
+        defer spec.deinit();
+        _ = try engine.create_index("app", "c", &spec);
+        var d = try make_doc(gpa, 1, "x");
+        defer d.deinit();
+        try engine.insert("app", "c", &d, &env.gen);
+        try engine.commit();
+        try engine.checkpoint();
+        engine.unlock();
+    }
+
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+    const coll = engine.get_collection("app", "c").?;
+    const ix = coll.find_index("k_2").?;
+    try testing.expectEqual(@as(f64, -2.5), ix.keys[0].direction);
+    // The sign is still what orders the component, and the value is what a
+    // client is told.
+    try testing.expect(ix.keys[0].descending());
+    try testing.expectEqual(@as(f64, -2.5), ix.keys[0].pattern_value().double);
 }
 
 test "reopening without a checkpoint reuses the data file instead of appending to it" {
@@ -4859,6 +4989,71 @@ test "dropping a collection does not arm compaction" {
     try testing.expectEqual(keep_dead, engine.dead_bytes);
 }
 
+test "a dropped namespace stays dropped across a reopen" {
+    // It did not. Neither `drop` nor `dropDatabase` wrote a log record, so
+    // replay rebuilt the collection out of the records that preceded the drop
+    // and handed back every document -- a client was told its data was gone
+    // and the next restart disagreed.
+    //
+    // Mutation check: remove the `log_append(.drop_collection, ...)` and the
+    // first expectation here goes red with the documents back.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    {
+        var engine = try Engine.open(gpa, io, tmp.path);
+        defer engine.deinit();
+        try engine.lock();
+        for ([_]i32{ 1, 2 }) |id| {
+            var d = try make_doc(gpa, id, "x");
+            defer d.deinit();
+            try engine.insert("app", "users", &d, &env.gen);
+        }
+        var keep = try make_doc(gpa, 9, "keep");
+        defer keep.deinit();
+        try engine.insert("app", "other", &keep, &env.gen);
+        var elsewhere = try make_doc(gpa, 1, "elsewhere");
+        defer elsewhere.deinit();
+        try engine.insert("scratch", "t", &elsewhere, &env.gen);
+
+        try testing.expect(try engine.drop_collection("app", "users"));
+        try testing.expect(try engine.drop_database("scratch"));
+
+        // Re-created *after* the drop: what survives is the write that came
+        // after it, and nothing from before -- which is the ordering the
+        // replay has to respect rather than a special case.
+        var again = try make_doc(gpa, 3, "again");
+        defer again.deinit();
+        try engine.insert("app", "users", &again, &env.gen);
+        try engine.commit();
+        engine.unlock();
+    }
+
+    var engine2 = try Engine.open(gpa, io, tmp.path);
+    defer engine2.deinit();
+    try engine2.lock();
+    defer engine2.unlock();
+    const users = engine2.get_collection("app", "users").?;
+    try testing.expectEqual(@as(u64, 1), users.doc_count);
+    for ([_]i32{ 1, 2 }) |id| {
+        const k = try id_key_for(gpa, bson.Value{ .int32 = id });
+        defer gpa.free(k);
+        try testing.expect(engine2.get_doc("app", "users", k) == null);
+    }
+    const k3 = try id_key_for(gpa, bson.Value{ .int32 = 3 });
+    defer gpa.free(k3);
+    try testing.expect(engine2.get_doc("app", "users", k3) != null);
+    // The collection beside it, and the database that was never dropped, are
+    // untouched; the dropped database is gone whole.
+    try testing.expect(engine2.get_collection("app", "other") != null);
+    try testing.expect(engine2.get_collection("scratch", "t") == null);
+}
+
 test "reopen replays log" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
@@ -5947,11 +6142,11 @@ test "drop_collection frees indexes; log without index records replays" {
     const id_key = try id_key_for(gpa, bson.Value{ .int32 = 2 });
     defer gpa.free(id_key);
     try testing.expect(engine2.get_doc("app", "plain", id_key) != null);
-    // Pre-existing limitation (documented in the README): drop_collection
-    // writes no log record, so the collection and its index resurrect.
-    const users = engine2.get_collection("app", "users").?;
-    try testing.expectEqual(@as(usize, 1), users.indexes.items.len);
-    try testing.expectEqual(@as(usize, 1), try index_count(gpa, &engine2, "app", "users", "email_1", .{ .string = "a@x.io" }));
+    // The drop is logged now, so the collection stays dropped and its index
+    // with it. This assertion used to read the other way round and cited the
+    // README, which documented the resurrection as a limitation; it was a
+    // client being told its data was gone and a restart disagreeing.
+    try testing.expect(engine2.get_collection("app", "users") == null);
     engine2.unlock();
 }
 

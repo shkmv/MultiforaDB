@@ -1,0 +1,107 @@
+// W1 and a first pass at W2: the engine opens under WASI and answers commands.
+//
+// Run: node web/tools/smoke.js
+
+import { mkdtempSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BSON } from '../vendor/bson.mjs';
+import { load } from './wasm-host.js';
+import { DB_PATH } from '../src/engine.js';
+import * as wire from '../src/wire.js';
+
+let request_id = 1;
+
+function run(engine, command) {
+    const frame = wire.encode(BSON, command, { request_id: request_id++ });
+    const reply = engine.dispatch(frame);
+    if (reply.length === 0) return null;
+    return wire.decode(BSON, reply).body;
+}
+
+let failures = 0;
+function check(label, got, want) {
+    const ok = JSON.stringify(got) === JSON.stringify(want);
+    if (!ok) failures++;
+    console.log(`${ok ? 'ok  ' : 'FAIL'}  ${label}${ok ? '' : `\n        got  ${JSON.stringify(got)}\n        want ${JSON.stringify(want)}`}`);
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'mfdb-wasm-'));
+try {
+    const engine = await load(dir);
+    engine.open(DB_PATH);
+    console.log('ok    mfdb_open: the engine opened under WASI');
+
+    const hello = run(engine, { hello: 1, $db: 'admin' });
+    check('hello ok', hello.ok, 1);
+    check('hello isWritablePrimary', hello.isWritablePrimary, true);
+    check('hello maxWireVersion', hello.maxWireVersion, 9);
+
+    const ins = run(engine, {
+        insert: 'users',
+        documents: [
+            { _id: 1, name: 'ada', born: 1815 },
+            { _id: 2, name: 'grace', born: 1906 },
+            { _id: 3, name: 'edsger', born: 1930 },
+        ],
+        $db: 'test',
+    });
+    check('insert ok', ins.ok, 1);
+    check('insert n', ins.n, 3);
+
+    const found = run(engine, {
+        find: 'users',
+        filter: { born: { $lt: 1920 } },
+        sort: { name: 1 },
+        $db: 'test',
+    });
+    check('find ok', found.ok, 1);
+    check('find names', found.cursor.firstBatch.map((d) => d.name), ['ada', 'grace']);
+
+    const upd = run(engine, {
+        update: 'users',
+        updates: [{ q: { name: 'ada' }, u: { $set: { language: 'Note G' } } }],
+        $db: 'test',
+    });
+    check('update nModified', upd.nModified, 1);
+
+    const idx = run(engine, {
+        createIndexes: 'users',
+        indexes: [{ key: { born: 1 }, name: 'born_1' }],
+        $db: 'test',
+    });
+    check('createIndexes ok', idx.ok, 1);
+
+    const agg = run(engine, {
+        aggregate: 'users',
+        pipeline: [{ $group: { _id: null, oldest: { $min: '$born' } } }],
+        cursor: {},
+        $db: 'test',
+    });
+    check('aggregate $min', agg.cursor.firstBatch[0].oldest, 1815);
+
+    // The storage surface: a checkpoint publishes a watermark, and the files exist.
+    const before = BSON.deserialize(engine.stats());
+    engine.checkpoint();
+    const after = BSON.deserialize(engine.stats());
+    console.log(`ok    stats: seq ${before.seq} -> ${after.seq}, live ${after.liveBytes} bytes`);
+    check('seq advanced past zero', before.seq > 0n || before.seq > 0, true);
+
+    engine.close();
+
+    const files = readdirSync(dir).map((f) => `${f} (${statSync(join(dir, f)).size} bytes)`);
+    console.log(`ok    files on disk: ${files.join(', ')}`);
+
+    // Reopen: the data must come back from the checkpoint plus the log.
+    const again = await load(dir);
+    again.open(DB_PATH);
+    const reread = run(again, { find: 'users', filter: {}, sort: { _id: 1 }, $db: 'test' });
+    check('reopen recovers 3 docs', reread.cursor.firstBatch.length, 3);
+    check('reopen kept the update', reread.cursor.firstBatch[0].language, 'Note G');
+    again.close();
+
+    console.log(failures === 0 ? '\nSMOKE OK' : `\nSMOKE FAILED (${failures})`);
+} finally {
+    rmSync(dir, { recursive: true, force: true });
+}
+process.exit(failures === 0 ? 0 : 1);

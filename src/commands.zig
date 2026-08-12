@@ -320,6 +320,9 @@ pub const ErrorCode = enum(i32) {
     /// 85 next door.
     index_key_specs_conflict = 86,
     cannot_create_index = 67,
+    /// `QueryFeatureNotAllowed`, measured: what `$expr` inside `arrayFilters`
+    /// answers, where `$where` and `$text` in the same position answer 2.
+    query_feature_not_allowed = 224,
     invalid_index_specification_option = 197,
     /// The three hashed-index codes, measured on mongod 8.3.7. They are bare
     /// location numbers with no name in `error_codes.yml`, so the reply's
@@ -866,6 +869,45 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     return result;
 }
 
+/// Run one command and complete its reply's envelope.
+///
+/// Everything a front-end must do around `dispatch` and must not get wrong: the
+/// partial-reply discard when dispatch fails, and the two envelope fields that
+/// belong on *every* reply including error ones.
+///
+/// It lives here rather than in either front-end because there are two of them --
+/// `src/server.zig` over TCP and `src/wasm.zig` in a browser -- and PLAN D1 has a
+/// third coming in the C API. Written once per front-end, the sequence had already
+/// drifted: the wasm copy reported `@errorName(err)` where the server reports
+/// `"internal error"`. A divergence here means the same command answered
+/// differently depending on how the bytes arrived, which is the one thing a second
+/// front-end must never introduce.
+///
+/// Returns the error dispatch failed with -- already turned into an error reply --
+/// rather than logging it, because that is the part the front-ends legitimately do
+/// differently: the server names the connection, the browser has no connection to
+/// name.
+pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
+    var failed: ?anyerror = null;
+    dispatch(ctx, msg, reply) catch |err| {
+        failed = err;
+        // Discard any partial reply -- the client would read the first `ok`
+        // field, which may already say 1 -- and answer one clean error.
+        reply.pairs.clearRetainingCapacity();
+        reply.put_error(
+            @intFromEnum(ErrorCode.internal_error),
+            "InternalError",
+            "internal error",
+        ) catch {};
+    };
+    // After every path through dispatch including the ones that wrote an error:
+    // measured, a replica set puts these on an error reply too, so they belong to
+    // the envelope rather than to any result.
+    add_write_concern_error(ctx, reply) catch {};
+    add_cluster_time(ctx, reply) catch {};
+    return failed;
+}
+
 /// Claim the session a `txnNumber` names, or write the refusal. Answers whether
 /// dispatch is done.
 ///
@@ -1073,9 +1115,19 @@ fn cmd_transaction_unsupported(_: *Context, msg: *wire.Message, reply: *wire.Rep
     );
 }
 
+/// This server's own version, beside the MongoDB one it reports.
+///
+/// `version` has to stay MongoDB's: drivers gate features on it, and 4.4.0 is
+/// the wire behaviour this server implements. That leaves nothing in a
+/// `buildInfo` reply saying *which build of this database* answered, which a
+/// bug report needs and a release needs more. Kept in step with
+/// `build.zig.zon` by hand -- there is one caller and one place to change.
+pub const multifora_version = "0.0.1";
+
 fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("version", .{ .string = "4.4.0" });
     try reply.put("gitVersion", .{ .string = "multiforadb" });
+    try reply.put("multiforadbVersion", .{ .string = multifora_version });
     try reply.put("versionArray", .{ .array = try int_array(reply, &.{ 4, 4, 0, 0 }) });
     try reply.put("openssl", .{ .doc = &.{} });
     try reply.put("loaderFlags", .{ .string = "" });
@@ -2072,6 +2124,17 @@ fn cmd_drop_database(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
 // Indexes
 // ---------------------------------------------------------------------------
 
+/// The type name mongod's refusal carries: the first key-pattern value that is
+/// neither a number nor a string. Re-derived here rather than threaded out of
+/// `key_component`, which answers about one value and has no room to say which.
+fn bad_key_type(key_pairs: []const bson.Pair) []const u8 {
+    for (key_pairs) |p| switch (p.value) {
+        .int32, .int64, .double, .string => {},
+        else => return p.value.type_name(),
+    };
+    return "unknown";
+}
+
 fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "createIndexes requires $db");
     const coll_name = str_arg(msg.body.get("createIndexes")) orelse return bad_value(reply, "createIndexes requires a collection name");
@@ -2130,6 +2193,32 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         const spec_doc = bson.Document{ .arena = undefined, .pairs = spec };
         _ = ctx.engine.create_index(db_name, coll_name, &spec_doc) catch |err| switch (err) {
             error.InvalidIndexSpec => return bad_value(reply, "invalid index spec"),
+            // The three ways a key-pattern *value* can be wrong, all
+            // CannotCreateIndex (67) where this server used to answer 2.
+            // mongod prefixes each with the whole spec rendered back
+            // ("Error in specification { name: ..., key: ... } :: caused by
+            // :: ..."); nothing here formats a BSON document as shell text,
+            // so the sentence is the half that says what was wrong.
+            error.ZeroKeyDirection => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                "Values in the index key pattern cannot be 0.",
+            ),
+            error.NaNKeyDirection => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                "Values in the index key pattern cannot be NaN.",
+            ),
+            error.KeyTypeNotAllowed => return reply.put_error(
+                @intFromEnum(ErrorCode.cannot_create_index),
+                "CannotCreateIndex",
+                try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Values in v:2 index key pattern cannot be of type {s}. " ++
+                        "Only numbers > 0, numbers < 0, and strings are allowed.",
+                    .{bad_key_type(key_pairs)},
+                ),
+            ),
             // A filter mongod would not accept either. It restricts the
             // operators because every one of them narrows a set in a way
             // another predicate can be checked against -- which is what a
@@ -2333,6 +2422,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (try r.begin(ctx, reply, msg, "insert", docs.len, 0)) return;
     }
 
+    const ordered = ordered_arg(msg);
     var inserted: i64 = 0;
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer write_errors.deinit(reply.arena_alloc());
@@ -2377,6 +2467,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 ),
                 else => return err,
             }
+            if (ordered) break;
         }
     }
 
@@ -2474,6 +2565,7 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "find requires $db");
     const coll_name = str_arg(msg.body.get("find")) orelse return bad_value(reply, "find requires a collection name");
     const filter = doc_arg(msg.body.get("filter")) orelse return bad_value(reply, "filter must be a document");
+    if (try refuse_filter(reply, filter)) return;
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const proj_pairs = doc_arg(msg.body.get("projection"));
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
@@ -2614,8 +2706,15 @@ fn find_feed(
     // Documents needed to fill the page, counting the skipped prefix; 0 means
     // unbounded. Only an index-ordered scan may stop there.
     const page_end: usize = if (req.limit == 0) 0 else blk: {
+        // Both cast, and both fall back to unbounded when they do not fit. On a
+        // 64-bit target `usize` is `u64` and neither cast can fail, so this is the
+        // same arithmetic it always was; on a 32-bit one a `skip` or `limit` past
+        // 4 billion means "do not stop early", which is slower and never wrong.
+        // `req.limit` was added at `u64` and assigned to a `usize`, which only ever
+        // type-checked because the two happened to be the same width.
         const skip_usize = std.math.cast(usize, req.skip) orelse break :blk 0;
-        break :blk skip_usize +| req.limit;
+        const limit_usize = std.math.cast(usize, req.limit) orelse break :blk 0;
+        break :blk skip_usize +| limit_usize;
     };
     // Lives only until `find_source` copies what it needs into `arena`.
     var matched: std.ArrayListUnmanaged(u64) = .empty;
@@ -2668,9 +2767,18 @@ fn find_source(
     shape: SourceShape,
 ) !cursor.Source {
     const c = coll orelse return .{ .offsets = .{ .items = &.{} } };
+
+    // A slice index is `usize` and `skip` is `u64`. The two are the same width on a
+    // 64-bit target, which is why neither of the two slicings below ever needed
+    // saying until 32-bit entered the picture. Saturating at `maxInt` rather than at
+    // either length keeps one cast for both: a skip that does not fit `usize` is
+    // larger than any list this can be holding, so both comparisons take their else
+    // branch and skip everything -- which is the same answer.
+    const skip: usize = std.math.cast(usize, shape.skip) orelse std.math.maxInt(usize);
+
     if (shape.sort_keys.len == 0 or shape.index_sorted) {
         // Already in the order the client asked for, so skip is a slice.
-        const rest = if (shape.skip < matched.len) matched[shape.skip..] else &.{};
+        const rest = if (skip < matched.len) matched[skip..] else &.{};
         return .{ .offsets = .{ .items = try arena.allocator().dupe(u64, rest) } };
     }
 
@@ -2683,7 +2791,7 @@ fn find_source(
     } else {
         try query.sort_docs(reply_arena, tree_docs.items, shape.sort_keys);
     }
-    const rest = if (shape.skip < tree_docs.items.len) tree_docs.items[shape.skip..] else &.{};
+    const rest = if (skip < tree_docs.items.len) tree_docs.items[skip..] else &.{};
     return buffered_source(arena.allocator(), rest);
 }
 
@@ -3221,6 +3329,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (try r.begin(ctx, reply, msg, "update", specs.len, 0)) return;
     }
 
+    const ordered = ordered_arg(msg);
     var n_matched: i64 = 0;
     var n_modified: i64 = 0;
     var upserted: std.ArrayListUnmanaged(bson.Pair) = .empty;
@@ -3260,6 +3369,17 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
         }
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
+        // A malformed statement is *this statement's* error: the ones around
+        // it still run, and under `ordered: false` so do the ones after it.
+        // Answering a command error instead lost the good statements too.
+        {
+            const mark = reply.pairs.items.len;
+            if (try refuse_filter(reply, q)) {
+                try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
+                if (ordered) break;
+                continue;
+            }
+        }
         // `u` is a document of operators, a replacement document, or an array
         // of aggregation stages. The third is a different machine from the
         // first two and stays separate all the way down.
@@ -3291,7 +3411,9 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         }
 
         var diag: update.Diagnostic = .{};
+        var fdiag: query.FilterDiagnostic = .{};
         const opts = update.Options{
+            .filter_diag = &fdiag,
             .array_filters = try parse_array_filters(
                 reply,
                 spec.get("arrayFilters"),
@@ -3306,7 +3428,13 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // an array filter the update never uses is refused even when the whole
         // command was a no-op. Both measured.
         if (u_pipeline == null) {
-            update.validate(u_doc, opts) catch |err| return update_refusal(reply, err, diag);
+            update.validate(u_doc, opts) catch |err| {
+                const mark = reply.pairs.items.len;
+                try update_refusal_filter(reply, err, diag, fdiag);
+                try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
+                if (ordered) break;
+                continue;
+            };
         } else if (opts.array_filters.len > 0) {
             // Not "ignored": an identifier a pipeline cannot spell would be a
             // silently different update from the one the client wrote.
@@ -3374,14 +3502,14 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, copy) } };
                     put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, copy));
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
-                    continue;
+                    break;
                 },
                 error.HashedArray => {
                     try write_errors.append(
                         reply.arena_alloc(),
                         try hashed_array_write_error(reply, si),
                     );
-                    continue;
+                    break;
                 },
                 else => return err,
             };
@@ -3437,6 +3565,7 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (try r.begin(ctx, reply, msg, "delete", specs.len, 0)) return;
     }
 
+    const ordered = ordered_arg(msg);
     var n_deleted: i64 = 0;
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer write_errors.deinit(reply.arena_alloc());
@@ -3444,6 +3573,14 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // by the dispatch epilogue once the collection lock is released.
     for (specs, 0..) |*spec, si| {
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
+        {
+            const mark = reply.pairs.items.len;
+            if (try refuse_filter(reply, q)) {
+                try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
+                if (ordered) break;
+                continue;
+            }
+        }
         const limit = int_value(spec.get("limit")) orelse 1;
 
         if (ctx.retry) |*r| {
@@ -3510,6 +3647,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     const coll_name = str_arg(msg.body.get("findAndModify")) orelse return bad_value(reply, "findAndModify requires a collection name");
 
     const q = doc_arg(msg.body.get("query")) orelse &.{};
+    if (try refuse_filter(reply, q)) return;
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const remove = bool_arg(msg.body.get("remove")) orelse false;
     const do_update = msg.body.get("update") != null;
@@ -3529,7 +3667,9 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     }
 
     var diag: update.Diagnostic = .{};
+    var fdiag: query.FilterDiagnostic = .{};
     const opts = update.Options{
+        .filter_diag = &fdiag,
         .array_filters = try parse_array_filters(
             reply,
             msg.body.get("arrayFilters"),
@@ -3549,7 +3689,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         if (do_update and doc_arg(msg.body.get("update")) == null) {
             return bad_value(reply, "update must be a document");
         }
-        update.validate(u_doc, opts) catch |err| return update_refusal(reply, err, diag);
+        update.validate(u_doc, opts) catch |err| return update_refusal_filter(reply, err, diag, fdiag);
     } else if (opts.array_filters.len > 0) {
         return failed_to_parse(reply, "arrayFilters may not be specified for pipeline-style updates");
     }
@@ -3689,6 +3829,7 @@ fn cmd_count(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "count requires $db");
     const coll_name = str_arg(msg.body.get("count")) orelse return bad_value(reply, "count requires a collection name");
     const q = doc_arg(msg.body.get("query")) orelse &.{};
+    if (try refuse_filter(reply, q)) return;
     // `count` takes skip and limit like `find` does, and ignoring them was a
     // silent wrong answer for `countDocuments(f, {limit})`.
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
@@ -3753,6 +3894,7 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         .null => &.{},
         else => return distinct_wrong_type(reply, "query", query_value, "object"),
     };
+    if (try refuse_filter(reply, filter)) return;
 
     // An absent collection -- or database -- is an empty set, not an error.
     // Measured, and the same answer `aggregate` gives.
@@ -3838,6 +3980,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // matching document and then throwing them all away, so recognize the
     // shape and answer it from a counting scan instead.
     if (try count_only_pipeline(reply, stages)) |shape| {
+        // The fast path answers the filter without going through the branch
+        // below that judges one, so it judges its own -- countDocuments() is
+        // how a driver spells `count`, and a `$bogus` in it must not be the
+        // one shape that still answers zero.
+        if (try refuse_filter(reply, shape.filter)) return;
         const n = try scan_matching(ctx, db_name, coll_name, shape.filter, 0, null);
         // No documents means no groups at all, not a group holding zero —
         // same as the general path, which builds groups per document.
@@ -3890,6 +4037,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // stage is then dropped from the pipeline so it is not applied twice.
     if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len > 0 and std.mem.eql(u8, stages[0].doc[0].key, "$match")) {
         const filter = doc_arg(stages[0].doc[0].value) orelse return bad_value(reply, "$match requires a document");
+        if (try refuse_filter(reply, filter)) return;
         _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
         stages = stages[1..];
     } else {
@@ -3915,6 +4063,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         const stage_name = stage[0].key;
         if (std.mem.eql(u8, stage_name, "$match")) {
             const filter = doc_arg(stage[0].value) orelse return bad_value(reply, "$match requires a document");
+            if (try refuse_filter(reply, filter)) return;
             if (!in_trees) {
                 var kept: std.ArrayListUnmanaged(u64) = .empty;
                 defer kept.deinit(ctx.gpa);
@@ -4290,11 +4439,11 @@ fn apply_pending_write(ctx: *Context, pending: PendingWrite) !void {
     try ctx.engine.lock();
     defer ctx.engine.unlock();
     if (pending.mode == .replace) {
-        // `$out` means "the target holds this and nothing else".
-        _ = ctx.engine.drop_collection(pending.db, pending.coll) catch |err| switch (err) {
-            error.NamespaceNotFound => {},
-            else => return err,
-        };
+        // `$out` means "the target holds this and nothing else". A missing
+        // target is not an error here -- `drop_collection` answers false --
+        // and the drop is logged now, so an `$out` that replaced a collection
+        // survives the next open the same way it survives this one.
+        _ = try ctx.engine.drop_collection(pending.db, pending.coll);
     }
     for (pending.docs) |d| {
         // The pairs belong to the reply's arena; this Document is only a
@@ -5704,6 +5853,16 @@ fn clone_doc(reply: *wire.Reply, doc: *const bson.Document) !*bson.Document {
 /// mongod wraps the refusals it only reaches with a document in hand in
 /// `Plan executor error during update :: caused by :: `. That prefix is
 /// dropped here: it names a mongod component this server does not have.
+fn update_refusal_filter(
+    reply: *wire.Reply,
+    err: anyerror,
+    diag: update.Diagnostic,
+    fdiag: query.FilterDiagnostic,
+) !void {
+    if (err == error.BadPullCondition) return filter_refusal(reply, fdiag);
+    return update_refusal(reply, err, diag);
+}
+
 fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !void {
     const arena = reply.arena_alloc();
     switch (err) {
@@ -5755,6 +5914,11 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "The source field for $rename may not be dynamic: {s}",
             .{diag.path},
         )),
+        error.RenameDestinationNotString => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "The 'to' field for $rename must be a string: {s}",
+            .{diag.path},
+        )),
         error.RenameDynamicDestination => return bad_value(reply, try std.fmt.allocPrint(
             arena,
             "The destination field for $rename may not be dynamic: {s}",
@@ -5780,6 +5944,58 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 "name, found '{s}' and '{s}'",
             .{ diag.segment, diag.other },
         )),
+        // mongod has a sentence of its own for `$not`, pointing at the operator
+        // that does what the client meant. Measured, tail included.
+        error.UnknownArrayFilterOperator => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: unknown top level operator: {s}. {s}",
+            .{
+                diag.segment,
+                if (std.mem.eql(u8, diag.segment, "$not"))
+                    "If you are trying to negate an entire expression, use $nor."
+                else
+                    "If you have a field name that starts with a '$' symbol, consider " ++
+                        "using $getField or $setField.",
+            },
+        )),
+        // One sentence, two codes: `$expr` answers QueryFeatureNotAllowed
+        // where `$where` and `$text` answer BadValue. Measured on 8.3.7, and
+        // not a rule anything else here would predict.
+        error.ArrayFilterOperatorNotAllowed => {
+            const msg = try std.fmt.allocPrint(
+                arena,
+                "Error parsing array filter :: caused by :: {s} is not allowed in this context",
+                .{diag.segment},
+            );
+            if (!std.mem.eql(u8, diag.segment, "$expr")) return bad_value(reply, msg);
+            return reply.put_error(
+                @intFromEnum(ErrorCode.query_feature_not_allowed),
+                "QueryFeatureNotAllowed",
+                msg,
+            );
+        },
+        error.ArrayFilterOperandNotArray => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: {s} argument must be an array",
+            .{diag.segment},
+        )),
+        error.ArrayFilterOperandEmpty => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: {s} argument must be a non-empty array",
+            .{diag.segment},
+        )),
+        error.ArrayFilterBranchNotDocument => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "Error parsing array filter :: caused by :: {s} argument's entries must be objects",
+            .{diag.segment},
+        )),
+        // No measured counterpart: mongod's own nesting limit is far past
+        // anything this refuses, so the sentence says what happened rather
+        // than borrowing one.
+        error.ArrayFilterTooDeep => return failed_to_parse(
+            reply,
+            "Error parsing array filter :: caused by :: too many nested logical operators",
+        ),
         error.NotNumericField => return reply.put_error(
             @intFromEnum(ErrorCode.type_mismatch),
             "TypeMismatch",
@@ -5840,6 +6056,32 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "Unrecognized or invalid $push modifier '{s}' at field '{s}'",
             .{ diag.segment, diag.path },
         )),
+        // Six sentences for one modifier, measured on 8.3.7. The two that
+        // differ only in a `$` are mongod's own: the whole-element form and a
+        // field of one are validated by different code there.
+        error.BadPushSortOperand => return bad_value(
+            reply,
+            "The $sort is invalid: use 1/-1 to sort the whole element, or " ++
+                "{field:1/-1} to sort embedded fields",
+        ),
+        error.BadPushSortWhole => return bad_value(
+            reply,
+            "The $sort element value must be either 1 or -1",
+        ),
+        error.EmptySortPattern => return bad_value(
+            reply,
+            "The sort pattern is empty when it should be a set of fields.",
+        ),
+        error.EmptySortField => return bad_value(reply, "The sort field cannot be empty"),
+        error.DottedSortFieldEmptyPart => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "The sort field is a dotted field but has an empty part: {s}",
+            .{diag.segment},
+        )),
+        error.BadSortElementValue => return bad_value(
+            reply,
+            "The sort element value must be either 1 or -1",
+        ),
         error.BadCurrentDateType => return bad_value(
             reply,
             "The '$type' string field is required to be 'date' or 'timestamp': " ++
@@ -5876,8 +6118,8 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "PathNotViable",
             try std.fmt.allocPrint(
                 arena,
-                "Cannot create field '{s}' in an array, at path '{s}'",
-                .{ diag.segment, diag.path },
+                "Cannot create field '{s}' in {s} element, at path '{s}'",
+                .{ diag.segment, diag.other, diag.path },
             ),
         ),
         error.ImmutableId, error.InvalidUpdate => return bad_value(reply, "bad update"),
@@ -6141,6 +6383,161 @@ fn parse_sort_keys(reply: *wire.Reply, value: ?bson.Value) ![]const query.SortKe
     return out;
 }
 
+/// Judge a filter before anything is scanned, writing the error reply and
+/// returning true when it is refused.
+///
+/// Every command that takes a filter calls this, which is the point: the
+/// refusals it carries are the shared query path's, not one command's, and the
+/// bug it closes read the same way through all six -- `{x: {$bogus: 1}}`
+/// answered `ok: 1` with nothing in it.
+///
+/// mongod's codes here are uniformly BadValue; the sentences are not, and each
+/// one below was read off 8.3.7 rather than composed.
+fn refuse_filter(reply: *wire.Reply, filter: []const bson.Pair) !bool {
+    var diag: query.FilterDiagnostic = .{};
+    query.validate_filter(filter, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.BadFilter => {
+            try filter_refusal(reply, diag);
+            return true;
+        },
+    };
+    return false;
+}
+
+/// One statement's refusal, moved out of the reply and into a `writeErrors`
+/// entry.
+///
+/// mongod answers a malformed statement with `ok: 1` and a per-statement
+/// entry, not with a command error: the statements around it still run, and
+/// under `ordered: false` so do the ones after it. This server answered a
+/// command error, so a batch holding one bad statement lost the good ones
+/// too -- a data difference, not only a shape one.
+///
+/// Rendered by running the *same* refusal path and then taking its `code` and
+/// `errmsg` back off the reply, so the two shapes cannot drift apart: there is
+/// one place that knows what a bad update says.
+fn take_write_error(reply: *wire.Reply, mark: usize, statement: usize) !bson.Value {
+    var code: i32 = @intFromEnum(ErrorCode.bad_value);
+    var errmsg: []const u8 = "";
+    for (reply.pairs.items[mark..]) |p| {
+        if (std.mem.eql(u8, p.key, "code") and p.value == .int32) code = p.value.int32;
+        if (std.mem.eql(u8, p.key, "errmsg") and p.value == .string) errmsg = p.value.string;
+    }
+    // The strings live in the reply's own arena, so they outlive this
+    // truncation; only the pairs pointing at them go away.
+    reply.pairs.shrinkRetainingCapacity(mark);
+    const e = try reply.arena_alloc().alloc(bson.Pair, 3);
+    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(statement) } };
+    e[1] = .{ .key = "code", .value = .{ .int32 = code } };
+    e[2] = .{ .key = "errmsg", .value = .{ .string = errmsg } };
+    return .{ .doc = e };
+}
+
+/// The reply a refused filter gets. Most of these are BadValue; `$type` has
+/// two that are not, measured -- an empty array of types is FailedToParse and
+/// a bool operand is TypeMismatch.
+fn filter_refusal(reply: *wire.Reply, diag: query.FilterDiagnostic) !void {
+    const msg = try filter_message(reply.arena_alloc(), diag);
+    return switch (diag.kind.code()) {
+        9 => failed_to_parse(reply, msg),
+        14 => reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", msg),
+        else => bad_value(reply, msg),
+    };
+}
+
+/// The sentence a refused filter carries. Shared by every command's filter and
+/// by `$pull`'s condition, which is one too.
+fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]const u8 {
+    return switch (diag.kind) {
+                .unknown => try std.fmt.allocPrint(
+                    arena,
+                    "unknown operator: {s}",
+                    .{diag.operator},
+                ),
+                .unknown_top_level => try std.fmt.allocPrint(
+                    arena,
+                    "unknown top level operator: {s}. If you have a field name that starts " ++
+                        "with a '$' symbol, consider using $getField or $setField.",
+                    .{diag.operator},
+                ),
+                // No mongod counterpart: it answers these, and this server
+                // cannot. Saying so is amendment A6's rule -- the alternative
+                // is the empty result that made this whole class invisible.
+                .unsupported => try std.fmt.allocPrint(
+                    arena,
+                    "{s} is a MongoDB query operator this server does not implement. It is " ++
+                        "refused rather than answered, because an unimplemented operator that " ++
+                        "matched nothing would be indistinguishable from a query with no matches.",
+                    .{diag.operator},
+                ),
+                .operand_not_array => try std.fmt.allocPrint(
+                    arena,
+                    "{s} argument must be an array",
+                    .{diag.operator},
+                ),
+                .operand_empty_array => try std.fmt.allocPrint(
+                    arena,
+                    "{s} argument must be a non-empty array",
+                    .{diag.operator},
+                ),
+                .branch_not_document => try std.fmt.allocPrint(
+                    arena,
+                    "{s} argument's entries must be objects",
+                    .{diag.operator},
+                ),
+                .not_operand => "$not argument must be a regex or an object",
+                .in_needs_array => try std.fmt.allocPrint(
+                    arena,
+                    "{s} needs an array",
+                    .{diag.operator},
+                ),
+        .all_needs_array => "$all needs an array",
+        .size_needs_number => "Failed to parse $size. Expected a number",
+        .regex_needs_string => "$regex has to be a string",
+        .regex_operand => try std.fmt.allocPrint(
+            arena,
+            "Can't have RegEx as arg to non-equality predicate over field '{s}'.",
+            .{diag.field},
+        ),
+        .unknown_type_alias => try std.fmt.allocPrint(
+            arena,
+            "Unknown type name alias: {s}",
+            .{diag.detail},
+        ),
+        .invalid_type_code => try std.fmt.allocPrint(
+            arena,
+            "Invalid numerical type code: {d}",
+            .{diag.number},
+        ),
+        // Its own sentence, and the advice in it is mongod's.
+        .invalid_type_code_zero => "Invalid numerical type code: 0. Instead use {$exists:false}.",
+        .type_operand => "type must be represented as a number or a string",
+        .type_needs_one => try std.fmt.allocPrint(
+            arena,
+            "{s} must match at least one type",
+            .{diag.field},
+        ),
+        .mod_not_array => "malformed mod, needs to be an array",
+        .mod_too_few => "malformed mod, not enough elements",
+        .mod_too_many => "malformed mod, too many elements",
+        .mod_divisor_not_number => "malformed mod, divisor not a number",
+        .mod_divisor_zero => "divisor cannot be 0",
+    };
+}
+
+/// A write command's `ordered` flag, which defaults to **true** -- every
+/// driver's `insertMany` and `bulkWrite` send an ordered batch unless told
+/// otherwise.
+///
+/// An ordered batch stops at its first failing statement; an unordered one
+/// runs the rest. This server ignored the field entirely and always ran the
+/// rest, so an ordered `insertMany` that hit a duplicate key still wrote every
+/// document after it -- a difference in the *data*, not in the reply.
+fn ordered_arg(msg: *wire.Message) bool {
+    return bool_arg(msg.body.get("ordered")) orelse true;
+}
+
 fn doc_arg(v: ?bson.Value) ?[]const bson.Pair {
     return switch (v orelse return null) {
         .doc => |pairs| pairs,
@@ -6296,11 +6693,7 @@ fn dup_key_fields(
     const pattern = try arena.alloc(bson.Pair, ix.keys.len);
     const value = try arena.alloc(bson.Pair, ix.keys.len);
     for (ix.keys, 0..) |k, i| {
-        pattern[i] = .{ .key = k.path, .value = switch (k.kind) {
-            .ascending => .{ .int32 = 1 },
-            .descending => .{ .int32 = -1 },
-            .hashed => .{ .string = "hashed" },
-        } };
+        pattern[i] = .{ .key = k.path, .value = k.pattern_value() };
         // A path the document does not have reads as `null`, which is also the
         // value the index stored for it -- measured, and the reason a second
         // document missing the same paths collides with the first.
@@ -6653,7 +7046,11 @@ test "insert counts only successful inserts" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    // documents: [{_id:1}, {_id:1} (dup), {_id:2}] → n: 2 + one writeError.
+    // documents: [{_id:1}, {_id:1} (dup), {_id:2}] → n: **1** and one
+    // writeError. The batch is ordered (that is the default, and this message
+    // sends no `ordered` field), so it stops at the duplicate and never
+    // reaches `{_id: 2}`. Measured on mongod 8.3.7; this test asserted n: 2
+    // for as long as `ordered` was ignored.
     const docs = [_]bson.Value{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
@@ -6666,7 +7063,7 @@ test "insert counts only successful inserts" {
     });
     defer msg.deinit();
     try dispatch(&ctx, &msg, &reply);
-    try testing.expectEqual(@as(i64, 2), bson.get_pair(reply.pairs.items, "n").?.int32);
+    try testing.expectEqual(@as(i64, 1), bson.get_pair(reply.pairs.items, "n").?.int32);
     const errors = bson.get_pair(reply.pairs.items, "writeErrors").?;
     try testing.expectEqual(@as(usize, 1), errors.array.len);
     const first = errors.array[0].doc[0];
@@ -6724,6 +7121,15 @@ fn run_for_code_db(
     defer msg.deinit();
     try dispatch(ctx, &msg, &reply);
     if (bson.get_pair(reply.pairs.items, "code")) |c| return c.int32;
+    // A write command reports a refused *statement* in `writeErrors` beside
+    // `ok: 1` -- mongod's shape, and this server's since batches learned to
+    // survive one bad statement. The code a caller is asking about is the
+    // same code either way.
+    if (bson.get_pair(reply.pairs.items, "writeErrors")) |we| {
+        if (we.array.len > 0) {
+            if (bson.get_pair(we.array[0].doc, "code")) |c| return c.int32;
+        }
+    }
     try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
     return null;
 }
@@ -7916,8 +8322,12 @@ test "unique index constraint returns 11000 through insert and update" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "email", .value = .{ .string = "b@x.io" } } } },
     };
     var ctx = tdb.ctx(io);
+    // Unordered, so all three documents are attempted: the second half of this
+    // test needs `_id: 3` to exist, and an ordered batch stops at the
+    // duplicate before reaching it.
     var msg = try parse_fake_msg("insert", .{ .string = "users" }, &.{
         .{ .key = "documents", .value = .{ .array = &docs } },
+        .{ .key = "ordered", .value = .{ .bool = false } },
     });
     defer msg.deinit();
     var reply = wire.Reply.init(testing.allocator);
@@ -7974,8 +8384,12 @@ test "an array under a hashed index fails its own document and no other" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "a", .value = .{ .int32 = 8 } } } },
     };
     var ctx = tdb.ctx(io);
+    // Unordered on purpose: what this test is about is that one bad document
+    // does not sink the ones around it, and an *ordered* batch stops at the
+    // first failure by design -- so the claim is only observable here.
     var msg = try parse_fake_msg("insert", .{ .string = "evt" }, &.{
         .{ .key = "documents", .value = .{ .array = &docs } },
+        .{ .key = "ordered", .value = .{ .bool = false } },
     });
     defer msg.deinit();
     var reply = wire.Reply.init(testing.allocator);

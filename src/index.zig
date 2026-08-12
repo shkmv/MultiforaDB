@@ -71,15 +71,50 @@ pub const KeyKind = enum(u8) {
     /// that hash, which is to say not usefully ordered at all: such a
     /// component answers equality and nothing else.
     hashed = 2,
+    /// A direction that is not exactly 1 or -1. The byte is followed by the
+    /// number itself; the *sign* is the direction and the value is kept only
+    /// so `listIndexes` can hand it back. A fourth value, and still no format
+    /// change: no file written before this could hold it, and one written
+    /// after only does when a client asks for something unusual.
+    unusual = 3,
 };
 
 /// One key in an index spec. `path` is owned by the Index.
+///
+/// `direction` is the number the client wrote. mongod takes **any** non-zero,
+/// non-NaN number as a direction -- `{a: 2}` and `{a: -0.5}` are both legal
+/// index specs -- reads the sign, and echoes the value back verbatim from
+/// `listIndexes`. Two indexes differing only in it are two indexes, so it is
+/// part of what a key pattern *is* rather than a decoration on one; that is
+/// why it is here and not dropped at parse time, which is what this file did.
 pub const IndexKey = struct {
     path: []const u8,
     kind: KeyKind = .ascending,
+    direction: f64 = 1,
 
     pub fn descending(self: IndexKey) bool {
         return self.kind == .descending;
+    }
+
+    /// This component as a key-pattern value: what `listIndexes` echoes and
+    /// what a duplicate-key reply names the index by. One definition, because
+    /// a client comparing the two would notice them disagreeing.
+    pub fn pattern_value(self: IndexKey) bson.Value {
+        // A client is told the plugin's name, never the hash -- which is what
+        // leaves the encoding a private choice.
+        if (self.kind == .hashed) return .{ .string = "hashed" };
+        // The number the client wrote, handed back. mongod echoes the key
+        // pattern verbatim, so `{a: 2}` reads back as 2 and not as the 1 its
+        // sign means.
+        return direction_value(self.direction);
+    }
+
+    /// What the catalog writes for this component: `unusual` when the number
+    /// is not one the three plain values can say by themselves.
+    pub fn stored_kind(self: IndexKey) KeyKind {
+        if (self.kind == .hashed) return .hashed;
+        if (self.direction == 1 or self.direction == -1) return self.kind;
+        return .unusual;
     }
 };
 
@@ -394,7 +429,11 @@ pub const Index = struct {
             gpa.free(self.name);
         }
         while (n < keys.len) : (n += 1) {
-            owned_keys[n] = .{ .path = try gpa.dupe(u8, keys[n].path), .kind = keys[n].kind };
+            owned_keys[n] = .{
+                .path = try gpa.dupe(u8, keys[n].path),
+                .kind = keys[n].kind,
+                .direction = keys[n].direction,
+            };
         }
         self.keys = owned_keys;
         assert_msg(hashed_components(owned_keys) <= 1, "an index has at most one hashed component");
@@ -1312,13 +1351,7 @@ pub const Index = struct {
         try out.append(arena, .{ .key = "v", .value = .{ .int32 = 2 } });
         const key_pairs = try arena.alloc(bson.Pair, self.keys.len);
         for (self.keys, 0..) |k, i| {
-            key_pairs[i] = .{ .key = k.path, .value = switch (k.kind) {
-                .ascending => .{ .int32 = 1 },
-                .descending => .{ .int32 = -1 },
-                // A client is told the plugin's name, never the hash -- which
-                // is what leaves the encoding a private choice.
-                .hashed => .{ .string = "hashed" },
-            } };
+            key_pairs[i] = .{ .key = k.path, .value = k.pattern_value() };
         }
         try out.append(arena, .{ .key = "key", .value = .{ .doc = key_pairs } });
         try out.append(arena, .{ .key = "name", .value = .{ .string = self.name } });
@@ -2197,11 +2230,16 @@ pub fn find_by_key_pattern(indexes: []const *Index, key_pairs: []const bson.Pair
             // A pattern component this server cannot name at all matches
             // nothing, which is what an unknown plugin should do here: the
             // caller is naming an index it could not have created.
-            const kind = key_kind(kp.value) catch {
+            const want = key_component(kp.value) catch {
                 match = false;
                 break;
             };
-            if (!std.mem.eql(u8, k.path, kp.key) or k.kind != kind) {
+            // The raw direction is part of the pattern, not a decoration on
+            // it: mongod keeps `{a: 1}` and `{a: 2}` as two indexes, so a
+            // `dropIndexes` naming one must not find the other.
+            if (!std.mem.eql(u8, k.path, kp.key) or
+                k.kind != want.kind or k.direction != want.direction)
+            {
                 match = false;
                 break;
             }
@@ -2225,7 +2263,10 @@ pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.D
     };
     if (key_pairs.len == 0 or key_pairs.len > max_index_keys) return error.InvalidIndexSpec;
     var keys: [max_index_keys]IndexKey = undefined;
-    for (key_pairs, 0..) |p, i| keys[i] = .{ .path = p.key, .kind = try key_kind(p.value) };
+    for (key_pairs, 0..) |p, i| {
+        keys[i] = try key_component(p.value);
+        keys[i].path = p.key;
+    }
     // Measured: 31303. Two hashed components would each need their own
     // equality predicate to be usable at all, and their product orders
     // nothing, so mongod caps it at one and so does this.
@@ -2342,27 +2383,85 @@ fn expire_after_seconds(v: bson.Value) error{InvalidExpireAfterSeconds}!i64 {
     return secs;
 }
 
-/// What one key-pattern value asks for. The single definition of what 1, -1
-/// and `"hashed"` mean in a key pattern, shared with dropIndexes' key-pattern
-/// matching.
+pub const KeyPatternError = error{
+    InvalidIndexSpec,
+    UnknownIndexPlugin,
+    /// `{a: 0}`, and `-0.0` with it: a direction with no sign.
+    ZeroKeyDirection,
+    /// `{a: NaN}`. Its own sentence on mongod, and its own error here for the
+    /// same reason -- it is the one number that is neither positive nor
+    /// negative nor zero.
+    NaNKeyDirection,
+    /// `{a: true}`, `{a: null}`, `{a: {}}`, `{a: []}`: only numbers and
+    /// strings may be key-pattern values at all.
+    KeyTypeNotAllowed,
+};
+
+/// What one key-pattern value asks for: which way the component is ordered,
+/// and the number the client wrote for it.
 ///
-/// A string names an index type, so an unrecognised one is `UnknownIndexPlugin`
-/// (67) rather than a malformed spec -- measured, and the distinction matters
-/// to a client that is probing for a capability.
-pub fn key_kind(v: bson.Value) error{ InvalidIndexSpec, UnknownIndexPlugin }!KeyKind {
-    const magnitude: f64 = switch (v) {
+/// **Any non-zero, non-NaN number is a direction.** `{a: 2}` and `{a: -0.5}`
+/// are accepted by mongod, `{a: 1e300}` and `{a: -Infinity}` with them; only
+/// the sign is read. This file took ±1 and refused the rest, which is a legal
+/// index spec refused -- and it is the one place a number's *magnitude* is not
+/// a rounding question, because `listIndexes` hands it back.
+pub fn key_component(v: bson.Value) KeyPatternError!IndexKey {
+    const direction: f64 = switch (v) {
         .int32 => |n| @floatFromInt(n),
         .int64 => |n| @floatFromInt(n),
         .double => |n| n,
         .string => |s| {
-            if (std.mem.eql(u8, s, "hashed")) return .hashed;
+            if (std.mem.eql(u8, s, "hashed")) return .{ .path = "", .kind = .hashed };
             return error.UnknownIndexPlugin;
         },
-        else => return error.InvalidIndexSpec,
+        else => return error.KeyTypeNotAllowed,
     };
-    if (magnitude == 1.0) return .ascending;
-    if (magnitude == -1.0) return .descending;
-    return error.InvalidIndexSpec;
+    if (std.math.isNan(direction)) return error.NaNKeyDirection;
+    if (direction == 0) return error.ZeroKeyDirection;
+    return .{
+        .path = "",
+        .kind = if (direction < 0) .descending else .ascending,
+        .direction = direction,
+    };
+}
+
+/// The single definition of what 1, -1 and `"hashed"` mean in a key pattern,
+/// shared with dropIndexes' key-pattern matching.
+///
+/// A string names an index type, so an unrecognised one is `UnknownIndexPlugin`
+/// (67) rather than a malformed spec -- measured, and the distinction matters
+/// to a client that is probing for a capability.
+pub fn key_kind(v: bson.Value) KeyPatternError!KeyKind {
+    return (try key_component(v)).kind;
+}
+
+/// A stored direction, as a value a reply can carry. Integral and inside int32
+/// goes back as an int32, which is what the overwhelming majority of specs are
+/// (`1` and `-1`); anything else is a double.
+///
+/// mongod keeps the client's *BSON type* rather than its value, so a `long` 3
+/// comes back a long there and an int here. Measured, and recorded rather than
+/// chased: carrying the type would mean the catalog storing a type tag per
+/// component for a case no driver produces.
+fn direction_value(direction: f64) bson.Value {
+    if (direction == @trunc(direction) and
+        direction >= std.math.minInt(i32) and direction <= std.math.maxInt(i32))
+    {
+        return .{ .int32 = @intFromFloat(direction) };
+    }
+    return .{ .double = direction };
+}
+
+/// The direction as it goes into a default index name: `1`, `-1`, `2`, `-0.5`.
+fn render_direction(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    direction: f64,
+) !void {
+    switch (direction_value(direction)) {
+        .int32 => |n| try out.print(gpa, "{d}", .{n}),
+        else => try out.print(gpa, "{d}", .{direction}),
+    }
 }
 
 /// MongoDB's default index name: a_1_b_-1, and a_hashed for the plugin.
@@ -2373,10 +2472,15 @@ fn default_name(gpa: std.mem.Allocator, key_pairs: []const bson.Pair) ![]u8 {
         if (i > 0) try out.append(gpa, '_');
         try out.appendSlice(gpa, p.key);
         try out.append(gpa, '_');
-        switch (try key_kind(p.value)) {
-            .ascending => try out.append(gpa, '1'),
-            .descending => try out.appendSlice(gpa, "-1"),
+        const k = try key_component(p.value);
+        switch (k.kind) {
             .hashed => try out.appendSlice(gpa, "hashed"),
+            // Rendered the way the number was written, so `{a: 2}` names
+            // itself `a_2`. Every official driver sends a name of its own --
+            // mongod *requires* one in a raw `createIndexes` -- so this is the
+            // fallback for a client that does not, and it agrees with what the
+            // drivers generate.
+            else => try render_direction(gpa, &out, k.direction),
         }
     }
     return out.toOwnedSlice(gpa);
@@ -2978,14 +3082,36 @@ fn plan_better(a: *const Plan, b: *const Plan) bool {
     return a.lookup_keys.items.len < b.lookup_keys.items.len;
 }
 
+/// Whether a bound of this value can select a document that has no field at
+/// all. Null is the obvious one; the two ends of the type order are the other,
+/// because they compare against every type rather than sitting in one.
+fn reaches_missing(v: bson.Value) bool {
+    return v == .null or v == .min_key or v == .max_key;
+}
+
 /// Whether scanning `ix` in order satisfies `sort`, and if so whether that
 /// means reading the tree backwards.
 ///
 /// The sort keys must line up with the index components that follow the
 /// equality-pinned prefix: those components are fixed to one value each, so
-/// they do not affect the order of what remains. Directions must agree
-/// uniformly — every key the same way round, or every key opposite — since
-/// the leaves can only be read forwards or backwards.
+/// they do not affect the order of what remains.
+///
+/// **A key component's declared direction says nothing about the leaves.**
+/// `encode_key` never applies it -- the header above `entry_less` says so
+/// outright, "sorting handles direction itself" -- so every tree in this file
+/// is ascending in every component, and `{a: 1, b: -1}` is laid out exactly as
+/// `{a: 1, b: 1}`. This function used to compare each sort key against the
+/// component's direction, which is mongod's rule for mongod's layout and a
+/// wrong answer here: a `{a: -1}` index answered `sort({a: 1})` by reading the
+/// (ascending) leaves backwards and handing back a *descending* result, and a
+/// `{a: 1, b: -1}` index answered `sort({a: 1, b: -1})` forwards, which orders
+/// `b` the wrong way round. Silently, in both cases -- a wrong order is a
+/// wrong answer no error accompanies.
+///
+/// So the rule is the layout's: one direction for the whole scan. All keys
+/// ascending reads forwards, all descending reads backwards, and a mixed sort
+/// is not something a single scan of these leaves can produce -- it sorts in
+/// memory instead, which is correct and merely slower.
 ///
 /// A multikey index is excluded: it emits a document once per indexed
 /// value, so its order is not an order on documents.
@@ -3000,11 +3126,10 @@ fn index_provides_sort(ix: *const Index, run: usize, sort: []const query.SortKey
     for (0..sort.len) |i| {
         if (ix.keys[run + i].kind == .hashed) return null;
     }
-    const backward = sort[0].descending != ix.keys[run].descending();
+    const backward = sort[0].descending;
     for (sort, 0..) |sk, i| {
-        const k = ix.keys[run + i];
-        if (!std.mem.eql(u8, sk.path, k.path)) return null;
-        if ((sk.descending != k.descending()) != backward) return null;
+        if (!std.mem.eql(u8, sk.path, ix.keys[run + i].path)) return null;
+        if (sk.descending != backward) return null;
     }
     return backward;
 }
@@ -3057,18 +3182,21 @@ fn evaluate_index(
     if (ix.multikey and lo != null and hi != null) return null;
 
     // A sparse index skips documents missing a field; {a: null} would
-    // otherwise miss them. Never use a sparse index for a null component.
+    // otherwise miss them. Never use a sparse index for a null component --
+    // nor for a `minKey`/`maxKey` bound, which is the other way a predicate
+    // reaches a missing field: `{a: {$gte: MinKey()}}` matches a document with
+    // no `a` at all, and a sparse index does not hold one to find.
     if (ix.sparse) {
         for (0..run) |i| {
             if (infos[i].eq) |v| {
-                if (v == .null) return null;
+                if (reaches_missing(v)) return null;
             }
             if (infos[i].in_values) |list| {
-                for (list) |m| if (m == .null) return null;
+                for (list) |m| if (reaches_missing(m)) return null;
             }
         }
-        if (lo) |v| if (v == .null) return null;
-        if (hi) |v| if (v == .null) return null;
+        if (lo) |v| if (reaches_missing(v)) return null;
+        if (hi) |v| if (reaches_missing(v)) return null;
     }
 
     var counts: [max_index_keys]usize = undefined;
@@ -4504,6 +4632,64 @@ test "the _id index plan covers equality, ranges and _id sort order" {
     }
 }
 
+test "a key's declared direction does not decide which way the leaves are read" {
+    // The trees here are ascending in every component whatever the spec says,
+    // because `encode_key` never applies a direction. So a `{a: -1}` index
+    // reads *forwards* for `sort({a: 1})`, and the old rule -- compare the
+    // sort key against the component's direction, which is mongod's rule for
+    // mongod's layout -- read it backwards and answered in descending order.
+    //
+    // Mutation check: restore that rule and 8 of `tests/spec/indexes/
+    // sorting.json`'s 14 cases go red.
+    const gpa = testing.allocator;
+    const down = [_]IndexKey{.{ .path = "a", .kind = .descending }};
+    var ix = try Index.init(gpa, test_pager(), "down", &down, false, false, null);
+    defer ix.deinit(gpa);
+    for (0..4) |i| {
+        const d = try bytes_of(gpa, &.{
+            .{ .key = "_id", .value = .{ .int32 = @intCast(i + 1) } },
+            .{ .key = "a", .value = .{ .int32 = @intCast(i) } },
+        });
+        defer gpa.free(d);
+        _ = try ix.add_doc(gpa, d, @intCast(i + 1), false);
+    }
+
+    const asc = [_]query.SortKey{.{ .path = "a", .descending = false }};
+    var p = (try plan(gpa, null, &.{&ix}, &.{}, &asc)).?;
+    defer p.deinit(gpa);
+    try testing.expect(p.provides_sort and !p.backward);
+    var ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer ids.deinit(gpa);
+    try p.search(gpa, &ids);
+    try testing.expectEqual(@as(u64, 1), ids.items[0]);
+    try testing.expectEqual(@as(u64, 4), ids.items[3]);
+
+    const desc = [_]query.SortKey{.{ .path = "a", .descending = true }};
+    var q = (try plan(gpa, null, &.{&ix}, &.{}, &desc)).?;
+    defer q.deinit(gpa);
+    try testing.expect(q.provides_sort and q.backward);
+
+    // A compound index whose components disagree can still only be read one
+    // way, so a mixed sort is not something a scan of it provides -- it is
+    // sorted in memory instead, which is slower and right.
+    const mixed_keys = [_]IndexKey{
+        .{ .path = "a" },
+        .{ .path = "b", .kind = .descending },
+    };
+    var cx = try Index.init(gpa, test_pager(), "mixed", &mixed_keys, false, false, null);
+    defer cx.deinit(gpa);
+    const mixed = [_]query.SortKey{
+        .{ .path = "a", .descending = false },
+        .{ .path = "b", .descending = true },
+    };
+    try testing.expect(index_provides_sort(&cx, 0, &mixed) == null);
+    const both_up = [_]query.SortKey{
+        .{ .path = "a", .descending = false },
+        .{ .path = "b", .descending = false },
+    };
+    try testing.expectEqual(@as(?bool, false), index_provides_sort(&cx, 0, &both_up));
+}
+
 test "a partial index answers only a query that implies its filter" {
     const gpa = testing.allocator;
 
@@ -4751,6 +4937,22 @@ test "planner picks eq run, ranges, and bails on sparse null" {
         // A null inside $in bails too.
         const fin = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .array = &.{ .{ .int32 = 1 }, .null } } }} } }};
         try testing.expect((try plan(gpa, null, &.{&sp}, &fin, &.{})) == null);
+    }
+    // And on a bound that reaches a missing field the other way. `{$gte:
+    // MinKey()}` matches a document with no field at all -- measured on
+    // mongod, and the reason this is not just about null: a sparse index does
+    // not hold those documents, so answering from one loses them.
+    {
+        for ([_]bson.Value{ .min_key, .max_key }) |end| {
+            const f = [_]bson.Pair{
+                .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = end }} } },
+            };
+            try testing.expect((try plan(gpa, null, &.{&sp}, &f, &.{})) == null);
+            // The same bound over a non-sparse index is fine: it stores a
+            // missing field as null, so the range finds those documents.
+            var p = (try plan(gpa, null, &.{&ix}, &f, &.{})).?;
+            defer p.deinit(gpa);
+        }
     }
     // $in cartesian product is capped.
     {

@@ -515,6 +515,59 @@ it does not give is a stable read snapshot against concurrent
 non-transactional writers, which is measurably what mongod does give. Recorded
 as a divergence to be measured against `isolation.json`, not papered over.
 
+### Amendment A8 — the pager grows a second backing, for a browser (amends D4, adds to the C API row)
+
+Not a milestone and not on the M5–M9 path. A demonstration surface: the engine
+compiled to `wasm32-wasi` and driven from a browser tab, with a tutorial over it
+(`web/`). Recorded here because D8 and D9 say a decision gets written down before
+it is relied on, and because it changed `src/pager.zig`, which D4 pins.
+
+**The engine needed one change, and its shape is the decision.** `src/pager.zig`
+now has two backings. `.mmap` is unchanged and remains the only supported
+deployment. `.buffer` stands one heap allocation in for the mapping and pwrites the
+range that `msync` would have published — for wasm32, which has neither mmap nor an
+MMU, because linear memory *is* the address space. Eight `std.posix`/`std.c` call
+sites went behind five seam functions; `default_reserve_bytes` drops from 64 GiB to
+256 MiB there, since under `.buffer` the reservation is a real allocation inside a
+4 GiB linear memory rather than free address space.
+
+**The substitution is exact rather than approximate, and that is why it was worth
+doing this way.** Nothing in the pager depends on writeback of a range it never
+flushed: `sync` flushes `[0, allocated_bytes)`, `publish` flushes the watermark slot
+explicitly, and recovery is `image + replay(seq > watermark)` under either backing.
+If anything `.buffer` is the stricter of the two — losing the process loses every
+page no `publish` covered, which is exactly the power-loss case `publish`'s ordering
+exists for and exactly the case a `kill -9` cannot produce.
+
+**One place they were not interchangeable, found by measurement.** Under `.mmap` a
+`MAP_SHARED` store is visible to anything that later reads the file with no `msync`
+at all, so the data file's header was legible from the moment it was written. Under
+`.buffer` it was not, and a database created and then killed before its first
+checkpoint reopened as `error.InvalidDataFile` — a direct breach of ground rule 4,
+the database must always open. `write_header` now flushes its one page. The guard
+lives in `web/tools/shim-test.js` rather than in `pager.zig`, because the test in
+`pager.zig` is mutation-checked *vacuous* on a native target: with the flush removed
+the native suite stays green, since under `.mmap` the header is in the file either
+way.
+
+**Two 32-bit portability bugs also surfaced**, latent because nothing had ever built
+this for a 32-bit target: `usize` is `u32` on wasm32, and `commands.zig` was adding a
+`u64` skip to a `u64` limit and assigning to a `usize`, and slicing by a `u64`. Both
+only type-checked because the two widths happened to be equal. Neither was a
+behavioural bug on a 64-bit target and neither is now.
+
+**The gate is byte-for-byte, not behavioural.** `web/tools/wire-diff.js` sends the
+same command documents to the wasm engine and to `zig-out/bin/multiforadb` over a
+socket and compares the reply *frames*, masking only `cursor.id` — the one field that
+must differ, since `cursor.Store.init`'s random nonce is what stops a stale `getMore`
+from reading a recycled slot — while asserting that it did differ. 24 commands,
+including the error replies, are identical.
+
+**Explicitly not a deployment.** The browser target is a demonstration surface and
+carries no durability guarantee; `.buffer` must never be cited as one. And
+`src/wasm.zig`'s export surface is a *preview* of the C API row at the end of §3,
+deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
+
 ---
 
 ## 3. Milestones and gates
@@ -525,8 +578,8 @@ as a divergence to be measured against `isolation.json`, not papered over.
 | M1 | **Cursors + wire polish** | getMore / killCursors / batchSize; server-side cursor state with idle timeout; sessions plumbing (lsid accepted) as drivers send it; hello advertisement updates; **`moreToCome` on requests** (see the bug below); command-monitoring assertions in the spec runner | crud spec suite green; e2e green |
 | M2 | **The `aggregate` command surface** | `$out` and `$merge` (7 of the 13 failures), and refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6). The other 6 failures are blocked on M2.5, M4 and M8 — see `docs/M2_DESIGN_REVIEW.md` §7 | `aggregate-*.json`: 0 fail among the 7 reachable cases |
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
-| M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters` (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (51), `tests/spec/operators/` 0 fail (125) and `tests/spec/indexes/` 0 fail (48), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
-| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **57/57**, recorded from a standalone mongod 8.3.7; the pinned scorecard did not move, and §6 says why that was a surprise |
+| M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters`, logical operators inside a filter included (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers, `$sort`'s full grammar included (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**); the update path's creation rules (**done**); key-pattern directions (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (69), `tests/spec/operators/` 0 fail (167) and `tests/spec/indexes/` 0 fail (78), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
+| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **53/57** and red on purpose: re-recorded against a replica set once M4.5's advertisement landed, and the four remaining are `readConcern: snapshot`, which needs MVCC. That corpus's README says so; the pinned scorecard did not move, and §6 says why that was a surprise |
 | M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7); the retryable-write half is reviewed in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` and lands *with* the advertisement, not before it | a **raw-wire corpus** for retryable writes — 31 of the 35 upstream files need a failpoint and none runs on `single`, and the driver owns `txnNumber` so `run.js` cannot express a retry — then the 104 failpoint-free cases in `source/transactions/` |
 | M5 | **Change streams** | change feed + resume tokens (likely log-seq based), getMore integration | change-streams spec suite green |
 | M6 | **Admin/ops commands** | dbStats, collStats, serverStatus, ping, buildInfo, listDatabases filters, dropDatabase durability (log it) | mongosh UX smoke; e2e green |
@@ -1211,7 +1264,9 @@ has to be its own commit with its own re-recorded scorecard.
 
   **Green as of the two implementation commits**, 51/51, and the pinned crud
   scorecard moved 204 → 218 with it. Three divergences from mongod were
-  measured on the way and left in place rather than guessed at:
+  measured on the way and left in place rather than guessed at; **two of the
+  three have since been closed** (see the two entries after this list), and
+  the corpus is now 69/69:
   - **`$` with two predicates on one array.** `{"y.b": 3, "y.c": 2}` matches
     `[{b: 3, c: 1}, {b: 1, c: 2}]` without either element satisfying both, and
     the document still matched. mongod writes element 1; this writes element 0.
@@ -1221,7 +1276,18 @@ has to be its own commit with its own re-recorded scorecard.
   - **An array filter with a top-level `$and`/`$or`.** mongod accepts
     `[{$or: [{"i.b": 3}]}]` and finds the identifier inside it; this refuses
     with 9, the same answer it gives `[{}]`. The identifier is read off
-    top-level field names, and an operator is not one.
+    top-level field names, and an operator is not one. — **Closed.** The
+    conclusion did not follow from the premise: an array filter *is* a query,
+    and mongod descends through `$and`, `$or` and `$nor`, at any depth, to the
+    field names inside. Both halves moved, the binding and the rewrite that
+    re-points the predicate onto the element wrapper, so `{$or: [{"i.b": 3}]}`
+    reaches the matcher as `{$or: [{"e.b": 3}]}` — which `query.zig` has
+    always known how to answer. The refusals around it are not uniform and
+    were measured one by one: a logical operator's argument must be a
+    non-empty array of documents (three sentences), `$expr` is **224** where
+    `$where` and `$text` are 2, `$comment` is *ignored*, and anything else
+    `$`-prefixed is "unknown top level operator" with `$not` getting its own
+    sentence pointing at `$nor`. 18 cases in `filtered.json`.
   - **A literal index into a scalar element.** `$set: {"y.0.b": 1}` on
     `y: [null]` is PathNotViable (28) on mongod; here it replaces the null
     with `{b: 1}`. The positional walk refuses this — `Walk.element` is where
@@ -1229,7 +1295,19 @@ has to be its own commit with its own re-recorded scorecard.
     `set_path`'s creating branch. One rule, reached two ways, and only one way
     agrees. Worth one commit, and it needs its own measurements first: the
     padding case (`y.3.b` past the end) is a *legal* creation on mongod, so
-    the fix is not "refuse a non-document element".
+    the fix is not "refuse a non-document element". — **Closed, and the
+    measurement it asked for turned up a second bug in the same twenty
+    lines.** A path descends into a document or an array and through nothing
+    else, at any depth, for every operator that creates (`$unset` and
+    `$setOnInsert`-on-an-update do not create, so they do not refuse); the
+    padding exception is handled by testing whether the *index existed* rather
+    than what type the element is. The second bug: **a path never creates an
+    array.** `$set: {"z.0.b": 1}` with no `z` writes `{z: {"0": {b: 1}}}` on
+    mongod and wrote `{z: [{b: 1}]}` here — a different shape, in the data,
+    from the first write, and a unit test asserted the wrong one. And a third
+    the measurement added: an array inside an array is *indexed*, not
+    replaced. `tests/spec/operators/paths.json`, 27 cases, filed under no
+    operator because the walk belongs to none.
 - **`partialFilterExpression` was accepted and ignored**, and that made
   `unique` mean the wrong thing. An index built over every document instead of
   the filtered subset still answers reads correctly -- it holds a superset,
@@ -1331,6 +1409,169 @@ has to be its own commit with its own re-recorded scorecard.
   only thing that can see the feature work at all. A read path with no
   `explain` has no third option.
 
+- **A dropped collection came back on the next open, with its documents.**
+  Neither `drop` nor `dropDatabase` wrote a log record, so replay rebuilt the
+  namespace from the records that preceded the drop. The README listed it as a
+  known limitation and a unit test asserted it, citing the README -- which is
+  how a bug this size survives in a repository that measures everything else:
+  it had been written down, so it stopped being looked at. Two record types
+  (6 and 7) carrying only their header's namespace; replay applies them in log
+  order, so a collection re-created after a drop keeps what was written after
+  it and loses what came before.
+
+- **`ordered` was read by nobody, and a malformed statement failed the whole
+  batch.** Two rules a write batch has. `ordered` defaults to true -- every
+  driver's `insertMany` and `bulkWrite` send it -- and means the batch stops
+  at its first failing statement; this server ran the rest, which is a
+  difference in the data an application keeps. And a malformed statement was
+  answered with a command error where mongod answers `ok: 1` with a
+  per-statement `writeErrors` entry, so the good statements were lost with the
+  bad one. Both measured by diffing the surviving *documents*, not the replies.
+
+- **`$type` and `$mod` are implemented.** They were the two operators on the
+  refused list that a real client actually sends. `$type`'s alias table is
+  mongod's, and the numbers in it are the BSON tag bytes, so the table is the
+  implementation; its refusals do not share a code (an empty array of types is
+  FailedToParse, a bool operand is TypeMismatch). `$mod` truncates both sides
+  toward zero and takes the remainder's sign from the dividend. Implementing
+  `$type` moved the pinned scorecard 234 -> 237, the first movement in this
+  stretch. Still refused, and now the whole list: `$expr`, `$where`, `$text`,
+  `$jsonSchema`, the `$bits*` family, the geo family, `$alwaysTrue`/`False`,
+  `$rand`, `$sampleRate`.
+
+- **Eight more operands are judged before the scan**, finishing the class
+  `$push`'s modifiers started: `$pop`, `$pullAll`, `$addToSet`'s `$each`,
+  `$currentDate`, `$inc`, `$mul` and `$rename`'s destination. The split is
+  mongod's and it is the interesting part -- `$inc` by a non-numeric *operand*
+  is wrong before anything is read, `$inc` against a non-numeric *field* is
+  not. `$rename` to a non-string turned out to be accepted and silently do
+  nothing.
+
+- **Four more silent wrong answers, found while closing the two query rows.**
+  Each was `ok: 1` with an answer no client could tell from the truth, and
+  none of them was what the probe went looking for:
+  - **`{a: MinKey()}` dropped the connection.** minKey and maxKey had a rank
+    in `compare` and no way through the parser, so a document holding either
+    answered InvalidBson — and the server's answer to a message it cannot
+    parse is to close the socket. They are values a client sends, not
+    sentinels the engine invents for its own comparisons.
+  - **`$pull: {a: {$gt: 1}}` removed nothing.** The operator branch required
+    the element to be a document and then looked up a field named after the
+    operator with its `$` cut off, so `$gt` read as the field `gt`. The
+    documented form of `$pull` over an array of numbers matched no element.
+  - **`{projection: {_id: 1}}` returned every field *except* `_id`.** The kind
+    of projection was decided from the non-`_id` fields alone, and with none
+    it fell through to "exclusion" — where `_id`, being named, was then
+    excluded. The exact complement of what was asked for, on the projection
+    every id-only read uses.
+  - **`{a: {}}` matched every document.** Read as an empty list of operators
+    it had nothing to check; it is a value to compare against.
+
+  Worth stating as a class rather than four bugs: all four were found by
+  running the same request against both servers and diffing, three of them
+  while building a probe for something else. None was reachable from the
+  pinned corpus, and the corpora that now cover them are the ones this
+  repository writes itself.
+
+- **What is still refused rather than answered in a filter**, and therefore
+  what a client sees as an error where mongod returns documents: `$type`,
+  `$mod`, the `$bits*` family, `$expr`, `$where`, `$text`, `$jsonSchema`, the
+  geo family, `$alwaysTrue`/`$alwaysFalse`, `$rand`, `$sampleRate`. `$type`
+  and `$mod` are the two a real client is likely to send and the two that are
+  small enough to implement in an afternoon; the rest are features. Amendment
+  A6 is why they are refusals: the alternative is the empty result that hid
+  this whole class.
+
+- **NaN sorts above every number here and below every number on mongod.**
+  Measured beside the bracketing work and left alone, because it is a
+  `compare` question rather than a matcher one and `encode_key` is downstream
+  of `compare` — the index's byte order would have to move with it. The
+  matcher no longer depends on it either way: an inequality against NaN is
+  false whatever the rank says.
+
+- **`zig build test -Doptimize=ReleaseSafe` had not compiled since the pager
+  grew its second backing.** `std.c.mprotect` takes a `*align(page_size_min)
+  anyopaque` and `protect_range` handed it an `*anyopaque`, which is alignment
+  1; pointer arithmetic drops the reservation's alignment too, so the
+  annotation alone was not enough. One line, and what it cost is not:
+  `protect_stable` is on in exactly the builds that could not compile, so the
+  belt that makes a missed copy-on-write segfault in the suite — ground rule
+  6, Amendment A1's mechanical half — was absent from every ReleaseSafe run in
+  between. Worth stating as a *process* item rather than a bug: a gate that
+  does not build is a gate nobody is running, and nothing in the repository
+  said so.
+
+- **A descending index answered every sorted read backwards.** Found while
+  measuring the key-direction row below, and not that row: it is a wrong
+  answer, and as old as `-1` support. `createIndex({a: -1})` followed by
+  `find({}).sort({a: 1})` returned the documents in *descending* order, with
+  `ok: 1` and none missing; and the compound case does not even need a
+  descending index overall — `{a: 1, b: -1}` answered `sort({a: 1, b: -1})`
+  by reading forwards, which orders `b` the wrong way round.
+
+  The cause is a rule borrowed from a layout this codebase does not have.
+  `index_provides_sort` compared each sort key's direction against the
+  component's, exactly as mongod's planner does — and mongod's leaves *are*
+  laid out per component. Here they are not: `encode_key` never applies a
+  direction, and the header over `entry_less` says so outright. Every tree is
+  ascending in every component, so `{a: 1, b: -1}` is byte-for-byte the layout
+  of `{a: 1, b: 1}`. The rule is now the layout's — the sort's own directions
+  decide and must agree with each other, and a mixed sort falls back to
+  sorting in memory. `tests/spec/indexes/sorting.json`, 14 cases; 8 go red
+  against the old rule. The pinned scorecard did not move: 39 of its files
+  sort and not one creates a descending index first.
+
+  Measured beside it and deliberately not pinned: **tie order**. Where several
+  documents share a sort key, mongod returns them in the order of whichever
+  index it walked and this server in `_id` order. MongoDB does not define it,
+  so every value in that corpus is distinct rather than either answer being
+  written down.
+
+- **A key-pattern direction is any non-zero, non-NaN number — closed.** The
+  row below predicted the shape and the cost correctly. What it did not say is
+  that keeping the number is not only about the echo: mongod keeps `{a: 1}`
+  and `{a: 2}` on one path as **two indexes**, so the raw number is part of
+  what a key pattern is, and `dropIndexes` naming one must not find the other.
+  The catalog keeps it behind a **fourth value of the per-component kind
+  byte**, which costs no format change and no `catalog_version` bump — the
+  third value (hashed) made the same argument, and so did the free list and
+  the partial filter. Two divergences left in place: mongod keeps the client's
+  BSON *type* (a `long` 3 echoes as a long there, an int here), and the
+  default index name is the **driver's** — a raw `createIndexes` with no
+  `name` is refused by mongod outright, so this server's name generator is a
+  fallback nothing reaches.
+
+- **An update's refusal is a command error here and a `writeError` there.**
+  Measured while implementing the array-filter operators, and it is not about
+  them: mongod answers a malformed update with `ok: 1` and a per-statement
+  `writeErrors` entry, where this server answers a top-level command error.
+  Same code, same message, different shape — and it decides whether the rest
+  of a batch runs. The machinery exists (duplicate keys and the hashed-array
+  refusal both take the `writeErrors` shape); it is `update_refusal` that does
+  not. A driver raises either way, which is why four corpora agree through it.
+
+- **mongod counts a no-op `$sort` as a modification.** `{$each: [], $sort:
+  {x: 1}}` over an already-sorted non-empty array answers `nModified: 1`
+  there and 0 here, while `$slice` keeping everything and `$position` with an
+  empty `$each` answer 0 on both. `nModified` here is the storage layer
+  reporting whether the bytes changed; reproducing mongod's answer means
+  logging a write that changes nothing, which is the worse trade.
+
+- **Only `$push`'s operands are judged before the scan.** mongod parses the
+  whole update document before looking for a match; this server now does the
+  same for `$push`'s modifiers and still defers the rest, so `{$pop: {a: 5}}`
+  against a filter matching nothing answers ok: 1 here and FailedToParse
+  there. One walk in `validate` would close the class; it was left out of the
+  `$sort` commit rather than widened into it.
+
+- **Refusal messages that name the offending value.** mongod renders BSON as
+  shell text inside several sentences this server now matches in every other
+  respect: "Cannot create field 'b' in element {a: 7}", "Error in
+  specification { name: ..., key: ... } :: caused by :: ...". Nothing here
+  formats a BSON value as text, so those replies carry the type or the path
+  instead. Codes and codeNames agree, which is what the corpora assert; a
+  renderer is its own piece of work and would close several rows at once.
+
 - **What the index corpus caught that was not about indexes: `{a: null}` did
   not match a missing field.** `find({a: null})` has to match a document with
   no `a` as well as one holding an explicit null. This server matched only the
@@ -1352,7 +1593,18 @@ has to be its own commit with its own re-recorded scorecard.
     `{a: null}` here and not there, `{a: {$lte: null}}` misses the documents
     it should match, and `{a: {$not: {$gt: 5}}}` excludes `{a: []}` and
     `{a: {b: 1}}`. One root cause, four visible divergences, and it is in the
-    shared query path so it is one fix for every command.
+    shared query path so it is one fix for every command. — **Closed.** All
+    four held up and the measurement added three: `minKey`/`maxKey` operands
+    are *outside* the brackets and compare against every type (which is what
+    `{a: {$gte: MinKey()}}` is for); a missing field is a null to `$lte` and
+    `$gte` as well as to `$eq`, so the M3 rule was drawn one line too narrow;
+    and NaN follows IEEE rather than the canonical order, so every inequality
+    against it is false and only the equality-inclusive two match a stored
+    one. The planner needed one matching change and it is the only part that
+    could have lost documents: a sparse index must be declined for a
+    `minKey`/`maxKey` bound as it already was for a null one, because both
+    reach a document that has no field at all. `tests/spec/operators/
+    brackets.json`, 25 cases.
   - **A dotted path through an empty array is treated as absent.**
     `{"a.b": null}` now matches `{a: []}` here and does not on mongod: an
     array traversed with no elements yields no values, which mongod does not
@@ -1364,7 +1616,8 @@ has to be its own commit with its own re-recorded scorecard.
     echoes the value back verbatim from `listIndexes`; `{a: 0}` and `{a: NaN}`
     are 67. This server accepts only ±1 and answers 2 for the rest. Echoing
     the value back means `IndexKey` would have to carry the raw number, which
-    is why this is not folded into the hashed commit.
+    is why this is not folded into the hashed commit. — **Closed; see the
+    entry above for what the implementation added to this.**
 
 - **M3's second corpus is `tests/spec/operators/`.** The eight operators PLAN
   §3 names all answered `bad update` with code 2, one message for every
@@ -1392,10 +1645,21 @@ has to be its own commit with its own re-recorded scorecard.
   stage compiler is shared.
 
   Left open, measured and deliberate: `$bit` is not implemented (mongod has it,
-  no driver in `tests/` sends it, and it is not in the M3 row); `$sort` inside
-  `$push` accepts only a one-field key document, where mongod allows several;
-  and the conflict check stops after 64 distinct paths in one update rather
-  than refusing a legal wide update.
+  no driver in `tests/` sends it, and it is not in the M3 row); and the
+  conflict check stops after 64 distinct paths in one update rather than
+  refusing a legal wide update.
+
+  **`$push`'s `$sort` was on that list and is closed.** It was larger than
+  "accepts only a one-field key document": a pattern may name any number of
+  fields, dotted ones included, with ties falling through to the next key and
+  then to sort stability; a direction is exactly 1 or -1 in any numeric type,
+  which is *not* a key pattern's rule (`$sort: 2` is refused where
+  `createIndex({a: 2})` accepts it); and mongod has six distinct sentences for
+  a bad `$sort`, two of which differ by a single `$`. The modifiers are also
+  **judged before the scan** — mongod parses the whole update document before
+  it looks for a match, so a malformed `$sort` against a filter matching
+  nothing is still an error, where this server answered ok: 1 with n: 0.
+  `push-modifiers.json` 21 → 36.
 
 - **M3 update operators** — open. `distinct` landed first because it was a
   whole missing command with no dependencies, and measuring it turned up three
@@ -1407,7 +1671,22 @@ has to be its own commit with its own re-recorded scorecard.
     This is the same class as M2's six silent wrong answers — a typo'd
     operator reads as "no matches" — and it lives in the shared query path, so
     it is one fix for every command rather than one per command. It predates
-    `distinct` and is not in its commit for that reason.
+    `distinct` and is not in its commit for that reason. — **Closed, and it
+    was three bugs wearing one coat**: an unknown *name*, an operand the
+    operator cannot take (`$in: 5`, `$size: "x"`, `$and: []`, a regex handed
+    to `$lt`), and a real MongoDB operator this server lacks. Twelve of
+    sixteen probe rows, every one of them "no documents match". Judged at
+    parse time by `query.validate_filter`, which is what mongod does — an
+    unknown operator is an error over an empty collection too — and wired into
+    every command that takes a filter, the `countDocuments` fast path
+    included. The unimplemented operators are *refused* rather than answered,
+    which is amendment A6's rule and a deliberate, visible divergence;
+    `tests/spec/operators/filters.json` therefore records the refusals and
+    leaves those to this list. Three rules the measurement settled: **the
+    first key decides** whether a document is operators or data (as it already
+    does for an update document), `{a: {}}` is a *value* and matched every
+    document in the collection when read as an empty operator list, and
+    `$comment` is parsed and ignored.
   - **A non-string collection name is `BadValue` where mongod says
     `InvalidNamespace` (73).** Dispatch refuses it while resolving the lock
     target, before any handler runs, so this is one answer for the whole

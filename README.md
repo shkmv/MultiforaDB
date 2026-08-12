@@ -9,12 +9,20 @@ driver, PyMongo — connect over TCP and just work.
 
 The direction from this MVP — a full-fledged embedded, tens-of-GB,
 maximally MongoDB-compatible database — its decision record, milestones
-and gates live in [PLAN.md](PLAN.md). Milestone 0 (mmap + WAL storage
-foundation) has landed; its measured gate results are in
-[`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt).
-Milestone 1 is in progress: server-side cursors have landed (see
-**Cursors** below); the doc-level free list the churn gate showed is needed
-is still open.
+and gates live in [PLAN.md](PLAN.md).
+
+Milestones **M0 through M4 have landed**: the mmap + WAL foundation (gate
+results in [`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt)),
+server-side cursors, the aggregation surface and engine, the update operators
+and index types, and an honest standalone that judges read and write concerns
+instead of accepting and ignoring them. **M4.5 is in progress**: this server
+advertises itself as a replica set, retryable writes and the cluster clock
+work, and transactions do not — they are refused, not faked.
+
+The compatibility work is measured rather than asserted. Beside the pinned
+`mongodb/specifications` corpus there are six corpora written here, with every
+expectation recorded from a real mongod 8.3.7 — see `tests/spec/*/README.md`,
+which also record what measuring settled and what still differs.
 
 ## Quick start
 
@@ -179,16 +187,33 @@ the least recently used cursor at capacity, whose client then sees the same
 
 ## Not (yet) implemented
 
+**The rule for everything below: a construct this server does not implement is
+refused, never answered with an empty result.** A missing feature that returns
+"no documents match" is indistinguishable from a query that legitimately
+matched nothing, and that is the one class of wrong answer a client cannot
+detect. Several of these refusals exist because the silent version was found
+and removed.
+
 - Authentication (SCRAM) — run without credentials
+- Transactions. `startSession` and `refreshSessions` work, retryable writes
+  work, and `commitTransaction`/`abortTransaction` are refused the way a
+  standalone refuses them
+- Change streams; collation beyond the simple locale; compression
+  (OP_COMPRESSED)
 - Tailable/awaitData cursors, which need capped collections; a tailable
   `find` is rejected, exactly as MongoDB rejects one on a non-capped
   collection
-- Transactions, change streams, replicasets
-- Compression (OP_COMPRESSED)
 - `collMod`, so an index's `expireAfterSeconds` cannot be changed in
   place — drop the index and re-create it with the new expiry
-- `dropCollection`/`dropDatabase` write no log record, so a dropped
-  collection (and its index definitions) resurrect on restart
+- Query operators `$expr`, `$where`, `$text`, `$jsonSchema`, the `$bits*`
+  family and the geo family — all refused with a sentence saying so. `$type`
+  and `$mod` used to be on this list and are implemented
+- `readConcern: "snapshot"` is refused: there is no MVCC to take a snapshot
+  from, and serving an ordinary read under that name would be a lie. It is
+  four deliberate reds in `tests/spec/concerns/`, which that corpus's README
+  explains
+- `$mod` does not see `decimal128` values — the format is stored and compared
+  but never decoded
 
 ## Working with large collections
 
@@ -266,23 +291,34 @@ With the ReleaseFast default build (MongoDB 8.3.7 on the same Mac):
 
 | benchmark | MultiforaDB | mongodb | winner |
 |---|---|---|---|
-| insertOne (sequential) ×200 | 0.20 ms | 4.4 ms | **MultiforaDB ×22** |
-| bulk insert (insertMany) | 555 MB/s | 739 MB/s | mongodb ×1.3 |
-| createIndex({k: 1}) | 27.9 ms | 70 ms | **MultiforaDB ×3** |
-| countDocuments({}) | 2.6 ms | 11.3 ms | **MultiforaDB ×4** |
-| findOne({_id}) | 0.60 ms | 0.61 ms | parity |
-| findOne indexed | 0.54 ms | 1.1 ms | **MultiforaDB ×2** |
-| range-scan count | 11.2 ms | 12.5 ms | **MultiforaDB** |
-| sort + limit(20) on `_id` | 1.5 ms | 2.0 ms | **MultiforaDB** |
-| projection + limit(1000) | 3.6 ms | 4.3 ms | **MultiforaDB** |
-| aggregate $group | 7.4 ms | 13.4 ms | **MultiforaDB ×2** |
-| updateOne({_id}) ×50 | 0.15 ms | 0.21 ms | **MultiforaDB** |
-| updateMany (65 docs) | 1.9 ms | 5.9 ms | **MultiforaDB ×3** |
-| deleteOne + insert | 0.63 ms | 4.9 ms | **MultiforaDB ×8** |
-| concurrent durable writes, 32 clients | 32,817/s | 3,765/s | **MultiforaDB ×9** |
-| server RSS after the load | 1.06 GB | 1.18 GB | MultiforaDB |
+| insertOne (sequential) ×200 | 0.24 ms | 5.6 ms | **MultiforaDB ×23** |
+| bulk insert (insertMany) | 480 MB/s | 687 MB/s | mongodb ×1.4 |
+| createIndex({k: 1}) | 28.1 ms | 92.6 ms | **MultiforaDB ×3** |
+| countDocuments({}) | 2.5 ms | 13.4 ms | **MultiforaDB ×5** |
+| findOne({_id}) | 0.70 ms | 0.71 ms | parity |
+| findOne indexed | 0.35 ms | 1.6 ms | **MultiforaDB ×5** |
+| range-scan count | 11.5 ms | 16.1 ms | **MultiforaDB** |
+| sort + limit(20) on `_id` | 2.2 ms | 2.2 ms | parity |
+| projection + limit(1000) | 3.5 ms | 5.0 ms | **MultiforaDB** |
+| aggregate $group | 10.5 ms | 17.0 ms | **MultiforaDB ×2** |
+| updateOne({_id}) ×50 | 0.25 ms | 0.21 ms | mongodb |
+| updateMany (65 docs) | 2.1 ms | 6.0 ms | **MultiforaDB ×3** |
+| deleteOne + insert | 0.80 ms | 5.0 ms | **MultiforaDB ×6** |
+| concurrent durable writes, 32 clients | 26,644/s | 3,447/s | **MultiforaDB ×8** |
+| server RSS after the load | 1.06 GB | 1.47 GB | MultiforaDB |
 | kill -9 → reopen | 0.3 s | 1.3 s | **MultiforaDB ×4** |
-| db on disk | 914 MB | 85 MB | **mongodb ×11** |
+| db on disk | 833 MB | 107 MB | **mongodb ×8** |
+
+Recorded at `284ebe2` on 2026-08-12; every run is kept under
+`tests/e2e/results/` and `bench-run.sh` prints the delta against the previous
+one. Since the last recorded run (2026-08-03, before M4 and M4.5) **reads got
+20–50% faster and durable writes 7–19% slower**: the write path gained a
+cluster-clock tick, the retryable-write session table and read/write-concern
+judgement, all of which run per write. An A/B of the write path against the
+start of the session that measured this found the query work in it free to
+within noise, so the drift is those features' cost rather than accumulated
+sloppiness — but it is a cost, and it is the reason `updateOne({_id})` is the
+one row mongod now wins.
 
 Each cell is the best of three runs of the same suite, for both servers. That
 is not fussiness: two consecutive runs of the *same* binary moved the sub-10 ms

@@ -1,0 +1,177 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "How an update *path* creates, and where it refuses to. Not one operator:",
+    "every operator that writes shares one walk, and this file exists because",
+    "that walk had two rules wrong and nothing in the repository could see it.",
+    "",
+    "PLAN §6 recorded half of it as a divergence -- `$set: {'y.0.b': 1}` on",
+    "`y: [null]` is PathNotViable on mongod and created a document here -- and",
+    "said the fix could not be 'refuse a non-document element', because",
+    "padding past the end of an array is a legal creation. Measuring it turned",
+    "up the other half: a numeric segment over a field that does not exist",
+    "creates a *document* keyed '0', never an array."
+  ],
+  "documents": [{ "_id": 1, "y": { "a": 7 }, "k": 1 }],
+  "cases": [
+    {
+      "description": "a numeric segment over a missing field creates a document, not an array",
+      "documents": [{ "_id": 1 }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "z.0.b": 1 } } }
+    },
+    {
+      "description": "a numeric segment as the last one over a missing field",
+      "documents": [{ "_id": 1 }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "z.0": 1 } } }
+    },
+    {
+      "description": "a numeric segment below a missing one",
+      "documents": [{ "_id": 1 }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "z.a.0.b": 1 } } }
+    },
+    {
+      "description": "a field below a scalar",
+      "documents": [{ "_id": 1, "y": 7 }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.b": 1 } } }
+    },
+    {
+      "description": "a field below an explicit null",
+      "documents": [{ "_id": 1, "y": null }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.b": 1 } } }
+    },
+    {
+      "description": "two fields below a scalar",
+      "documents": [{ "_id": 1, "y": 7 }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.b.c": 1 } } }
+    },
+    {
+      "description": "a field below a scalar inside a document",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.a.b": 1 } } }
+    },
+    {
+      "description": "a field below a null inside a document",
+      "documents": [{ "_id": 1, "y": { "a": null } }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.a.b": 1 } } }
+    },
+    {
+      "description": "a field below an array element that is null",
+      "documents": [{ "_id": 1, "y": [null] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.b": 1 } } }
+    },
+    {
+      "description": "a field below an array element that is a string",
+      "documents": [{ "_id": 1, "y": ["ab"] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.1": 9 } } }
+    },
+    {
+      "description": "a field below an array element that is a bool",
+      "documents": [{ "_id": 1, "y": [true] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.b": 9 } } }
+    },
+    {
+      "_comment": ["The exception: an index past the end is created, not found."],
+      "description": "an index past the end of an array pads and creates",
+      "documents": [{ "_id": 1, "y": [] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.2.b": 1 } } }
+    },
+    {
+      "description": "an index past the end of a non-empty array",
+      "documents": [{ "_id": 1, "y": [{ "a": 1 }] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.3.b": 1 } } }
+    },
+    {
+      "description": "a numeric segment below an array element that is an array",
+      "documents": [{ "_id": 1, "y": [[1, 2]] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.1": 9 } } }
+    },
+    {
+      "description": "a numeric segment past the end of a nested array",
+      "documents": [{ "_id": 1, "y": [[1, 2]] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.4": 9 } } }
+    },
+    {
+      "description": "a field name below an array element that is an array",
+      "documents": [{ "_id": 1, "y": [[1, 2]] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.b": 9 } } }
+    },
+    {
+      "description": "two levels of array before a document",
+      "documents": [{ "_id": 1, "y": [[{ "a": 1 }]] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.0.b": 9 } } }
+    },
+    {
+      "description": "a numeric key that is a document's field, not an index",
+      "documents": [{ "_id": 1, "y": { "0": { "b": 1 } } }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.c": 9 } } }
+    },
+    {
+      "description": "an index into an array whose element has a numeric field",
+      "documents": [{ "_id": 1, "y": [{ "0": 1 }] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.0.0": 9 } } }
+    },
+    {
+      "description": "a non-numeric segment below an array",
+      "documents": [{ "_id": 1, "y": [{ "b": 3 }] }],
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$set": { "y.nope.b": 1 } } }
+    },
+    {
+      "_comment": [
+        "Every operator that creates shares the walk, so every one of them",
+        "refuses here -- and the two that do not create do not refuse."
+      ],
+      "description": "$inc below a scalar",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$inc": { "y.a.b": 1 } } }
+    },
+    {
+      "description": "$push below a scalar",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$push": { "y.a.b": 1 } } }
+    },
+    {
+      "description": "$addToSet below a scalar",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$addToSet": { "y.a.b": 1 } } }
+    },
+    {
+      "description": "$min below a scalar",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$min": { "y.a.b": 1 } } }
+    },
+    {
+      "description": "$rename with a destination below a scalar",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$rename": { "k": "y.a.b" } } }
+    },
+    {
+      "description": "$unset below a scalar is a no-op, not a refusal",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$unset": { "y.a.b": 1 } } }
+    },
+    {
+      "description": "$setOnInsert below a scalar never runs on an update",
+      "operation": "updateOne",
+      "arguments": { "filter": {}, "update": { "$setOnInsert": { "y.a.b": 1 } } }
+    }
+  ]
+}

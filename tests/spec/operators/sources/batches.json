@@ -1,0 +1,68 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "What a *batch* does when one of its statements fails. Two rules, and this",
+    "server had neither:",
+    "",
+    "`ordered` was ignored entirely, so an ordered insertMany that hit a",
+    "duplicate key still wrote every document after it -- a difference in the",
+    "data, not in the reply. And a *malformed* statement was answered with a",
+    "command error, so the good statements around it were lost too, where",
+    "mongod answers ok: 1 with a per-statement writeErrors entry.",
+    "",
+    "`outcome` is the assertion that matters here: which documents survive is",
+    "the whole question, and the recorder writes it for every case."
+  ],
+  "documents": [{ "_id": 1, "a": 1 }],
+  "cases": [
+    {
+      "description": "an ordered insertMany stops at the duplicate",
+      "operation": "insertMany",
+      "arguments": { "documents": [{ "_id": 2 }, { "_id": 1 }, { "_id": 3 }] }
+    },
+    {
+      "description": "an unordered insertMany carries on past it",
+      "operation": "insertMany",
+      "arguments": { "documents": [{ "_id": 2 }, { "_id": 1 }, { "_id": 3 }], "ordered": false }
+    },
+    {
+      "description": "an ordered insertMany with nothing wrong",
+      "operation": "insertMany",
+      "arguments": { "documents": [{ "_id": 2 }, { "_id": 3 }] }
+    },
+    {
+      "description": "an ordered bulkWrite stops at the malformed update",
+      "operation": "bulkWrite",
+      "arguments": {
+        "requests": [
+          { "updateOne": { "filter": { "_id": 1 }, "update": { "$set": { "z": 1 } } } },
+          { "updateOne": { "filter": { "_id": 1 }, "update": { "$pop": { "a": 5 } } } },
+          { "updateOne": { "filter": { "_id": 1 }, "update": { "$set": { "y": 1 } } } }
+        ]
+      }
+    },
+    {
+      "description": "an unordered bulkWrite carries on past it",
+      "operation": "bulkWrite",
+      "arguments": {
+        "requests": [
+          { "updateOne": { "filter": { "_id": 1 }, "update": { "$set": { "z": 1 } } } },
+          { "updateOne": { "filter": { "_id": 1 }, "update": { "$pop": { "a": 5 } } } },
+          { "updateOne": { "filter": { "_id": 1 }, "update": { "$set": { "y": 1 } } } }
+        ],
+        "ordered": false
+      }
+    },
+    {
+      "description": "an ordered bulkWrite stops at the unknown query operator",
+      "operation": "bulkWrite",
+      "arguments": {
+        "requests": [
+          { "deleteOne": { "filter": { "_id": 1 } } },
+          { "deleteOne": { "filter": { "a": { "$bogus": 1 } } } },
+          { "insertOne": { "document": { "_id": 9 } } }
+        ]
+      }
+    }
+  ]
+}

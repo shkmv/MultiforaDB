@@ -75,7 +75,7 @@ measures the version gap, not the engine.
 Recorded against mongod 8.3.7. Green:
 
 ```
-filtered.json          27 pass   0 fail   0 skip
+filtered.json          45 pass   0 fail   0 skip
 all-positional.json    12 pass   0 fail   0 skip
 first-positional.json  12 pass   0 fail   0 skip
 ```
@@ -88,10 +88,11 @@ this server already agreed with mongod, which is the only part of a red gate
 that is worth anything: it says the corpus is measuring the server and not
 the harness.
 
-Three answers here still differ from mongod and are green only because no
-case covers them; they are written down in PLAN §6 rather than papered over —
-`$` with two disagreeing predicates on one array, an array filter with a
-top-level `$and`/`$or`, and a literal index into a scalar element.
+Two answers here still differ from mongod and are green only because no case
+covers them; they are written down in PLAN §6 rather than papered over — `$`
+with two disagreeing predicates on one array, and a literal index into a
+scalar element. The third, an array filter with a top-level `$and`/`$or`, has
+since been implemented and has 18 cases of its own in `filtered.json`.
 
 ## What recording it settled
 
@@ -110,6 +111,11 @@ assumed:
 | `$`, `$[]` or `$[i]` in first position | error 2 |
 | `$` twice in one path | error 2 |
 | `arrayFilters` alongside a replacement | ignored, no error |
+| `$and`/`$or`/`$nor` at the top of an array filter | **descended into** — the identifier is found inside, at any depth |
+| a logical operator's argument | must be a non-empty array of documents, three sentences for the three ways to get it wrong |
+| `$expr` in an array filter | **224**, where `$where` and `$text` in the same place are 2 |
+| `$comment` in an array filter | ignored — carries no identifier, so alone it is "no top-level field name" |
+| any other `$`-name | "unknown top level operator", and `$not` gets its own sentence pointing at `$nor` |
 | an array filter the update never uses | error 9 |
 | a filter with no top-level field, two of them, or a duplicate identifier | error 9 |
 

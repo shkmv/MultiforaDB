@@ -14,6 +14,301 @@ const bson = @import("bson.zig");
 /// input — but it must still be a possible error, not a panic.
 pub const QueryError = error{ OutOfMemory, InvalidBson };
 
+// ---------------------------------------------------------------------------
+// Filter validation
+// ---------------------------------------------------------------------------
+
+/// What a refused filter was refused for, so the reply can say which operator
+/// and why. Borrowed from the filter document, which outlives the call.
+pub const FilterDiagnostic = struct {
+    operator: []const u8 = "",
+    /// The field the operator sits under, for the sentences that name it.
+    field: []const u8 = "",
+    /// A name the sentence quotes back -- `$type`'s unknown alias.
+    detail: []const u8 = "",
+    /// A number the sentence quotes back -- `$type`'s invalid code.
+    number: f64 = 0,
+    kind: Kind = .unknown,
+
+    /// One per sentence mongod has, measured on 8.3.7. They are a kind rather
+    /// than an error set because they share a code (BadValue) and differ only
+    /// in what they say; `commands.zig` renders them beside its other
+    /// messages.
+    pub const Kind = enum {
+        /// A `$`-name that is no operator at all.
+        unknown,
+        /// The same at the top level of a filter, where mongod's sentence is
+        /// longer and points at `$getField`.
+        unknown_top_level,
+        /// An operator mongod implements and this server does not. Refused
+        /// rather than answered, which is amendment A6's rule: a construct
+        /// the engine cannot honour must not come back as "no matches".
+        unsupported,
+        operand_not_array,
+        operand_empty_array,
+        branch_not_document,
+        not_operand,
+        in_needs_array,
+        all_needs_array,
+        size_needs_number,
+        regex_needs_string,
+        /// A regex as the operand of `$lt`/`$lte`/`$gt`/`$gte`. There is no
+        /// order on patterns, so mongod refuses it rather than comparing the
+        /// pattern's text -- which is what this server did, silently.
+        regex_operand,
+        /// `$type` and `$mod`, whose refusals mongod spells out one by one.
+        unknown_type_alias,
+        invalid_type_code,
+        invalid_type_code_zero,
+        type_operand,
+        type_needs_one,
+        mod_not_array,
+        mod_too_few,
+        mod_too_many,
+        mod_divisor_not_number,
+        mod_divisor_zero,
+
+        /// Not every refusal here is BadValue: measured, `$type: []` is
+        /// FailedToParse and `$type: true` is TypeMismatch.
+        pub fn code(self: Kind) u16 {
+            return switch (self) {
+                .type_needs_one => 9,
+                .type_operand => 14,
+                else => 2,
+            };
+        }
+    };
+};
+
+pub const FilterError = error{ BadFilter, OutOfMemory };
+
+/// How deep a filter's logical operators may nest. Well past anything a
+/// driver sends, and a bound is what a walk over client input owes.
+const max_filter_depth = 32;
+
+/// Operators mongod implements at the top level of a filter and this server
+/// does not. Named rather than lumped in with the unknowns because the
+/// difference is real: a client using one of these wrote valid MongoDB.
+const unsupported_top_level = [_][]const u8{
+    "$expr", "$where", "$text", "$jsonSchema", "$sampleRate", "$alwaysTrue", "$alwaysFalse",
+};
+
+/// The same for operators that sit under a field name.
+const unsupported_field_ops = [_][]const u8{
+    "$bitsAllSet",  "$bitsAnySet",    "$bitsAllClear", "$bitsAnyClear",
+    "$geoWithin",   "$geoIntersects", "$near",         "$nearSphere",
+    "$maxDistance", "$minDistance",   "$jsonSchema",   "$expr",
+    "$rand",
+};
+
+fn named_in(list: []const []const u8, name: []const u8) bool {
+    for (list) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+/// Refuse every filter this engine cannot answer *as asked*, before it is run
+/// against a single document.
+///
+/// The bug this exists for: an operator the matcher did not recognise matched
+/// nothing, so `{x: {$bogus: 1}}` answered `ok: 1` with an empty result on
+/// `find`, `count`, `distinct` and `aggregate` alike — a typo, a malformed
+/// operand and a real MongoDB feature this server lacks were all reported as
+/// "no documents match", which is an answer a client cannot tell from the
+/// truth. mongod refuses all three, and refuses them at *parse* time: an
+/// unknown operator is an error over an empty collection too.
+///
+/// Judging it here rather than in the matcher is what keeps the hot path
+/// unchanged — `matches` still cannot fail on a filter that got this far —
+/// and it is the same shape `update.validate` has for update documents.
+pub fn validate_filter(filter: []const bson.Pair, diag: *FilterDiagnostic) FilterError!void {
+    return validate_filter_doc(filter, diag, 0);
+}
+
+fn validate_filter_doc(
+    pairs: []const bson.Pair,
+    diag: *FilterDiagnostic,
+    depth: usize,
+) FilterError!void {
+    if (depth >= max_filter_depth) return refuse(diag, "", .unsupported);
+    for (pairs) |p| {
+        if (p.key.len == 0 or p.key[0] != '$') {
+            diag.field = p.key;
+            try validate_predicate(p.value, diag, depth);
+            continue;
+        }
+        if (std.mem.eql(u8, p.key, "$and") or
+            std.mem.eql(u8, p.key, "$or") or
+            std.mem.eql(u8, p.key, "$nor"))
+        {
+            for (try logical_branches(p, diag)) |branch| {
+                try validate_filter_doc(branch.doc, diag, depth + 1);
+            }
+            continue;
+        }
+        // Carries no predicate and never has: mongod parses it and ignores it.
+        if (std.mem.eql(u8, p.key, "$comment")) continue;
+        if (named_in(&unsupported_top_level, p.key)) return refuse(diag, p.key, .unsupported);
+        return refuse(diag, p.key, .unknown_top_level);
+    }
+}
+
+/// The value under a field name: an operator document, or data to compare.
+fn validate_predicate(value: bson.Value, diag: *FilterDiagnostic, depth: usize) FilterError!void {
+    const ops = is_operator_doc(value) orelse return;
+    for (ops) |p| try validate_operator(p.key, p.value, diag, depth);
+}
+
+fn validate_operator(
+    name: []const u8,
+    operand: bson.Value,
+    diag: *FilterDiagnostic,
+    depth: usize,
+) FilterError!void {
+    if (depth >= max_filter_depth) return refuse(diag, name, .unsupported);
+    switch (parse_op(name)) {
+        .eq, .ne, .exists, .options => {},
+        .gt, .gte, .lt, .lte => if (operand == .regex) {
+            const field = diag.field;
+            const e = refuse(diag, name, .regex_operand);
+            diag.field = field;
+            return e;
+        },
+        .in, .nin => if (operand != .array) return refuse(diag, name, .in_needs_array),
+        .all => if (operand != .array) return refuse(diag, name, .all_needs_array),
+        .size => if (!operand.is_number()) return refuse(diag, name, .size_needs_number),
+        .regex => switch (operand) {
+            .string, .regex => {},
+            else => return refuse(diag, name, .regex_needs_string),
+        },
+        // `$not` negates one field's predicate, so its operand is that
+        // predicate: an operator document or a regex, never a value.
+        .not => switch (operand) {
+            .regex => {},
+            .doc => |sub| {
+                if (sub.len == 0 or !all_operator_keys(sub)) return refuse(diag, name, .not_operand);
+                for (sub) |p| try validate_operator(p.key, p.value, diag, depth + 1);
+            },
+            else => return refuse(diag, name, .not_operand),
+        },
+        // `$elemMatch` takes either a set of operators about the element
+        // itself or a whole filter about the element's fields.
+        .elem_match => switch (operand) {
+            .doc => |sub| {
+                if (is_operator_doc(operand)) |ops| {
+                    for (ops) |p| try validate_operator(p.key, p.value, diag, depth + 1);
+                } else {
+                    try validate_filter_doc(sub, diag, depth + 1);
+                }
+            },
+            else => return refuse(diag, name, .not_operand),
+        },
+        .type => try validate_type_operand(operand, diag),
+        .mod => {
+            const members = switch (operand) {
+                .array => |a| a,
+                else => return refuse(diag, name, .mod_not_array),
+            };
+            if (members.len < 2) return refuse(diag, name, .mod_too_few);
+            if (members.len > 2) return refuse(diag, name, .mod_too_many);
+            if (!members[0].is_number() or !members[1].is_number()) {
+                return refuse(diag, name, .mod_divisor_not_number);
+            }
+            if (@trunc(members[0].as_f128()) == 0) return refuse(diag, name, .mod_divisor_zero);
+        },
+        .unknown => {
+            if (named_in(&unsupported_field_ops, name)) return refuse(diag, name, .unsupported);
+            return refuse(diag, name, .unknown);
+        },
+    }
+}
+
+/// `$type`'s operand: an alias, a numeric code, or an array of them. Every
+/// refusal here was measured on 8.3.7, and they do not share a code -- an
+/// empty array is FailedToParse, a bool is TypeMismatch, and the rest are
+/// BadValue.
+fn validate_type_operand(operand: bson.Value, diag: *FilterDiagnostic) FilterError!void {
+    switch (operand) {
+        .array => |members| {
+            if (members.len == 0) return refuse(diag, "$type", .type_needs_one);
+            for (members) |m| try validate_type_operand(m, diag);
+        },
+        .string => |name| {
+            // The one alias that is not a type: every numeric type at once.
+            if (std.mem.eql(u8, name, "number")) return;
+            if (type_aliases.get(name) == null) {
+                diag.detail = name;
+                return refuse(diag, "$type", .unknown_type_alias);
+            }
+        },
+        else => {
+            if (!operand.is_number()) return refuse(diag, "$type", .type_operand);
+            const n = operand.as_f128();
+            if (n != @trunc(n) or !type_code_valid(@intFromFloat(n))) {
+                diag.number = @floatCast(n);
+                return refuse(diag, "$type", if (n == 0) .invalid_type_code_zero else .invalid_type_code);
+            }
+        },
+    }
+}
+
+/// `$pull`'s condition, which is a query about one element and is parsed with
+/// **both** grammars at once: `{$gt: 5}` is a field-level operator applied to
+/// the element, `{$or: [...]}` is a top-level one applied to it as a document,
+/// and `{b: 1}` is a filter over its fields. All three measured on 8.3.7 --
+/// and an unknown name there gets the *top-level* sentence even though a
+/// field-level operator would have been accepted in the same position.
+pub fn validate_pull_condition(condition: bson.Value, diag: *FilterDiagnostic) FilterError!void {
+    const pairs = switch (condition) {
+        .doc => |d| d,
+        // A plain value is an equality against the element.
+        else => return,
+    };
+    if (pairs.len == 0 or !all_operator_keys(pairs)) return validate_filter_doc(pairs, diag, 0);
+    for (pairs) |p| {
+        if (std.mem.eql(u8, p.key, "$and") or
+            std.mem.eql(u8, p.key, "$or") or
+            std.mem.eql(u8, p.key, "$nor"))
+        {
+            for (try logical_branches(p, diag)) |branch| {
+                try validate_filter_doc(branch.doc, diag, 1);
+            }
+            continue;
+        }
+        if (parse_op(p.key) != .unknown) {
+            try validate_operator(p.key, p.value, diag, 1);
+            continue;
+        }
+        if (named_in(&unsupported_field_ops, p.key) or named_in(&unsupported_top_level, p.key)) {
+            return refuse(diag, p.key, .unsupported);
+        }
+        return refuse(diag, p.key, .unknown_top_level);
+    }
+}
+
+/// A logical operator's branches, with the three shapes mongod refuses
+/// refused. The same three sentences an `arrayFilters` entry gets, because it
+/// is the same parser there.
+fn logical_branches(p: bson.Pair, diag: *FilterDiagnostic) FilterError![]const bson.Value {
+    const branches = switch (p.value) {
+        .array => |a| a,
+        else => return refuse(diag, p.key, .operand_not_array),
+    };
+    if (branches.len == 0) return refuse(diag, p.key, .operand_empty_array);
+    for (branches) |b| if (b != .doc) return refuse(diag, p.key, .branch_not_document);
+    return branches;
+}
+
+fn refuse(diag: *FilterDiagnostic, operator: []const u8, kind: FilterDiagnostic.Kind) FilterError {
+    diag.* = .{
+        .operator = operator,
+        .field = diag.field,
+        .detail = diag.detail,
+        .number = diag.number,
+        .kind = kind,
+    };
+    return error.BadFilter;
+}
+
 pub fn matches(
     gpa: std.mem.Allocator,
     filter: *const bson.Document,
@@ -52,6 +347,10 @@ fn match_top_level(
         }
         return want_and;
     }
+    // Carries no predicate: mongod parses it, ignores it, and matches. Reading
+    // it as an unknown top-level operator made `{a: 3, $comment: "x"}` match
+    // nothing at all.
+    if (std.mem.eql(u8, op, "$comment")) return true;
     if (std.mem.eql(u8, op, "$nor")) {
         const filters = switch (value) {
             .array => |arr| arr,
@@ -72,6 +371,21 @@ fn match_top_level(
 /// True when every key is a `$`-prefixed operator. The one definition of
 /// what an operator document looks like — filters, $elemMatch, $pull and
 /// upsert-document construction all ask this question.
+/// True when every key is an operator this file matches *against a value* --
+/// `$gt`, `$in`, `$size` and the rest, but not `$and`/`$or`/`$nor`, which take
+/// whole filters and so are about a document rather than a value.
+///
+/// `$pull` is the caller: its condition may be either, and which one it is
+/// decides whether the operators apply to the element itself or to its fields.
+pub fn all_field_operator_keys(pairs: []const bson.Pair) bool {
+    if (pairs.len == 0) return false;
+    for (pairs) |p| {
+        if (p.key.len == 0 or p.key[0] != '$') return false;
+        if (parse_op(p.key) == .unknown) return false;
+    }
+    return true;
+}
+
 pub fn all_operator_keys(pairs: []const bson.Pair) bool {
     if (pairs.len == 0) return false;
     for (pairs) |p| {
@@ -82,12 +396,25 @@ pub fn all_operator_keys(pairs: []const bson.Pair) bool {
 
 /// The operator pairs of a `{$op: ...}` value, or null if it is not one. An
 /// empty document counts as an (vacuously satisfied) operator document.
+/// The operator document under a field, or null when the value is data.
+///
+/// An **empty** document is data: `{a: {}}` asks for a field holding the empty
+/// document, and mongod answers it that way. Reading it as a vacuous operator
+/// list made it match every document in the collection, this file's most
+/// literal version of the bug this whole area had — no predicate, so nothing
+/// to fail.
 fn is_operator_doc(value: bson.Value) ?[]const bson.Pair {
     const pairs = switch (value) {
         .doc => |p| p,
         else => return null,
     };
-    if (pairs.len > 0 and !all_operator_keys(pairs)) return null;
+    // **The first key decides**, which is the rule an update document already
+    // follows here (`update.is_replacement`) and the rule mongod applies to a
+    // predicate: `{$gt: 1, b: 2}` is operators, and `b` is then an unknown one;
+    // `{b: 2, $gt: 1}` is a document to compare against, matching nothing.
+    // Requiring *every* key to be `$`-prefixed made the first of those a silent
+    // no-match instead of the error mongod answers.
+    if (pairs.len == 0 or pairs[0].key.len == 0 or pairs[0].key[0] != '$') return null;
     return pairs;
 }
 
@@ -211,9 +538,21 @@ fn equality_candidates(candidates: []const bson.Value) []const bson.Value {
 /// Whether `op` compares for equality, which is what decides that a missing
 /// field is null. `$ne` and `$nin` are in it because they are the negations:
 /// `{a: {$ne: null}}` has to *exclude* a document with no `a`.
+/// Which operators read a *missing* field as a null rather than as no value
+/// at all.
+///
+/// `{a: null}` matching a document with no `a` was fixed for `$eq` and `$in`
+/// and their negations; measuring the comparison operators says the four
+/// inequalities belong here too. `{a: {$lte: null}}` and `{a: {$gte: null}}`
+/// match a missing field on mongod, and so does `{a: {$gte: MinKey()}}` --
+/// which is the whole of "give me every document, whatever the type" and
+/// silently skipped the documents that had no field at all.
+///
+/// It costs nothing on the strict ones: `$lt: null` and `$gt: null` still
+/// match nothing, because null is not less or greater than itself.
 fn equality_family(op: Op) bool {
     return switch (op) {
-        .eq, .ne, .in, .nin => true,
+        .eq, .ne, .in, .nin, .gt, .gte, .lt, .lte => true,
         else => false,
     };
 }
@@ -260,6 +599,10 @@ fn match_top_level_bytes(
         }
         return want_and;
     }
+    // Ignored, as above: the two matchers have to agree about it or a filter
+    // holding one would answer differently through an index than through a
+    // scan.
+    if (std.mem.eql(u8, op, "$comment")) return true;
     if (std.mem.eql(u8, op, "$nor")) {
         const filters = switch (value) {
             .array => |arr| arr,
@@ -398,6 +741,8 @@ const Op = enum {
     size,
     all,
     elem_match,
+    type,
+    mod,
     /// Not an operator we implement; matches nothing, as before.
     unknown,
 };
@@ -418,7 +763,65 @@ const op_names = std.StaticStringMap(Op).initComptime(.{
     .{ "$size", .size },
     .{ "$all", .all },
     .{ "$elemMatch", .elem_match },
+    .{ "$type", .type },
+    .{ "$mod", .mod },
 });
+
+/// The BSON type a `$type` alias names. mongod's own table, and the numbers
+/// *are* the tag bytes -- `minKey` is -1, which is the 0xFF this file already
+/// writes for it, and `maxKey` is 127.
+const type_aliases = std.StaticStringMap(i32).initComptime(.{
+    .{ "minKey", -1 },              .{ "double", 1 },      .{ "string", 2 },
+    .{ "object", 3 },               .{ "array", 4 },       .{ "binData", 5 },
+    .{ "undefined", 6 },            .{ "objectId", 7 },    .{ "bool", 8 },
+    .{ "date", 9 },                 .{ "null", 10 },       .{ "regex", 11 },
+    .{ "dbPointer", 12 },           .{ "javascript", 13 }, .{ "symbol", 14 },
+    .{ "javascriptWithScope", 15 }, .{ "int", 16 },        .{ "timestamp", 17 },
+    .{ "long", 18 },                .{ "decimal", 19 },    .{ "maxKey", 127 },
+});
+
+/// `"number"` is the one alias that is not a type: it stands for every numeric
+/// type at once, decimal included.
+const numeric_type_codes = [_]i32{ 1, 16, 18, 19 };
+
+fn type_code_valid(code: i32) bool {
+    if (code == -1 or code == 127) return true;
+    return code >= 1 and code <= 19;
+}
+
+/// Whether a value is of the BSON type `code`. The tag byte is the code, with
+/// the two ends of the order signed.
+fn value_has_type(v: bson.Value, code: i32) bool {
+    const tag: i32 = switch (v.type_tag()) {
+        0xFF => -1,
+        else => |t| t,
+    };
+    return tag == code;
+}
+
+/// Every type an operand names: one alias, one code, or an array of either.
+/// `matches_any_type` reads it back the same way the validator walked it, so a
+/// `$type` that got past validation cannot be misread here.
+fn matches_any_type(operand: bson.Value, v: bson.Value) bool {
+    switch (operand) {
+        .array => |members| {
+            for (members) |m| if (matches_any_type(m, v)) return true;
+            return false;
+        },
+        .string => |name| {
+            if (std.mem.eql(u8, name, "number")) {
+                for (numeric_type_codes) |c| if (value_has_type(v, c)) return true;
+                return false;
+            }
+            const code = type_aliases.get(name) orelse return false;
+            return value_has_type(v, code);
+        },
+        else => {
+            if (!operand.is_number()) return false;
+            return value_has_type(v, @intFromFloat(operand.as_f128()));
+        },
+    }
+}
 
 fn parse_op(name: []const u8) Op {
     return op_names.get(name) orelse .unknown;
@@ -441,7 +844,27 @@ fn match_operator(
         return true;
     }
     if (op == .gt or op == .gte or op == .lt or op == .lte) {
+        // MinKey and MaxKey are the ends of the order rather than members of
+        // it: mongod compares them against every type, which is what makes
+        // `{a: {$gte: MinKey()}}` the way to ask for "a field of any type".
+        const bracketed = !(value == .min_key or value == .max_key);
+        const operand_nan = bson.is_nan(value);
         for (actuals) |a| {
+            // A comparison is confined to the operand's type bracket. Without
+            // this `{a: {$lt: 5}}` matched `{a: null}` and `{a: []}`, and
+            // `{a: {$lte: null}}` matched almost everything -- the canonical
+            // order is a total order over *all* types, and the operators are
+            // not.
+            if (bracketed and !bson.same_bracket(a, value)) continue;
+            // IEEE semantics, not the canonical order's: every inequality
+            // against NaN is false, and only `$lte`/`$gte` match a stored NaN
+            // because they include equality. `compare` ranks NaN as a number
+            // (this file's order puts it above the rest), so the test has to
+            // be here.
+            if (operand_nan or bson.is_nan(a)) {
+                if ((op == .lte or op == .gte) and operand_nan and bson.is_nan(a)) return true;
+                continue;
+            }
             const o = bson.compare(a, value);
             const hit = switch (op) {
                 .gt => o == .gt,
@@ -451,6 +874,29 @@ fn match_operator(
                 else => unreachable,
             };
             if (hit) return true;
+        }
+        return false;
+    }
+    if (op == .type) {
+        for (actuals) |a| if (matches_any_type(value, a)) return true;
+        return false;
+    }
+    if (op == .mod) {
+        // Validated: exactly two numbers, divisor non-zero. Both sides are
+        // *truncated* toward zero first -- mongod matches `1.5` against
+        // `[2, 1]` -- and the remainder takes the sign of the dividend, which
+        // is C's `%` and Zig's `@rem`.
+        const divisor: i64 = @intFromFloat(@trunc(value.array[0].as_f128()));
+        const remainder: i64 = @intFromFloat(@trunc(value.array[1].as_f128()));
+        for (actuals) |a| {
+            if (!a.is_number()) continue;
+            const f = a.as_f128();
+            // Outside i64 a truncation would be meaningless, and nothing this
+            // file could do with such a value would agree with mongod, so it
+            // simply does not match.
+            if (!(f > -9.2e18 and f < 9.2e18)) continue;
+            const n: i64 = @intFromFloat(@trunc(f));
+            if (@rem(n, divisor) == remainder) return true;
         }
         return false;
     }
@@ -1071,8 +1517,17 @@ pub fn project(
         inclusion = if (inclusion == null) flag else inclusion;
     }
 
-    // {_id: 0} alone means "drop _id, keep everything else".
-    const include = if (non_id_count > 0) (inclusion orelse true) else false;
+    // With no other field named, `_id`'s own flag decides which kind of
+    // projection this is: `{_id: 0}` drops it and keeps everything else,
+    // `{_id: 1}` keeps *only* it. Reading the second as an exclusion -- which
+    // is what "no non-`_id` field, so exclusion" did -- returned every field
+    // except the one that was asked for, exactly inverting it. An empty
+    // projection stays an exclusion of nothing, which is the whole document.
+    const include = blk: {
+        if (non_id_count > 0) break :blk (inclusion orelse true);
+        if (bson.get_pair(proj.pairs, "_id")) |idv| break :blk truthy(idv);
+        break :blk false;
+    };
     if (include) {
         // Inclusion list: _id unless excluded, plus listed paths.
         var include_id = true;
@@ -1203,6 +1658,162 @@ const testing = std.testing;
 
 fn doc_of(pairs: []const bson.Pair) bson.Document {
     return .{ .arena = undefined, .pairs = pairs };
+}
+
+test "a filter this engine cannot answer is refused, not answered with nothing" {
+    // The bug in one table: every row used to be `ok: 1` with an empty result,
+    // through `find`, `count`, `distinct`, `delete`, `update` and `$match`
+    // alike -- a typo, a malformed operand and a real MongoDB operator this
+    // server lacks all reported themselves as "no documents match".
+    //
+    // Mutation check: drop the `validate_filter` call from `refuse_filter` and
+    // 22 cases of `tests/spec/operators/filters.json` go red.
+    const Case = struct { what: []const u8, filter: []const bson.Pair, kind: FilterDiagnostic.Kind };
+    const cases = [_]Case{
+        .{ .what = "$bogus under a field", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$bogus", .value = .{ .int32 = 1 } }} } },
+        } },
+        .{ .what = "$bogus at the top", .kind = .unknown_top_level, .filter = &.{
+            .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+        } },
+        // A field name among the operators is an unknown operator: the *first*
+        // key decides what the document is, exactly as it does for an update.
+        .{ .what = "a field among operators", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$gt", .value = .{ .int32 = 1 } },
+                .{ .key = "b", .value = .{ .int32 = 2 } },
+            } } },
+        } },
+        // `$mod` and `$type` are implemented now, so what is refused is the
+        // operand rather than the operator.
+        .{ .what = "$mod with one element", .kind = .mod_too_few, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$mod", .value = .{ .array = &.{.{ .int32 = 2 }} } },
+            } } },
+        } },
+        .{ .what = "$mod by zero", .kind = .mod_divisor_zero, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$mod", .value = .{ .array = &.{ .{ .int32 = 0 }, .{ .int32 = 1 } } } },
+            } } },
+        } },
+        .{ .what = "$type with an unknown alias", .kind = .unknown_type_alias, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .string = "bogus" } },
+            } } },
+        } },
+        .{ .what = "$type code 0", .kind = .invalid_type_code_zero, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .int32 = 0 } },
+            } } },
+        } },
+        .{ .what = "$type: []", .kind = .type_needs_one, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .array = &.{} } },
+            } } },
+        } },
+        .{ .what = "$type: true", .kind = .type_operand, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .bool = true } },
+            } } },
+        } },
+        .{ .what = "$expr at the top", .kind = .unsupported, .filter = &.{
+            .{ .key = "$expr", .value = .{ .doc = &.{} } },
+        } },
+        .{ .what = "$and: 5", .kind = .operand_not_array, .filter = &.{
+            .{ .key = "$and", .value = .{ .int32 = 5 } },
+        } },
+        .{ .what = "$or: []", .kind = .operand_empty_array, .filter = &.{
+            .{ .key = "$or", .value = .{ .array = &.{} } },
+        } },
+        .{ .what = "$nor: [5]", .kind = .branch_not_document, .filter = &.{
+            .{ .key = "$nor", .value = .{ .array = &.{.{ .int32 = 5 }} } },
+        } },
+        .{ .what = "$not: 5", .kind = .not_operand, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$not", .value = .{ .int32 = 5 } }} } },
+        } },
+        .{ .what = "$in: 5", .kind = .in_needs_array, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .int32 = 5 } }} } },
+        } },
+        .{ .what = "$size: \"x\"", .kind = .size_needs_number, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$size", .value = .{ .string = "x" } }} } },
+        } },
+        .{ .what = "$regex: 5", .kind = .regex_needs_string, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .int32 = 5 } }} } },
+        } },
+        // No order on patterns, so there is nothing for a comparison to mean.
+        .{ .what = "$lt: /re/", .kind = .regex_operand, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$lt", .value = .{ .regex = .{ .pattern = "x", .options = "" } } },
+            } } },
+        } },
+        // Nesting: the refusal has to reach through the logical operators.
+        .{ .what = "$bogus inside $or", .kind = .unknown, .filter = &.{
+            .{ .key = "$or", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "a", .value = .{ .doc = &.{
+                    .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+                } } }} },
+            } } },
+        } },
+        .{ .what = "$bogus inside $elemMatch", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$elemMatch", .value = .{ .doc = &.{
+                .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+            } } }} } },
+        } },
+        .{ .what = "$bogus inside $not", .kind = .unknown, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$not", .value = .{ .doc = &.{
+                .{ .key = "$bogus", .value = .{ .int32 = 1 } },
+            } } }} } },
+        } },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.what});
+        var diag: FilterDiagnostic = .{};
+        try testing.expectError(error.BadFilter, validate_filter(c.filter, &diag));
+        try testing.expectEqual(c.kind, diag.kind);
+    }
+
+    // And the shapes that are legal stay legal, including the two that look
+    // like operators and are not.
+    const ok = [_][]const bson.Pair{
+        &.{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 1 } }} } }},
+        // An empty document is a value to compare against.
+        &.{.{ .key = "a", .value = .{ .doc = &.{} } }},
+        // A field name first makes the whole thing data.
+        &.{.{ .key = "a", .value = .{ .doc = &.{
+            .{ .key = "b", .value = .{ .int32 = 2 } },
+            .{ .key = "$gt", .value = .{ .int32 = 1 } },
+        } } }},
+        // Carries no predicate, and mongod ignores it.
+        &.{.{ .key = "$comment", .value = .{ .string = "why" } }},
+        &.{.{ .key = "$and", .value = .{ .array = &.{
+            .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} },
+        } } }},
+    };
+    for (ok) |f| {
+        var diag: FilterDiagnostic = .{};
+        try validate_filter(f, &diag);
+    }
+}
+
+test "a $pull condition is judged with both grammars" {
+    // Measured on mongod 8.3.7: `{$gt: 5}` is a field-level operator applied to
+    // the element, `{$or: [...]}` is a top-level one applied to it as a
+    // document, `{b: 1}` is a filter over its fields -- and an unknown name
+    // gets the *top-level* sentence even where a field-level operator would
+    // have been accepted.
+    const gt: bson.Value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 5 } }} };
+    const or_: bson.Value = .{ .doc = &.{.{ .key = "$or", .value = .{ .array = &.{
+        .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} },
+    } } }} };
+    const fields: bson.Value = .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} };
+    for ([_]bson.Value{ gt, or_, fields, .{ .int32 = 5 } }) |c| {
+        var diag: FilterDiagnostic = .{};
+        try validate_pull_condition(c, &diag);
+    }
+    var diag: FilterDiagnostic = .{};
+    const bogus: bson.Value = .{ .doc = &.{.{ .key = "$bogus", .value = .{ .int32 = 1 } }} };
+    try testing.expectError(error.BadFilter, validate_pull_condition(bogus, &diag));
+    try testing.expectEqual(FilterDiagnostic.Kind.unknown_top_level, diag.kind);
 }
 
 test "basic filters" {
@@ -1379,7 +1990,7 @@ test "array index dot path and bare regex value" {
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .regex = .{ .pattern = "^z", .options = "" } } }}), &d));
 }
 
-test "a missing field is null to equality and to nothing else" {
+test "a missing field is null to equality and to the inequalities that include it" {
     const gpa = testing.allocator;
     // No `a` at all. The index layer has always stored this document under
     // null in a non-sparse index; the matcher used to disagree, so
@@ -1423,14 +2034,34 @@ test "a missing field is null to equality and to nothing else" {
         .{ .what = "$ne 1", .want = true, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$ne", .value = .{ .int32 = 1 } }} } },
         } },
-        // Nothing outside the family sees it. Mutation check: widen
-        // `equality_family` to every operator, or collect the null in
-        // `field_matches` instead of substituting it here, and these flip.
+        // The comparison operators see it too, which is the half this test
+        // originally had backwards: measured on mongod 8.3.7, `{a: {$gte:
+        // null}}` and `{a: {$lte: null}}` both match a document with no `a`.
+        // The strict two do not, because null is neither below nor above
+        // itself -- so the rule costs nothing there.
+        .{ .what = "$gte null", .want = true, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .null }} } },
+        } },
+        .{ .what = "$lte null", .want = true, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lte", .value = .null }} } },
+        } },
+        .{ .what = "$gt null", .want = false, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gt", .value = .null }} } },
+        } },
+        .{ .what = "$lt null", .want = false, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lt", .value = .null }} } },
+        } },
+        // And `{$gte: MinKey()}` -- "a field of any type at all" -- which is
+        // the shape that made the narrow rule visibly wrong: it skipped
+        // exactly the documents that had no field.
+        .{ .what = "$gte MinKey", .want = true, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .min_key }} } },
+        } },
+        // A bracketed comparison against a *value* still finds nothing: null
+        // is not in the number bracket. Mutation check: drop the bracket test
+        // in `match_operator` and this flips.
         .{ .what = "$lt 5", .want = false, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lt", .value = .{ .int32 = 5 } }} } },
-        } },
-        .{ .what = "$gte null", .want = false, .filter = &.{
-            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .null }} } },
         } },
         .{ .what = "$type null", .want = false, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$type", .value = .{ .string = "null" } }} } },
