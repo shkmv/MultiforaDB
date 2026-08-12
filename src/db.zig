@@ -25,6 +25,7 @@ const pgr = @import("pager.zig");
 const cursor = @import("cursor.zig");
 const session = @import("session.zig");
 const clock = @import("clock.zig");
+const feed_mod = @import("feed.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -828,6 +829,16 @@ pub const Engine = struct {
     /// idle. Its mutex is a leaf and is taken inside `log_lock`, never the
     /// other way round.
     clock: clock.Clock = .{},
+    /// The change feed. Engine-wide rather than per collection: a client-level
+    /// `watch()` sees every namespace, and merging N rings in order at read
+    /// time would be strictly more work than filtering one.
+    ///
+    /// Published to by the write functions below rather than by the command
+    /// handlers, which is what makes the TTL sweeper -- and `$out`, and a
+    /// transaction's commit -- publish for free. A path that writes without
+    /// publishing is an event that silently never happened, and those paths are
+    /// not all in the handlers (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §5).
+    feed: feed_mod.Feed = undefined,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -931,8 +942,19 @@ pub const Engine = struct {
             .compact_threshold = 16 * 1024 * 1024,
             .cursors = try default_cursor_store(gpa, io),
             .sessions = session.Table.init(gpa, session.default_capacity, session.default_budget_bytes),
+            // The generation is drawn once per open and stamped into every
+            // resume token, so a token from a previous run is recognisably not
+            // resumable rather than accidentally valid: the feed's seq space
+            // restarts at 1 here, and without a generation a stale token would
+            // name a real position in a feed that never held its event.
+            .feed = feed_mod.Feed.init(gpa, blk: {
+                var bytes: [4]u8 = undefined;
+                io.random(&bytes);
+                break :blk std.mem.readInt(u32, &bytes, .big);
+            }),
         };
         errdefer {
+            engine.feed.deinit();
             engine.cursors.deinit();
             engine.sessions.deinit();
             engine.pager.deinit();
@@ -1009,6 +1031,7 @@ pub const Engine = struct {
         // cursors grow to hold more.
         self.cursors.deinit();
         self.sessions.deinit();
+        self.feed.deinit();
         self.pager.deinit();
         self.gpa.destroy(self.pager);
         self.log.close();
@@ -1775,6 +1798,28 @@ pub const Engine = struct {
         self.release_write_reservations(coll);
         self.note_compact();
         self.note_checkpoint();
+        // Published *after* the write is visible and while the collection lock
+        // is still held, so an event can never describe a write a concurrent
+        // reader cannot yet see, and two writers cannot interleave their events
+        // out of order.
+        // `{_id: <value>}`, which is every event's `documentKey`. Built here
+        // rather than in the feed because this frame is the only place that
+        // still has the parsed value.
+        var key_doc: std.ArrayListUnmanaged(u8) = .empty;
+        defer key_doc.deinit(self.gpa);
+        bson.write_doc(&[_]bson.Pair{.{ .key = "_id", .value = id_value }}, self.gpa, &key_doc) catch {};
+        self.feed.publish(self.io, .{
+            .verb = switch (mode) {
+                .insert => .insert,
+                .replace => .replace,
+            },
+            .db = db_name,
+            .coll = coll_name,
+            .document_key = key_doc.items,
+            .full_document = doc_bytes,
+            .cluster_time = self.clock.read(self.io),
+            .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        });
         return .modified;
     }
 
@@ -1823,6 +1868,18 @@ pub const Engine = struct {
         try bson.write_doc(&id_pairs, self.gpa, &id_doc);
         try self.log_append(.delete, db_name, coll_name, id_doc.items);
 
+        // The delete's event, published before the eviction only in the sense
+        // that the document's bytes are still readable here: `id_doc` is
+        // exactly the `{_id: ...}` the log record carries, which is also the
+        // event's `documentKey`.
+        self.feed.publish(self.io, .{
+            .verb = .delete,
+            .db = db_name,
+            .coll = coll_name,
+            .document_key = id_doc.items,
+            .cluster_time = self.clock.read(self.io),
+            .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+        });
         self.evict_doc(coll, id_enc);
         // Deletes grow the log too. Without this a delete-heavy workload
         // never compacts, because only upsert and ttl_sweep used to check.
@@ -3652,6 +3709,67 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
     pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
     pairs[1] = .{ .key = try arena.allocator().dupe(u8, "name"), .value = .{ .string = try arena.allocator().dupe(u8, name) } };
     return .{ .arena = arena, .pairs = pairs };
+}
+
+test "a write publishes a change, and the verb is the write's own" {
+    // The feed is fed here rather than in the command handlers, which is what
+    // makes the TTL sweeper and `$out` publish for free. This asserts the
+    // engine end of that: an insert, a replace and a delete each produce one
+    // event, with the verb the *engine* performed and the `_id` of the document
+    // it performed it on.
+    //
+    // Mutation check: drop the publish call in `upsert` and the first
+    // assertion fails on a count of zero -- which is the failure that would
+    // otherwise be invisible, since nothing about a write breaks when nobody is
+    // told about it.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/feed.log", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var engine = try Engine.open(std.testing.allocator, io, path);
+    defer engine.deinit();
+    var gen = bson.ObjectIdGen.init(io);
+
+    const doc = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "a", .value = .{ .int32 = 1 } },
+    } };
+    try engine.insert("d", "c", &doc, &gen);
+    const doc2 = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "a", .value = .{ .int32 = 2 } },
+    } };
+    _ = try engine.replace("d", "c", &doc2, &gen);
+    try std.testing.expect(try engine.remove_by_id("d", "c", .{ .int32 = 1 }));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const batch = try engine.feed.read(io, arena.allocator(), 0, .{}, 100);
+    try std.testing.expectEqual(@as(usize, 3), batch.docs.len);
+
+    const verbs = [_][]const u8{ "insert", "replace", "delete" };
+    for (batch.docs, verbs) |raw, want| {
+        const ev = try bson.Document.parse(arena.allocator(), raw);
+        try std.testing.expectEqualStrings(want, bson.get_pair(ev.pairs, "operationType").?.string);
+        const ns = bson.get_pair(ev.pairs, "ns").?.doc;
+        try std.testing.expectEqualStrings("d", bson.get_pair(ns, "db").?.string);
+        try std.testing.expectEqualStrings("c", bson.get_pair(ns, "coll").?.string);
+        const key = bson.get_pair(ev.pairs, "documentKey").?.doc;
+        try std.testing.expectEqual(@as(i32, 1), bson.get_pair(key, "_id").?.int32);
+        // A resume token on every event: an event a client cannot resume past
+        // is one mongod kills the stream rather than emit.
+        const id = bson.get_pair(ev.pairs, "_id").?.doc;
+        try std.testing.expect(bson.get_pair(id, "_data").?.string.len == 26);
+    }
+    // The payload differs by verb: a delete carries no document, an insert and
+    // a replace carry the whole one.
+    const inserted = try bson.Document.parse(arena.allocator(), batch.docs[0]);
+    try std.testing.expect(bson.get_pair(inserted.pairs, "fullDocument") != null);
+    const deleted = try bson.Document.parse(arena.allocator(), batch.docs[2]);
+    try std.testing.expect(bson.get_pair(deleted.pairs, "fullDocument") == null);
 }
 
 test "the cluster clock advances on writes and survives a restart" {
