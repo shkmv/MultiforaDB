@@ -2124,7 +2124,11 @@ pub const Engine = struct {
     /// generated ObjectId `_id` when absent.
     /// The canonical bytes of `doc`, with an ObjectId `_id` generated when
     /// absent. The result is owned by the caller.
-    fn serialize_with_id(
+    /// Public because a transaction buffers documents before any of them
+    /// reaches `upsert`, and "how a document gets its `_id`" must have one
+    /// definition -- the M3 corpus found the cost of a second one, where an
+    /// upsert minted an id the caller's tree never saw.
+    pub fn serialize_with_id(
         self: *Engine,
         doc: *const bson.Document,
         oid_gen: *bson.ObjectIdGen,

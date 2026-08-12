@@ -119,6 +119,31 @@ pub const Session = struct {
     /// reaper: the waiter is holding a pointer to it across the wait, and the
     /// mutex is dropped while it sleeps.
     waiters: u32 = 0,
+    /// Where this session's transaction stands, for the `txn_number` above.
+    ///
+    /// One transaction per session at most: a *newer* number silently abandons
+    /// an open one -- measured, and the same one-live-number shape the
+    /// retryable-write statements above already have, which is why the state
+    /// hangs off this table rather than a registry of its own
+    /// (`docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6).
+    txn_state: TxnState = .none,
+    /// What an open transaction has written and not yet applied.
+    ///
+    /// A transaction cannot apply as it goes: there is no undo in this engine
+    /// -- a write reaches the slab, every index and the log at once, and
+    /// `abortTransaction` would have to reverse all three
+    /// (`docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §3). So it buffers, which is the
+    /// `$out` shape one size up, and `commitTransaction` applies the whole
+    /// buffer under the collection locks `Engine.LockSet` orders.
+    ///
+    /// Framed rather than structured because the namespace strings arrive in a
+    /// message that dies with the command: each entry is
+    /// `[u16 db][u16 coll][u32 doc]` and their bytes, appended in the order
+    /// the client wrote them, which is the order they are applied in.
+    txn_writes: std.ArrayListUnmanaged(u8) = .empty,
+    /// How many entries `txn_writes` holds, so a reply can count them without
+    /// walking the frame.
+    txn_write_count: u32 = 0,
     /// Sorted by `stmt_id`, so a lookup is a binary search and the sortedness
     /// itself is an assertion. Usually appended to in order; a client naming its
     /// own `stmtIds` may not.
@@ -131,10 +156,72 @@ pub const Session = struct {
     fn deinit(self: *Session, gpa: std.mem.Allocator) void {
         self.statements.deinit(gpa);
         self.docs.deinit(gpa);
+        self.txn_writes.deinit(gpa);
     }
 
     fn footprint(self: *const Session) u64 {
-        return self.statements.capacity * @sizeOf(Statement) + self.docs.capacity;
+        return self.statements.capacity * @sizeOf(Statement) +
+            self.docs.capacity + self.txn_writes.capacity;
+    }
+
+    /// Buffer one write for an open transaction. Call it through
+    /// `Table.txn_buffer`, which holds the mutex the table's budget is counted
+    /// under -- the capacity this grows is charged against it, and `take_room`
+    /// asserts that what a session holds is what the table thinks it holds.
+    fn txn_buffer(
+        self: *Session,
+        gpa: std.mem.Allocator,
+        db_name: []const u8,
+        coll_name: []const u8,
+        doc: []const u8,
+    ) !void {
+        assert_msg(self.busy, "a transaction write was buffered without checking the session out");
+        assert_msg(self.txn_state == .open, "a transaction write was buffered outside an open transaction");
+        var head: [8]u8 = undefined;
+        std.mem.writeInt(u16, head[0..2], @intCast(db_name.len), .little);
+        std.mem.writeInt(u16, head[2..4], @intCast(coll_name.len), .little);
+        std.mem.writeInt(u32, head[4..8], @intCast(doc.len), .little);
+        try self.txn_writes.ensureUnusedCapacity(gpa, head.len + db_name.len + coll_name.len + doc.len);
+        self.txn_writes.appendSliceAssumeCapacity(&head);
+        self.txn_writes.appendSliceAssumeCapacity(db_name);
+        self.txn_writes.appendSliceAssumeCapacity(coll_name);
+        self.txn_writes.appendSliceAssumeCapacity(doc);
+        self.txn_write_count += 1;
+    }
+
+    /// Walk the buffer in the order it was written.
+    pub const TxnWrites = struct {
+        bytes: []const u8,
+        at: usize = 0,
+
+        pub const Entry = struct { db: []const u8, coll: []const u8, doc: []const u8 };
+
+        pub fn next(self: *TxnWrites) ?Entry {
+            if (self.at + 8 > self.bytes.len) return null;
+            const db_len = std.mem.readInt(u16, self.bytes[self.at..][0..2], .little);
+            const coll_len = std.mem.readInt(u16, self.bytes[self.at + 2 ..][0..2], .little);
+            const doc_len = std.mem.readInt(u32, self.bytes[self.at + 4 ..][0..4], .little);
+            var p = self.at + 8;
+            const db_name = self.bytes[p .. p + db_len];
+            p += db_len;
+            const coll_name = self.bytes[p .. p + coll_len];
+            p += coll_len;
+            const doc = self.bytes[p .. p + doc_len];
+            self.at = p + doc_len;
+            return .{ .db = db_name, .coll = coll_name, .doc = doc };
+        }
+    };
+
+    pub fn txn_iter(self: *const Session) TxnWrites {
+        return .{ .bytes = self.txn_writes.items };
+    }
+
+    /// Drop the buffer, on commit as well as on abort: what a committed
+    /// transaction wrote is in the engine, and what an aborted one wrote never
+    /// happened. Capacity is kept -- the session may open another.
+    pub fn txn_clear(self: *Session) void {
+        self.txn_writes.clearRetainingCapacity();
+        self.txn_write_count = 0;
     }
 
     /// Where `stmt_id` sits, or where it would be inserted.
@@ -189,7 +276,38 @@ pub const Session = struct {
     fn forget(self: *Session) void {
         self.statements.clearRetainingCapacity();
         self.docs.clearRetainingCapacity();
+        self.txn_clear();
+        // A newer transaction number abandons whatever the old one was doing.
+        // Measured: committing the abandoned one afterwards is TransactionTooOld,
+        // which the number comparison in `checkout` already answers -- so the
+        // state simply goes, rather than being remembered as abandoned.
+        self.txn_state = .none;
     }
+};
+
+/// The four states a session's transaction can be in, and the whole of what
+/// makes one code rather than another. Measured on a single-node replica set
+/// running mongod 8.3.7; every transition is in `tests/spec/transactions/`.
+///
+/// The asymmetry worth knowing before reading the transitions: **commit is
+/// idempotent and abort is not.** Committing twice answers ok both times,
+/// which is what makes a retried `commitTransaction` safe and is the same
+/// reasoning the retryable writes beside it are built on. Aborting twice is
+/// NoSuchTransaction.
+pub const TxnState = enum {
+    /// No transaction on this number. An operation carrying `autocommit`
+    /// without having started one is NoSuchTransaction (251).
+    none,
+    /// Started and running. Operations join it; commit and abort end it.
+    open,
+    /// Committed. A further commit is ok; anything else is
+    /// TransactionCommitted (256).
+    committed,
+    /// Aborted, by the client or by a conflict. Everything, commit included,
+    /// is NoSuchTransaction (251) -- and mongod's sentence for it says "has
+    /// been aborted", which is how a client tells this apart from a
+    /// transaction that never existed.
+    aborted,
 };
 
 pub const CheckoutError = error{
@@ -274,6 +392,9 @@ pub const Table = struct {
         if (txn < s.txn_number) return error.TransactionTooOld;
         if (txn > s.txn_number) {
             s.forget();
+            // `forget` drops an abandoned transaction's buffer, which is
+            // capacity the table is still charging for until it is re-priced.
+            self.recharge(s);
             s.txn_number = txn;
         }
         s.busy = true;
@@ -302,6 +423,46 @@ pub const Table = struct {
     ///
     /// Called before the statements execute, so that `record` cannot fail after
     /// the write. An over-estimate is fine and costs only budget.
+    /// Buffer one of an open transaction's writes, charged against the table's
+    /// budget like everything else a session holds.
+    ///
+    /// A transaction that outgrows the budget is refused rather than allowed to
+    /// push the table past it -- the same answer a session that records too
+    /// many statements gets, and for the same reason: the bound is a fact about
+    /// this process's memory, not an estimate.
+    pub fn txn_buffer(
+        self: *Table,
+        io: std.Io,
+        s: *Session,
+        db_name: []const u8,
+        coll_name: []const u8,
+        doc: []const u8,
+    ) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const need = 8 + db_name.len + coll_name.len + doc.len;
+        if (self.used_bytes - s.charged + s.footprint() + need > self.budget_bytes) {
+            return error.TooManySessions;
+        }
+        try s.txn_buffer(self.gpa, db_name, coll_name, doc);
+        self.recharge(s);
+    }
+
+    /// Drop an open transaction's buffer and give its room back.
+    pub fn txn_clear(self: *Table, io: std.Io, s: *Session) void {
+        self.mutex.lock(io) catch {
+            // The same lesser evil `checkin` takes: losing the mutex here
+            // would otherwise leave a session holding a buffer nothing will
+            // ever apply, and the field is only written by the command that
+            // holds the session.
+            s.txn_clear();
+            return;
+        };
+        defer self.mutex.unlock(io);
+        s.txn_clear();
+        self.recharge(s);
+    }
+
     pub fn reserve(
         self: *Table,
         io: std.Io,

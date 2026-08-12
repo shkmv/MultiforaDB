@@ -50,6 +50,16 @@ pub const Context = struct {
     ///
     /// Cleared at the top of every dispatch, like `pending_write`.
     retry: ?Retry = null,
+    /// The session a command carrying `autocommit` claimed, and the transaction
+    /// number it named.
+    ///
+    /// A slot of its own rather than `retry`'s: a retryable write records what
+    /// each statement answered so a duplicate can replay it, and an operation
+    /// inside a transaction records nothing -- the transaction is the unit that
+    /// succeeds or fails, not the statement. Sharing the slot would have every
+    /// transaction op growing the session's statement list for a replay that
+    /// can never happen.
+    txn: ?TxnClaim = null,
     /// A write concern this deployment cannot honour, to be reported *beside*
     /// the write rather than instead of it.
     ///
@@ -76,6 +86,12 @@ pub const Context = struct {
 };
 
 /// A write an aggregation pipeline asked the epilogue to perform.
+/// A claimed session and the transaction number the command named.
+pub const TxnClaim = struct {
+    session: *session.Session,
+    number: i64,
+};
+
 pub const PendingWrite = struct {
     db: []const u8,
     coll: []const u8,
@@ -320,6 +336,17 @@ pub const ErrorCode = enum(i32) {
     /// 85 next door.
     index_key_specs_conflict = 86,
     cannot_create_index = 67,
+    /// The transaction state machine's codes, measured on a single-node
+    /// replica set: an operation on a transaction that never started or has
+    /// been aborted (251), one on a transaction already committed (256), and a
+    /// second `startTransaction` on the same number (117).
+    no_such_transaction = 251,
+    /// What `commitTransaction`/`abortTransaction` answer with no transaction
+    /// number at all -- measured, and *not* NoSuchTransaction: 251 says the
+    /// number named no transaction, 125 says no number was named.
+    command_failed = 125,
+    transaction_committed = 256,
+    conflicting_operation_in_progress = 117,
     /// `QueryFeatureNotAllowed`, measured: what `$expr` inside `arrayFilters`
     /// answers, where `$where` and `$text` in the same position answer 2.
     query_feature_not_allowed = 224,
@@ -448,6 +475,13 @@ const ReadConcerns = enum {
     no_snapshot,
     /// All five: `find`, `distinct`, `aggregate`, `getMore`.
     all,
+    /// The three a transaction may *start* with -- `local`, `majority`,
+    /// `snapshot` -- and neither `linearizable` nor `available`.
+    /// `abortTransaction` alone, measured: it accepts what a transaction could
+    /// have been opened with and refuses the two that a transaction never is.
+    /// `commitTransaction` is `local_only`, which is a difference between the
+    /// two that nothing but measuring them side by side would suggest.
+    transaction_levels,
 };
 
 const Command = struct {
@@ -477,6 +511,10 @@ const Command = struct {
     /// the same field on an `insert` is TypeMismatch, so `reject_txn_fields`
     /// skips its *shape* check too. Three consult sites, two policies.
     refuses_regardless: bool = false,
+    /// Whether this command *is* a transaction control command -- `commit` and
+    /// `abort`, which carry `autocommit` but are not operations inside the
+    /// transaction they end.
+    transactional: bool = false,
     /// Whether this command may carry a `txnNumber` and be deduplicated by it.
     ///
     /// Closed and small, and measured rather than derived from `kind`: the four
@@ -516,13 +554,17 @@ const command_table = [_]Command{
         .name = "commitTransaction",
         .kind = .none,
         .refuses_regardless = true,
-        .handler = cmd_transaction_unsupported,
+        .transactional = true,
+        .read_concerns = .local_only,
+        .handler = cmd_transaction_control,
     },
     .{
         .name = "abortTransaction",
         .kind = .none,
         .refuses_regardless = true,
-        .handler = cmd_transaction_unsupported,
+        .transactional = true,
+        .read_concerns = .transaction_levels,
+        .handler = cmd_transaction_control,
     },
     .{ .name = "connectionStatus", .kind = .none, .handler = cmd_connection_status },
     // killCursors touches only the cursor store, so it needs no lock -- and its
@@ -916,7 +958,12 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
 /// on a command that may carry one, so the only judgements left are the two the
 /// table makes: the transaction-number floor, and its own bounds.
 fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
-    if (!cmd.retryable) return false;
+    // A command carrying `autocommit` is part of a transaction whatever else it
+    // is, and every command may carry one -- `find` and `create` included --
+    // where a retryable write is one of four. So the session is claimed for
+    // either reason, and which of the two it was decides what happens next.
+    const in_txn = msg.body.get("autocommit") != null or cmd.transactional;
+    if (!cmd.retryable and !in_txn) return false;
     const txn = switch (msg.body.get("txnNumber") orelse return false) {
         .int64 => |n| n,
         else => return false,
@@ -932,12 +979,24 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
             // no authentication that is the hash of the empty string, and
             // printing a constant hash of nothing would be reproducing the
             // shape of the answer rather than its meaning.
-            const text = try std.fmt.allocPrint(
-                reply.arena_alloc(),
-                "Retryable write with txnNumber {d} is prohibited on session {s} because a " ++
-                    "newer retryable write with txnNumber {d} has already started on this session.",
-                .{ txn, uuid, ctx.engine.sessions.floor(ctx.io, id) orelse txn },
-            );
+            const newer = ctx.engine.sessions.floor(ctx.io, id) orelse txn;
+            // mongod has two sentences for one code, and which it sends depends
+            // on what the command was: a transaction names the transaction, a
+            // retryable write names the write. Measured on both.
+            const text = if (msg.body.get("autocommit") != null or cmd.transactional)
+                try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Cannot start transaction with {{ txnNumber: {d} }} on session {s} because a " ++
+                        "transaction with {{ txnNumber: {d} }} has already started on this session.",
+                    .{ txn, uuid, newer },
+                )
+            else
+                try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Retryable write with txnNumber {d} is prohibited on session {s} because a " ++
+                        "newer retryable write with txnNumber {d} has already started on this session.",
+                    .{ txn, uuid, newer },
+                );
             try reply.put_error(
                 @intFromEnum(ErrorCode.transaction_too_old),
                 "TransactionTooOld",
@@ -955,6 +1014,16 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         },
         else => return err,
     };
+    if (in_txn) {
+        ctx.txn = .{ .session = claimed, .number = txn };
+        if (!try transaction_step(ctx, msg, reply, cmd)) return false;
+        // Dispatch's early `return` is not an error return, so its `errdefer
+        // end_retry` does not run -- the same trap the namespace resolution
+        // above this carries a paragraph about. A session left claimed is
+        // worse than a leaked lock: every later command on it waits forever.
+        end_retry(ctx);
+        return true;
+    }
     ctx.retry = .{
         .table = &ctx.engine.sessions,
         .session = claimed,
@@ -967,9 +1036,216 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
     return false;
 }
 
+/// Where a command carrying `autocommit` leaves the session's transaction.
+///
+/// Every code here was measured on a single-node replica set running mongod
+/// 8.3.7, over raw wire -- the driver owns `lsid` and `txnNumber` and will not
+/// send the ones a state machine needs to be asked about. The transitions the
+/// review had are in `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §2b; three more came
+/// out of measuring it again here, and they are the ones worth naming:
+///
+/// - **`abort` is not idempotent, and `commit` is.** Committing twice answers
+///   ok both times; aborting twice is NoSuchTransaction, and its sentence says
+///   "has been aborted", which is how a client tells that apart from a
+///   transaction that never existed.
+/// - **A commit after an abort is NoSuchTransaction**, with the same sentence.
+/// - **`commitTransaction` and `abortTransaction` only run against `admin`**,
+///   which this file already enforced for a different reason.
+///
+/// Returns true when it has written the reply and dispatch should stop.
+fn transaction_step(
+    ctx: *Context,
+    msg: *wire.Message,
+    reply: *wire.Reply,
+    cmd: *const Command,
+) !bool {
+    const claim = ctx.txn.?;
+    const s = claim.session;
+    const starting = query.truthy(msg.body.get("startTransaction") orelse .null);
+
+    if (cmd.transactional) {
+        // The database check comes first and is not a transaction matter at
+        // all: `commitTransaction` and `abortTransaction` may only be run
+        // against `admin`, Unauthorized (13) otherwise, on a replica set where
+        // no deployment check fires. It lived in the handler until the state
+        // machine started answering before the handler runs -- which turned it
+        // into a commit that answered `ok` on the wrong database.
+        if (try wrong_transaction_db(msg, reply)) return true;
+        const committing = std.mem.eql(u8, cmd.name, "commitTransaction");
+        switch (s.txn_state) {
+            .open => {
+                if (committing) {
+                    apply_transaction(ctx, s) catch |err| {
+                        // The transaction is over either way: what it buffered
+                        // is either in the engine or gone, and neither leaves
+                        // it open. Reported rather than swallowed -- a client
+                        // told `ok` would believe its writes had landed.
+                        s.txn_state = .aborted;
+                        ctx.engine.sessions.txn_clear(ctx.io, s);
+                        const text = try std.fmt.allocPrint(
+                            reply.arena_alloc(),
+                            "the transaction could not be applied: {s}",
+                            .{@errorName(err)},
+                        );
+                        try reply.put_error(
+                            @intFromEnum(ErrorCode.operation_failed),
+                            "OperationFailed",
+                            text,
+                        );
+                        return true;
+                    };
+                    // Durable before the client is told: the same rule every
+                    // other acknowledged write here follows.
+                    try ctx.engine.commit();
+                }
+                s.txn_state = if (committing) .committed else .aborted;
+                ctx.engine.sessions.txn_clear(ctx.io, s);
+                try reply.put_ok();
+            },
+            .committed => if (committing) {
+                // Idempotent on purpose: a retried commit is the shape the
+                // whole retryable-write row is built on.
+                try reply.put_ok();
+            } else try txn_committed(reply, claim.number),
+            .aborted => try txn_aborted(reply, claim.number),
+            .none => try no_such_transaction(ctx, reply, msg, claim.number),
+        }
+        return true;
+    }
+
+    switch (s.txn_state) {
+        .committed => {
+            try txn_committed(reply, claim.number);
+            return true;
+        },
+        .aborted => {
+            try txn_aborted(reply, claim.number);
+            return true;
+        },
+        .open => if (starting) {
+            // mongod's sentence names sharding, which is not the reason here
+            // and is the reason there; the code is what a driver reads.
+            try reply.put_error(
+                @intFromEnum(ErrorCode.conflicting_operation_in_progress),
+                "ConflictingOperationInProgress",
+                "Cannot start a transaction that is already running",
+            );
+            return true;
+        },
+        .none => if (!starting) {
+            try no_such_transaction(ctx, reply, msg, claim.number);
+            return true;
+        } else {
+            s.txn_state = .open;
+        },
+    }
+
+    // What runs inside a transaction, and what does not.
+    //
+    // `insert` buffers: the documents are held on the session and applied
+    // together at commit, which is the only shape this engine can offer --
+    // there is no undo, so a write that reached the slab could not be taken
+    // back by `abortTransaction` (§3 of the review).
+    //
+    // Everything else is **refused**, and each refusal says what is missing
+    // rather than pretending. A read inside a transaction owes a stable
+    // snapshot this engine has no version chain to build; an update or a
+    // delete owes the same snapshot to decide *which* documents it touches.
+    // Answering either from committed state would be a transaction that reads
+    // outside itself, which is not a weaker transaction but a different thing
+    // wearing its name.
+    if (std.mem.eql(u8, cmd.name, "insert")) return false;
+    try reply.put_error(
+        @intFromEnum(ErrorCode.illegal_operation),
+        "IllegalOperation",
+        "this server executes only inserts inside a transaction: an operation that reads " ++
+            "committed state owes a snapshot it has no version chain to build, and " ++
+            "answering one from outside the transaction would not be a transaction",
+    );
+    return true;
+}
+
+/// Apply everything an open transaction buffered, under the collection locks
+/// `Engine.LockSet` orders, or refuse the whole transaction.
+///
+/// This is where the all-or-nothing lives: the locks are taken together, every
+/// buffered write is applied, and only then are they released. A failure part
+/// way through is the one case this cannot make atomic yet -- the writes
+/// already applied stay -- so it is reported as it is rather than as a clean
+/// abort, and `tests/spec/transactions/` has the case.
+fn apply_transaction(ctx: *Context, s: *session.Session) !void {
+    if (s.txn_write_count == 0) return;
+    var set = db.Engine.LockSet.init(ctx.engine, true);
+    var it = s.txn_iter();
+    while (it.next()) |e| try set.add(e.db, e.coll);
+
+    try ctx.engine.lock_catalog(true);
+    defer ctx.engine.unlock_catalog(true);
+    // Create anything the transaction writes to before the set is acquired:
+    // `acquire` skips a namespace that does not exist, and a buffered insert
+    // into a new collection has to have one.
+    var mk = s.txn_iter();
+    while (mk.next()) |e| _ = try ctx.engine.get_or_create_collection(e.db, e.coll);
+
+    try set.acquire();
+    defer set.release();
+    var apply = s.txn_iter();
+    while (apply.next()) |e| {
+        var doc = try bson.Document.parse(ctx.gpa, e.doc);
+        defer doc.deinit();
+        try ctx.engine.insert(e.db, e.coll, &doc, ctx.oid_gen);
+    }
+}
+
+fn txn_committed(reply: *wire.Reply, number: i64) !void {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "Transaction with {{ txnNumber: {d} }} has been committed.",
+        .{number},
+    );
+    return reply.put_error(
+        @intFromEnum(ErrorCode.transaction_committed),
+        "TransactionCommitted",
+        text,
+    );
+}
+
+fn txn_aborted(reply: *wire.Reply, number: i64) !void {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "Transaction with {{ txnNumber: {d} }} has been aborted.",
+        .{number},
+    );
+    return reply.put_error(
+        @intFromEnum(ErrorCode.no_such_transaction),
+        "NoSuchTransaction",
+        text,
+    );
+}
+
+fn no_such_transaction(ctx: *Context, reply: *wire.Reply, msg: *wire.Message, number: i64) !void {
+    _ = ctx;
+    var uuid: [36]u8 = undefined;
+    if (try msg.lsid()) |id| write_uuid(&uuid, id) else @memset(&uuid, '0');
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "Given transaction number {d} does not match any in-progress transactions on session {s}.",
+        .{ number, uuid },
+    );
+    return reply.put_error(
+        @intFromEnum(ErrorCode.no_such_transaction),
+        "NoSuchTransaction",
+        text,
+    );
+}
+
 /// Hand the session back. Idempotent, because dispatch's error path and its
 /// success path both reach it.
 fn end_retry(ctx: *Context) void {
+    if (ctx.txn) |claim| {
+        ctx.txn = null;
+        ctx.engine.sessions.checkin(ctx.io, claim.session, now_ms(ctx));
+    }
     const r = ctx.retry orelse return;
     ctx.retry = null;
     r.table.checkin(ctx.io, r.session, now_ms(ctx));
@@ -1092,26 +1368,51 @@ const not_a_replica_set_txn = "Transaction numbers are only allowed on a replica
 /// `startTransaction` and `writeConcern`. Everything past the session id is
 /// short-circuited, so `reject_txn_fields` steps aside for these two and lets
 /// this handler answer -- see the note there.
-fn cmd_transaction_unsupported(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+/// `commitTransaction` and `abortTransaction`.
+///
+/// The state transition happens in `transaction_step`, before any lock and
+/// while the session is claimed; by the time this runs the reply is written
+/// and this is only reached when the command carried no transaction at all --
+/// which is the database check below, and then the same NoSuchTransaction a
+/// commit for an unknown number gets.
+/// `commitTransaction` and `abortTransaction` are admin-database commands.
+/// Measured on a replica set: Unauthorized (13) anywhere else, whatever
+/// transaction state the session is in.
+fn wrong_transaction_db(msg: *wire.Message, reply: *wire.Reply) !bool {
+    const db_name = msg.db_name() orelse "";
+    if (std.mem.eql(u8, db_name, "admin")) return false;
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "{s} may only be run against the admin database.",
+        .{msg.command_name()},
+    );
+    try reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+    return true;
+}
+
+fn cmd_transaction_control(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // The database check comes first, and it is not a deployment matter at all.
     // A standalone answered these with the not-a-replica-set refusal whatever
     // database they arrived on, which hid the fact that mongod refuses them for
     // the *database* as well -- Unauthorized (13), on a replica set, where the
     // deployment check no longer fires. Found by re-recording the concerns
     // corpus against a replica set, which is exactly what re-recording is for.
-    const db_name = msg.db_name() orelse "";
-    if (!std.mem.eql(u8, db_name, "admin")) {
-        const text = try std.fmt.allocPrint(
+    if (try wrong_transaction_db(msg, reply)) return;
+    // `transaction_step` never ran, which means no `txnNumber` reached it --
+    // and that is its own answer. Measured: a commit carrying a number that
+    // names no transaction is NoSuchTransaction (251), and a commit carrying
+    // no number at all is CommandFailed (125). The two are worth keeping
+    // apart: the first says the transaction is gone, the second says the
+    // client never named one.
+    _ = ctx;
+    return reply.put_error(
+        @intFromEnum(ErrorCode.command_failed),
+        "CommandFailed",
+        try std.fmt.allocPrint(
             reply.arena_alloc(),
-            "{s} may only be run against the admin database.",
+            "{s} must be run within a transaction",
             .{msg.command_name()},
-        );
-        return reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
-    }
-    try reply.put_error(
-        @intFromEnum(ErrorCode.illegal_operation),
-        "IllegalOperation",
-        not_a_replica_set_txn,
+        ),
     );
 }
 
@@ -1356,7 +1657,14 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command
     // would give the wrong answer. The `lsid` checks above still apply, also
     // measured: a malformed session id on `commitTransaction` is answered as a
     // malformed session id, not as a missing replica set.
-    if (cmd.refuses_regardless) return false;
+    // This used to return early for `commitTransaction`/`abortTransaction`,
+    // on the grounds that their answer was uniform whatever they carried.
+    // That was measured against a *standalone*, where the not-a-replica-set
+    // refusal fired before any shape check could matter. Re-measured against a
+    // replica set now that this server has transactions, the shape checks
+    // below are exactly what these two answer with: a `txnNumber` of the wrong
+    // type is TypeMismatch (14) here as on `insert`, and `autocommit` without
+    // a number is InvalidOptions (72).
     const txn_number = msg.body.get("txnNumber");
     if (msg.body.get("startTransaction") != null and msg.body.get("autocommit") == null) {
         try invalid_arg(reply, "'startTransaction' field requires 'autocommit' field to also be specified");
@@ -1388,18 +1696,12 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command
         return true;
     }
     // `autocommit` beside a transaction number is a multi-document transaction,
-    // which this server still does not have -- M4 is the milestone that gets to
-    // change that. Refused before the retryable check below, or a transaction
-    // would be run as a plain write and answered `ok`, which is precisely the
-    // lie M4's review refused to ship.
-    if (msg.body.get("autocommit") != null) {
-        try reply.put_error(
-            @intFromEnum(ErrorCode.illegal_operation),
-            "IllegalOperation",
-            not_a_replica_set_txn,
-        );
-        return true;
-    }
+    // and this server now has a state machine for one: `begin_retry` claims the
+    // session and `transaction_step` decides what the command means. The
+    // refusal that used to live here -- the standalone's "transaction numbers
+    // are only allowed on a replica set member" -- outlived the advertisement
+    // that made it false by a milestone.
+    if (msg.body.get("autocommit") != null) return false;
     // A transaction number on one of the four writes is a retryable write, and
     // this server now honours it -- dispatch checks the session out and the
     // handler replays or records. Everything else keeps a refusal, and it is
@@ -1585,13 +1887,18 @@ fn reject_bad_read_concern(
     // accepted everywhere -- measured, including on commands that support no
     // level but `local`.
     const want = level orelse return false;
-    // Shape judged, verdict moot: see `Command.refuses_regardless`.
-    if (cmd.refuses_regardless) return false;
+    // The verdict used to be skipped for `commitTransaction`/`abortTransaction`
+    // -- they refused whatever they carried, so what the concern said could not
+    // matter. It matters now: measured against a replica set, `commit` accepts
+    // only `local` and `abort` accepts the three a transaction can be opened
+    // with, which is a difference between the two that only measuring them side
+    // by side would produce.
     if (want == .local) return false;
 
     const supported = switch (cmd.read_concerns) {
         .local_only => false,
         .no_snapshot => want != .snapshot,
+        .transaction_levels => want == .majority or want == .snapshot,
         .all => true,
     };
     if (!supported) {
@@ -2442,6 +2749,18 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 inserted += seen.n;
                 continue;
             }
+        }
+        // Inside a transaction the document is buffered rather than inserted:
+        // it becomes visible when `commitTransaction` applies the whole buffer,
+        // and disappears if the transaction aborts. The `_id` is minted here
+        // so the reply can name it and so two buffered documents cannot end up
+        // sharing one.
+        if (ctx.txn) |claim| {
+            const bytes = try ctx.engine.serialize_with_id(doc, ctx.oid_gen);
+            defer ctx.gpa.free(bytes);
+            try ctx.engine.sessions.txn_buffer(ctx.io, claim.session, db_name, coll_name, bytes);
+            inserted += 1;
+            continue;
         }
         if (ctx.engine.insert(db_name, coll_name, doc, ctx.oid_gen)) |_| {
             inserted += 1;
@@ -7224,10 +7543,13 @@ test "a malformed session id is refused without leaking a lock" {
     }
 }
 
-test "a transactional write is refused rather than applied" {
-    // The count is the assertion. Ignoring `txnNumber` would answer ok, write
-    // the document, and leave the client to discover at commitTransaction that
-    // its transaction was never one -- long after the data was durable.
+test "a transaction's write is invisible until it commits, and gone if it aborts" {
+    // The count is the assertion, and it was the assertion when this test read
+    // "a transactional write is refused rather than applied": ignoring
+    // `txnNumber` would answer ok, write the document, and leave the client to
+    // discover at commitTransaction that its transaction was never one. The
+    // write is buffered now, so the same count means the same thing -- nothing
+    // is visible until the buffer is applied.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -7241,14 +7563,47 @@ test "a transactional write is refused rather than applied" {
     } };
     const docs = bson.Value{ .array = &.{.{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} }} };
 
-    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "insert", .{ .string = "txn" }, &.{
+    const in_txn = [_]bson.Pair{
         .{ .key = "documents", .value = docs },
         .{ .key = "lsid", .value = lsid },
         .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
-        .{ .key = "startTransaction", .value = .{ .bool = true } },
         .{ .key = "autocommit", .value = .{ .bool = false } },
-    })).?);
+    };
+    // Opens the transaction and buffers the document: `ok`, and nothing to see.
+    try testing.expect((try run_for_code(&ctx, "insert", .{ .string = "txn" }, &(in_txn ++ [_]bson.Pair{
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+    }))) == null);
     try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+    // A second one joins it. Still nothing.
+    try testing.expect((try run_for_code(&ctx, "insert", .{ .string = "txn" }, &in_txn)) == null);
+    try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+
+    // Abort: the two documents were never written.
+    try testing.expect((try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    }, "admin")) == null);
+    try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+
+    // A fresh number, and this one commits: both documents appear together.
+    const committed = [_]bson.Pair{
+        .{ .key = "documents", .value = docs },
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    try testing.expect((try run_for_code(&ctx, "insert", .{ .string = "txn" }, &(committed ++ [_]bson.Pair{
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+    }))) == null);
+    try testing.expect((try run_for_code(&ctx, "insert", .{ .string = "txn" }, &committed)) == null);
+    try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+    try testing.expect((try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    }, "admin")) == null);
+    try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "txn"));
 
     // The order the checks fire in is mongod's, measured: a missing session id
     // is reported before the standalone refusal, and a bad type before both.
@@ -7276,7 +7631,9 @@ test "a transactional write is refused rather than applied" {
         .{ .key = "lsid", .value = lsid },
         .{ .key = "startTransaction", .value = .{ .bool = true } },
     })).?);
-    try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "txn"));
+    // Still the two the committed transaction left: every row above was
+    // refused before it reached the engine, which is what they are about.
+    try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "txn"));
 }
 
 test "afterClusterTime is compared, never waited for" {
@@ -7498,12 +7855,17 @@ test "a retryable write the table cannot remember is refused, not applied" {
     try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "cap"));
 }
 
-test "committing and aborting are refused as a standalone refuses them" {
-    // Both were CommandNotFound until now, which says this server has never
-    // heard of transactions rather than that this deployment cannot hold one --
-    // and a driver's retry logic reads the two differently. Every code below is
-    // mongod 8.3.7's, measured over a raw OP_MSG because the driver replaces a
-    // malformed `lsid` with its own.
+test "committing and aborting judge what they were handed, in mongod's order" {
+    // This test read "refused as a standalone refuses them" and asserted 20 for
+    // every shape, which was true while there were no transactions. There are
+    // now, so each shape has its own answer and they are re-measured against a
+    // single-node replica set running mongod 8.3.7, over raw OP_MSG because the
+    // driver replaces a malformed `lsid` with its own.
+    //
+    // The row worth keeping apart: **no transaction number is CommandFailed
+    // (125), a number naming no transaction is NoSuchTransaction (251)**. The
+    // first says the client never named one; the second says the one it named
+    // is gone.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -7520,27 +7882,29 @@ test "committing and aborting are refused as a standalone refuses them" {
     // two commands changes the answer. `txnNumber` as a string is the row that
     // matters -- on `insert` that is TypeMismatch (14), and answering 14 here
     // would mean the txn-field checks are still running for these commands.
-    const uniform = [_]struct { why: []const u8, extra: []const bson.Pair }{
-        .{ .why = "bare", .extra = &.{} },
-        .{ .why = "a session id and nothing else", .extra = &.{.{ .key = "lsid", .value = lsid }} },
-        .{ .why = "a transaction number", .extra = &.{
+    const uniform = [_]struct { why: []const u8, code: i32, extra: []const bson.Pair }{
+        .{ .why = "bare", .code = 125, .extra = &.{} },
+        .{ .why = "a session id and nothing else", .code = 125, .extra = &.{
+            .{ .key = "lsid", .value = lsid },
+        } },
+        .{ .why = "a transaction number naming nothing", .code = 251, .extra = &.{
             .{ .key = "lsid", .value = lsid },
             .{ .key = "txnNumber", .value = .{ .int64 = 5 } },
             .{ .key = "autocommit", .value = .{ .bool = false } },
         } },
-        .{ .why = "autocommit with no number", .extra = &.{
+        .{ .why = "autocommit with no number", .code = 72, .extra = &.{
             .{ .key = "lsid", .value = lsid },
             .{ .key = "autocommit", .value = .{ .bool = false } },
         } },
-        .{ .why = "startTransaction with no autocommit", .extra = &.{
+        .{ .why = "startTransaction with no autocommit", .code = 72, .extra = &.{
             .{ .key = "lsid", .value = lsid },
             .{ .key = "startTransaction", .value = .{ .bool = true } },
         } },
-        .{ .why = "a transaction number of the wrong type", .extra = &.{
+        .{ .why = "a transaction number of the wrong type", .code = 14, .extra = &.{
             .{ .key = "lsid", .value = lsid },
             .{ .key = "txnNumber", .value = .{ .string = "nope" } },
         } },
-        .{ .why = "a write concern", .extra = &.{
+        .{ .why = "a write concern and no number", .code = 125, .extra = &.{
             .{ .key = "lsid", .value = lsid },
             .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "majority" } }} } },
         } },
@@ -7554,13 +7918,14 @@ test "committing and aborting are refused as a standalone refuses them" {
         try testing.expectEqual(@as(i32, 13), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{})).?);
         for (uniform) |c| {
             const code = try run_for_code_db(&ctx, cmd, .{ .int32 = 1 }, c.extra, "admin");
-            testing.expectEqual(@as(i32, 20), code.?) catch |e| {
-                std.debug.print("{s} with {s}: expected 20, got {?d}\n", .{ cmd, c.why, code });
+            testing.expectEqual(c.code, code.?) catch |e| {
+                std.debug.print("{s} with {s}: expected {d}, got {?d}\n", .{ cmd, c.why, c.code, code });
                 return e;
             };
         }
-        // The command value's own type is not looked at either.
-        try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, cmd, .{ .string = "yes" }, &.{}, "admin")).?);
+        // The command value's own type is not looked at: it is the missing
+        // transaction number that answers.
+        try testing.expectEqual(@as(i32, 125), (try run_for_code_db(&ctx, cmd, .{ .string = "yes" }, &.{}, "admin")).?);
 
         // But the session id still is, and *first*: measured, a malformed one
         // on these two commands is answered as a malformed session id, not as
@@ -7889,19 +8254,27 @@ test "a write concern is judged by shape, then by the command, then by the deplo
         ctx.write_concern_error.?.code,
     );
 
-    // And the two commands that refuse whatever they carry still judge the
-    // shape, then stop: measured on mongod, `{bogus: 1}` is IDLUnknownField
-    // and `{w: 2}` is IllegalOperation.
+    // The two transaction commands judge the concern's *shape* and then answer
+    // for the transaction: measured against a replica set, `{bogus: 1}` is
+    // IDLUnknownField and a well-formed one that names no level falls through
+    // to "must be run within a transaction" (125). Both rows read 20 while
+    // these commands refused whatever they carried.
     try testing.expectEqual(@as(i32, 40415), (try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "bogus", .value = .{ .int32 = 1 } }} } },
     }, "admin")).?);
-    try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
+    try testing.expectEqual(@as(i32, 125), (try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
     }, "admin")).?);
     try testing.expectEqual(@as(i32, 2), (try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "bogus" } }} } },
     }, "admin")).?);
-    try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
+    // `majority` is one of the three `abortTransaction` accepts -- and
+    // `commitTransaction` accepts only `local`, which is a difference between
+    // the two that only measuring them side by side produces.
+    try testing.expectEqual(@as(i32, 125), (try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
+        .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "majority" } }} } },
+    }, "admin")).?);
+    try testing.expectEqual(@as(i32, 72), (try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "majority" } }} } },
     }, "admin")).?);
 }
