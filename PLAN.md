@@ -1506,8 +1506,8 @@ has to be its own commit with its own re-recorded scorecard.
   TransactionTooOld has two sentences for one code depending on whether the
   command was a transaction or a retryable write.
 
-  The gate moved from **8 pass / 75 fail to 15 pass / 38 fail** of the 83 cases
-  that reach the server. **33 of the 38 are one row**: everything except
+  The gate moved from **8 pass / 75 fail to 16 pass / 35 fail** of the cases
+  that reach the server. **29 of the 35 are one row**: everything except
   `insert` is refused inside a transaction, because a read owes a stable
   snapshot this engine has no version chain to build and an update owes the
   same snapshot to decide which documents it touches. Sixteen of those wear the
@@ -1515,17 +1515,39 @@ has to be its own commit with its own re-recorded scorecard.
   it prints for any IllegalOperation on a retryable write — the same
   substitution that made the pre-implementation count look like two problems.
 
+  **Reads landed next**, and the measurement changed the design's meaning. §5
+  expected read-set validation to *produce* mongod's WriteConflict; measuring
+  mongod says it does not have one to produce — mongod holds a snapshot and
+  conflicts only write-against-write, so a transaction that merely *read* a
+  document someone else changed **commits** there. With no version chain to
+  build a snapshot from, this server validates the read set instead and
+  **refuses** that transaction. It is stricter than mongod, on purpose, and the
+  honesty is in the trade: "your read may have been stale" becomes "if it was,
+  you do not commit".
+
+  That is only safe because of a row nothing in the reviews mentioned:
+  **`errorLabels: ["TransientTransactionError"]`**, which mongod attaches to
+  WriteConflict and NoSuchTransaction and which *is* the driver's retry
+  protocol. A stricter server plus a retrying driver is slower; a stricter
+  server without the label is broken. Measured, and now sent.
+
+  The read set records everything a scan *matched* rather than the page
+  returned — too large produces a conflict that need not have happened, too
+  small misses a real one, and that is `index.zig`'s candidate rule again. A
+  transaction that reads past the session table's byte budget is refused rather
+  than committed without validation. And a transaction that **wrote nothing** is
+  not validated at all: no write depended on the read, and mongod commits those
+  too.
+
   Still open, in the order they matter:
-  - **reads inside a transaction**, which is the read-set half of §5's design:
-    record what was read, validate it at commit, WriteConflict if it moved.
-    Measured on mongod and worth knowing before building it: mongod raises
-    WriteConflict **at the write**, not at the commit, because it holds a
-    snapshot and can see the document changed — so the same code arrives at a
-    different moment, and the transaction is dead from that point (a later
-    commit is 251 "has been aborted").
-  - **updates and deletes**, which need the same read set.
+  - **updates and deletes**, which need the same read set reads now build.
   - **five cases where mongod refuses what this server accepts**, unmeasured so
     far.
+  - **no snapshot, so reads are not repeatable**: two reads of the same filter
+    inside one transaction can differ, where mongod's cannot. The refusal of
+    `readConcern: "snapshot"` is the seam that keeps this honest — a client that
+    asks for snapshot isolation is told no rather than given less than it asked
+    for.
   - **an error inside a transaction does not abort it here.** mongod aborts on
     WriteConflict; this server leaves the transaction open and lets the client
     abort. Recorded rather than guessed at.
@@ -1535,6 +1557,13 @@ has to be its own commit with its own re-recorded scorecard.
   - DDL inside a transaction, which mongod accepts and this refuses; it needs
     the catalog lock exclusively, which is the one lock the buffering design
     cannot defer.
+
+- **Two `find` divergences recorded since M4 are closed**, because the
+  transaction suite is what finally sent them: a missing `filter` defaults to
+  `{}` rather than answering BadValue, and a `filter` that is not a document is
+  TypeMismatch (14) naming `FindCommandRequest.filter`. Worth noting as a
+  pattern rather than two fixes — both had been measured, written down and left,
+  and what moved them was a corpus that happened to exercise them.
 
 - **`zig build test -Doptimize=ReleaseSafe` had not compiled since the pager
   grew its second backing.** `std.c.mprotect` takes a `*align(page_size_min)
