@@ -1506,8 +1506,11 @@ has to be its own commit with its own re-recorded scorecard.
   TransactionTooOld has two sentences for one code depending on whether the
   command was a transaction or a retryable write.
 
-  The gate moved from **8 pass / 75 fail to 16 pass / 35 fail** of the cases
-  that reach the server. **29 of the 35 are one row**: everything except
+  The gate moved from **8 pass / 75 fail to 16 pass / 29 fail** of the cases
+  that reach the server. What remains is no longer one row: 16 are DDL, `count`,
+  `distinct` and `aggregate` inside a transaction, 4 are cases where mongod
+  refuses what this server accepts, and 2 are `findAndModify`. Of those, the
+  DDL half is the one that does not shrink with more of the same work: everything except
   `insert` is refused inside a transaction, because a read owes a stable
   snapshot this engine has no version chain to build and an update owes the
   same snapshot to decide which documents it touches. Sixteen of those wear the
@@ -1539,8 +1542,30 @@ has to be its own commit with its own re-recorded scorecard.
   not validated at all: no write depended on the read, and mongod commits those
   too.
 
+  **Updates and deletes landed next**, and the overlay became a merge: a
+  buffered replace supersedes the committed document, a remove hides it, and the
+  filter is applied *after* the buffer, so a document the transaction changed
+  matches on what it changed it to. An update applies its operators immediately
+  and buffers the *result* — buffering `{$inc: {n: 1}}` and re-applying it at
+  commit would run it against a document that may have moved, which is a
+  different update from the one the client wrote.
+
+  Eight scenarios measured against a replica set and identical, counts
+  included. The last to move was an upsert inside a transaction: it reports
+  `n: 1` and an `upserted` entry exactly as a plain one does, and reported
+  `n: 0` until the two were put side by side.
+
+  **And one mistake worth keeping in the record.** `findAndModify` was allowed
+  inside a transaction for one commit, because it looks like an update. It has
+  its own write path, so it wrote straight to the engine, answered `ok`, and
+  **survived the abort**. The allowed list is a claim about which paths route
+  through the buffer, and adding a name to it is not the same as making that
+  true — which is the general shape of how a "transaction" quietly stops being
+  one.
+
   Still open, in the order they matter:
-  - **updates and deletes**, which need the same read set reads now build.
+  - **`findAndModify`**, which needs its write routed through the buffer like
+    `update`'s is.
   - **five cases where mongod refuses what this server accepts**, unmeasured so
     far.
   - **no snapshot, so reads are not repeatable**: two reads of the same filter
@@ -1554,6 +1579,9 @@ has to be its own commit with its own re-recorded scorecard.
   - **`readConcern: snapshot` on `abortTransaction`** answers NotAReplicaSet
     (123) here and 125 there — the same deliberate snapshot refusal the
     concerns corpus is red on, reached through a command that does not read.
+  - **`count`, `distinct` and `aggregate` inside a transaction**, which do not
+    go through `find`'s feed and so do not see the buffer. They are refused
+    rather than answered from committed state.
   - DDL inside a transaction, which mongod accepts and this refuses; it needs
     the catalog lock exclusively, which is the one lock the buffering design
     cannot defer.
