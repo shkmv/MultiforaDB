@@ -1506,11 +1506,11 @@ has to be its own commit with its own re-recorded scorecard.
   TransactionTooOld has two sentences for one code depending on whether the
   command was a transaction or a retryable write.
 
-  The gate moved from **8 pass / 75 fail to 16 pass / 29 fail** of the cases
-  that reach the server. What remains is no longer one row: 16 are DDL, `count`,
-  `distinct` and `aggregate` inside a transaction, 4 are cases where mongod
-  refuses what this server accepts, and 2 are `findAndModify`. Of those, the
-  DDL half is the one that does not shrink with more of the same work: everything except
+  The gate moved from **8 pass / 75 fail to 16 pass / 25 fail** of the cases
+  that reach the server. What remains is 16 DDL and the reads that do not go
+  through `find`'s feed — `count`, `distinct`, `aggregate` — plus 4 cases where
+  mongod refuses what this server accepts. Of those, the DDL half is the one
+  that does not shrink with more of the same work: everything except
   `insert` is refused inside a transaction, because a read owes a stable
   snapshot this engine has no version chain to build and an update owes the
   same snapshot to decide which documents it touches. Sixteen of those wear the
@@ -1563,9 +1563,16 @@ has to be its own commit with its own re-recorded scorecard.
   true — which is the general shape of how a "transaction" quietly stops being
   one.
 
+  **`findAndModify` landed after that**, with all three of its write points
+  buffered and its target taken from the transaction's view. The comparison that
+  proved it also turned up a reply-shape bug that was never transactional: a
+  `findAndModify` **remove sends no `updatedExisting` at all**, where this
+  server always sent one. It is the shape and not the value — an update matching
+  nothing still sends `updatedExisting: false` — so the rule is "a remove does
+  not answer that question". Wrong on the plain path since M1, and found only
+  because a transaction made someone diff the two replies field by field.
+
   Still open, in the order they matter:
-  - **`findAndModify`**, which needs its write routed through the buffer like
-    `update`'s is.
   - **five cases where mongod refuses what this server accepts**, unmeasured so
     far.
   - **no snapshot, so reads are not repeatable**: two reads of the same filter
