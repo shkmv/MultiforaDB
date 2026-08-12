@@ -65,6 +65,15 @@ mongosh --port 27017
   document bytes, slab taken and not given back, and a page count per index —
   and `tests/spec/admin/README.md` says which of them can be compared with
   mongod's and which cannot.
+- **Change streams**: `collection.watch()`, `db.watch()` and `client.watch()`,
+  with `insert`/`update`/`replace`/`delete`/`drop`/`invalidate` events,
+  `updateDescription` on an update, `resumeAfter`/`startAfter`, and a
+  `$match`/`$project` after `$changeStream` that filters and shapes events. The
+  feed is **in memory and bounded**, so a resume token older than the window --
+  or from before a restart -- answers `ChangeStreamHistoryLost` (286), which is
+  mongod's own answer for a token outside its oplog. `fullDocument:
+  "updateLookup"` is refused rather than answered with the document's *current*
+  value, which would be a different document than the event describes.
 - **Query operators**: `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin`
   `$exists` `$regex` (hand-rolled engine: anchors, `.`, `* + ?`, character
   classes, groups, alternation, `i`/`s` options) `$not` `$and` `$or` `$nor`
@@ -222,8 +231,7 @@ and removed.
     mongod raises them on the statement that caused them.
   - `count` inside a transaction is refused, as mongod refuses it;
     `readConcern: "snapshot"` is refused everywhere, for the reason below.
-- Change streams; collation beyond the simple locale; compression
-  (OP_COMPRESSED)
+- Collation beyond the simple locale; compression (OP_COMPRESSED)
 - Tailable/awaitData cursors, which need capped collections; a tailable
   `find` is rejected, exactly as MongoDB rejects one on a non-capped
   collection

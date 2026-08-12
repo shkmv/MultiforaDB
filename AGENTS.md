@@ -27,8 +27,9 @@ summary a new session needs before it can read anything else usefully):
 | M3 update operators + index types | done, including the leftovers §6 recorded |
 | M4 the honest standalone | done — `tests/spec/concerns/` 53/57, and the four reds are `readConcern: "snapshot"` on purpose (that corpus's README says why) |
 | M4.5 replica-set advertisement + transactions | **current** — retryable writes, the cluster clock, the advertisement and transactions have landed: optimistic, writes buffered until commit, read set validated there, upstream gate 18/9 from 8/75. What remains is recorded in PLAN §6 and is mostly one divergence — mongod detects conflicts eagerly from a snapshot, this detects them at commit — which needs MVCC rather than more of this work. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6 is the design it was built from |
+| M5 change streams | done — `src/feed.zig`, `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`; the upstream suite at 20 pass / 0 fail |
 | M6 admin/ops commands | done — `tests/spec/admin/`, `tests/e2e/mongosh-smoke.js` |
-| M5, M7-M9 change streams, auth, collation, compression | not started, and refused honestly rather than half-answered |
+| M7-M9 auth, collation, compression | not started, and refused honestly rather than half-answered |
 
 A construct this server does not implement is **refused**, never answered
 with an empty result — amendment A6, and the reason several corpora exist.
@@ -129,6 +130,15 @@ node tests/spec/run.js --suite-dir tests/spec/operators    # update operators, f
 node tests/spec/run.js --suite-dir tests/spec/indexes      # partial, hashed, directions, sorted reads
 node tests/spec/run.js --suite-dir tests/spec/concerns     # read/write concern judgement
 node tests/spec/run.js --suite-dir tests/spec/admin        # dbStats, collStats, $collStats, listDatabases
+```
+
+M5's gate is upstream's, and it is worth running against a real mongod first --
+a runner that fails the reference measures nothing:
+
+```sh
+node tests/spec/run.js --suite-dir tests/spec/specifications/source/change-streams/tests/unified
+#   20 pass / 0 fail here; 44 / 0 against mongod, where 27 more cases are not
+#   gated above the 4.4.0 this server reports
 ```
 
 `tests/spec/admin/` is the one corpus that **masks values** — its commands
