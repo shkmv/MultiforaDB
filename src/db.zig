@@ -1262,6 +1262,100 @@ pub const Engine = struct {
         return coll;
     }
 
+    /// How many collections one operation may hold at once. A transaction
+    /// spanning more namespaces than this is refused rather than deadlocked --
+    /// the bound is what keeps the set on the stack and the ordering check
+    /// linear.
+    pub const max_locked_collections = 8;
+
+    /// Several collection locks, taken in one order by everyone.
+    ///
+    /// `Collection.lock`'s header has always said "never more than one
+    /// collection lock at a time", and nothing enforced it -- there was never
+    /// a second lock to order against, so every path was simply *written* to
+    /// hold the rule (see `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §1). A
+    /// transaction spanning two collections is the first thing that needs two
+    /// at once, and two callers taking `(a, b)` and `(b, a)` deadlock.
+    ///
+    /// The order is `(db, coll)` lexical, and it is not a convention here: the
+    /// set sorts itself and `acquire` asserts the result is strictly
+    /// increasing, so an unordered acquisition cannot be written. `dbs` is a
+    /// hash map whose iteration order is not stable, which is why "take them in
+    /// map order" would not have been an order at all.
+    pub const LockSet = struct {
+        engine: *Engine,
+        names: [max_locked_collections]Name = undefined,
+        held: [max_locked_collections]*Collection = undefined,
+        n: usize = 0,
+        n_held: usize = 0,
+        write: bool,
+
+        pub const Name = struct { db: []const u8, coll: []const u8 };
+
+        pub const Error = error{TooManyCollections};
+
+        pub fn init(engine: *Engine, write: bool) LockSet {
+            return .{ .engine = engine, .write = write };
+        }
+
+        /// Name a collection this operation will touch. Idempotent: naming one
+        /// twice is a caller reading and writing the same namespace, not an
+        /// error, and taking its lock twice would self-deadlock.
+        pub fn add(self: *LockSet, db_name: []const u8, coll_name: []const u8) Error!void {
+            for (self.names[0..self.n]) |have| {
+                if (std.mem.eql(u8, have.db, db_name) and std.mem.eql(u8, have.coll, coll_name)) return;
+            }
+            if (self.n == self.names.len) return error.TooManyCollections;
+            self.names[self.n] = .{ .db = db_name, .coll = coll_name };
+            self.n += 1;
+        }
+
+        /// Take every named collection's lock, lowest name first. Collections
+        /// that do not exist are skipped rather than created: a transaction
+        /// that only read a missing namespace has nothing to lock, and one
+        /// that writes to it creates it under the catalog lock first.
+        ///
+        /// The caller must hold the catalog lock, as `lock_collection`'s
+        /// callers do -- that is what stops a drop freeing a collection
+        /// between the sort and the acquisition.
+        pub fn acquire(self: *LockSet) !void {
+            assert_msg(self.n_held == 0, "lock set acquired twice");
+            std.mem.sort(Name, self.names[0..self.n], {}, less_name);
+            for (self.names[0..self.n], 0..) |name, i| {
+                // Strictly increasing: `add` deduplicates, so an equal
+                // neighbour here means the dedup failed and the second
+                // acquisition would block on the first forever.
+                if (i > 0) {
+                    assert_msg(
+                        less_name({}, self.names[i - 1], name),
+                        "collection locks acquired out of order",
+                    );
+                }
+                const coll = self.engine.get_collection(name.db, name.coll) orelse continue;
+                try self.engine.lock_one(coll, self.write);
+                self.held[self.n_held] = coll;
+                self.n_held += 1;
+            }
+        }
+
+        /// Release in reverse, which is not required for correctness with
+        /// these locks but keeps the trace symmetric with the acquisition.
+        pub fn release(self: *LockSet) void {
+            while (self.n_held > 0) {
+                self.n_held -= 1;
+                self.engine.unlock_collection(self.held[self.n_held], self.write);
+            }
+        }
+
+        fn less_name(_: void, a: Name, b: Name) bool {
+            return switch (std.mem.order(u8, a.db, b.db)) {
+                .lt => true,
+                .gt => false,
+                .eq => std.mem.order(u8, a.coll, b.coll) == .lt,
+            };
+        }
+    };
+
     fn lock_one(self: *Engine, coll: *Collection, write: bool) !void {
         if (write) {
             try coll.lock.lock(self.io);
@@ -4987,6 +5081,83 @@ test "dropping a collection does not arm compaction" {
     // The catalog agrees, which is what the reopened engine will read.
     try engine.checkpoint();
     try testing.expectEqual(keep_dead, engine.dead_bytes);
+}
+
+test "several collection locks are taken in one order, whatever order they are named in" {
+    // `Collection.lock`'s header has said "never more than one collection lock
+    // at a time" since it was written, and nothing enforced it -- there was
+    // never a second lock to order against. A transaction spanning two
+    // collections is the first thing that needs two, and two callers taking
+    // (a, b) and (b, a) deadlock rather than failing.
+    //
+    // The order is `(db, coll)` lexical and the set sorts itself, so the
+    // failure this test is really about -- an unordered acquisition -- cannot
+    // be written. What it checks is that the sort is the one claimed, that
+    // naming a collection twice takes its lock once (twice would self-deadlock
+    // on an RwLock), and that a missing namespace is skipped rather than
+    // created.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+    try engine.lock();
+    for ([_][2][]const u8{
+        .{ "b", "z" }, .{ "a", "m" }, .{ "b", "a" }, .{ "a", "a" },
+    }) |ns| {
+        var d = try make_doc(gpa, 1, "x");
+        defer d.deinit();
+        try engine.insert(ns[0], ns[1], &d, &env.gen);
+    }
+    engine.unlock();
+
+    var set = Engine.LockSet.init(&engine, true);
+    try set.add("b", "z");
+    try set.add("a", "m");
+    try set.add("b", "a");
+    try set.add("a", "a");
+    try set.add("b", "z"); // named twice on purpose
+    try set.add("a", "gone"); // never created
+    try testing.expectEqual(@as(usize, 5), set.n);
+
+    try engine.lock_catalog(false);
+    try set.acquire();
+    // Four exist, so four locks; the missing one is skipped.
+    try testing.expectEqual(@as(usize, 4), set.n_held);
+    // And they were taken lowest-first: (a,a) (a,m) (b,a) (b,z).
+    const want = [_][2][]const u8{ .{ "a", "a" }, .{ "a", "m" }, .{ "b", "a" }, .{ "b", "z" } };
+    for (want, 0..) |ns, i| {
+        try testing.expect(set.held[i] == engine.get_collection(ns[0], ns[1]).?);
+    }
+    set.release();
+    engine.unlock_catalog(false);
+    try testing.expectEqual(@as(usize, 0), set.n_held);
+
+    // Released for real: the same set can be taken again, which it could not
+    // if `release` had left one held.
+    try engine.lock_catalog(false);
+    try set.acquire();
+    set.release();
+    engine.unlock_catalog(false);
+
+    // And the bound is a refusal rather than an overflow.
+    var wide = Engine.LockSet.init(&engine, false);
+    var names: [Engine.max_locked_collections + 1][8]u8 = undefined;
+    for (&names, 0..) |*buf, i| {
+        _ = std.fmt.bufPrint(buf, "c{d}", .{i}) catch unreachable;
+    }
+    for (names[0..Engine.max_locked_collections], 0..) |*buf, i| {
+        try wide.add("d", buf[0..if (i < 10) @as(usize, 2) else 3]);
+    }
+    try testing.expectError(
+        error.TooManyCollections,
+        wide.add("d", "one-too-many"),
+    );
 }
 
 test "a dropped namespace stays dropped across a reopen" {
