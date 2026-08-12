@@ -1506,17 +1506,19 @@ has to be its own commit with its own re-recorded scorecard.
   TransactionTooOld has two sentences for one code depending on whether the
   command was a transaction or a retryable write.
 
-  The gate moved from **8 pass / 75 fail to 18 pass / 12 fail** of the cases
-  that reach the server. What remains is small and mixed: `create` inside a
-  transaction (below), a handful where mongod refuses what this server accepts,
-  and a few single cases not yet measured. The `create` row is the one that does
-  not shrink with more of the same work: everything except
-  `insert` is refused inside a transaction, because a read owes a stable
-  snapshot this engine has no version chain to build and an update owes the
-  same snapshot to decide which documents it touches. Sixteen of those wear the
-  Node driver's substituted "does not support retryable writes" sentence, which
-  it prints for any IllegalOperation on a retryable write — the same
-  substitution that made the pre-implementation count look like two problems.
+  The gate moved from **8 pass / 75 fail to 18 pass / 9 fail** of the cases that
+  reach the server, and the nine are individually named rather than a class:
+  about five are the eager-versus-deferred conflict detection this design chose
+  (mongod raises WriteConflict and DuplicateKey *at the write*, from its
+  snapshot; here they arrive at the commit), one is a write concern on
+  `commitTransaction`, one is two concurrent transactions seeing each other
+  without a snapshot, and two are single cases not yet measured.
+
+  Worth keeping from the way there: for most of it the count looked like two
+  problems and was one. Sixteen failures wore the Node driver's substituted
+  "does not support retryable writes" sentence, which it prints for **any**
+  IllegalOperation on a retryable write — so a refusal this server made for its
+  own reasons arrived wearing a deployment complaint.
 
   **Reads landed next**, and the measurement changed the design's meaning. §5
   expected read-set validation to *produce* mongod's WriteConflict; measuring
