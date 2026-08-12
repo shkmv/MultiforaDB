@@ -22,8 +22,12 @@ pub const QueryError = error{ OutOfMemory, InvalidBson };
 /// and why. Borrowed from the filter document, which outlives the call.
 pub const FilterDiagnostic = struct {
     operator: []const u8 = "",
-    /// The field the operator sits under, for the one sentence that names it.
+    /// The field the operator sits under, for the sentences that name it.
     field: []const u8 = "",
+    /// A name the sentence quotes back -- `$type`'s unknown alias.
+    detail: []const u8 = "",
+    /// A number the sentence quotes back -- `$type`'s invalid code.
+    number: f64 = 0,
     kind: Kind = .unknown,
 
     /// One per sentence mongod has, measured on 8.3.7. They are a kind rather
@@ -52,6 +56,27 @@ pub const FilterDiagnostic = struct {
         /// order on patterns, so mongod refuses it rather than comparing the
         /// pattern's text -- which is what this server did, silently.
         regex_operand,
+        /// `$type` and `$mod`, whose refusals mongod spells out one by one.
+        unknown_type_alias,
+        invalid_type_code,
+        invalid_type_code_zero,
+        type_operand,
+        type_needs_one,
+        mod_not_array,
+        mod_too_few,
+        mod_too_many,
+        mod_divisor_not_number,
+        mod_divisor_zero,
+
+        /// Not every refusal here is BadValue: measured, `$type: []` is
+        /// FailedToParse and `$type: true` is TypeMismatch.
+        pub fn code(self: Kind) u16 {
+            return switch (self) {
+                .type_needs_one => 9,
+                .type_operand => 14,
+                else => 2,
+            };
+        }
     };
 };
 
@@ -70,10 +95,10 @@ const unsupported_top_level = [_][]const u8{
 
 /// The same for operators that sit under a field name.
 const unsupported_field_ops = [_][]const u8{
-    "$type",         "$mod",          "$bitsAllSet",  "$bitsAnySet",
-    "$bitsAllClear", "$bitsAnyClear", "$geoWithin",   "$geoIntersects",
-    "$near",         "$nearSphere",   "$maxDistance", "$minDistance",
-    "$jsonSchema",   "$expr",         "$rand",
+    "$bitsAllSet",  "$bitsAnySet",    "$bitsAllClear", "$bitsAnyClear",
+    "$geoWithin",   "$geoIntersects", "$near",         "$nearSphere",
+    "$maxDistance", "$minDistance",   "$jsonSchema",   "$expr",
+    "$rand",
 };
 
 fn named_in(list: []const []const u8, name: []const u8) bool {
@@ -177,9 +202,51 @@ fn validate_operator(
             },
             else => return refuse(diag, name, .not_operand),
         },
+        .type => try validate_type_operand(operand, diag),
+        .mod => {
+            const members = switch (operand) {
+                .array => |a| a,
+                else => return refuse(diag, name, .mod_not_array),
+            };
+            if (members.len < 2) return refuse(diag, name, .mod_too_few);
+            if (members.len > 2) return refuse(diag, name, .mod_too_many);
+            if (!members[0].is_number() or !members[1].is_number()) {
+                return refuse(diag, name, .mod_divisor_not_number);
+            }
+            if (@trunc(members[0].as_f128()) == 0) return refuse(diag, name, .mod_divisor_zero);
+        },
         .unknown => {
             if (named_in(&unsupported_field_ops, name)) return refuse(diag, name, .unsupported);
             return refuse(diag, name, .unknown);
+        },
+    }
+}
+
+/// `$type`'s operand: an alias, a numeric code, or an array of them. Every
+/// refusal here was measured on 8.3.7, and they do not share a code -- an
+/// empty array is FailedToParse, a bool is TypeMismatch, and the rest are
+/// BadValue.
+fn validate_type_operand(operand: bson.Value, diag: *FilterDiagnostic) FilterError!void {
+    switch (operand) {
+        .array => |members| {
+            if (members.len == 0) return refuse(diag, "$type", .type_needs_one);
+            for (members) |m| try validate_type_operand(m, diag);
+        },
+        .string => |name| {
+            // The one alias that is not a type: every numeric type at once.
+            if (std.mem.eql(u8, name, "number")) return;
+            if (type_aliases.get(name) == null) {
+                diag.detail = name;
+                return refuse(diag, "$type", .unknown_type_alias);
+            }
+        },
+        else => {
+            if (!operand.is_number()) return refuse(diag, "$type", .type_operand);
+            const n = operand.as_f128();
+            if (n != @trunc(n) or !type_code_valid(@intFromFloat(n))) {
+                diag.number = @floatCast(n);
+                return refuse(diag, "$type", if (n == 0) .invalid_type_code_zero else .invalid_type_code);
+            }
         },
     }
 }
@@ -232,7 +299,13 @@ fn logical_branches(p: bson.Pair, diag: *FilterDiagnostic) FilterError![]const b
 }
 
 fn refuse(diag: *FilterDiagnostic, operator: []const u8, kind: FilterDiagnostic.Kind) FilterError {
-    diag.* = .{ .operator = operator, .field = diag.field, .kind = kind };
+    diag.* = .{
+        .operator = operator,
+        .field = diag.field,
+        .detail = diag.detail,
+        .number = diag.number,
+        .kind = kind,
+    };
     return error.BadFilter;
 }
 
@@ -668,6 +741,8 @@ const Op = enum {
     size,
     all,
     elem_match,
+    type,
+    mod,
     /// Not an operator we implement; matches nothing, as before.
     unknown,
 };
@@ -688,7 +763,65 @@ const op_names = std.StaticStringMap(Op).initComptime(.{
     .{ "$size", .size },
     .{ "$all", .all },
     .{ "$elemMatch", .elem_match },
+    .{ "$type", .type },
+    .{ "$mod", .mod },
 });
+
+/// The BSON type a `$type` alias names. mongod's own table, and the numbers
+/// *are* the tag bytes -- `minKey` is -1, which is the 0xFF this file already
+/// writes for it, and `maxKey` is 127.
+const type_aliases = std.StaticStringMap(i32).initComptime(.{
+    .{ "minKey", -1 },              .{ "double", 1 },      .{ "string", 2 },
+    .{ "object", 3 },               .{ "array", 4 },       .{ "binData", 5 },
+    .{ "undefined", 6 },            .{ "objectId", 7 },    .{ "bool", 8 },
+    .{ "date", 9 },                 .{ "null", 10 },       .{ "regex", 11 },
+    .{ "dbPointer", 12 },           .{ "javascript", 13 }, .{ "symbol", 14 },
+    .{ "javascriptWithScope", 15 }, .{ "int", 16 },        .{ "timestamp", 17 },
+    .{ "long", 18 },                .{ "decimal", 19 },    .{ "maxKey", 127 },
+});
+
+/// `"number"` is the one alias that is not a type: it stands for every numeric
+/// type at once, decimal included.
+const numeric_type_codes = [_]i32{ 1, 16, 18, 19 };
+
+fn type_code_valid(code: i32) bool {
+    if (code == -1 or code == 127) return true;
+    return code >= 1 and code <= 19;
+}
+
+/// Whether a value is of the BSON type `code`. The tag byte is the code, with
+/// the two ends of the order signed.
+fn value_has_type(v: bson.Value, code: i32) bool {
+    const tag: i32 = switch (v.type_tag()) {
+        0xFF => -1,
+        else => |t| t,
+    };
+    return tag == code;
+}
+
+/// Every type an operand names: one alias, one code, or an array of either.
+/// `matches_any_type` reads it back the same way the validator walked it, so a
+/// `$type` that got past validation cannot be misread here.
+fn matches_any_type(operand: bson.Value, v: bson.Value) bool {
+    switch (operand) {
+        .array => |members| {
+            for (members) |m| if (matches_any_type(m, v)) return true;
+            return false;
+        },
+        .string => |name| {
+            if (std.mem.eql(u8, name, "number")) {
+                for (numeric_type_codes) |c| if (value_has_type(v, c)) return true;
+                return false;
+            }
+            const code = type_aliases.get(name) orelse return false;
+            return value_has_type(v, code);
+        },
+        else => {
+            if (!operand.is_number()) return false;
+            return value_has_type(v, @intFromFloat(operand.as_f128()));
+        },
+    }
+}
 
 fn parse_op(name: []const u8) Op {
     return op_names.get(name) orelse .unknown;
@@ -741,6 +874,29 @@ fn match_operator(
                 else => unreachable,
             };
             if (hit) return true;
+        }
+        return false;
+    }
+    if (op == .type) {
+        for (actuals) |a| if (matches_any_type(value, a)) return true;
+        return false;
+    }
+    if (op == .mod) {
+        // Validated: exactly two numbers, divisor non-zero. Both sides are
+        // *truncated* toward zero first -- mongod matches `1.5` against
+        // `[2, 1]` -- and the remainder takes the sign of the dividend, which
+        // is C's `%` and Zig's `@rem`.
+        const divisor: i64 = @intFromFloat(@trunc(value.array[0].as_f128()));
+        const remainder: i64 = @intFromFloat(@trunc(value.array[1].as_f128()));
+        for (actuals) |a| {
+            if (!a.is_number()) continue;
+            const f = a.as_f128();
+            // Outside i64 a truncation would be meaningless, and nothing this
+            // file could do with such a value would agree with mongod, so it
+            // simply does not match.
+            if (!(f > -9.2e18 and f < 9.2e18)) continue;
+            const n: i64 = @intFromFloat(@trunc(f));
+            if (@rem(n, divisor) == remainder) return true;
         }
         return false;
     }
@@ -1528,9 +1684,36 @@ test "a filter this engine cannot answer is refused, not answered with nothing" 
                 .{ .key = "b", .value = .{ .int32 = 2 } },
             } } },
         } },
-        .{ .what = "$mod, which mongod has", .kind = .unsupported, .filter = &.{
+        // `$mod` and `$type` are implemented now, so what is refused is the
+        // operand rather than the operator.
+        .{ .what = "$mod with one element", .kind = .mod_too_few, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{
-                .{ .key = "$mod", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = 1 } } } },
+                .{ .key = "$mod", .value = .{ .array = &.{.{ .int32 = 2 }} } },
+            } } },
+        } },
+        .{ .what = "$mod by zero", .kind = .mod_divisor_zero, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$mod", .value = .{ .array = &.{ .{ .int32 = 0 }, .{ .int32 = 1 } } } },
+            } } },
+        } },
+        .{ .what = "$type with an unknown alias", .kind = .unknown_type_alias, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .string = "bogus" } },
+            } } },
+        } },
+        .{ .what = "$type code 0", .kind = .invalid_type_code_zero, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .int32 = 0 } },
+            } } },
+        } },
+        .{ .what = "$type: []", .kind = .type_needs_one, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .array = &.{} } },
+            } } },
+        } },
+        .{ .what = "$type: true", .kind = .type_operand, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$type", .value = .{ .bool = true } },
             } } },
         } },
         .{ .what = "$expr at the top", .kind = .unsupported, .filter = &.{

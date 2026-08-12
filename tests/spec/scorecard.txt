@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	234 pass	65 fail	188 skip	175 files	0 errored
+total	237 pass	62 fail	188 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -86,7 +86,7 @@ count-rawdata.json	0	0	2
 count.json	4	0	3
 countDocuments-comment.json	2	0	1
 countDocuments-rawdata.json	1	0	1
-create-null-ids.json	0	6	1
+create-null-ids.json	3	3	1
 db-aggregate-rawdata.json	0	1	1
 db-aggregate-write-readPreference.json	0	2	2
 db-aggregate.json	0	2	0
@@ -283,12 +283,9 @@ count.json	SKIP	Deprecated count with a filter	runner: operation count
 count.json	SKIP	Deprecated count with skip and limit	runner: operation count
 countDocuments-comment.json	SKIP	countDocuments with document comment on less than 4.4.0 - server error	needs server <= 4.3.99
 countDocuments-rawdata.json	SKIP	Count documents with rawData option	needs server >= 8.2.0
-create-null-ids.json	FAIL	inserting _id with type null via insertOne	MongoServerError: $type is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimplemented operator that matched nothing would be indistinguishable from a query with no matches.
-create-null-ids.json	FAIL	inserting _id with type null via insertMany	MongoServerError: $type is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimplemented operator that matched nothing would be indistinguishable from a query with no matches.
-create-null-ids.json	FAIL	inserting _id with type null via updateOne	MongoServerError: $type is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimplemented operator that matched nothing would be indistinguishable from a query with no matches.
-create-null-ids.json	FAIL	inserting _id with type null via updateMany	MongoServerError: $type is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimplemented operator that matched nothing would be indistinguishable from a query with no matches.
-create-null-ids.json	FAIL	inserting _id with type null via replaceOne	MongoServerError: $type is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimplemented operator that matched nothing would be indistinguishable from a query with no matches.
-create-null-ids.json	FAIL	inserting _id with type null via bulkWrite	MongoServerError: $type is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimplemented operator that matched nothing would be indistinguishable from a query with no matches.
+create-null-ids.json	FAIL	inserting _id with type null via insertOne	countDocuments: expected 1, got 0
+create-null-ids.json	FAIL	inserting _id with type null via insertMany	countDocuments: expected 1, got 0
+create-null-ids.json	FAIL	inserting _id with type null via bulkWrite	countDocuments: expected 1, got 0
 create-null-ids.json	SKIP	inserting _id with type null via clientBulkWrite	needs server >= 8.0
 db-aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
 db-aggregate-rawdata.json	FAIL	Aggregate with rawData option on less than 8.2.0 - ignore argument	MongoServerError: command requires a collection name

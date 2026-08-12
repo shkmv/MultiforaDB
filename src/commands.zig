@@ -5822,9 +5822,7 @@ fn update_refusal_filter(
     diag: update.Diagnostic,
     fdiag: query.FilterDiagnostic,
 ) !void {
-    if (err == error.BadPullCondition) {
-        return bad_value(reply, try filter_message(reply.arena_alloc(), fdiag));
-    }
+    if (err == error.BadPullCondition) return filter_refusal(reply, fdiag);
     return update_refusal(reply, err, diag);
 }
 
@@ -6358,11 +6356,23 @@ fn refuse_filter(reply: *wire.Reply, filter: []const bson.Pair) !bool {
     query.validate_filter(filter, &diag) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.BadFilter => {
-            try bad_value(reply, try filter_message(reply.arena_alloc(), diag));
+            try filter_refusal(reply, diag);
             return true;
         },
     };
     return false;
+}
+
+/// The reply a refused filter gets. Most of these are BadValue; `$type` has
+/// two that are not, measured -- an empty array of types is FailedToParse and
+/// a bool operand is TypeMismatch.
+fn filter_refusal(reply: *wire.Reply, diag: query.FilterDiagnostic) !void {
+    const msg = try filter_message(reply.arena_alloc(), diag);
+    return switch (diag.kind.code()) {
+        9 => failed_to_parse(reply, msg),
+        14 => reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", msg),
+        else => bad_value(reply, msg),
+    };
 }
 
 /// The sentence a refused filter carries. Shared by every command's filter and
@@ -6419,6 +6429,29 @@ fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]con
             "Can't have RegEx as arg to non-equality predicate over field '{s}'.",
             .{diag.field},
         ),
+        .unknown_type_alias => try std.fmt.allocPrint(
+            arena,
+            "Unknown type name alias: {s}",
+            .{diag.detail},
+        ),
+        .invalid_type_code => try std.fmt.allocPrint(
+            arena,
+            "Invalid numerical type code: {d}",
+            .{diag.number},
+        ),
+        // Its own sentence, and the advice in it is mongod's.
+        .invalid_type_code_zero => "Invalid numerical type code: 0. Instead use {$exists:false}.",
+        .type_operand => "type must be represented as a number or a string",
+        .type_needs_one => try std.fmt.allocPrint(
+            arena,
+            "{s} must match at least one type",
+            .{diag.field},
+        ),
+        .mod_not_array => "malformed mod, needs to be an array",
+        .mod_too_few => "malformed mod, not enough elements",
+        .mod_too_many => "malformed mod, too many elements",
+        .mod_divisor_not_number => "malformed mod, divisor not a number",
+        .mod_divisor_zero => "divisor cannot be 0",
     };
 }
 

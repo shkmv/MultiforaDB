@@ -72,6 +72,7 @@ paths.json             27 pass   0 fail   0 skip
 filters.json           28 pass   0 fail   0 skip
 brackets.json          25 pass   0 fail   0 skip
 projection.json         9 pass   0 fail   0 skip
+types.json             31 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -139,6 +140,12 @@ None of this is guessable, and several rows contradict the obvious reading:
 | `{_id: 1}` as a whole projection | an **inclusion** of only `_id` — the `_id` flag decides when nothing else is named |
 | `{_id: 0}` as a whole projection | an exclusion of `_id`, keeping everything else |
 | `{}` | the whole document |
+| `$type` | an alias, a numeric code, or an array of either; `"number"` covers every numeric type, decimal included |
+| `$type: "null"` | the explicit null only — a missing field is not one |
+| `$type: 0` | refused, and the sentence tells you to use `{$exists: false}` |
+| `$type: []` | **FailedToParse (9)**, and `$type: true` is **TypeMismatch (14)** — the two refusals here that are not BadValue |
+| `$mod` | exactly two numbers, both **truncated** toward zero, remainder signed like the dividend |
+| `$mod: [0, ...]` | "divisor cannot be 0"; one element, three, or a string each get their own sentence |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline
