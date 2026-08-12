@@ -87,7 +87,8 @@ pub fn main(init: std.process.Init) !void {
     // The engine builds its registry with the defaults so an embedded caller
     // needs no configuration; the CLI replaces it when asked for something else.
     try engine.reconfigure_cursors(opts.max_open_cursors, opts.cursor_timeout_ms);
-    std.debug.print("multiforadb: opened database '{s}' (compact threshold {d})\n", .{
+    std.debug.print("multiforadb v{s}: opened database '{s}' (compact threshold {d})\n", .{
+        mongo.commands.multifora_version,
         opts.db_path,
         opts.compact_threshold,
     });

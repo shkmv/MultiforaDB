@@ -1115,9 +1115,19 @@ fn cmd_transaction_unsupported(_: *Context, msg: *wire.Message, reply: *wire.Rep
     );
 }
 
+/// This server's own version, beside the MongoDB one it reports.
+///
+/// `version` has to stay MongoDB's: drivers gate features on it, and 4.4.0 is
+/// the wire behaviour this server implements. That leaves nothing in a
+/// `buildInfo` reply saying *which build of this database* answered, which a
+/// bug report needs and a release needs more. Kept in step with
+/// `build.zig.zon` by hand -- there is one caller and one place to change.
+pub const multifora_version = "0.0.1";
+
 fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("version", .{ .string = "4.4.0" });
     try reply.put("gitVersion", .{ .string = "multiforadb" });
+    try reply.put("multiforadbVersion", .{ .string = multifora_version });
     try reply.put("versionArray", .{ .array = try int_array(reply, &.{ 4, 4, 0, 0 }) });
     try reply.put("openssl", .{ .doc = &.{} });
     try reply.put("loaderFlags", .{ .string = "" });
