@@ -1,0 +1,165 @@
+{
+  "_comment": [
+    "Inputs only. Expectations are measured -- see record.js.",
+    "Type bracketing: `$lt`/`$lte`/`$gt`/`$gte` match only values of the",
+    "operand's own type, where this server compared across the whole canonical",
+    "BSON order. One root cause, and it is visible from several directions --",
+    "`{a: {$lt: 5}}` matched `{a: null}`, `{a: {$lte: null}}` matched almost",
+    "every document, and `{a: {$not: {$gt: 5}}}` excluded documents whose `a`",
+    "is an array or a subdocument.",
+    "",
+    "The documents are one per type on purpose, so a filter's answer names the",
+    "bracket it kept. A source file cannot spell every BSON type -- these are",
+    "plain JSON, per the README -- so minKey, maxKey and the rest of the exotic",
+    "half are covered by the probe and by query.zig's unit tests instead.",
+    "",
+    "`_id` is the sort key everywhere: what is being measured is *which*",
+    "documents come back, and a tie order would measure the harness."
+  ],
+  "documents": [
+    { "_id": 1, "a": null },
+    { "_id": 2, "a": 3 },
+    { "_id": 3, "a": 7.5 },
+    { "_id": 4, "a": "str" },
+    { "_id": 5, "a": { "b": 1 } },
+    { "_id": 6, "a": [1, 2] },
+    { "_id": 7, "a": true },
+    { "_id": 8 },
+    { "_id": 9, "a": [] }
+  ],
+  "cases": [
+    {
+      "description": "$lt against a number keeps the numbers",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$lt": 5 } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gt against a number keeps the numbers",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": 5 } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gte against a number",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gte": 3 } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$lt against a string keeps the strings",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$lt": "zzz" } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gt against a string",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": "a" } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$lt against a bool",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$lt": true } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gte against a bool",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gte": false } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$lt against a document",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$lt": { "z": 1 } } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gt against an empty document",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": {} } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$lt against an array",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$lt": [9] } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gt against an empty array",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": [] } }, "sort": { "_id": 1 } }
+    },
+    {
+      "_comment": ["Nothing is below or above null, so the strict two match nothing at all."],
+      "description": "$lt against null",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$lt": null } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gt against null",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": null } }, "sort": { "_id": 1 } }
+    },
+    {
+      "_comment": ["And the two that include equality match the explicit null *and* the missing field."],
+      "description": "$lte against null",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$lte": null } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$gte against null",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gte": null } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "a two-sided range keeps the numbers",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$gt": 0, "$lt": 100 } }, "sort": { "_id": 1 } }
+    },
+    {
+      "_comment": [
+        "The negation is the complement over *every* document, so it keeps the",
+        "types the comparison never looked at -- which is where this bug was",
+        "most visible: a `$not` that dropped arrays and subdocuments."
+      ],
+      "description": "$not over a numeric comparison",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$not": { "$gt": 5 } } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$not over the other numeric comparison",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$not": { "$lt": 5 } } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$not over an equality-inclusive comparison against null",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$not": { "$lte": null } } }, "sort": { "_id": 1 } }
+    },
+    {
+      "_comment": ["An element of an array is a candidate in its own right."],
+      "description": "a comparison against an array's elements",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$elemMatch": { "$lt": 5 } } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "equality is not bracketed and still finds its value",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$eq": 3 } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "$ne is the complement of that",
+      "operation": "find",
+      "arguments": { "filter": { "a": { "$ne": 3 } }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "a comparison inside $or",
+      "operation": "find",
+      "arguments": { "filter": { "$or": [{ "a": { "$lt": 5 } }, { "_id": 99 }] }, "sort": { "_id": 1 } }
+    },
+    {
+      "description": "a comparison decides a count the same way",
+      "operation": "countDocuments",
+      "arguments": { "filter": { "a": { "$lt": 5 } } }
+    },
+    {
+      "description": "a comparison decides a delete the same way",
+      "operation": "deleteMany",
+      "arguments": { "filter": { "a": { "$lt": 5 } } }
+    }
+  ]
+}

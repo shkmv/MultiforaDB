@@ -858,6 +858,28 @@ pub const ObjectIdGen = struct {
 // Canonical BSON comparison order
 // ---------------------------------------------------------------------------
 
+/// Whether two values sit in the same **type bracket**: the group MongoDB's
+/// comparison operators are confined to.
+///
+/// `$lt`/`$lte`/`$gt`/`$gte` only ever match a value of the operand's own
+/// bracket -- `{a: {$lt: 5}}` does not match `{a: null}` or `{a: "x"}`, even
+/// though both sort below 5 in the canonical order. Equality and sorting are
+/// *not* bracketed and still use the whole order, which is why this is a
+/// question the matcher asks rather than a change to `compare`.
+///
+/// The brackets are the ranks: numbers are one (int32, int64 and double
+/// together), string and symbol and javascript are one, and the rest stand
+/// alone. `decimal128` ranks apart from the other numbers here, which is this
+/// file's pre-existing divergence and not the bracket rule's.
+pub fn same_bracket(a: Value, b: Value) bool {
+    return rank(a) == rank(b);
+}
+
+/// A double NaN, wherever it came from. `int32`/`int64` cannot be one.
+pub fn is_nan(v: Value) bool {
+    return v == .double and std.math.isNan(v.double);
+}
+
 fn rank(v: Value) u8 {
     return switch (v) {
         .min_key => 0,

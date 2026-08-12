@@ -70,6 +70,7 @@ numeric.json           21 pass   0 fail   0 skip
 push-modifiers.json    36 pass   0 fail   0 skip
 paths.json             27 pass   0 fail   0 skip
 filters.json           28 pass   0 fail   0 skip
+brackets.json          25 pass   0 fail   0 skip
 set-on-insert.json      9 pass   0 fail   0 skip
 ```
 
@@ -128,6 +129,12 @@ None of this is guessable, and several rows contradict the obvious reading:
 | which document is operators | **the first key decides**, as it does for an update document |
 | `$comment` | parsed and ignored at the top level; an unknown operator under a field |
 | a `$pull` condition | takes both grammars — `{$gt: 1}` against the element, `{$or: [...]}` against it as a document |
+| `$lt`/`$lte`/`$gt`/`$gte` | **type-bracketed** — only values of the operand's own type, never the whole BSON order |
+| `{a: {$lte: null}}` and `{a: {$gte: null}}` | match an explicit null **and** a missing field; the strict two match nothing |
+| `{a: {$gte: MinKey()}}` | matches everything, missing fields included — minKey and maxKey are outside the brackets |
+| a comparison against NaN | matches nothing; `$lte`/`$gte` match a stored NaN, because they include equality |
+| `$not` over a comparison | keeps the types the comparison never looked at — the complement is over *every* document |
+| equality and sorting | **not** bracketed: both still use the whole canonical order |
 
 Three cases were authored and then removed, all for the same reason: the
 driver rejects `{b: 1, $set: {c: 1}}`, an empty pipeline and a pipeline

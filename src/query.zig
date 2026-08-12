@@ -465,9 +465,21 @@ fn equality_candidates(candidates: []const bson.Value) []const bson.Value {
 /// Whether `op` compares for equality, which is what decides that a missing
 /// field is null. `$ne` and `$nin` are in it because they are the negations:
 /// `{a: {$ne: null}}` has to *exclude* a document with no `a`.
+/// Which operators read a *missing* field as a null rather than as no value
+/// at all.
+///
+/// `{a: null}` matching a document with no `a` was fixed for `$eq` and `$in`
+/// and their negations; measuring the comparison operators says the four
+/// inequalities belong here too. `{a: {$lte: null}}` and `{a: {$gte: null}}`
+/// match a missing field on mongod, and so does `{a: {$gte: MinKey()}}` --
+/// which is the whole of "give me every document, whatever the type" and
+/// silently skipped the documents that had no field at all.
+///
+/// It costs nothing on the strict ones: `$lt: null` and `$gt: null` still
+/// match nothing, because null is not less or greater than itself.
 fn equality_family(op: Op) bool {
     return switch (op) {
-        .eq, .ne, .in, .nin => true,
+        .eq, .ne, .in, .nin, .gt, .gte, .lt, .lte => true,
         else => false,
     };
 }
@@ -699,7 +711,27 @@ fn match_operator(
         return true;
     }
     if (op == .gt or op == .gte or op == .lt or op == .lte) {
+        // MinKey and MaxKey are the ends of the order rather than members of
+        // it: mongod compares them against every type, which is what makes
+        // `{a: {$gte: MinKey()}}` the way to ask for "a field of any type".
+        const bracketed = !(value == .min_key or value == .max_key);
+        const operand_nan = bson.is_nan(value);
         for (actuals) |a| {
+            // A comparison is confined to the operand's type bracket. Without
+            // this `{a: {$lt: 5}}` matched `{a: null}` and `{a: []}`, and
+            // `{a: {$lte: null}}` matched almost everything -- the canonical
+            // order is a total order over *all* types, and the operators are
+            // not.
+            if (bracketed and !bson.same_bracket(a, value)) continue;
+            // IEEE semantics, not the canonical order's: every inequality
+            // against NaN is false, and only `$lte`/`$gte` match a stored NaN
+            // because they include equality. `compare` ranks NaN as a number
+            // (this file's order puts it above the rest), so the test has to
+            // be here.
+            if (operand_nan or bson.is_nan(a)) {
+                if ((op == .lte or op == .gte) and operand_nan and bson.is_nan(a)) return true;
+                continue;
+            }
             const o = bson.compare(a, value);
             const hit = switch (op) {
                 .gt => o == .gt,
@@ -1766,7 +1798,7 @@ test "array index dot path and bare regex value" {
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .regex = .{ .pattern = "^z", .options = "" } } }}), &d));
 }
 
-test "a missing field is null to equality and to nothing else" {
+test "a missing field is null to equality and to the inequalities that include it" {
     const gpa = testing.allocator;
     // No `a` at all. The index layer has always stored this document under
     // null in a non-sparse index; the matcher used to disagree, so
@@ -1810,14 +1842,34 @@ test "a missing field is null to equality and to nothing else" {
         .{ .what = "$ne 1", .want = true, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$ne", .value = .{ .int32 = 1 } }} } },
         } },
-        // Nothing outside the family sees it. Mutation check: widen
-        // `equality_family` to every operator, or collect the null in
-        // `field_matches` instead of substituting it here, and these flip.
+        // The comparison operators see it too, which is the half this test
+        // originally had backwards: measured on mongod 8.3.7, `{a: {$gte:
+        // null}}` and `{a: {$lte: null}}` both match a document with no `a`.
+        // The strict two do not, because null is neither below nor above
+        // itself -- so the rule costs nothing there.
+        .{ .what = "$gte null", .want = true, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .null }} } },
+        } },
+        .{ .what = "$lte null", .want = true, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lte", .value = .null }} } },
+        } },
+        .{ .what = "$gt null", .want = false, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gt", .value = .null }} } },
+        } },
+        .{ .what = "$lt null", .want = false, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lt", .value = .null }} } },
+        } },
+        // And `{$gte: MinKey()}` -- "a field of any type at all" -- which is
+        // the shape that made the narrow rule visibly wrong: it skipped
+        // exactly the documents that had no field.
+        .{ .what = "$gte MinKey", .want = true, .filter = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .min_key }} } },
+        } },
+        // A bracketed comparison against a *value* still finds nothing: null
+        // is not in the number bracket. Mutation check: drop the bracket test
+        // in `match_operator` and this flips.
         .{ .what = "$lt 5", .want = false, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lt", .value = .{ .int32 = 5 } }} } },
-        } },
-        .{ .what = "$gte null", .want = false, .filter = &.{
-            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .null }} } },
         } },
         .{ .what = "$type null", .want = false, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$type", .value = .{ .string = "null" } }} } },

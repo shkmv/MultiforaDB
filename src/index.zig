@@ -3082,6 +3082,13 @@ fn plan_better(a: *const Plan, b: *const Plan) bool {
     return a.lookup_keys.items.len < b.lookup_keys.items.len;
 }
 
+/// Whether a bound of this value can select a document that has no field at
+/// all. Null is the obvious one; the two ends of the type order are the other,
+/// because they compare against every type rather than sitting in one.
+fn reaches_missing(v: bson.Value) bool {
+    return v == .null or v == .min_key or v == .max_key;
+}
+
 /// Whether scanning `ix` in order satisfies `sort`, and if so whether that
 /// means reading the tree backwards.
 ///
@@ -3175,18 +3182,21 @@ fn evaluate_index(
     if (ix.multikey and lo != null and hi != null) return null;
 
     // A sparse index skips documents missing a field; {a: null} would
-    // otherwise miss them. Never use a sparse index for a null component.
+    // otherwise miss them. Never use a sparse index for a null component --
+    // nor for a `minKey`/`maxKey` bound, which is the other way a predicate
+    // reaches a missing field: `{a: {$gte: MinKey()}}` matches a document with
+    // no `a` at all, and a sparse index does not hold one to find.
     if (ix.sparse) {
         for (0..run) |i| {
             if (infos[i].eq) |v| {
-                if (v == .null) return null;
+                if (reaches_missing(v)) return null;
             }
             if (infos[i].in_values) |list| {
-                for (list) |m| if (m == .null) return null;
+                for (list) |m| if (reaches_missing(m)) return null;
             }
         }
-        if (lo) |v| if (v == .null) return null;
-        if (hi) |v| if (v == .null) return null;
+        if (lo) |v| if (reaches_missing(v)) return null;
+        if (hi) |v| if (reaches_missing(v)) return null;
     }
 
     var counts: [max_index_keys]usize = undefined;
@@ -4927,6 +4937,22 @@ test "planner picks eq run, ranges, and bails on sparse null" {
         // A null inside $in bails too.
         const fin = [_]bson.Pair{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$in", .value = .{ .array = &.{ .{ .int32 = 1 }, .null } } }} } }};
         try testing.expect((try plan(gpa, null, &.{&sp}, &fin, &.{})) == null);
+    }
+    // And on a bound that reaches a missing field the other way. `{$gte:
+    // MinKey()}` matches a document with no field at all -- measured on
+    // mongod, and the reason this is not just about null: a sparse index does
+    // not hold those documents, so answering from one loses them.
+    {
+        for ([_]bson.Value{ .min_key, .max_key }) |end| {
+            const f = [_]bson.Pair{
+                .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = end }} } },
+            };
+            try testing.expect((try plan(gpa, null, &.{&sp}, &f, &.{})) == null);
+            // The same bound over a non-sparse index is fine: it stores a
+            // missing field as null, so the range finds those documents.
+            var p = (try plan(gpa, null, &.{&ix}, &f, &.{})).?;
+            defer p.deinit(gpa);
+        }
     }
     // $in cartesian product is capped.
     {
