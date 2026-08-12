@@ -458,6 +458,20 @@ pub const Index = struct {
         return self;
     }
 
+    /// Bytes of the data file this index occupies: one page per node, plus the
+    /// extents its spilled records live in.
+    ///
+    /// This is what `collStats` reports per index and what `dbStats` sums, and
+    /// it is deliberately storage rather than content -- a tree that has split
+    /// and not been repacked holds pages that are half empty, which is exactly
+    /// the number an operator watching an index grow wants to see. `entry_count`
+    /// answers the other question and is already reported by `listIndexes`.
+    pub fn stored_bytes(self: *const Index) u64 {
+        var total: u64 = self.node_pages.items.len * pgr.page_size;
+        for (self.ovf_extents.items) |e| total += @as(u64, e.pages) * pgr.page_size;
+        return total;
+    }
+
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         for (self.staging.items) |e| gpa.free(e.key);
         self.staging.deinit(gpa);

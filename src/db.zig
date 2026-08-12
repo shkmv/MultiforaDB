@@ -2469,6 +2469,85 @@ pub const Engine = struct {
         compactions: u64 = 0,
     };
 
+    /// What `collStats` reports about one collection. Bytes throughout.
+    ///
+    /// Every figure here is a counter the engine already maintains, which is
+    /// why this is a read and not a scan: `doc_count` exists because the
+    /// compaction trigger needs it, `live_bytes` and `slab_used` because the
+    /// reclamation accounting is asserted against them. A `collStats` that had
+    /// to walk a collection would be a different kind of command -- one an
+    /// operator learns not to run.
+    pub const CollStats = struct {
+        doc_count: u64 = 0,
+        /// Live document bytes: mongod's `size`, and `dataSize` when summed.
+        data_size: u64 = 0,
+        /// Slab this collection has taken and not given back: mongod's
+        /// `storageSize`. Larger than `data_size` by exactly the garbage a
+        /// rebuild would reclaim.
+        storage_size: u64 = 0,
+        /// That garbage. mongod calls it `freeStorageSize` and means the same
+        /// thing: bytes the file holds that hold nothing.
+        free_storage: u64 = 0,
+        /// Including `_id_`, which is how mongod counts `nindexes`.
+        index_count: u32 = 0,
+        index_bytes: u64 = 0,
+    };
+
+    /// Caller holds this collection's lock; shared is enough.
+    pub fn collection_stats(coll: *const Collection) CollStats {
+        var out: CollStats = .{
+            .doc_count = coll.doc_count,
+            .data_size = coll.live_bytes,
+            .storage_size = coll.slab_used,
+            .index_count = @intCast(coll.indexes.items.len + 1),
+            .index_bytes = coll.id_index.stored_bytes(),
+        };
+        assert_msg(coll.slab_used >= coll.live_bytes, "the slab cannot hold more live bytes than it has");
+        out.free_storage = coll.slab_used - coll.live_bytes;
+        for (coll.indexes.items) |ix| out.index_bytes += ix.stored_bytes();
+        return out;
+    }
+
+    /// The same, summed over a database. `collections` counts them; the rest add.
+    pub const DbStats = struct {
+        collections: u64 = 0,
+        objects: u64 = 0,
+        data_size: u64 = 0,
+        storage_size: u64 = 0,
+        free_storage: u64 = 0,
+        indexes: u64 = 0,
+        index_bytes: u64 = 0,
+    };
+
+    /// Takes the catalog lock shared and each collection's in turn -- one at a
+    /// time, never two at once, which is the discipline `Collection.lock`
+    /// documents and the reason this needs no lock order.
+    ///
+    /// A database that does not exist is not an error here: it reports zeros,
+    /// which is what mongod answers, and `collections: 0` is how a caller tells
+    /// that apart from an empty one.
+    pub fn database_stats(self: *Engine, db_name: []const u8) DbStats {
+        var out: DbStats = .{};
+        self.catalog_lock.lockSharedUncancelable(self.io);
+        defer self.catalog_lock.unlockShared(self.io);
+        const database = self.dbs.get(db_name) orelse return out;
+        var it = database.collections.iterator();
+        while (it.next()) |entry| {
+            const coll = entry.value_ptr.*;
+            coll.lock.lockSharedUncancelable(self.io);
+            defer coll.lock.unlockShared(self.io);
+            const s = collection_stats(coll);
+            out.collections += 1;
+            out.objects += s.doc_count;
+            out.data_size += s.data_size;
+            out.storage_size += s.storage_size;
+            out.free_storage += s.free_storage;
+            out.indexes += s.index_count;
+            out.index_bytes += s.index_bytes;
+        }
+        return out;
+    }
+
     pub fn slab_stats(self: *Engine) SlabStats {
         var out: SlabStats = .{};
         self.catalog_lock.lockSharedUncancelable(self.io);

@@ -635,6 +635,10 @@ const command_table = [_]Command{
         .db_level = true,
         .handler = cmd_aggregate,
     },
+    // `dbStats` declares no locks: `database_stats` takes the catalog shared and
+    // each collection's in turn, because a database spans collections and two of
+    // their locks may never be held at once.
+    .{ .name = "dbStats", .kind = .read, .handler = cmd_db_stats },
     .{ .name = "listDatabases", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_databases },
     .{ .name = "listCollections", .kind = .read, .locks = .{ .catalog = .shared }, .handler = cmd_list_collections },
     // Writes: the target collection exclusively; create/drop take the
@@ -2584,6 +2588,180 @@ fn cmd_list_collections(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !
         docs[i] = try doc_from_pairs(arena, entry);
     }
     try emit_first_batch(ctx, reply, db_name, list_collections_ns, null, docs, batch_size);
+    try reply.put_ok();
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+//
+// `dbStats` and `collStats` report the counters the engine already maintains --
+// `doc_count`, `live_bytes`, `slab_used`, and a page count per index -- so
+// neither reads a document. A `collStats` that scanned would be a command an
+// operator learns not to run, and the numbers would be no truer.
+//
+// **`fsTotalSize` and `fsUsedSize` are not reported.** mongod sends both, and
+// they are the filesystem's free space rather than anything this engine knows.
+// Zig 0.16 has no portable `statfs` -- only the Linux syscall number, no darwin
+// binding -- and a hand-declared struct whose layout is wrong yields a
+// plausible number for how much disk is left, which is the one kind of wrong
+// answer a client cannot detect. Absent fields it can. PLAN §6 records it.
+// ---------------------------------------------------------------------------
+
+/// mongod's `appendNumber`: the smallest integer type that holds the value.
+/// Sizes come back as int32 while they fit, which is why a 258-byte collection
+/// reports `$numberInt` and a 968-GB filesystem `$numberLong`.
+fn number_value(v: u64) bson.Value {
+    if (v <= std.math.maxInt(i32)) return .{ .int32 = @intCast(v) };
+    return .{ .int64 = @intCast(v) };
+}
+
+/// A size divided by the scale factor. Measured: the quotient is an integer when
+/// it divides exactly and a double when it does not -- `dataSize` at
+/// `scale: 1024` is 0.251953125, while `storageSize` beside it stays an int.
+fn scaled_value(v: u64, scale: u64) bson.Value {
+    if (scale <= 1) return number_value(v);
+    if (v % scale == 0) return number_value(v / scale);
+    return .{ .double = @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(scale)) };
+}
+
+/// Which command is asking for a scale factor. They disagree about what an
+/// out-of-range one is, and the disagreement is measured rather than chosen:
+/// `dbStats` refuses anything above 2^50, while `collStats` parses its `scale`
+/// as an int and *saturates* -- `scale: 2^51` there answers ok with
+/// `scaleFactor: 2147483647`. Their sentences for a scale below 1 differ too.
+const ScaleOwner = enum { db_stats, coll_stats };
+
+/// The `scale` argument. Null on a refusal already written; 1 when absent.
+fn stats_scale(
+    reply: *wire.Reply,
+    msg: *wire.Message,
+    owner: ScaleOwner,
+) !?u64 {
+    const v = msg.body.get("scale") orelse return 1;
+    // Measured: an explicit null is accepted and means no scaling.
+    if (v == .null) return 1;
+    const raw: f64 = switch (v) {
+        .int32 => |i| @floatFromInt(i),
+        .int64 => |i| @floatFromInt(i),
+        .double => |d| d,
+        .decimal128 => {
+            // mongod accepts a decimal here and this server does not decode
+            // decimal128 at all (README says so of `$mod` too). Sending
+            // mongod's sentence would list `decimal` among the types accepted
+            // while refusing one, so this says what is actually true.
+            try bad_value(
+                reply,
+                "a decimal128 scale is not supported: this server stores decimal128 but does not decode it",
+            );
+            return null;
+        },
+        else => {
+            const field = switch (owner) {
+                .db_stats => "dbStats.scale",
+                .coll_stats => "collStats.scale",
+            };
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "BSON field '{s}' is the wrong type '{s}', expected types '[long, double, decimal, int]'",
+                .{ field, v.type_name() },
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            return null;
+        },
+    };
+    // Truncated toward zero and *then* judged, which is why `scale: 0.5` is
+    // refused for being 0 -- and why collStats' sentence quotes 0 rather than
+    // the 0.5 the client sent.
+    const truncated = std.math.trunc(raw);
+    if (!std.math.isFinite(truncated)) {
+        try bad_value(reply, "Scale factor must be greater than zero and less than or equal to 2^50");
+        return null;
+    }
+    switch (owner) {
+        .db_stats => {
+            const max_scale: f64 = 1 << 50;
+            if (truncated < 1 or truncated > max_scale) {
+                try bad_value(
+                    reply,
+                    "Scale factor must be greater than zero and less than or equal to 2^50",
+                );
+                return null;
+            }
+            return @intFromFloat(truncated);
+        },
+        .coll_stats => {
+            if (truncated < 1) {
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "BSON field 'scale' value must be >= 1, actual value '{d}'",
+                    .{@as(i64, @intFromFloat(truncated))},
+                );
+                try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+                return null;
+            }
+            // Saturating, not refusing: measured.
+            const max_scale: f64 = std.math.maxInt(i32);
+            if (truncated > max_scale) return std.math.maxInt(i32);
+            return @intFromFloat(truncated);
+        },
+    }
+}
+
+/// Whether a `freeStorage`-style flag is on. mongod accepts the numeric types
+/// as well as bool here, and treats zero as off.
+fn flag_arg(v: ?bson.Value) bool {
+    return switch (v orelse return false) {
+        .bool => |b| b,
+        .int32 => |i| i != 0,
+        .int64 => |i| i != 0,
+        .double => |d| d != 0,
+        else => false,
+    };
+}
+
+fn cmd_db_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "dbStats requires $db");
+    const scale = try stats_scale(reply, msg, .db_stats) orelse return;
+    const free_storage = flag_arg(msg.body.get("freeStorage"));
+
+    // Takes the catalog lock shared and each collection's in turn, so this
+    // command declares none: a database spans collections, and holding two of
+    // their locks at once is the thing `Collection.lock` forbids.
+    const s = ctx.engine.database_stats(db_name);
+
+    // mongod's field order, which costs nothing to match and makes a reply
+    // diffable against one of its own.
+    try reply.put("db", .{ .string = db_name });
+    try reply.put("collections", .{ .int64 = @intCast(s.collections) });
+    // No views here, and 0 is what mongod reports for a database without any.
+    try reply.put("views", .{ .int64 = 0 });
+    try reply.put("objects", .{ .int64 = @intCast(s.objects) });
+    // **Not scaled, and not truncated either** -- where `collStats` truncates
+    // the same quotient to an int. Two commands, one meaning, two answers;
+    // measured with 100 bytes in 3 documents, which is 33 there and
+    // 33.333333333333336 here.
+    if (s.objects == 0) {
+        try reply.put("avgObjSize", .{ .int32 = 0 });
+    } else {
+        const avg = @as(f64, @floatFromInt(s.data_size)) / @as(f64, @floatFromInt(s.objects));
+        try reply.put("avgObjSize", if (avg == std.math.trunc(avg))
+            number_value(@intFromFloat(avg))
+        else
+            .{ .double = avg });
+    }
+    try reply.put("dataSize", scaled_value(s.data_size, scale));
+    try reply.put("storageSize", scaled_value(s.storage_size, scale));
+    if (free_storage) try reply.put("freeStorageSize", scaled_value(s.free_storage, scale));
+    try reply.put("indexes", .{ .int64 = @intCast(s.indexes) });
+    try reply.put("indexSize", scaled_value(s.index_bytes, scale));
+    // The engine reclaims index pages through the pager's free list rather than
+    // per index, so there is no per-index garbage figure to report. Zero is the
+    // true answer to "how much of this index's storage is known to be free",
+    // not a placeholder.
+    if (free_storage) try reply.put("indexFreeStorageSize", .{ .int32 = 0 });
+    try reply.put("totalSize", scaled_value(s.storage_size + s.index_bytes, scale));
+    if (free_storage) try reply.put("totalFreeStorageSize", scaled_value(s.free_storage, scale));
+    try reply.put("scaleFactor", .{ .int64 = @intCast(scale) });
     try reply.put_ok();
 }
 
@@ -11133,6 +11311,154 @@ test "a command with no collection name errors and holds no lock" {
     try dispatch_insert(&tdb, io, "after", &.{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
     });
+}
+
+test "dbStats reports the counters, and a delete moves the right one" {
+    // The shape is checked against mongod in `tests/spec/admin/`; what this
+    // asserts is what the numbers *mean*, which no corpus can see: `dataSize`
+    // is live document bytes, `storageSize` is slab taken and not given back,
+    // and a delete moves the first without moving the second -- their
+    // difference being the garbage a rebuild would reclaim.
+    //
+    // Mutation check: report `live_bytes` as `storage_size` in
+    // `collection_stats` and this fails with "expected 60, found 28" -- the
+    // slab appears to shrink when a document is deleted, which is the whole
+    // claim. The other direction cannot be checked from here: a mutation that
+    // stops a delete from freeing live bytes trips the engine's own accounting
+    // assertion first, which is the better place for it to be caught.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+
+    // Three documents whose sizes are known to differ, so avgObjSize is not an
+    // integer -- the one figure `dbStats` reports as a double where `collStats`
+    // truncates it.
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "a", .value = .{ .string = "0123456789" } },
+        } },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 3 } }} },
+    });
+
+    // Only the numbers are carried out of the reply, by value: everything else
+    // in it points into an arena the reply frees.
+    const Snap = struct {
+        collections: i64,
+        objects: i64,
+        indexes: i64,
+        scale: i64,
+        data: bson.Value,
+        storage: bson.Value,
+        free: ?bson.Value,
+        avg: bson.Value,
+
+        fn get(t: *TestDb, i: std.Io, extra: []const bson.Pair) !@This() {
+            var ctx = t.ctx(i);
+            var msg = try parse_fake_msg("dbStats", .{ .int32 = 1 }, extra);
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            defer reply.deinit();
+            try dispatch(&ctx, &msg, &reply);
+            const p = reply.pairs.items;
+            try testing.expectEqual(@as(f64, 1.0), bson.get_pair(p, "ok").?.double);
+            return .{
+                .collections = bson.get_pair(p, "collections").?.int64,
+                .objects = bson.get_pair(p, "objects").?.int64,
+                .indexes = bson.get_pair(p, "indexes").?.int64,
+                .scale = bson.get_pair(p, "scaleFactor").?.int64,
+                .data = bson.get_pair(p, "dataSize").?,
+                .storage = bson.get_pair(p, "storageSize").?,
+                .free = bson.get_pair(p, "freeStorageSize"),
+                .avg = bson.get_pair(p, "avgObjSize").?,
+            };
+        }
+    };
+
+    const before = try Snap.get(&tdb, io, &.{});
+    try testing.expectEqual(@as(i64, 1), before.collections);
+    try testing.expectEqual(@as(i64, 3), before.objects);
+    // One index -- `_id_` -- and it counts.
+    try testing.expectEqual(@as(i64, 1), before.indexes);
+    const data_before = before.data.int32;
+    const storage_before = before.storage.int32;
+    try testing.expect(data_before > 0);
+    try testing.expect(storage_before >= data_before);
+    // The rule rather than a hardcoded outcome, so this does not depend on
+    // exact BSON sizes: `dbStats` does not truncate, so the quotient is an
+    // integer only when it divides exactly. `collStats` truncates the same
+    // quotient, which is the difference between the two commands.
+    if (@rem(data_before, before.objects) == 0) {
+        try testing.expect(before.avg == .int32);
+    } else {
+        try testing.expect(before.avg == .double);
+    }
+
+    // Delete the largest document. Live bytes fall; the slab does not shrink.
+    {
+        var ctx = tdb.ctx(io);
+        var msg = try parse_fake_msg("delete", .{ .string = "c" }, &.{
+            .{ .key = "deletes", .value = .{ .array = &.{
+                .{ .doc = &.{
+                    .{ .key = "q", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+                    .{ .key = "limit", .value = .{ .int32 = 1 } },
+                } },
+            } } },
+        });
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqual(@as(i32, 1), bson.get_pair(reply.pairs.items, "n").?.int32);
+    }
+
+    const after = try Snap.get(&tdb, io, &.{
+        .{ .key = "freeStorage", .value = .{ .int32 = 1 } },
+    });
+    try testing.expectEqual(@as(i64, 2), after.objects);
+    const data_after = after.data.int32;
+    try testing.expect(data_after < data_before);
+    try testing.expectEqual(storage_before, after.storage.int32);
+    // The difference is exactly what `freeStorage` reports, which is the
+    // identity the reclamation accounting maintains.
+    try testing.expectEqual(storage_before - data_after, after.free.?.int32);
+
+    // The scale factor divides sizes and leaves counters alone, and an
+    // inexact quotient comes back as a double -- measured on mongod.
+    const scaled = try Snap.get(&tdb, io, &.{
+        .{ .key = "scale", .value = .{ .int32 = 1024 } },
+    });
+    try testing.expectEqual(@as(i64, 1024), scaled.scale);
+    try testing.expectEqual(@as(i64, 2), scaled.objects);
+    try testing.expect(scaled.data == .double);
+
+    // A database that was never created is zeros rather than an error.
+    var ctx = tdb.ctx(io);
+    var msg = try parse_fake_msg_db("dbStats", .{ .int32 = 1 }, &.{}, "no_such_db");
+    defer msg.deinit();
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    try dispatch(&ctx, &msg, &reply);
+    try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
+    try testing.expectEqual(@as(i64, 0), bson.get_pair(reply.pairs.items, "collections").?.int64);
+    try testing.expectEqual(@as(i32, 0), bson.get_pair(reply.pairs.items, "avgObjSize").?.int32);
+
+    // The scale argument is judged, not accepted and ignored.
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.bad_value)),
+        try run_for_code(&ctx, "dbStats", .{ .int32 = 1 }, &.{
+            .{ .key = "scale", .value = .{ .int32 = 0 } },
+        }),
+    );
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.type_mismatch)),
+        try run_for_code(&ctx, "dbStats", .{ .int32 = 1 }, &.{
+            .{ .key = "scale", .value = .{ .string = "x" } },
+        }),
+    );
 }
 
 test "a collection name that is not a name is refused, and creates nothing" {
