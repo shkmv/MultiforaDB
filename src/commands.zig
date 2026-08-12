@@ -900,6 +900,23 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     const result = cmd.handler(ctx, msg, reply);
 
+    // **An error inside a transaction aborts it**, which is measured and is not
+    // a courtesy: mongod answers the *next* operation NoSuchTransaction with a
+    // TransientTransactionError label, so a driver retries the whole
+    // transaction. Without it a client that hit a duplicate key writes three
+    // more statements against a transaction that can never commit, and is told
+    // `ok` for each.
+    //
+    // A failed *statement* counts, not only a failed command: an insert reports
+    // a duplicate key as a `writeErrors` entry beside `ok: 1`, and that is
+    // exactly the case the rule exists for.
+    if (ctx.txn) |claim| {
+        if (!cmd.transactional and claim.session.txn_state == .open and reply_failed(reply)) {
+            claim.session.txn_state = .aborted;
+            ctx.engine.sessions.txn_clear(ctx.io, claim.session);
+        }
+    }
+
     // Release the collection and catalog locks before the commit: the
     // commit may block on other writers' appends, and must never do so
     // while holding a collection lock.
@@ -1140,6 +1157,18 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
 ///   which this file already enforced for a different reason.
 ///
 /// Returns true when it has written the reply and dispatch should stop.
+/// Whether a reply reports a failure -- as a command error, or as a per-statement
+/// `writeErrors` entry beside `ok: 1`, which is how a write batch reports one.
+fn reply_failed(reply: *const wire.Reply) bool {
+    if (bson.get_pair(reply.pairs.items, "ok")) |ok| {
+        if (ok == .double and ok.double == 0) return true;
+    }
+    if (bson.get_pair(reply.pairs.items, "writeErrors")) |we| {
+        if (we == .array and we.array.len > 0) return true;
+    }
+    return false;
+}
+
 fn transaction_step(
     ctx: *Context,
     msg: *wire.Message,
@@ -2243,9 +2272,12 @@ fn reject_bad_write_concern(
         if (try reject_bad_w(v, reply, &acknowledgements)) return true;
     }
 
-    if (cmd.refuses_regardless) return false;
-
-    if (!cmd.write_concern) {
+    // `refuses_regardless` says the command refuses for a reason of its own, so
+    // "this command takes no write concern" is moot for it -- but the *deferred*
+    // verdicts below are not. The flag was set when `commitTransaction` refused
+    // every transaction; it now commits one, and a commit that cannot meet the
+    // concern it was given owes the client that answer beside the commit.
+    if (!cmd.refuses_regardless and !cmd.write_concern) {
         try invalid_arg(reply, "Command does not support writeConcern");
         return true;
     }
@@ -3619,6 +3651,24 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
             defer id_arena.deinit();
             const id = (try encoded_id(id_arena.allocator(), bytes)).?;
+            // **A duplicate `_id` is answered here, not at the commit.**
+            // Deferring it was the design's simplification and it is the wrong
+            // one: mongod raises E11000 on the statement, and a client that is
+            // told `ok` writes three more statements against a transaction that
+            // can no longer commit. Detected against the transaction's own view
+            // -- the committed `_id_` index *and* what this transaction has
+            // already buffered -- because both are duplicates and only the
+            // second is invisible to the engine.
+            if (try txn_duplicate_id(ctx, claim, db_name, coll_name, id)) {
+                const e = try reply.arena_alloc().alloc(bson.Pair, 5);
+                e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
+                e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
+                e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, doc) } };
+                put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, doc));
+                try write_errors.append(reply.arena_alloc(), .{ .doc = e });
+                if (ordered) break;
+                continue;
+            }
             try ctx.engine.sessions.txn_buffer(
                 ctx.io,
                 claim.session,
@@ -4218,6 +4268,37 @@ fn transaction_delete(
 /// teaching that function to return document images. Buffering in place keeps
 /// the branch structure -- and the reply -- exactly as the non-transactional
 /// path has it.
+/// Whether this `_id` is already present in the transaction's view of the
+/// namespace: committed, or buffered by this transaction and not since removed.
+///
+/// The buffer is walked in write order and the *last* entry wins, because a
+/// transaction that inserted a document and then deleted it may insert it
+/// again -- which the upstream `bulk` case does in its first three statements.
+fn txn_duplicate_id(
+    ctx: *Context,
+    claim: TxnClaim,
+    db_name: []const u8,
+    coll_name: []const u8,
+    id: []const u8,
+) !bool {
+    var present = false;
+    if (ctx.engine.get_collection(db_name, coll_name)) |c| {
+        present = c.id_index.lookup_exact(id) != null;
+    }
+    var it = claim.session.txn_iter();
+    while (it.next()) |e| {
+        if (!std.mem.eql(u8, e.db, db_name)) continue;
+        if (!std.mem.eql(u8, e.coll, coll_name)) continue;
+        if (!std.mem.eql(u8, e.id, id)) continue;
+        present = switch (e.op) {
+            .remove => false,
+            .insert, .replace => true,
+            .create, .create_index => present,
+        };
+    }
+    return present;
+}
+
 fn buffer_txn_write(
     ctx: *Context,
     claim: TxnClaim,

@@ -314,6 +314,17 @@ function special(op, arg, actual, entities, pathStr, present, root) {
             match(entities.map[arg], actual, entities, pathStr, root);
             return false;
         }
+        // `$$sessionLsid: "session0"` asserts that a command carried *that*
+        // session's id. The driver keeps it on the session object, so this is a
+        // comparison rather than anything the server has to provide -- and five
+        // cases in `abort.json` alone were skipping on it, which is how a
+        // harness gap hides behind a server one.
+        case '$$sessionLsid': {
+            const sess = entities.map[arg];
+            if (sess === undefined) fail(pathStr, `session entity ${arg} not found`);
+            match(sess.id, actual, entities, pathStr, false);
+            return false;
+        }
         case '$$matchesHexBytes':
             if (!(actual instanceof Binary)) fail(pathStr, 'expected binary data');
             if (actual.buffer.toString('hex') !== String(arg).toLowerCase()) fail(pathStr, 'hex bytes differ');
