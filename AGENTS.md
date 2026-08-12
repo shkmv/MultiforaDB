@@ -13,11 +13,25 @@ indexes, and TTL/unique/sparse/compound index support.
 
 **Forward plan**: the project's direction — a full-fledged embedded,
 tens-of-GB, maximally MongoDB-compatible database — is decided and written
-in **[PLAN.md](PLAN.md)**. M0 (mmap + WAL storage foundation) has landed;
-the current milestone is **M1 (cursors + wire polish)**, whose cursor work is
-done — see `src/cursor.zig` and `tests/e2e/e2e7.js`. Before starting any
-work, read PLAN.md; its decision record (D1-D9) and ground rules are
-binding.
+in **[PLAN.md](PLAN.md)**. Before starting any work, read PLAN.md; its
+decision record (D1-D9) and ground rules are binding.
+
+**Where the milestones stand** (PLAN §3 is the authority; this is the
+summary a new session needs before it can read anything else usefully):
+
+| | |
+|---|---|
+| M0 mmap + WAL foundation | done |
+| M1 cursors + wire polish | done — `src/cursor.zig`, `tests/e2e/e2e7.js` |
+| M2 / M2.5 the aggregate surface and engine | done — `tests/spec/aggregate/` |
+| M3 update operators + index types | done, including the leftovers §6 recorded |
+| M4 the honest standalone | done — `tests/spec/concerns/` 57/57 |
+| M4.5 replica-set advertisement + transactions | **current** — retryable writes, the cluster clock and the advertisement have landed; transactions have not, and `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6 lists what must be decided before that code is written |
+| M5-M9 change streams, admin, auth, collation, compression | not started, and refused honestly rather than half-answered |
+
+A construct this server does not implement is **refused**, never answered
+with an empty result — amendment A6, and the reason several corpora exist.
+PLAN §6 keeps the list of what is refused and why.
 
 ## Read first, in order
 
@@ -97,10 +111,28 @@ node tests/spec/run.js --file find.json --verbose
 ```
 
 `tests/spec/scorecard.txt` is committed and re-recorded every milestone (PLAN
-D9), so progress is verifiable across sessions. It is a *measuring* tool: a red
-baseline is the expected state at M0, `run.js` exits 0 as long as it ran, and
-nothing unimplemented is ever counted as a pass. `tests/spec/README.md` has the
-scope, the pins, and what is not yet asserted.
+D9), so progress is verifiable across sessions. It is a *measuring* tool:
+`run.js` exits 0 as long as it ran, and nothing unimplemented is ever counted
+as a pass. `tests/spec/README.md` has the scope, the pins, and what is not yet
+asserted.
+
+**The pinned suite is not the whole gate, and by now it is the smaller half.**
+It is upstream's crud+aggregate corpus, and it says nothing about most of what
+this server has been getting wrong — so six corpora live beside it, each with
+inputs authored here and every expectation recorded from a real mongod:
+
+```sh
+node tests/spec/run.js --suite-dir tests/spec/aggregate    # the expression evaluator and stages
+node tests/spec/run.js --suite-dir tests/spec/positional   # $ / $[] / $[<id>] and arrayFilters
+node tests/spec/run.js --suite-dir tests/spec/operators    # update operators, filters, paths, batches
+node tests/spec/run.js --suite-dir tests/spec/indexes      # partial, hashed, directions, sorted reads
+node tests/spec/run.js --suite-dir tests/spec/concerns     # read/write concern judgement
+node tests/spec/run.js --suite-dir tests/spec/retryable    # retryable writes, raw wire
+```
+
+Each directory's README says what it measures and what recording it settled.
+`record.js` in each regenerates the expectations against a mongod you point it
+at; the generated `*.json` are never hand-edited.
 
 ## Ground rules (binding — from ROADMAP.md and PLAN.md)
 
@@ -132,8 +164,11 @@ scope, the pins, and what is not yet asserted.
    new pages; never fault past the end of the mapped file (SIGBUS).
 9. **`Engine.seq` is restored on open** as `max(watermark.seq, max replayed
    record.seq)`, and a log rewrite never emits a record whose seq is ≤ the
-   watermark. Today `seq` restarts at 0 on every open — harmless without a
-   watermark, silent data loss with one.
+   watermark. (This one *was* the open bug M0 closed — `seq` used to restart
+   at 0 on every open, which is harmless without a watermark and silent data
+   loss with one. It is seeded from the watermark and advanced by
+   `apply_record` now; `db.zig`'s note above the replay test says what a test
+   can and cannot see of it.)
 
 Note for anyone reading an older revision: rule 6 previously read "index
 entries own their key bytes". That was a misdiagnosis — `store_record`
