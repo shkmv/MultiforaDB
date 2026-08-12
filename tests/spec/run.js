@@ -412,6 +412,60 @@ async function runOperation(op, entities) {
         case 'listCollectionNames': return await target.listCollections(args.filter || {}, options(args)).toArray().then((cs) => cs.map((c) => c.name));
         case 'runCommand': return await target.command(args.command, options(args, ['commandName']));
 
+        // -- change streams -------------------------------------------------
+        // `createChangeStream` makes an *entity*, not a result: the case then
+        // sends writes and asks the stream for them, so the returned handle is
+        // saved by `saveResultAsEntity` like a session is. The driver's
+        // `watch()` on a client, a database or a collection is the same call
+        // with a wider scope, which is why one line covers all three.
+        //
+        // Registered for closing the moment it exists, because an open change
+        // stream is a cursor on the server *and* a poll loop in the driver: a
+        // case that fails midway would otherwise leave both running, and the
+        // suite would hang rather than fail.
+        case 'createChangeStream': {
+            const stream = target.watch(args.pipeline || [], options(args, ['pipeline']));
+            entities.streams.push(stream);
+            // **Establishing it here is the operation, not an optimisation.**
+            // The driver's `watch()` is lazy: the `aggregate` is not sent until
+            // the first read, and a stream that has not been established has no
+            // start point -- so every write a case makes between creating the
+            // stream and iterating it happens *before* the stream begins, and
+            // the iteration then waits forever for an event that is already in
+            // the past. Measured against a real mongod: without this line
+            // `next()` never returns, and with it the same event arrives in 2ms.
+            //
+            // `tryNext` rather than `next` because it must not block: the
+            // stream is created before the writes it is meant to observe, so at
+            // this moment there is legitimately nothing to read.
+            //
+            // Establishing costs an `aggregate` **and** a `getMore`: the
+            // aggregate's first batch is empty, so the driver asks once more.
+            // The aggregate is the case's -- the spec's model is that creating a
+            // change stream sends exactly that, and three cases assert its
+            // `comment` -- while the getMore is the runner's, an artifact of
+            // having no public way to send the aggregate alone. So the getMores
+            // this call produced are removed from the observed buffers and the
+            // aggregate is left in place. Without that, those same three cases
+            // fail on a command no client asked for.
+            const buffers = [...entities.events.values()];
+            const before = buffers.map((b) => b.length);
+            await stream.tryNext();
+            buffers.forEach((b, i) => {
+                for (let j = b.length - 1; j >= before[i]; j--) {
+                    if (b[j].ev.commandName === 'getMore') b.splice(j, 1);
+                }
+            });
+            return stream;
+        }
+        // The spec's iteration primitive: block until an event arrives or the
+        // stream errors. It is the one operation here that *must* be allowed to
+        // wait -- a change stream that answers immediately is a change stream
+        // that missed the event.
+        case 'iterateUntilDocumentOrError': return await target.next();
+        case 'iterateOnce': return await target.tryNext();
+        case 'close': return await target.close();
+
         // -- write ---------------------------------------------------------
         case 'insertOne': return plain(await target.insertOne(args.document, options(args)));
         case 'insertMany': return plain(await target.insertMany(args.documents, options(args)));
@@ -822,10 +876,15 @@ async function runFile(file, url, server) {
         const clients = [];
         const events = new Map();
         const sessions = [];
+        // Open change streams, closed before their clients for the same reason
+        // sessions are: each one is a live cursor on the server and a poll loop
+        // in the driver, and leaving one running outlives the case.
+        const streams = [];
         try {
             await withTimeout(async () => {
                 await seedInitialData(doc.initialData);
                 const entities = await buildEntities(url, doc.createEntities, clients, events, sessions);
+                entities.streams = streams;
                 for (const op of test.operations) await runOne(op, entities);
                 disableEvents(events);
                 verifyEvents(test.expectEvents, entities);
@@ -846,6 +905,7 @@ async function runFile(file, url, server) {
             // session that is still open when its client closes leaves the
             // driver's pool waiting on it, and an `endSessions` emitted into a
             // live buffer would be an event no expectation mentions.
+            for (const st of streams) await st.close().catch(() => { });
             for (const sess of sessions) await sess.endSession().catch(() => { });
             for (const c of clients) await c.close().catch(() => { });
         }
@@ -939,9 +999,19 @@ function checkError(exp, err, entities, where) {
     const hello = await harness.db('admin').command({ hello: 1 }).catch(() => ({}));
     // `single` unless the handshake says otherwise. A server that answers
     // `setName` is a replica set to every driver, so it is one to the suite's
-    // requirement filter too -- and `single` stays in the list because a
-    // one-node set satisfies anything written for a standalone.
-    const topologies = hello.setName ? ['replicaset', 'single'] : ['single'];
+    // requirement filter too.
+    //
+    // It used to claim `single` as well, on the reasoning that a one-node set
+    // satisfies anything written for a standalone. It does not: a case can
+    // require `single` precisely because the behaviour it asserts is the one a
+    // *standalone* has, and change-streams-errors has exactly that -- "the
+    // watch helper must not throw ... against a single server topology, but
+    // instead depend on a server error", which a replica set answers by
+    // succeeding. Counted across all four pinned suites: one requirement asks
+    // for `single` alone, and every other mention of it also allows
+    // `replicaset`, so dropping it loses nothing and stops running one case
+    // that was never about this server.
+    const topologies = hello.setName ? ['replicaset'] : ['single'];
     const server = {
         version: bi.version || '0.0.0',
         maxWireVersion: hello.maxWireVersion,
