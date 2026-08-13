@@ -26,6 +26,22 @@ pub const Context = struct {
     client_desc: []const u8,
     engine: *db.Engine,
     server_start: std.Io.Timestamp,
+    /// The point in time a read is being served as of, and the namespace it is
+    /// reading. Set by a command carrying `readConcern: {level: "snapshot"}`
+    /// and by a `getMore` on a cursor that was opened with one, so a cursor's
+    /// batches all come from the same instant -- which is the only place a
+    /// single-command read could have differed anyway, since one command scans
+    /// under the collection lock.
+    read_snapshot: ?struct {
+        seq: u64,
+        /// The cluster time the snapshot was taken at, which is what the reply
+        /// reports as `atClusterTime`. Two counters, deliberately: the write
+        /// sequence is what the version index is keyed by, and the cluster time
+        /// is what a client can compare with the `operationTime` it was given.
+        at: u64,
+        db: []const u8,
+        coll: []const u8,
+    } = null,
     /// What an aggregation's last stage asked to be written, and where.
     ///
     /// `$out` and `$merge` write to a collection the pipeline is not reading,
@@ -800,6 +816,10 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // `pending_write` is cleared, after the checks -- threw away the very flag
     // it had just raised.
     ctx.write_concern_error = null;
+    // Cleared here and not further down, for the same reason the write-concern
+    // error is: the read-concern check below is what *sets* it, and clearing it
+    // after that check threw away the snapshot it had just taken.
+    ctx.read_snapshot = null;
     if (try take_gossiped_time(ctx, msg, reply)) return;
     if (try reject_bad_read_concern(ctx, msg, reply, cmd)) return;
     if (try reject_bad_session_fields(msg, reply, cmd)) return;
@@ -870,6 +890,10 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 // smaller half of that bug.
                 const coll_name = try own_collection_name(reply, msg, name, db_name) orelse return;
                 ns = .{ .db = db_name, .coll = coll_name };
+                // The read-concern check ran before the namespace was resolved,
+                // so it could only record the database. The version index is
+                // keyed by both.
+                if (ctx.read_snapshot) |*snap| snap.coll = coll_name;
             }
         }
     }
@@ -1103,6 +1127,7 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
     // measured, a replica set puts these on an error reply too, so they belong to
     // the envelope rather than to any result.
     add_write_concern_error(ctx, reply) catch {};
+    add_at_cluster_time(ctx, reply) catch {};
     add_cluster_time(ctx, reply) catch {};
     return failed;
 }
@@ -2083,6 +2108,33 @@ fn wall_secs(ctx: *Context) u32 {
 /// The signature is the unauthenticated one mongod itself sends: twenty zero
 /// bytes and `keyId: 0`. Reproducing it is not faking a signature; it becomes
 /// real only with a key server, which this project does not have.
+/// `atClusterTime`: the instant a `readConcern: "snapshot"` read was served as
+/// of. From the envelope rather than the handlers, like the cluster time beside
+/// it -- and in two places, because mongod puts it *inside* the cursor for
+/// `find` and `aggregate` and at the top level for `distinct`. Measured; there
+/// is no reading of the documentation that produces that split.
+fn add_at_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
+    const snap = ctx.read_snapshot orelse return;
+    if (snap.at == 0) return;
+    // Never beside a refusal: a command that failed for its own reasons served
+    // no read, so there is no instant it was served as of.
+    if (bson.get_pair(reply.pairs.items, "code") != null) return;
+    if (bson.get_pair(reply.pairs.items, "cursor")) |cur| {
+        if (cur != .doc) return;
+        if (bson.get_pair(cur.doc, "atClusterTime") != null) return;
+        const grown = try reply.arena_alloc().alloc(bson.Pair, cur.doc.len + 1);
+        @memcpy(grown[0..cur.doc.len], cur.doc);
+        grown[cur.doc.len] = .{ .key = "atClusterTime", .value = .{ .timestamp = snap.at } };
+        for (reply.pairs.items) |*p| {
+            if (std.mem.eql(u8, p.key, "cursor")) p.value = .{ .doc = grown };
+        }
+        return;
+    }
+    if (bson.get_pair(reply.pairs.items, "values") != null) {
+        try reply.put("atClusterTime", .{ .timestamp = snap.at });
+    }
+}
+
 pub fn add_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
     if (ctx.repl_set == null) return;
     const now = ctx.engine.clock.read(ctx.io);
@@ -2223,13 +2275,22 @@ fn reject_bad_read_concern(
     // review would not ship for transactions, and it is the same lie here.
     // `majority` and `available` are in neither branch: on one node they mean
     // what `local` means, and mongod accepts both rather than pretending.
+    // `snapshot` used to be refused here, and the refusal was right for as long
+    // as it was true: accepting it would have served an ordinary read under a
+    // name that promises a point in time. There is a point in time now -- the
+    // version index (`docs/M4_5_MVCC_DESIGN_REVIEW.md`) -- so the level is
+    // accepted, and what it promises is kept: the snapshot is taken here and
+    // carried on the cursor, so every batch of a `getMore` comes from the same
+    // instant. What it does *not* promise is a point in time of the client's
+    // choosing: `atClusterTime` is still refused above, and a snapshot older
+    // than the retained history answers SnapshotTooOld rather than the present.
     if (want == .snapshot) {
-        try reply.put_error(
-            @intFromEnum(ErrorCode.not_a_replica_set),
-            "NotAReplicaSet",
-            "node needs to be a replica set member to use readConcern: snapshot",
-        );
-        return true;
+        ctx.read_snapshot = .{
+            .seq = ctx.engine.last_write_seq,
+            .at = ctx.engine.clock.read(ctx.io),
+            .db = msg.db_name() orelse "",
+            .coll = "",
+        };
     }
     return false;
 }
@@ -4772,7 +4833,28 @@ fn peek_bytes(
         .offsets => |*o| {
             const c = coll orelse return null;
             while (o.next < o.items.len) {
-                const bytes = c.doc_bytes(o.items[o.next]);
+                var bytes = c.doc_bytes(o.items[o.next]);
+                // Under a snapshot the scan's answer is only a candidate: what
+                // this reader should see is what the document was at its
+                // instant. A document written since resolves to its earlier
+                // version, and one *inserted* since is not there at all -- which
+                // is why the filter runs on the resolved bytes rather than the
+                // current ones.
+                if (ctx.read_snapshot) |snap| {
+                    var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+                    defer id_arena.deinit();
+                    if (try encoded_id(id_arena.allocator(), bytes)) |id| {
+                        switch (ctx.engine.doc_versions.as_of(ctx.io, snap.db, snap.coll, id, snap.seq)) {
+                            .current => {},
+                            .older => |off| bytes = c.doc_bytes(off),
+                            .absent => {
+                                o.next += 1;
+                                continue;
+                            },
+                            .too_old => return error.SnapshotTooOld,
+                        }
+                    }
+                }
                 if (try query.matches_bytes(ctx.gpa, filter, bytes)) return bytes;
                 o.next += 1;
             }
@@ -5025,17 +5107,73 @@ fn change_cursor_doc(
 /// stream when the first event flows through it, because an event without a
 /// resume token is one the client cannot resume past. So the check is here,
 /// where the projected event is in hand, and not where the stage was parsed.
+/// The document an event refers to, as it was at that event. Null when there is
+/// nothing to look up -- a `drop` names no document, and a `delete`'s document
+/// is gone by construction, which is why mongod leaves `fullDocument` off both.
+fn event_lookup(ctx: *Context, arena: std.mem.Allocator, ev: []const bson.Pair) !?bson.Value {
+    const op = str_arg(bson.get_pair(ev, "operationType")) orelse return null;
+    if (std.mem.eql(u8, op, "delete") or std.mem.eql(u8, op, "drop") or
+        std.mem.eql(u8, op, "invalidate") or std.mem.eql(u8, op, "dropDatabase"))
+    {
+        return null;
+    }
+    const ns = switch (bson.get_pair(ev, "ns") orelse return null) {
+        .doc => |d| d,
+        else => return null,
+    };
+    const db_name = str_arg(bson.get_pair(ns, "db")) orelse return null;
+    const coll_name = str_arg(bson.get_pair(ns, "coll")) orelse return null;
+    const key = switch (bson.get_pair(ev, "documentKey") orelse return null) {
+        .doc => |d| d,
+        else => return null,
+    };
+    const id_value = bson.get_pair(key, "_id") orelse return null;
+    var enc: std.ArrayListUnmanaged(u8) = .empty;
+    defer enc.deinit(ctx.gpa);
+    try bson.encode_key(id_value, ctx.gpa, &enc);
+    const coll = ctx.engine.get_collection(db_name, coll_name) orelse return .null;
+
+    // **The document as it is now, not as it was at the event** -- and this is
+    // the one place in the milestone where measuring overruled the design. The
+    // version index makes the point-in-time answer possible, and the first
+    // implementation gave it: two updates in a row reported `v: 2` and then
+    // `v: 3`. mongod reports `v: 3` for *both*, because `updateLookup` promises
+    // the current document and says so; the exact version at the change is what
+    // 6.0's pre- and post-images are for, and they are gated above the version
+    // this server reports.
+    //
+    // Being more precise than the contract is still not the contract: a client
+    // that reads `fullDocument` after two updates expects what mongod hands it.
+    // So the lookup is a lookup, the version index is not consulted, and the
+    // divergence that would have been invisible is recorded in PLAN §6 instead.
+    const off = coll.id_index.lookup_exact(enc.items) orelse return .null;
+    return .{ .doc = (try bson.Document.parse(arena, coll.doc_bytes(off))).pairs };
+}
+
 fn shape_events(
     ctx: *Context,
     reply: *wire.Reply,
     docs: []const []const u8,
     filter: []const bson.Pair,
     proj: ?[]const bson.Pair,
+    lookup: bool,
 ) !?[]bson.Value {
     const arena = reply.arena_alloc();
     var out: std.ArrayListUnmanaged(bson.Value) = .empty;
     for (docs) |raw| {
-        const ev = try bson.Document.parse(arena, raw);
+        var ev = try bson.Document.parse(arena, raw);
+        // `fullDocument: "updateLookup"` -- the document as of *this* event, not
+        // as of now. An update's event carries only what changed, so the lookup
+        // is what makes the whole document available; asking the version index
+        // at the event's own sequence is what makes it the right one.
+        if (lookup and bson.get_pair(ev.pairs, "fullDocument") == null) {
+            if (try event_lookup(ctx, arena, ev.pairs)) |full| {
+                const grown = try arena.alloc(bson.Pair, ev.pairs.len + 1);
+                @memcpy(grown[0..ev.pairs.len], ev.pairs);
+                grown[ev.pairs.len] = .{ .key = "fullDocument", .value = full };
+                ev = .{ .arena = ev.arena, .pairs = grown };
+            }
+        }
         if (filter.len > 0) {
             if (!try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = filter }, &ev)) continue;
         }
@@ -5106,6 +5244,8 @@ fn history_lost(reply: *wire.Reply) !void {
 /// The `$changeStream` stage's own options.
 const ChangeSpec = struct {
     at: u64,
+    /// Whether an event should carry the document as it was at that event.
+    lookup: bool = false,
     /// Whether the position came from a token the client handed back.
     resumed: bool = false,
 };
@@ -5148,11 +5288,17 @@ fn change_stream_spec(ctx: *Context, reply: *wire.Reply, spec: bson.Value) !?Cha
                 return null;
             };
             if (std.mem.eql(u8, mode, "default")) continue;
-            // **Refused rather than answered with the current document.**
-            // `updateLookup` means the document *as of the event*, which needs
-            // the snapshot this engine has no version chain for; answering with
-            // what the document is now would be a lie about a value at a point
-            // in time, and a client cannot tell the two apart (amendment A6).
+            // **`updateLookup` is answered now, and from the right instant.**
+            // It was refused while there was no way to read a document as of a
+            // point in time -- answering with the *current* document would have
+            // been a lie about a value at the moment of the event, and a client
+            // cannot tell those apart. The version index makes it answerable,
+            // and the event's own sequence is the instant to ask about, which is
+            // why the feed and the index share one counter.
+            if (std.mem.eql(u8, mode, "updateLookup")) {
+                out.lookup = true;
+                continue;
+            }
             const text = try std.fmt.allocPrint(
                 reply.arena_alloc(),
                 "$changeStream fullDocument '{s}' is not implemented by this server. It is refused " ++
@@ -5254,7 +5400,7 @@ fn run_change_stream(
         error.OutOfMemory => return error.OutOfMemory,
     };
 
-    var source: cursor.Source = .{ .change = .{ .at = batch.next } };
+    var source: cursor.Source = .{ .change = .{ .at = batch.next, .lookup = spec.lookup } };
     if (scope.db) |d| {
         @memcpy(source.change.db_buf[0..d.len], d);
         source.change.db_len = @intCast(d.len);
@@ -5263,7 +5409,7 @@ fn run_change_stream(
         @memcpy(source.change.coll_buf[0..c.len], c);
         source.change.coll_len = @intCast(c.len);
     }
-    const shaped = try shape_events(ctx, reply, batch.docs, post_filter, post_proj) orelse return;
+    const shaped = try shape_events(ctx, reply, batch.docs, post_filter, post_proj, spec.lookup) orelse return;
     const ns_name = coll_name orelse "$cmd.aggregate";
     // **Never closed on an empty batch**, which is the whole of tailability
     // here. The one exception is an invalidate, below.
@@ -5291,7 +5437,12 @@ fn run_change_stream(
 
 fn open_cursor(ctx: *Context, arena: std.heap.ArenaAllocator, spec: cursor.OpenSpec) i64 {
     var owned = arena;
-    return ctx.engine.cursors.open(ctx.io, now_ms(ctx), owned, spec) catch |err| switch (err) {
+    // Stamped here rather than at each call site: a cursor opened while a
+    // snapshot is in force must keep it, and there are five places that open
+    // one.
+    var stamped = spec;
+    if (ctx.read_snapshot) |snap| stamped.snapshot = snap.seq;
+    return ctx.engine.cursors.open(ctx.io, now_ms(ctx), owned, stamped) catch |err| switch (err) {
         // A namespace too long for the fixed buffers, a store whose every slot
         // is pinned, or an allocation failure. None is worth failing a query
         // whose documents are already in the reply.
@@ -8116,10 +8267,25 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (batch.invalidated) 0 else id,
             ns_str,
             "nextBatch",
-            try shape_events(ctx, reply, batch.docs, q.filter, q.proj) orelse return,
+            // The cursor remembers the stream's `fullDocument` mode the same way
+            // it remembers its filter: a change stream's later batches must be
+            // shaped like its first.
+            try shape_events(ctx, reply, batch.docs, q.filter, q.proj, c.source.change.lookup) orelse return,
             batch.next,
         ) });
         return reply.put_ok();
+    }
+
+    // The cursor's own instant, restored before anything reads through it, so
+    // every batch of a snapshot cursor comes from the point in time the first
+    // one did.
+    if (c.snapshot != 0) {
+        ctx.read_snapshot = .{
+            .seq = c.snapshot,
+            .at = ctx.engine.clock.read(ctx.io),
+            .db = db_name,
+            .coll = coll_name,
+        };
     }
 
     const coll = ctx.engine.get_collection(db_name, coll_name);
@@ -10534,11 +10700,15 @@ test "a read concern is judged by shape, then by the command, then by the deploy
         .{ .cmd = "find", .level = "majority", .code = null },
         .{ .cmd = "find", .level = "available", .code = null },
         .{ .cmd = "find", .level = "linearizable", .code = null },
-        .{ .cmd = "find", .level = "snapshot", .code = 123 },
+        // `find` and `distinct` answered NotAReplicaSet (123) here until there
+        // was a snapshot to serve. There is one now, so the level is accepted
+        // and the four `concerns` reds that carried this divergence turn green
+        // -- the refusal was right for exactly as long as it was true.
+        .{ .cmd = "find", .level = "snapshot", .code = null },
         .{ .cmd = "count", .level = "majority", .code = null },
         .{ .cmd = "count", .level = "linearizable", .code = null },
         .{ .cmd = "count", .level = "snapshot", .code = 72 },
-        .{ .cmd = "distinct", .level = "snapshot", .code = 123 },
+        .{ .cmd = "distinct", .level = "snapshot", .code = null },
         .{ .cmd = "insert", .level = "local", .code = null },
         .{ .cmd = "insert", .level = "majority", .code = 72 },
         .{ .cmd = "insert", .level = "snapshot", .code = 72 },

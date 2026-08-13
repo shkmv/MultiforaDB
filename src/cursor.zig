@@ -132,6 +132,8 @@ pub const Source = union(enum) {
     /// *reply* names, and for a whole-deployment stream the two differ.
     change: struct {
         at: u64,
+        /// Whether this stream asked for `fullDocument: "updateLookup"`.
+        lookup: bool = false,
         db_len: u8 = 0,
         db_buf: [ns_db_max]u8 = undefined,
         coll_len: u8 = 0,
@@ -256,6 +258,11 @@ pub const Cursor = struct {
     /// Exempt from the idle sweep. Still killable by `killCursors` and by
     /// eviction -- a fixed-capacity registry cannot promise "never expires".
     no_timeout: bool = false,
+    /// The instant this cursor reads as of, or 0 for "whatever is current".
+    /// A `readConcern: "snapshot"` cursor keeps it so every batch comes from
+    /// one point in time -- which is the only place a single-command read could
+    /// have differed, since one command scans under the collection lock.
+    snapshot: u64 = 0,
     /// A request is using this cursor right now. Concurrent use is rejected
     /// rather than queued: queueing lets one client turn a single cursor into a
     /// connection-count denial of service.
@@ -289,6 +296,8 @@ pub const OpenSpec = struct {
     remaining_limit: ?u64 = null,
     batch_size: ?u32 = null,
     no_timeout: bool = false,
+    /// See `Cursor.snapshot`.
+    snapshot: u64 = 0,
     source: Source,
 };
 
@@ -446,6 +455,7 @@ pub const Store = struct {
             .remaining_limit = spec.remaining_limit,
             .batch_size = spec.batch_size,
             .no_timeout = spec.no_timeout,
+            .snapshot = spec.snapshot,
             .last_use_ms = now_ms,
             .arena = arena,
             .source = spec.source,
