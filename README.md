@@ -219,18 +219,24 @@ and removed.
   writes are invisible until `commitTransaction` and gone on
   `abortTransaction`, they land together across collections, and a transaction
   reads its own unapplied writes. But there is no MVCC underneath, so:
-  - **reads are not repeatable.** Two identical reads inside one transaction
-    can differ if someone commits between them.
+  - **reads are repeatable, within a window.** A transaction takes a snapshot
+    when it opens and reads as of it, so a commit by someone else is invisible
+    to it. `readConcern: "snapshot"` is accepted for the same reason. The window
+    is bounded and lives in memory, so a snapshot whose history has been
+    forgotten answers `SnapshotTooOld` (239) rather than the present -- and a
+    snapshot at a client-chosen `atClusterTime` is still refused.
   - **conflicts are refused rather than resolved.** Every committed document a
     transaction matched is remembered; if one changed by commit time, the
     commit answers WriteConflict — where mongod, holding a snapshot, commits.
     That is stricter than MongoDB and safe only because the reply carries
     `errorLabels: ["TransientTransactionError"]`, which is what makes a driver
     retry the transaction instead of handing the error to the application.
-  - **WriteConflict and DuplicateKey arrive at commit, not at the write.**
-    mongod raises them on the statement that caused them.
+  - **an error inside a transaction ends it**, as mongod does: the next command
+    answers NoSuchTransaction with a transient label. A duplicate `_id` is
+    reported on the statement that caused it.
   - `count` inside a transaction is refused, as mongod refuses it;
-    `readConcern: "snapshot"` is refused everywhere, for the reason below.
+    `atClusterTime` is refused, since this server cannot reconstruct an
+    arbitrary past instant.
 - Collation beyond the simple locale; compression (OP_COMPRESSED)
 - Tailable/awaitData cursors, which need capped collections; a tailable
   `find` is rejected, exactly as MongoDB rejects one on a non-capped

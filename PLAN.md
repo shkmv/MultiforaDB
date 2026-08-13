@@ -1600,11 +1600,23 @@ has to be its own commit with its own re-recorded scorecard.
   Still open, in the order they matter:
   - **five cases where mongod refuses what this server accepts**, unmeasured so
     far.
-  - **no snapshot, so reads are not repeatable**: two reads of the same filter
-    inside one transaction can differ, where mongod's cannot. The refusal of
-    `readConcern: "snapshot"` is the seam that keeps this honest — a client that
-    asks for snapshot isolation is told no rather than given less than it asked
-    for.
+  - ~~**no snapshot, so reads are not repeatable**~~ **Closed.** There is a
+    snapshot: `src/versions.zig` names the versions the slab already keeps, a
+    transaction takes one when it opens, and `readConcern: "snapshot"` is
+    accepted rather than refused — `tests/spec/concerns/` went 53/4 to 57/0, and
+    the four reds that carried this divergence are gone. The reclamation horizon
+    ships with it, coarsely: while a transaction is open no slab window is given
+    back, because a version index full of offsets must never point into a window
+    that was handed back. See `docs/M4_5_MVCC_DESIGN_REVIEW.md`.
+
+    What it does not buy: a snapshot at a client-chosen `atClusterTime`, which
+    stays refused, and a snapshot older than the retained window, which answers
+    SnapshotTooOld (239) rather than the present.
+
+    And one divergence the row *created* and then removed: `fullDocument:
+    "updateLookup"` can now be answered as of the event, and mongod answers it
+    with the **current** document. The precise answer was the wrong one; the
+    lookup matches mongod and the version index is not consulted for it.
   - **an error inside a transaction does not abort it here.** mongod aborts on
     WriteConflict; this server leaves the transaction open and lets the client
     abort. Recorded rather than guessed at.
