@@ -2073,34 +2073,31 @@ explains what a corpus over storage figures can and cannot assert.
   collection only when the stage is one this server has, precisely so it does
   not claim a collection was the problem when it was not.
 
-### `$lookup` needs a lock set, not a stage
+### `$lookup` and `$facet`, and the lock set the first one needed
 
-`$facet` landed; `$lookup` did not, and the reason is not the join. Measured on
-mongod 8.3.7 first, so the semantics are known and written down: an equality
-lookup matches with array semantics (an array `localField` matches on any
-element), a **missing** `localField` is treated as null and matches a foreign
-`null`, `as` overwrites and may be dotted, a `from` naming a collection that does
-not exist answers an empty array rather than an error, and the refusals are
-FailedToParse (9) for `from`/`localField`/`foreignField` shape problems,
-IDLFailedToParse (40414) for a missing `as`, and IDLUnknownField (40415) for
-anything else in the spec.
+Both landed. `$facet` was self-contained; `$lookup` was not, and what it needed
+was not the join.
 
-**What blocks it is this engine's lock rule.** A lookup reads a *second*
-collection, and dispatch already holds the source's lock; `Collection.lock`'s
-rule is one collection lock at a time, relaxed by M4.5 only for a *sorted* set
-(`Engine.LockSet`). Taking the foreign lock ad hoc admits a cycle -- two
-concurrent lookups, `a → b` and `b → a` -- and reading the foreign collection
-*without* its lock is not an option either: a concurrent writer moves B+tree
-pages under copy-on-write and can reallocate `node_pages`, so an unlocked reader
-is a real race rather than a stale answer.
+**A lookup reads a second collection while dispatch holds the source's lock.**
+`Collection.lock`'s rule is one at a time, relaxed by M4.5 only for a *sorted*
+set, and taking the foreign lock ad hoc admits the `a -> b` / `b -> a` cycle.
+Reading it unlocked was never the cheaper option: a concurrent writer moves
+B+tree pages under copy-on-write, so that is a race and not a stale answer. So
+`aggregate` grew `Command.own_coll_locks` -- dispatch still resolves and
+validates the namespace and no longer takes its lock, and the handler builds an
+`Engine.LockSet` from **the pipeline** (the source plus every `$lookup`'s `from`)
+and acquires it in order before a document is read. A pipeline naming more
+collections than the set holds is refused rather than partly locked.
 
-The shape of the fix is clear and is deliberately not being improvised: an
-`aggregate` whose pipeline names other collections must acquire **all** of them
-up front in sorted order, which is what `LockSet` exists for. That changes what
-`Command.locks` means for one command, so it belongs in its own commit with its
-own thinking rather than as a rider on a stage implementation. Refusing to
-improvise it is the same rule that kept `updateLookup` honest: shipping a race to
-close a row is worse than shipping the row late.
+Measured semantics, none of which the documentation states plainly: an array
+`localField` joins **by element**, a **missing** `localField` is null and joins
+to a foreign `null`, `as` overwrites and may be dotted, and a `from` naming a
+collection that does not exist joins to an empty array rather than failing.
+
+Refused and recorded rather than hidden: `$lookup` with a `pipeline` or `let`,
+which needs a sub-pipeline per input document -- ignoring it would join on
+everything and answer a longer array than was asked for. `$facet` refuses
+`$facet`, `$out` and `$merge` inside itself with mongod's own Location40600.
 
 - **M5 change streams** — *reviewed, see
   `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`.* The review retired this row's own
