@@ -66,6 +66,10 @@ pub const record_type_drop_database: u8 = 7;
 /// target and whether an existing target was dropped, because replay has to
 /// make the same decision the command made rather than re-decide it.
 pub const record_type_rename: u8 = 8;
+/// A user created. Held as a record rather than as a document in a collection: a
+/// credential a client could reach with an ordinary `update` is a larger surface
+/// than authentication needs (`docs/M7_AUTH_DESIGN_REVIEW.md` §3).
+pub const record_type_user: u8 = 9;
 
 pub const header_len: usize = 24; // per-record: len + hash + seq + type + reserved
 pub const block_header_len: usize = 16; // block: total + hash + codec + reserved
@@ -420,6 +424,16 @@ pub const Log = struct {
     /// A namespace that no longer exists. The payload is an empty document:
     /// the namespace in the header is the whole record, and `coll` being empty
     /// is what makes it a database drop rather than a collection one.
+    pub fn append_user(
+        self: *Log,
+        db: []const u8,
+        name: []const u8,
+        doc: []const u8,
+        seq: u64,
+    ) !void {
+        try self.append(record_type_user, db, name, doc, seq);
+    }
+
     pub fn append_rename(
         self: *Log,
         db: []const u8,

@@ -27,6 +27,8 @@ const session = @import("session.zig");
 const clock = @import("clock.zig");
 const feed_mod = @import("feed.zig");
 const versions_mod = @import("versions.zig");
+const auth_mod = @import("auth.zig");
+const scram_mod = @import("scram.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -56,6 +58,7 @@ const LogKind = enum {
     drop_collection,
     drop_database,
     rename,
+    user,
 };
 
 /// Dead bytes in one `map_align` window. The window is the unit of reclamation
@@ -880,6 +883,11 @@ pub const Engine = struct {
     /// paths below and read by nothing yet: slice 2 of
     /// `docs/M4_5_MVCC_DESIGN_REVIEW.md`, deliberately additive.
     doc_versions: versions_mod.Index = undefined,
+    /// Who may connect. Durable through its own log record, like the session
+    /// table and for the same reason: a log-only record would be lost at a
+    /// checkpoint, and a credential that vanishes on a restart locks everyone
+    /// out.
+    users: auth_mod.Table = undefined,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -989,6 +997,7 @@ pub const Engine = struct {
             // restarts at 1 here, and without a generation a stale token would
             // name a real position in a feed that never held its event.
             .doc_versions = versions_mod.Index.init(gpa),
+            .users = auth_mod.Table.init(gpa),
             .feed = feed_mod.Feed.init(gpa, blk: {
                 var bytes: [4]u8 = undefined;
                 io.random(&bytes);
@@ -996,6 +1005,7 @@ pub const Engine = struct {
             }),
         };
         errdefer {
+            engine.users.deinit();
             engine.doc_versions.deinit();
             engine.feed.deinit();
             engine.cursors.deinit();
@@ -1076,6 +1086,7 @@ pub const Engine = struct {
         self.sessions.deinit();
         self.feed.deinit();
         self.doc_versions.deinit();
+        self.users.deinit();
         self.pager.deinit();
         self.gpa.destroy(self.pager);
         self.log.close();
@@ -1567,6 +1578,7 @@ pub const Engine = struct {
             .session => try self.log.append_session(doc, self.seq),
             .drop_collection, .drop_database => try self.log.append_drop(db, coll, doc, self.seq),
             .rename => try self.log.append_rename(db, coll, doc, self.seq),
+            .user => try self.log.append_user(db, coll, doc, self.seq),
         }
     }
 
@@ -2017,6 +2029,38 @@ pub const Engine = struct {
         const coll = self.get_collection(db_name, coll_name) orelse return null;
         const off = coll.id_index.lookup_exact(id_enc) orelse return null;
         return coll.doc_bytes(off);
+    }
+
+    /// Create a user, durably. The credential is derived by the caller so that
+    /// this function never sees a password -- the record it writes and the table
+    /// it fills hold the same thing, and neither holds anything that verifies a
+    /// password directly.
+    pub fn create_user(
+        self: *Engine,
+        db_name: []const u8,
+        name: []const u8,
+        cred: scram_mod.Credential,
+        roles: []const u8,
+    ) !void {
+        var rec: std.ArrayListUnmanaged(u8) = .empty;
+        defer rec.deinit(self.gpa);
+        try bson.write_doc(&[_]bson.Pair{
+            .{ .key = "iterations", .value = .{ .int32 = @intCast(cred.iterations) } },
+            .{ .key = "salt", .value = .{ .binary = .{ .subtype = 0, .data = cred.salt_bytes() } } },
+            .{ .key = "storedKey", .value = .{ .binary = .{ .subtype = 0, .data = cred.stored() } } },
+            .{ .key = "serverKey", .value = .{ .binary = .{ .subtype = 0, .data = cred.server() } } },
+            .{ .key = "roles", .value = .{ .binary = .{ .subtype = 0, .data = roles } } },
+        }, self.gpa, &rec);
+        try self.log_append(.user, db_name, name, rec.items);
+        try self.users.add(self.io, db_name, name, cred, roles);
+    }
+
+    /// Drop a user. Logged as a record with an empty document, which is how the
+    /// drops already spell "this is gone" -- replay reads the absence of keys.
+    pub fn drop_user(self: *Engine, db_name: []const u8, name: []const u8) !bool {
+        if (self.users.credential(self.io, db_name, name) == null) return false;
+        try self.log_append(.user, db_name, name, &empty_doc);
+        return self.users.remove(self.io, db_name, name);
     }
 
     pub const RenameError = error{ SourceMissing, TargetExists };
@@ -3940,6 +3984,43 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             _ = self.drop_collection_replay(record.db, record.coll);
             return;
         },
+        storage.record_type_user => {
+            // An empty document is a drop, which is the same convention the
+            // collection drops use.
+            if (bson.get_pair(doc.pairs, "storedKey") == null) {
+                _ = self.users.remove(self.io, record.db, record.coll);
+                return;
+            }
+            var cred: scram_mod.Credential = .{ .mechanism = .sha256, .iterations = 15_000 };
+            cred.iterations = @intCast(switch (bson.get_pair(doc.pairs, "iterations") orelse return) {
+                .int32 => |v| v,
+                else => return,
+            });
+            const salt = switch (bson.get_pair(doc.pairs, "salt") orelse return) {
+                .binary => |b| b.data,
+                else => return,
+            };
+            const stored = switch (bson.get_pair(doc.pairs, "storedKey") orelse return) {
+                .binary => |b| b.data,
+                else => return,
+            };
+            const server_key = switch (bson.get_pair(doc.pairs, "serverKey") orelse return) {
+                .binary => |b| b.data,
+                else => return,
+            };
+            const roles = switch (bson.get_pair(doc.pairs, "roles") orelse bson.Value{ .binary = .{ .subtype = 0, .data = &.{} } }) {
+                .binary => |b| b.data,
+                else => &.{},
+            };
+            if (salt.len > scram_mod.max_salt or stored.len > scram_mod.max_key) return;
+            cred.salt_len = @intCast(salt.len);
+            @memcpy(cred.salt[0..salt.len], salt);
+            cred.key_len = @intCast(stored.len);
+            @memcpy(cred.stored_key[0..stored.len], stored);
+            @memcpy(cred.server_key[0..server_key.len], server_key);
+            self.users.add(self.io, record.db, record.coll, cred, roles) catch {};
+            return;
+        },
         storage.record_type_rename => {
             // `doc` here is the already-parsed record document.
             const to_db = switch (bson.get_pair(doc.pairs, "toDb") orelse return) {
@@ -4179,6 +4260,45 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
 
 fn now_ms_for_test(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+test "a user survives a reopen, and a drop survives it too" {
+    // The reason users are a log record rather than documents: a credential that
+    // vanishes on a restart locks everyone out, and one that comes back after
+    // being dropped lets someone in. Both directions are asserted, because the
+    // drop is the one a "just replay the creates" implementation gets wrong.
+    //
+    // Mutation check: skip the `log_append` in `create_user` and the reopen finds
+    // no user; skip it in `drop_user` and the dropped user comes back.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/users.log", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    const cred = try scram_mod.derive(.sha256, "alice", "secret", "0123456789abcdef0123456789ab", 4096);
+    {
+        var engine = try Engine.open(std.testing.allocator, io, path);
+        defer engine.deinit();
+        try engine.create_user("admin", "alice", cred, &.{});
+        try engine.create_user("admin", "bob", cred, &.{});
+        try std.testing.expect(try engine.drop_user("admin", "bob"));
+        try std.testing.expect(!try engine.drop_user("admin", "nobody"));
+    }
+    {
+        var engine = try Engine.open(std.testing.allocator, io, path);
+        defer engine.deinit();
+        const back = engine.users.credential(io, "admin", "alice") orelse return error.TestUnexpectedResult;
+        // The stored key came back byte for byte, which is what a proof will be
+        // checked against.
+        try std.testing.expectEqualSlices(u8, cred.stored(), back.stored());
+        try std.testing.expectEqual(cred.iterations, back.iterations);
+        try std.testing.expectEqualSlices(u8, cred.salt_bytes(), back.salt_bytes());
+        // And the dropped one stayed dropped.
+        try std.testing.expect(engine.users.credential(io, "admin", "bob") == null);
+    }
 }
 
 test "a rename moves the catalog, survives a reopen, and tells the watchers" {
