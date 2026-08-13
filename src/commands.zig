@@ -1843,7 +1843,7 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     // `reclaimedBytes` rising while `allocTail` stays put is the shape that
     // says the free list is carrying the workload, and no ratio shows that.
     const s = ctx.engine.slab_stats();
-    const mf = try reply.arena_alloc().alloc(bson.Pair, 8);
+    const mf = try reply.arena_alloc().alloc(bson.Pair, 10);
     mf[0] = .{ .key = "liveBytes", .value = .{ .int64 = @intCast(s.live_bytes) } };
     mf[1] = .{ .key = "deadBytes", .value = .{ .int64 = @intCast(s.dead_bytes) } };
     mf[2] = .{ .key = "slabBytes", .value = .{ .int64 = @intCast(s.slab_bytes) } };
@@ -1852,6 +1852,18 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     mf[5] = .{ .key = "freeReadyBytes", .value = .{ .int64 = @intCast(s.free_ready_bytes) } };
     mf[6] = .{ .key = "allocTailBytes", .value = .{ .int64 = @intCast(s.alloc_tail_bytes) } };
     mf[7] = .{ .key = "compactions", .value = .{ .int64 = @intCast(s.compactions) } };
+    // **Who is holding reclamation still.** A snapshot pins the slab windows a
+    // version it may read lives in, so a transaction nobody commits makes every
+    // other write cost file: measured at 2000 documents rewritten eight times,
+    // +66.9 MB with one open against +9.6 MB with none. That is the failure a
+    // benchmark never sees and an operator always does, so it is a number here
+    // rather than a paragraph in a document nobody reads at 3am.
+    const oldest = ctx.engine.sessions.oldest_snapshot(ctx.io);
+    mf[8] = .{ .key = "reclamationHeld", .value = .{ .bool = oldest != null } };
+    mf[9] = .{
+        .key = "oldestSnapshotWritesBehind",
+        .value = .{ .int64 = if (oldest) |at| @intCast(ctx.engine.last_write_seq -| at) else 0 },
+    };
     try reply.put("multifora", .{ .doc = mf });
     try reply.put_ok();
 }
