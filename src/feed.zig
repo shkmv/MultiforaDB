@@ -139,34 +139,41 @@ pub const Feed = struct {
     /// Append an event and wake every parked reader. Never fails the write it
     /// describes: a feed that cannot allocate drops the *oldest* history, which
     /// costs a slow reader its resume point and costs the writer nothing.
-    pub fn publish(self: *Feed, io: std.Io, change: Change) void {
+    ///
+    /// Returns the sequence the event was given, or 0 if it was dropped. **The
+    /// caller keeps it**, because that number is the write's identity for more
+    /// than the feed: the MVCC review's version index is keyed by it, and
+    /// `fullDocument: "updateLookup"` is "the document as of *this* seq". One
+    /// counter for both is not tidiness -- two would have to be proved equal at
+    /// every write, and this way there is nothing to prove.
+    pub fn publish(self: *Feed, io: std.Io, change: Change) u64 {
         self.mutex.lock(io) catch {
             // Cancellation on the write path. The write has happened; refusing
             // to publish would make it invisible to every watcher forever,
             // which is the one failure this module exists to prevent -- so the
             // event is dropped only here, where it is recoverable by the
             // reader's resume token falling out of the window.
-            return;
+            return 0;
         };
         defer self.mutex.unlock(io);
 
         const seq = self.next_seq;
-        const doc = self.build(seq, change) catch return;
+        const doc = self.build(seq, change) catch return 0;
         const db_copy = self.gpa.dupe(u8, change.db) catch {
             self.gpa.free(doc);
-            return;
+            return 0;
         };
         const coll_copy = self.gpa.dupe(u8, change.coll) catch {
             self.gpa.free(doc);
             self.gpa.free(db_copy);
-            return;
+            return 0;
         };
         var entry: Entry = .{ .seq = seq, .db = db_copy, .coll = coll_copy, .bytes = doc };
 
         if (self.entries.items.len < capacity) {
             self.entries.append(self.gpa, entry) catch {
                 entry.deinit(self.gpa);
-                return;
+                return 0;
             };
         } else {
             // The ring is full: the oldest goes, and `oldest_seq` moves with
@@ -182,6 +189,7 @@ pub const Feed = struct {
         self.trim();
         self.oldest_seq = self.oldest_in_ring();
         self.ready.broadcast(io);
+        return seq;
     }
 
     /// Drop from the oldest end until the byte bound holds. Count and bytes are
@@ -428,7 +436,7 @@ test "the ring keeps a window and refuses what has fallen out of it" {
 
     var i: usize = 0;
     while (i < capacity + 10) : (i += 1) {
-        feed.publish(io, .{
+        _ = feed.publish(io, .{
             .verb = .insert,
             .db = "d",
             .coll = "c",
@@ -459,9 +467,9 @@ test "a scope filters events but the position advances past them" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    feed.publish(io, .{ .verb = .insert, .db = "a", .coll = "x", .cluster_time = 1, .wall_ms = 0 });
-    feed.publish(io, .{ .verb = .insert, .db = "b", .coll = "y", .cluster_time = 1, .wall_ms = 0 });
-    feed.publish(io, .{ .verb = .insert, .db = "a", .coll = "x", .cluster_time = 1, .wall_ms = 0 });
+    _ = feed.publish(io, .{ .verb = .insert, .db = "a", .coll = "x", .cluster_time = 1, .wall_ms = 0 });
+    _ = feed.publish(io, .{ .verb = .insert, .db = "b", .coll = "y", .cluster_time = 1, .wall_ms = 0 });
+    _ = feed.publish(io, .{ .verb = .insert, .db = "a", .coll = "x", .cluster_time = 1, .wall_ms = 0 });
 
     const scoped = try feed.read(io, arena.allocator(), 0, .{ .db = "a", .coll = "x" }, 10);
     try std.testing.expectEqual(@as(usize, 2), scoped.docs.len);

@@ -839,6 +839,15 @@ pub const Engine = struct {
     /// publishing is an event that silently never happened, and those paths are
     /// not all in the handlers (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §5).
     feed: feed_mod.Feed = undefined,
+    /// The sequence of the most recent write this engine published, which is
+    /// the same counter the change feed stamps events with -- deliberately one
+    /// number rather than two that would have to be proved equal at every
+    /// write. It is what a snapshot will be taken *at*, and what a version in
+    /// the index designed in `docs/M4_5_MVCC_DESIGN_REVIEW.md` is keyed by.
+    ///
+    /// Zero until the first write, which is the seq a reader gets for "before
+    /// anything happened".
+    last_write_seq: u64 = 0,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -1856,7 +1865,10 @@ pub const Engine = struct {
         var key_doc: std.ArrayListUnmanaged(u8) = .empty;
         defer key_doc.deinit(self.gpa);
         bson.write_doc(&[_]bson.Pair{.{ .key = "_id", .value = id_value }}, self.gpa, &key_doc) catch {};
-        self.feed.publish(self.io, .{
+        // Kept, not discarded: this is the write's identity for the version
+        // index the MVCC review designs, and the engine is where a reader will
+        // ask for it. Recorded now so that slice 2 has nothing to thread.
+        self.last_write_seq = self.feed.publish(self.io, .{
             // The verb is the *command's*, not the engine's: an update whose
             // operators produced these bytes and a replacement that produced
             // the same bytes are one write here and two different events to a
@@ -1922,7 +1934,7 @@ pub const Engine = struct {
         // that the document's bytes are still readable here: `id_doc` is
         // exactly the `{_id: ...}` the log record carries, which is also the
         // event's `documentKey`.
-        self.feed.publish(self.io, .{
+        self.last_write_seq = self.feed.publish(self.io, .{
             .verb = .delete,
             .db = db_name,
             .coll = coll_name,
@@ -1984,14 +1996,14 @@ pub const Engine = struct {
         // document to it.
         const ct = self.clock.read(self.io);
         const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        self.feed.publish(self.io, .{
+        self.last_write_seq = self.feed.publish(self.io, .{
             .verb = .drop,
             .db = db_name,
             .coll = coll_name,
             .cluster_time = ct,
             .wall_ms = wall,
         });
-        self.feed.publish(self.io, .{
+        self.last_write_seq = self.feed.publish(self.io, .{
             .verb = .invalidate,
             .db = db_name,
             .coll = coll_name,
@@ -3825,6 +3837,49 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
     pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
     pairs[1] = .{ .key = try arena.allocator().dupe(u8, "name"), .value = .{ .string = try arena.allocator().dupe(u8, name) } };
     return .{ .arena = arena, .pairs = pairs };
+}
+
+test "the write sequence is the engine's, and it is the feed's own" {
+    // Slice 1 of the MVCC review: one counter, not two. A snapshot will be
+    // taken at a write sequence and a version will be keyed by it, so the
+    // number a reader asks about has to be the number the feed stamped -- and
+    // the way to make that true is to have one number rather than to prove two
+    // equal at every write.
+    //
+    // Mutation check: return a constant from `Feed.publish` and the last
+    // assertion fails; keep the engine's own counter instead and the middle one
+    // does, because the feed's event and the engine's idea of "now" drift apart
+    // on the first write.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/seq.log", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var engine = try Engine.open(std.testing.allocator, io, path);
+    defer engine.deinit();
+    var gen = bson.ObjectIdGen.init(io);
+
+    // Before anything happened.
+    try std.testing.expectEqual(@as(u64, 0), engine.last_write_seq);
+
+    const doc = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+    } };
+    try engine.insert("d", "c", &doc, &gen);
+    try std.testing.expectEqual(@as(u64, 1), engine.last_write_seq);
+    try std.testing.expect(try engine.remove_by_id("d", "c", .{ .int32 = 1 }));
+    try std.testing.expectEqual(@as(u64, 2), engine.last_write_seq);
+
+    // And it is the same number the event carries, which is the point: a
+    // resume token built from the feed's seq and a snapshot taken at the
+    // engine's name the same instant.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const batch = try engine.feed.read(io, arena.allocator(), 1, .{}, 10);
+    try std.testing.expectEqual(@as(usize, 1), batch.docs.len);
+    try std.testing.expectEqual(engine.last_write_seq, batch.next);
 }
 
 test "a write publishes a change, and the verb is the write's own" {
