@@ -2073,6 +2073,40 @@ explains what a corpus over storage figures can and cannot assert.
   collection only when the stage is one this server has, precisely so it does
   not claim a collection was the problem when it was not.
 
+### M9: the framing lands, the codec does not (yet)
+
+OP_COMPRESSED's wire format is implemented and tested -- the wrap/unwrap round
+trip, the *original* opcode being restored so the rest of the server never sees
+that a message arrived compressed, the uncompressed size treated as a **claim**
+rather than a fact (a header naming more than `max_message_size` is refused
+before anything is allocated), and a compressor the handshake never offered
+refused rather than guessed at.
+
+**What is missing is the codec, and the choice of codec was forced.** Of
+MongoDB's three, `snappy` is not in Zig's standard library at all and
+`std.compress.zstd` only *decompresses* -- accepting either would promise a reply
+this server cannot produce. That leaves `zlib`, which `std.compress.flate` does
+in both directions, and whose round trip does not yet come back byte-identical
+through that API. `noop` (id 0) round-trips and is what the test covers.
+
+So this is honest groundwork rather than a delivered row: until zlib round-trips
+and `hello` advertises it, no real driver will ever send this server an
+OP_COMPRESSED, because drivers offer snappy, zlib and zstd and none of them
+offers `noop`. The remaining work is one function's worth -- the `Compress`/
+`Decompress` pairing in `src/wire.zig` -- plus the `compression` field in the
+handshake, and it should not be called done before a driver has actually spoken
+it.
+
+### M8 collation is untouched
+
+`collation` is still refused on every command that takes one, which is the honest
+state and not a regression. The cheap half is worth naming for whoever picks it
+up: `{locale: "simple"}` is *byte comparison*, which is exactly what this server
+already does, so accepting that one value changes no behaviour and removes a
+refusal clients hit for no reason. Everything past it -- `strength`, case folding,
+locale tailoring -- needs the comparator, the sort and the index key encoder to
+agree, which is a real row and not a parameter.
+
 ### M7's gate could not grade a server
 
 The row's gate was written as "auth spec suite (subset) green". Fetched, it is

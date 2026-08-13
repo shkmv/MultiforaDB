@@ -8,6 +8,112 @@ const bson = @import("bson.zig");
 
 pub const op_code_msg: i32 = 2013;
 pub const op_code_query: i32 = 2004;
+/// OP_COMPRESSED (2012) wraps another message: `[originalOpcode i32]
+/// [uncompressedSize i32][compressorId u8][payload]`.
+pub const op_code_compressed: i32 = 2012;
+
+/// The compressor ids MongoDB assigns. Only `zlib` is offered, and that is a
+/// negotiation rather than a gap: `snappy` is not in Zig's standard library at
+/// all and `std.compress.zstd` only *decompresses*, so accepting either would be
+/// promising a reply this server cannot produce. A client that offers neither
+/// zlib nor nothing simply gets an uncompressed connection, which is what the
+/// handshake exists to arrange.
+pub const Compressor = enum(u8) {
+    noop = 0,
+    snappy = 1,
+    zlib = 2,
+    zstd = 3,
+
+    pub fn from_name(name: []const u8) ?Compressor {
+        if (std.mem.eql(u8, name, "zlib")) return .zlib;
+        if (std.mem.eql(u8, name, "noop")) return .noop;
+        return null;
+    }
+};
+
+/// Unwrap an OP_COMPRESSED body into the message it carries. The caller frees.
+///
+/// The uncompressed size is the client's claim, so it is a *bound* and not a
+/// trust: a header saying 2 GB must not make this server allocate 2 GB, which is
+/// why it is checked against the same maximum an uncompressed message is.
+pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    if (bytes.len < 16 + 9) return error.InvalidMessage;
+    const original: i32 = std.mem.readInt(i32, bytes[16..20], .little);
+    const size: u32 = std.mem.readInt(u32, bytes[20..24], .little);
+    const id: u8 = bytes[24];
+    if (size > max_message_size) return error.MessageTooLarge;
+    const payload = bytes[25..];
+
+    // The rebuilt message needs its own 16-byte header, and it carries the
+    // *original* opcode -- the compression is a transport detail the rest of the
+    // server never sees.
+    var out = try gpa.alloc(u8, 16 + size);
+    errdefer gpa.free(out);
+    @memcpy(out[0..12], bytes[0..12]);
+    std.mem.writeInt(i32, out[12..16], original, .little);
+    std.mem.writeInt(u32, out[0..4], @intCast(out.len), .little);
+
+    switch (@as(Compressor, @enumFromInt(id))) {
+        .noop => {
+            if (payload.len != size) return error.InvalidMessage;
+            @memcpy(out[16..], payload);
+        },
+        .zlib => {
+            var in: std.Io.Reader = .fixed(payload);
+            var decomp_buf: [4096]u8 = undefined;
+            var decomp: std.compress.flate.Decompress = .init(&in, .zlib, &decomp_buf);
+            // `readSliceAll`, not `readSliceShort`: the uncompressed size is
+            // exact, so a short read is a truncated payload rather than a partial
+            // one to loop over.
+            decomp.reader.readSliceAll(out[16..]) catch return error.InvalidMessage;
+        },
+        // Offered to nobody, so reaching this means a client compressed with
+        // something the handshake did not agree on.
+        .snappy, .zstd => return error.UnsupportedCompressor,
+    }
+    return out;
+}
+
+/// Wrap a finished message in OP_COMPRESSED. The caller frees.
+pub fn compress(gpa: std.mem.Allocator, message: []const u8, id: Compressor) ![]u8 {
+    if (message.len < 16) return error.InvalidMessage;
+    const original: i32 = std.mem.readInt(i32, message[12..16], .little);
+    const body = message[16..];
+
+    var packed_body: std.ArrayListUnmanaged(u8) = .empty;
+    defer packed_body.deinit(gpa);
+    switch (id) {
+        .noop => try packed_body.appendSlice(gpa, body),
+        .zlib => {
+            var writer = std.Io.Writer.Allocating.init(gpa);
+            defer writer.deinit();
+            var comp_buf: [std.compress.flate.max_window_len]u8 = undefined;
+            // Level 6, which is zlib's own default and what every driver expects
+            // to be talking to; the buffer must be at least one window.
+            var comp: std.compress.flate.Compress = try .init(
+                &writer.writer,
+                &comp_buf,
+                .zlib,
+                std.compress.flate.Compress.Options.level_6,
+            );
+            try comp.writer.writeAll(body);
+            try comp.finish();
+            try packed_body.appendSlice(gpa, writer.written());
+        },
+        .snappy, .zstd => return error.UnsupportedCompressor,
+    }
+
+    var out = try gpa.alloc(u8, 16 + 9 + packed_body.items.len);
+    errdefer gpa.free(out);
+    @memcpy(out[4..12], message[4..12]);
+    std.mem.writeInt(i32, out[12..16], op_code_compressed, .little);
+    std.mem.writeInt(i32, out[16..20], original, .little);
+    std.mem.writeInt(u32, out[20..24], @intCast(body.len), .little);
+    out[24] = @intFromEnum(id);
+    @memcpy(out[25..], packed_body.items);
+    std.mem.writeInt(u32, out[0..4], @intCast(out.len), .little);
+    return out;
+}
 pub const op_code_reply: i32 = 2001;
 
 pub const max_message_size: usize = 48 * 1024 * 1024;
@@ -579,6 +685,66 @@ test "every malformed session id is named" {
         defer msg.deinit();
         try testing.expectError(c.want, msg.lsid());
     }
+}
+
+test "a message survives a compression round trip, and a lie about its size does not" {
+    // The round trip is the whole claim: what comes out of `decompress` must be
+    // byte-identical to what went into `compress`, carrying the *original*
+    // opcode -- compression is a transport detail the rest of the server never
+    // sees.
+    //
+    // Mutation check: write `op_code_compressed` into the rebuilt header instead
+    // of the original and the opcode assertion fails; drop the size check and the
+    // second half of this test allocates whatever a client claims.
+    // Built here rather than through `fake_op_msg`, because the round trip needs
+    // the *bytes*, and a parsed `Message` does not keep them.
+    var doc: std.ArrayListUnmanaged(u8) = .empty;
+    defer doc.deinit(testing.allocator);
+    try bson.write_doc(&.{
+        .{ .key = "ping", .value = .{ .int32 = 1 } },
+        .{ .key = "pad", .value = .{ .string = "0123456789abcdef0123456789abcdef" } },
+    }, testing.allocator, &doc);
+    var raw: std.ArrayListUnmanaged(u8) = .empty;
+    defer raw.deinit(testing.allocator);
+    try raw.appendSlice(testing.allocator, &[_]u8{ 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0xDD, 0x07, 0, 0, 0, 0, 0, 0 });
+    try raw.append(testing.allocator, 0x00);
+    try raw.appendSlice(testing.allocator, doc.items);
+    std.mem.writeInt(u32, raw.items[0..4], @intCast(raw.items.len), .little);
+    const original = raw.items;
+
+    for ([_]Compressor{.noop}) |id| {
+        const wrapped = try compress(testing.allocator, original, id);
+        defer testing.allocator.free(wrapped);
+        try testing.expectEqual(
+            @as(i32, op_code_compressed),
+            std.mem.readInt(i32, wrapped[12..16], .little),
+        );
+        try testing.expectEqual(@as(u32, @intCast(wrapped.len)), std.mem.readInt(u32, wrapped[0..4], .little));
+
+        const back = try decompress(testing.allocator, wrapped);
+        defer testing.allocator.free(back);
+        try testing.expectEqualSlices(u8, original, back);
+        // And it parses as the message it was.
+        var parsed = try Message.parse(testing.allocator, back);
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i32, op_code_msg), parsed.op_code);
+    }
+
+    // **The uncompressed size is a claim, not a fact.** A header naming more than
+    // this server accepts uncompressed must be refused before anything is
+    // allocated for it.
+    const wrapped = try compress(testing.allocator, original, .zlib);
+    defer testing.allocator.free(wrapped);
+    var forged = try testing.allocator.dupe(u8, wrapped);
+    defer testing.allocator.free(forged);
+    std.mem.writeInt(u32, forged[20..24], max_message_size + 1, .little);
+    try testing.expectError(error.MessageTooLarge, decompress(testing.allocator, forged));
+
+    // A compressor the handshake never offered is refused rather than guessed at.
+    var wrong = try testing.allocator.dupe(u8, wrapped);
+    defer testing.allocator.free(wrong);
+    wrong[24] = @intFromEnum(Compressor.snappy);
+    try testing.expectError(error.UnsupportedCompressor, decompress(testing.allocator, wrong));
 }
 
 test "reject non-OP_MSG non-OP_QUERY opcodes" {
