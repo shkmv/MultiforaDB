@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	244 pass	55 fail	188 skip	175 files	0 errored
+total	243 pass	56 fail	188 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -80,7 +80,7 @@ client-bulkWrite-update-pipeline.json	0	0	2
 client-bulkWrite-update-rawdata.json	0	0	2
 client-bulkWrite-update-validation.json	0	0	3
 client-bulkWrite-updateOne-sort.json	0	0	1
-count-collation.json	1	0	1
+count-collation.json	0	1	1
 count-empty.json	2	0	1
 count-rawdata.json	0	0	2
 count.json	4	0	3
@@ -198,7 +198,7 @@ updateOne-validation.json	1	0	0
 updateOne.json	4	0	0
 
 # every non-passing case, with its reason
-aggregate-collation.json	FAIL	Aggregate with collation	aggregate: expected 1 elements, got 0
+aggregate-collation.json	FAIL	Aggregate with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 aggregate-let.json	SKIP	Aggregate with let option	needs server >= 5.0
 aggregate-let.json	FAIL	Aggregate with let option unsupported (server-side error)	aggregate: expected an error, the operation succeeded
 aggregate-let.json	SKIP	Aggregate to collection with let option	needs server >= 5.0
@@ -210,8 +210,8 @@ aggregate-write-readPreference.json	SKIP	Aggregate with $out includes read prefe
 aggregate-write-readPreference.json	SKIP	Aggregate with $merge includes read preference for 5.0+ server	needs server >= 5.0
 aggregate.json	SKIP	aggregate with a document comment - pre 4.4	needs server <= 4.2.99
 aggregate.json	SKIP	aggregate with comment does not set comment on getMore - pre 4.4	needs server <= 4.3.99
-bulkWrite-collation.json	FAIL	BulkWrite with delete operations and collation	bulkWrite.deletedCount: expected 4, got 0
-bulkWrite-collation.json	FAIL	BulkWrite with update operations and collation	bulkWrite.matchedCount: expected 6, got 2
+bulkWrite-collation.json	FAIL	BulkWrite with delete operations and collation	MongoBulkWriteError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
+bulkWrite-collation.json	FAIL	BulkWrite with update operations and collation	MongoBulkWriteError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 bulkWrite-comment.json	SKIP	BulkWrite with comment - pre 4.4	needs server <= 4.2.99
 bulkWrite-delete-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 bulkWrite-deleteMany-hint-unacknowledged.json	SKIP	Unacknowledged deleteMany with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
@@ -274,6 +274,7 @@ client-bulkWrite-update-validation.json	SKIP	client bulkWrite replaceOne prohibi
 client-bulkWrite-update-validation.json	SKIP	client bulkWrite updateOne requires atomic modifiers	runner: operation clientBulkWrite
 client-bulkWrite-update-validation.json	SKIP	client bulkWrite updateMany requires atomic modifiers	runner: operation clientBulkWrite
 client-bulkWrite-updateOne-sort.json	SKIP	*	needs server >= 8.0
+count-collation.json	FAIL	Count documents with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 count-collation.json	SKIP	Deprecated count with collation	runner: operation count
 count-empty.json	SKIP	Deprecated count with empty collection	runner: operation count
 count-rawdata.json	SKIP	Deprecated count with rawData option	needs server >= 8.2.0
@@ -295,7 +296,7 @@ db-aggregate-write-readPreference.json	SKIP	Database-level aggregate with $merge
 db-aggregate-write-readPreference.json	FAIL	Database-level aggregate with $merge omits read preference for pre-5.0 server	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
 db-aggregate.json	FAIL	Aggregate with $listLocalSessions	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
 db-aggregate.json	FAIL	Aggregate with $listLocalSessions and allowDiskUse	MongoServerError: Unrecognized pipeline stage name: '$listLocalSessions'
-deleteMany-collation.json	FAIL	DeleteMany when many documents match with collation	deleteMany.deletedCount: expected 2, got 0
+deleteMany-collation.json	FAIL	DeleteMany when many documents match with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 deleteMany-comment.json	SKIP	deleteMany with comment - pre 4.4	needs server <= 4.2.99
 deleteMany-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 deleteMany-hint-unacknowledged.json	SKIP	Unacknowledged deleteMany with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
@@ -303,7 +304,7 @@ deleteMany-hint-unacknowledged.json	SKIP	Unacknowledged deleteMany with hint doc
 deleteMany-let.json	SKIP	deleteMany with let option	needs server >= 5.0
 deleteMany-let.json	FAIL	deleteMany with let option unsupported (server-side error)	deleteMany: error message "$expr is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimple" does not contain "'delete.let' is an unknown field"
 deleteMany-rawdata.json	SKIP	deleteMany with rawData option	needs server >= 8.2.0
-deleteOne-collation.json	FAIL	DeleteOne when many documents matches with collation	deleteOne.deletedCount: expected 1, got 0
+deleteOne-collation.json	FAIL	DeleteOne when many documents matches with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 deleteOne-comment.json	SKIP	deleteOne with comment - pre 4.4	needs server <= 4.2.99
 deleteOne-errorResponse.json	SKIP	delete operations support errorResponse assertions	runner: failPoint
 deleteOne-hint-serverError.json	SKIP	*	needs server <= 4.3.3
@@ -312,7 +313,7 @@ deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint docum
 deleteOne-let.json	SKIP	deleteOne with let option	needs server >= 5.0
 deleteOne-let.json	FAIL	deleteOne with let option unsupported (server-side error)	deleteOne: error message "$expr is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimple" does not contain "'delete.let' is an unknown field"
 deleteOne-rawdata.json	SKIP	deleteOne with rawData option	needs server >= 8.2.0
-distinct-collation.json	FAIL	Distinct with a collation	distinct: expected 1 elements, got 2
+distinct-collation.json	FAIL	Distinct with a collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 distinct-comment.json	SKIP	distinct with document comment	needs server >= 4.4.14
 distinct-comment.json	FAIL	distinct with document comment - pre 4.4, server error	distinct: expected an error, the operation succeeded
 distinct-hint.json	SKIP	*	needs server >= 7.1.0
@@ -325,7 +326,7 @@ estimatedDocumentCount.json	SKIP	estimatedDocumentCount errors correctly--comman
 estimatedDocumentCount.json	SKIP	estimatedDocumentCount errors correctly--socket error	runner: failPoint
 estimatedDocumentCount.json	FAIL	estimatedDocumentCount works correctly on views	estimatedDocumentCount: expected 2, got 0
 find-allowdiskuse-serverError.json	SKIP	*	needs server <= 4.3.0
-find-collation.json	FAIL	Find with a collation	find: expected 1 elements, got 0
+find-collation.json	FAIL	Find with a collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 find-comment.json	FAIL	find with string comment	find[0]: unexpected extra keys ["x"]
 find-comment.json	FAIL	find with document comment	find[0]: unexpected extra keys ["x"]
 find-comment.json	SKIP	find with document comment - pre 4.4	needs server <= 4.2.99
@@ -333,7 +334,7 @@ find-comment.json	SKIP	find with comment does not set comment on getMore - pre 4
 find-let.json	SKIP	Find with let option	needs server >= 5.0
 find-let.json	FAIL	Find with let option unsupported (server-side error)	find: expected an error, the operation succeeded
 find-rawdata.json	SKIP	Find with rawData option	needs server >= 8.2.0
-findOneAndDelete-collation.json	FAIL	FindOneAndDelete when one document matches with collation	findOneAndDelete: expected a document, got null
+findOneAndDelete-collation.json	FAIL	FindOneAndDelete when one document matches with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 findOneAndDelete-comment.json	SKIP	findOneAndDelete with comment - pre 4.4	needs server <= 4.2.99
 findOneAndDelete-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 findOneAndDelete-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndDelete with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
@@ -341,7 +342,7 @@ findOneAndDelete-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndDelete w
 findOneAndDelete-let.json	SKIP	findOneAndDelete with let option	needs server >= 5.0
 findOneAndDelete-let.json	FAIL	findOneAndDelete with let option unsupported (server-side error)	findOneAndDelete: error message "$expr is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimple" does not contain "field 'let' is an unknown field"
 findOneAndDelete-rawdata.json	SKIP	findOneAndDelete with rawData option	needs server >= 8.2.0
-findOneAndReplace-collation.json	FAIL	FindOneAndReplace when one document matches with collation returning the document after modification	findOneAndReplace: expected a document, got null
+findOneAndReplace-collation.json	FAIL	FindOneAndReplace when one document matches with collation returning the document after modification	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 findOneAndReplace-comment.json	SKIP	findOneAndReplace with comment - pre 4.4	needs server <= 4.2.99
 findOneAndReplace-dots_and_dollars.json	SKIP	Replacing document with dollar-prefixed key in embedded doc on 5.0+ server	needs server >= 5.0
 findOneAndReplace-dots_and_dollars.json	FAIL	Replacing document with dollar-prefixed key in embedded doc on pre-5.0 server yields server-side error	findOneAndReplace: expected an error, the operation succeeded
@@ -351,7 +352,7 @@ findOneAndReplace-hint-unacknowledged.json	SKIP	Unacknowledged findOneAndReplace
 findOneAndReplace-let.json	SKIP	findOneAndReplace with let option	needs server >= 5.0
 findOneAndReplace-let.json	FAIL	findOneAndReplace with let option unsupported (server-side error)	findOneAndReplace: error message "$expr is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimple" does not contain "field 'let' is an unknown field"
 findOneAndReplace-rawdata.json	SKIP	findOneAndReplace with rawData option	needs server >= 8.2.0
-findOneAndUpdate-collation.json	FAIL	FindOneAndUpdate when many documents match with collation returning the document before modification	findOneAndUpdate: expected a document, got null
+findOneAndUpdate-collation.json	FAIL	FindOneAndUpdate when many documents match with collation returning the document before modification	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 findOneAndUpdate-comment.json	SKIP	findOneAndUpdate with comment - pre 4.4	needs server <= 4.2.99
 findOneAndUpdate-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
 findOneAndUpdate-dots_and_dollars.json	SKIP	Updating document to set top-level dotted key on 5.0+ server	needs server >= 5.0
@@ -374,7 +375,7 @@ insertOne-dots_and_dollars.json	FAIL	Inserting document with top-level dollar-pr
 insertOne-dots_and_dollars.json	FAIL	Inserting document with dollar-prefixed key in _id yields server-side error	insertOne: expected an error, the operation succeeded
 insertOne-errorResponse.json	SKIP	insert operations support errorResponse assertions	runner: failPoint
 insertOne-rawdata.json	SKIP	insertOne with rawData option	needs server >= 8.2.0
-replaceOne-collation.json	FAIL	ReplaceOne when one document matches with collation	replaceOne.matchedCount: expected 1, got 0
+replaceOne-collation.json	FAIL	ReplaceOne when one document matches with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 replaceOne-comment.json	SKIP	ReplaceOne with comment - pre 4.4	needs server <= 4.2.99
 replaceOne-dots_and_dollars.json	SKIP	Replacing document with dollar-prefixed key in embedded doc on 5.0+ server	needs server >= 5.0
 replaceOne-dots_and_dollars.json	FAIL	Replacing document with dollar-prefixed key in embedded doc on pre-5.0 server yields server-side error	replaceOne: expected an error, the operation succeeded
@@ -382,7 +383,7 @@ replaceOne-let.json	SKIP	ReplaceOne with let option	needs server >= 5.0
 replaceOne-let.json	FAIL	ReplaceOne with let option unsupported (server-side error)	replaceOne: error message "$expr is a MongoDB query operator this server does not implement. It is refused rather than answered, because an unimple" does not contain "'update.let' is an unknown field"
 replaceOne-rawdata.json	SKIP	ReplaceOne with rawData option	needs server >= 8.2.0
 replaceOne-sort.json	SKIP	ReplaceOne with sort option	needs server >= 8.0
-updateMany-collation.json	FAIL	UpdateMany when many documents match with collation	updateMany.matchedCount: expected 2, got 1
+updateMany-collation.json	FAIL	UpdateMany when many documents match with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 updateMany-comment.json	SKIP	UpdateMany with comment - pre 4.4	needs server <= 4.2.99
 updateMany-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
 updateMany-dots_and_dollars.json	SKIP	Updating document to set top-level dotted key on 5.0+ server	needs server >= 5.0
@@ -391,7 +392,7 @@ updateMany-dots_and_dollars.json	SKIP	Updating document to set dotted key in emb
 updateMany-let.json	SKIP	updateMany with let option	needs server >= 5.0
 updateMany-let.json	FAIL	updateMany with let option unsupported (server-side error)	updateMany: expected an error, the operation succeeded
 updateMany-rawdata.json	SKIP	updateMany with rawData option	needs server >= 8.2.0
-updateOne-collation.json	FAIL	UpdateOne when one document matches with collation	updateOne.matchedCount: expected 1, got 0
+updateOne-collation.json	FAIL	UpdateOne when one document matches with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 updateOne-comment.json	SKIP	UpdateOne with comment - pre 4.4	needs server <= 4.2.99
 updateOne-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
 updateOne-dots_and_dollars.json	SKIP	Updating document to set top-level dotted key on 5.0+ server	needs server >= 5.0

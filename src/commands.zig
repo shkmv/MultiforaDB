@@ -896,6 +896,19 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             return reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
         }
     }
+    // **Collation, refused unless it asks for what this server already does.**
+    // It used to be accepted and ignored on every command: `{locale: "en_US",
+    // strength: 2}` answered `ok` and compared bytes, so a client asking for
+    // case-insensitive matching got case-sensitive results and was told nothing.
+    // That is the exact shape amendment A6 exists for, and it is refused here --
+    // in the one place that sees every command -- rather than in the eight
+    // handlers that take the option.
+    //
+    // `{locale: "simple"}` *is* byte comparison, which is what every comparison
+    // in this server does, so it is accepted and changes nothing. Anything else
+    // is a promise the comparator, the sort and the index key encoder would all
+    // have to keep.
+    if (try refuse_collation(msg, reply)) return;
     if (try take_gossiped_time(ctx, msg, reply)) return;
     if (try reject_bad_read_concern(ctx, msg, reply, cmd)) return;
     if (try reject_bad_session_fields(msg, reply, cmd)) return;
@@ -1325,6 +1338,82 @@ fn reply_failed(reply: *const wire.Reply) bool {
     }
     if (bson.get_pair(reply.pairs.items, "writeErrors")) |we| {
         if (we == .array and we.array.len > 0) return true;
+    }
+    return false;
+}
+
+/// Whether a `collation` was refused. Absent, or `{locale: "simple"}` with
+/// nothing else, is fine; everything else is a construct this server does not
+/// implement and says so.
+fn refuse_collation(msg: *wire.Message, reply: *wire.Reply) !bool {
+    if (msg.body.get("collation")) |v| {
+        if (try refuse_collation_spec(v, reply)) return true;
+    }
+    // **Three commands carry it per statement rather than per command**, and a
+    // check that only read the top level would refuse `find` while `update` went
+    // on quietly ignoring the same option -- a half-refusal, which is worse than
+    // either whole, because a client cannot learn the rule from it.
+    for ([_][]const u8{ "updates", "deletes", "indexes" }) |field| {
+        const stmts = switch (msg.body.get(field) orelse continue) {
+            .array => |a| a,
+            else => continue, // the handler owns the type error for its own field
+        };
+        for (stmts) |stmt| {
+            const doc = switch (stmt) {
+                .doc => |d| d,
+                else => continue,
+            };
+            for (doc) |pair| {
+                if (!std.mem.eql(u8, pair.key, "collation")) continue;
+                if (try refuse_collation_spec(pair.value, reply)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// One `collation` value, wherever it was found.
+fn refuse_collation_spec(value: bson.Value, reply: *wire.Reply) !bool {
+    const spec = switch (value) {
+        .doc => |d| d,
+        else => |v| {
+            try wrong_type_dynamic(reply, "collation", v, "object");
+            return true;
+        },
+    };
+    var simple = false;
+    for (spec) |pair| {
+        if (std.mem.eql(u8, pair.key, "locale")) {
+            const locale = str_arg(pair.value) orelse "";
+            simple = std.mem.eql(u8, locale, "simple");
+            if (!simple) {
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "collation locale '{s}' is not implemented by this server. Only 'simple' is, " ++
+                        "which is byte comparison -- the ordering every read here already uses. A " ++
+                        "locale is refused rather than ignored, because a client that asks for one " ++
+                        "and is given byte comparison is given a different answer than it asked for.",
+                    .{locale},
+                );
+                try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+                return true;
+            }
+            continue;
+        }
+        // `strength`, `caseLevel`, `numericOrdering` and the rest all change the
+        // ordering, so none of them can ride along with `simple` unremarked.
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "collation field '{s}' is not implemented by this server; it is refused rather " ++
+                "than ignored, because every one of them changes the ordering a read answers with.",
+            .{pair.key},
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+        return true;
+    }
+    if (!simple) {
+        try bad_value(reply, "a collation must name a locale, and 'simple' is the only one implemented");
+        return true;
     }
     return false;
 }
@@ -15055,4 +15144,105 @@ test "a pipeline-style update refuses what it cannot be written out of" {
     });
     try testing.expectEqual(@as(usize, 1), xs.len);
     try testing.expectEqual(@as(i32, 1), xs[0].int32);
+}
+
+test "a collation is refused wherever it is carried, and 'simple' is not" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "col", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
+    });
+
+    const simple = bson.Value{ .doc = &.{.{ .key = "locale", .value = .{ .string = "simple" } }} };
+    const en_us = bson.Value{ .doc = &.{.{ .key = "locale", .value = .{ .string = "en_US" } }} };
+    // `simple` plus anything is not `simple`: every other field changes the
+    // ordering, so it cannot ride along on the one locale that changes nothing.
+    const strength = bson.Value{ .doc = &.{
+        .{ .key = "locale", .value = .{ .string = "simple" } },
+        .{ .key = "strength", .value = .{ .int32 = 2 } },
+    } };
+    const no_locale = bson.Value{ .doc = &.{} };
+
+    // Top level, on a command that takes one.
+    const bad_value_code: i32 = @intFromEnum(ErrorCode.bad_value);
+    for ([_]struct { spec: bson.Value, code: ?i32 }{
+        .{ .spec = simple, .code = null },
+        .{ .spec = en_us, .code = bad_value_code },
+        .{ .spec = strength, .code = bad_value_code },
+        .{ .spec = no_locale, .code = bad_value_code },
+        .{ .spec = .{ .int32 = 5 }, .code = @intFromEnum(ErrorCode.type_mismatch) },
+    }) |c| {
+        try testing.expectEqual(c.code, try run_for_code(&ctx, "find", .{ .string = "col" }, &.{
+            .{ .key = "filter", .value = .{ .doc = &.{} } },
+            .{ .key = "collation", .value = c.spec },
+        }));
+    }
+
+    // **And per statement**, which is where `update`, `delete` and
+    // `createIndexes` carry it. These went on being ignored after the top-level
+    // check landed, which is the half-refusal this test exists to prevent.
+    for ([_]struct { spec: bson.Value, code: ?i32 }{
+        .{ .spec = simple, .code = null },
+        .{ .spec = en_us, .code = bad_value_code },
+    }) |c| {
+        const updates = [_]bson.Value{.{ .doc = &.{
+            .{ .key = "q", .value = .{ .doc = &.{} } },
+            .{ .key = "u", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+                .{ .key = "y", .value = .{ .int32 = 1 } },
+            } } }} } },
+            .{ .key = "collation", .value = c.spec },
+        } }};
+        try testing.expectEqual(c.code, try run_for_code(&ctx, "update", .{ .string = "col" }, &.{
+            .{ .key = "updates", .value = .{ .array = &updates } },
+        }));
+
+        const deletes = [_]bson.Value{.{ .doc = &.{
+            .{ .key = "q", .value = .{ .doc = &.{} } },
+            .{ .key = "limit", .value = .{ .int32 = 0 } },
+            .{ .key = "collation", .value = c.spec },
+        } }};
+        try testing.expectEqual(c.code, try run_for_code(&ctx, "delete", .{ .string = "col" }, &.{
+            .{ .key = "deletes", .value = .{ .array = &deletes } },
+        }));
+    }
+
+    // A second statement's collation is reached too -- a loop that checked only
+    // the first element would pass every case above.
+    const mixed = [_]bson.Value{
+        .{ .doc = &.{
+            .{ .key = "q", .value = .{ .doc = &.{} } },
+            .{ .key = "u", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+                .{ .key = "y", .value = .{ .int32 = 1 } },
+            } } }} } },
+        } },
+        .{ .doc = &.{
+            .{ .key = "q", .value = .{ .doc = &.{} } },
+            .{ .key = "u", .value = .{ .doc = &.{.{ .key = "$set", .value = .{ .doc = &.{
+                .{ .key = "z", .value = .{ .int32 = 1 } },
+            } } }} } },
+            .{ .key = "collation", .value = en_us },
+        } },
+    };
+    try testing.expectEqual(@as(?i32, bad_value_code), try run_for_code(&ctx, "update", .{ .string = "col" }, &.{
+        .{ .key = "updates", .value = .{ .array = &mixed } },
+    }));
+
+    const indexes = [_]bson.Value{.{ .doc = &.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "name", .value = .{ .string = "a_ci" } },
+        .{ .key = "collation", .value = en_us },
+    } }};
+    try testing.expectEqual(@as(?i32, bad_value_code), try run_for_code(&ctx, "createIndexes", .{ .string = "col" }, &.{
+        .{ .key = "indexes", .value = .{ .array = &indexes } },
+    }));
+
+    // A command with no collation at all is untouched by any of this.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "find", .{ .string = "col" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+    }));
 }
