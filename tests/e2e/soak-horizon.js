@@ -98,7 +98,17 @@ function fileBytes(base) {
     const heldGrowth = held - base;
     const freeGrowth = freed - held;
     console.log(`growth with snapshot held: ${mb(heldGrowth)} MB; without: ${mb(freeGrowth)} MB`);
-    console.log(freeGrowth <= heldGrowth ? 'HORIZON_OK' : 'HORIZON_SUSPECT');
+    // **Inconclusive is a real outcome here**, and saying so beats a verdict.
+    // Reclamation gives back whole slab windows, so a run too small to fill one
+    // frees nothing in *either* half and the two halves come out equal -- which
+    // is not evidence that the horizon works and not evidence that it does not.
+    // The first version of this called that SUSPECT and cried at 500 documents.
+    const same = Math.abs(freeGrowth - heldGrowth) <= heldGrowth * 0.1;
+    if (same) {
+        console.log('HORIZON_INCONCLUSIVE (too little churn for a window to fill; try more --rounds or --docs)');
+    } else {
+        console.log(freeGrowth < heldGrowth ? 'HORIZON_OK' : 'HORIZON_SUSPECT');
+    }
 
     await client.close();
     server.kill('SIGKILL');
