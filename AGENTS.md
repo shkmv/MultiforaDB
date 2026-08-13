@@ -30,7 +30,8 @@ summary a new session needs before it can read anything else usefully):
 | M5 change streams | done — `src/feed.zig`, `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`; the upstream suite at 20 pass / 0 fail |
 | M6 admin/ops commands | done — `tests/spec/admin/`, `tests/e2e/mongosh-smoke.js` |
 | M7 auth | done — `src/scram.zig`, `src/auth.zig`, `tests/e2e/auth.js` 23/23. Authentication only: roles are refused rather than stored unenforced |
-| M8-M9 collation, compression | not started, and refused honestly rather than half-answered |
+| M8 collation | done — refused in the dispatch, top level and per statement. `{locale: "simple"}` is accepted because it is the byte comparison this server already does; every other locale and every other field is refused. Before this it was accepted and silently ignored |
+| M9 compression | done — `src/wire.zig` OP_COMPRESSED + zlib, negotiated in `hello`, applied in `src/server.zig` so no command handler knows about it. snappy/zstd refused |
 
 A construct this server does not implement is **refused**, never answered
 with an empty result — amendment A6, and the reason several corpora exist.

@@ -47,7 +47,8 @@ mongosh --port 27017
 ## Features
 
 - **Wire protocol**: OP_MSG (2013) plus legacy OP_QUERY/OP_REPLY (2004/2001)
-  for the driver handshake; hello/isMaster with `maxWireVersion: 9`, so
+  for the driver handshake, and OP_COMPRESSED (2012) with zlib, negotiated in
+  `hello` and unwrapped before the dispatch sees a message; hello/isMaster with `maxWireVersion: 9`, so
   modern drivers (Node, Python, mongosh) connect without workarounds.
 - **BSON**: full parse/serialize round-trip for all common types
   (including binary, regex, timestamps, ObjectId), canonical MongoDB
@@ -113,7 +114,7 @@ mongosh --port 27017
 ```
 src/
   bson.zig     BSON parse/serialize, ObjectId, canonical comparison order
-  wire.zig     OP_MSG/OP_QUERY framing, message + reply builders
+  wire.zig     OP_MSG/OP_QUERY/OP_COMPRESSED framing, message + reply builders
   commands.zig command dispatch (hello, CRUD, aggregate, admin, indexes)
   server.zig   TCP accept loop, per-connection handlers, TTL sweep monitor
   db.zig       in-memory engine: db → collection → _id → document maps
@@ -248,7 +249,17 @@ and removed.
   - `count` inside a transaction is refused, as mongod refuses it;
     `atClusterTime` is refused, since this server cannot reconstruct an
     arbitrary past instant.
-- Collation beyond the simple locale; compression (OP_COMPRESSED)
+- Collation beyond the `simple` locale. `{locale: "simple"}` is accepted --
+  it is the byte comparison every read here already uses -- and every other
+  locale is **refused**, as is any other collation field (`strength`,
+  `caseLevel`, ...) even alongside `simple`. This is checked wherever a
+  collation is carried, including per statement in `update`, `delete` and
+  `createIndexes`. It used to be accepted and ignored, which gave a client
+  asking for case-insensitive matching a case-sensitive answer and no sign
+  that anything had been dropped.
+- snappy and zstd compression. OP_COMPRESSED itself is implemented with zlib,
+  negotiated in the handshake; a client offering only snappy or zstd is told
+  `compression: []` and talks in plain OP_MSG.
 - Tailable/awaitData cursors, which need capped collections; a tailable
   `find` is rejected, exactly as MongoDB rejects one on a non-capped
   collection
