@@ -216,22 +216,24 @@ detect. Several of these refusals exist because the silent version was found
 and removed.
 
 - Authentication (SCRAM) — run without credentials
-- **Transactions are optimistic, not snapshot-isolated.** They are real —
-  writes are invisible until `commitTransaction` and gone on
+- **Transactions are optimistic, and snapshot-isolated within a window.** They
+  are real — writes are invisible until `commitTransaction` and gone on
   `abortTransaction`, they land together across collections, and a transaction
-  reads its own unapplied writes. But there is no MVCC underneath, so:
+  reads its own unapplied writes. What differs from MongoDB:
   - **reads are repeatable, within a window.** A transaction takes a snapshot
     when it opens and reads as of it, so a commit by someone else is invisible
     to it. `readConcern: "snapshot"` is accepted for the same reason. The window
     is bounded and lives in memory, so a snapshot whose history has been
     forgotten answers `SnapshotTooOld` (239) rather than the present -- and a
     snapshot at a client-chosen `atClusterTime` is still refused.
-  - **conflicts are refused rather than resolved.** Every committed document a
-    transaction matched is remembered; if one changed by commit time, the
-    commit answers WriteConflict — where mongod, holding a snapshot, commits.
-    That is stricter than MongoDB and safe only because the reply carries
-    `errorLabels: ["TransientTransactionError"]`, which is what makes a driver
-    retry the transaction instead of handing the error to the application.
+  - **a write-write conflict is answered at the write**, as mongod answers it:
+    a second transaction writing a document the first has not committed gets
+    WriteConflict with a `TransientTransactionError` label, and its next command
+    says the transaction is over. A *read*-write conflict is still judged at the
+    commit and is stricter than MongoDB's — a transaction that merely read a
+    document someone else changed is refused where mongod commits. Safe for the
+    same reason: the label is what makes a driver retry the whole transaction
+    rather than hand the error to the application.
   - **an error inside a transaction ends it**, as mongod does: the next command
     answers NoSuchTransaction with a transient label. A duplicate `_id` is
     reported on the statement that caused it.
@@ -247,10 +249,6 @@ and removed.
 - Query operators `$expr`, `$where`, `$text`, `$jsonSchema`, the `$bits*`
   family and the geo family — all refused with a sentence saying so. `$type`
   and `$mod` used to be on this list and are implemented
-- `readConcern: "snapshot"` is refused: there is no MVCC to take a snapshot
-  from, and serving an ordinary read under that name would be a lie. It is
-  four deliberate reds in `tests/spec/concerns/`, which that corpus's README
-  explains
 - `$mod` does not see `decimal128` values — the format is stored and compared
   but never decoded
 
