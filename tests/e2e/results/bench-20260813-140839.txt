@@ -1,0 +1,36 @@
+# multiforadb vs MongoDB benchmark
+# date: 2026-08-13T11:10:17Z  git: c22ce2f
+# args: size=1g doc-size=16k wc=j clients=1 4 8 16 32 per-client=2000
+# reproduce: bash tests/e2e/bench-run.sh 1g 16k "1 4 8 16 32"
+
+[main]
+insertOne (sequential) ×200	0.24 ms	5.2 ms
+bulk insert throughput	458.9 MB/s	666.9 MB/s
+docs loaded	65,536	65,536
+createIndex({k: 1})	27.0 ms	101.4 ms
+countDocuments({})	3.2 ms	13.8 ms
+findOne({_id: <ObjectId>})	0.77 ms	0.73 ms
+findOne({k: 500}) (indexed)	0.32 ms	1.4 ms
+find({p: {$gte,$lt}}).count() (scan)	13.9 ms	15.7 ms
+find({}).sort({_id:-1}).limit(20)	2.3 ms	2.1 ms
+find({}, {proj}).limit(1000)	3.6 ms	4.5 ms
+aggregate $group by k	8.9 ms	16.8 ms
+updateOne({_id}) ×50	0.23 ms	0.29 ms
+updateMany({k: 7}, {$inc})	2.9 ms	6.2 ms
+deleteOne({_id}) + insertOne	0.90 ms	4.8 ms
+node client RSS	161 MB	154 MB
+
+[concurrency]
+clients	1	7406	198	37.4x
+clients	4	18565	431	43.1x
+clients	8	24611	828	29.7x
+clients	16	26963	1827	14.8x
+clients	32	25116	3605	7.0x
+
+[meta]
+mfdb_rss_mb	1071
+md_rss_mb	1500
+mfdb_reopen	0.3s
+md_reopen	1.3s
+mfdb_disk_mb	833MB
+md_disk_mb	107MB

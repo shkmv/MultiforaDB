@@ -23,12 +23,26 @@ TMP=$(mktemp -d /tmp/bench-run.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
 
 # ---- main suite ----------------------------------------------------------
-bash tests/e2e/compare-run.sh "$SIZE" "$DOC" > "$TMP/compare.out" 2>&1
-if [ $? -ne 0 ]; then
-  echo "main suite failed — see $TMP/compare.out" >&2
-  tail -20 "$TMP/compare.out" >&2
-  exit 1
-fi
+# **Repeated, and the report is the median.** One run of this suite cannot tell
+# a 20% change from the machine: measured on an unchanged binary, the same read
+# metrics moved -41%, -31% and -29% between two consecutive runs, which is
+# larger than any regression worth chasing. A single number here was therefore
+# not a measurement but a coin flip, and two milestones' worth of comparisons
+# rested on one. Three runs, median per metric, and the spread printed beside
+# it so a reader can see when the number is not to be trusted.
+REPEAT="${REPEAT:-3}"
+for r in $(seq 1 "$REPEAT"); do
+  echo "### main suite, run $r of $REPEAT" >&2
+  bash tests/e2e/compare-run.sh "$SIZE" "$DOC" > "$TMP/compare.$r.out" 2>&1
+  if [ $? -ne 0 ]; then
+    echo "main suite failed — see $TMP/compare.$r.out" >&2
+    tail -20 "$TMP/compare.$r.out" >&2
+    exit 1
+  fi
+  cp /tmp/mongo-cmp/mfdb-report.txt "$TMP/mfdb.$r.txt"
+  cp /tmp/mongo-cmp/mongo-report.txt "$TMP/mongo.$r.txt"
+done
+cp "$TMP/compare.$REPEAT.out" "$TMP/compare.out"
 
 # ---- concurrent durable writes --------------------------------------------
 echo "### concurrent durable insertOne (clients: $CLIENTS)" >&2
@@ -71,8 +85,8 @@ kill -9 $MD_PID $MFDB_PID 2>/dev/null; wait 2>/dev/null
   echo "# args: size=$SIZE doc-size=$DOC wc=j clients=$CLIENTS per-client=$PER_CLIENT"
   echo "# reproduce: bash tests/e2e/bench-run.sh $SIZE $DOC \"$CLIENTS\""
   echo
-  echo "[main]"
-  node -e '
+  echo "[main]  (median of $REPEAT runs; ±n% is the multiforadb spread across them)"
+  BENCH_REPEAT="$REPEAT" BENCH_TMP="$TMP" node -e '
     const fs = require("fs");
     const read = (p) => {
       const m = {};
@@ -82,13 +96,40 @@ kill -9 $MD_PID $MFDB_PID 2>/dev/null; wait 2>/dev/null
       }
       return m;
     };
-    const a = read("/tmp/mongo-cmp/mfdb-report.txt");
-    const b = read("/tmp/mongo-cmp/mongo-report.txt");
+    // Median across the repeats, and the spread of the multiforadb column, so a
+    // metric whose runs disagree says so in the report rather than in whoever
+    // reads it next.
+    const num = (v) => { const m = String(v).match(/-?[0-9.]+/); return m ? Number(m[0]) : null; };
+    const medianOf = (dir, prefix, n) => {
+      const runs = [];
+      for (let i = 1; i <= n; i++) runs.push(read(`${dir}/${prefix}.${i}.txt`));
+      const out = {}, spread = {};
+      for (const k of Object.keys(runs[0])) {
+        const vals = runs.map((r) => r[k]).filter((v) => v !== undefined);
+        const nums = vals.map(num).filter((v) => v !== null).sort((x, y) => x - y);
+        if (!nums.length) { out[k] = vals[0] ?? "—"; continue; }
+        const mid = nums[Math.floor(nums.length / 2)];
+        out[k] = vals.find((v) => num(v) === mid) ?? vals[0];
+        spread[k] = nums.length > 1 && nums[0] !== 0
+          ? Math.round(((nums[nums.length - 1] - nums[0]) / nums[0]) * 100)
+          : 0;
+      }
+      return { out, spread };
+    };
+    const reps = Number(process.env.BENCH_REPEAT || "1");
+    const dir = process.env.BENCH_TMP;
+    const A = medianOf(dir, "mfdb", reps);
+    const B = medianOf(dir, "mongo", reps);
+    const a = A.out, b = B.out, spread = A.spread;
     const keys = ["insertOne (sequential) ×200","bulk insert throughput","docs loaded","createIndex({k: 1})",
       "countDocuments({})","findOne({_id: <ObjectId>})","findOne({k: 500}) (indexed)","find({p: {$gte,$lt}}).count() (scan)",
       "find({}).sort({_id:-1}).limit(20)","find({}, {proj}).limit(1000)","aggregate $group by k",
       "updateOne({_id}) ×50","updateMany({k: 7}, {$inc})","deleteOne({_id}) + insertOne","node client RSS"];
-    for (const k of keys) console.log(`${k}\t${a[k] || "—"}\t${b[k] || "—"}`);
+    for (const k of keys) {
+      const sp = spread[k];
+      const tail = sp === undefined || sp === 0 ? "" : `\t±${sp}%`;
+      console.log(`${k}\t${a[k] || "—"}\t${b[k] || "—"}${tail}`);
+    }
   '
   echo
   echo "[concurrency]"
