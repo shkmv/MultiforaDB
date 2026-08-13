@@ -39,6 +39,10 @@ pub const Context = struct {
     /// authentication is scoped to.
     auth_required: bool = false,
     authenticated: bool = false,
+    /// What this connection agreed to compress with in the handshake, if
+    /// anything. Per connection, because that is what the negotiation is scoped
+    /// to.
+    compressor: ?wire.Compressor = null,
     /// The in-flight SCRAM exchange, if one has started.
     conversation: auth_mod.Conversation = .{},
     read_snapshot: ?struct {
@@ -1736,13 +1740,45 @@ fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
     // leaned on 8 as a second line of defence that never existed.
 }
 
-fn cmd_hello(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+fn cmd_hello(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try add_server_info(ctx, reply);
+    try negotiate_compression(ctx, msg, reply);
     try reply.put_ok();
 }
 
-fn cmd_is_master(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+/// The handshake's compression half. A client offers a list; the reply names the
+/// intersection with what this server can actually *produce*, and the connection
+/// remembers it.
+///
+/// Answering with something this server cannot compress a reply in would be the
+/// worst kind of agreement: the client would send OP_COMPRESSED and get an error
+/// per command. So the intersection is computed against `Compressor.from_name`,
+/// which is the same function the framing uses -- one list, not two that drift.
+fn negotiate_compression(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const offered = switch (msg.body.get("compression") orelse return) {
+        .array => |a| a,
+        else => return,
+    };
+    var agreed: std.ArrayListUnmanaged(bson.Value) = .empty;
+    for (offered) |v| {
+        const name = str_arg(v) orelse continue;
+        const codec = wire.Compressor.from_name(name) orelse continue;
+        // `noop` is a real MongoDB compressor and a useless one: agreeing to it
+        // would wrap every message for nothing. It is recognised so a client that
+        // offers only it gets an honest empty list rather than a mismatch.
+        if (codec == .noop) continue;
+        if (ctx.compressor == null) ctx.compressor = codec;
+        try agreed.append(reply.arena_alloc(), .{ .string = try reply.arena_alloc().dupe(u8, name) });
+    }
+    // Always present when the client asked, even empty: an absent field and an
+    // empty list mean the same thing to a driver, and the empty one says the
+    // negotiation happened.
+    try reply.put("compression", .{ .array = agreed.items });
+}
+
+fn cmd_is_master(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try add_server_info(ctx, reply);
+    try negotiate_compression(ctx, msg, reply);
     try reply.put("ismaster", .{ .bool = true });
     try reply.put("helloOk", .{ .bool = true });
     try reply.put_ok();

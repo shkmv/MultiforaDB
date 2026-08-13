@@ -194,9 +194,29 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
             return;
         };
 
-        var msg = wire.Message.parse(server.gpa, msg_buf.items) catch |err| {
+        // **OP_COMPRESSED is unwrapped here and nowhere else.** Everything above
+        // this line sees an ordinary OP_MSG, which is the point: compression is a
+        // property of the transport, and a dispatch that had to know about it
+        // would be a dispatch that could forget.
+        var unwrapped: ?[]u8 = null;
+        defer if (unwrapped) |u| server.gpa.free(u);
+        const request = blk: {
+            if (msg_buf.items.len < 16) break :blk msg_buf.items;
+            const op: i32 = std.mem.readInt(i32, msg_buf.items[12..16], .little);
+            if (op != wire.op_code_compressed) break :blk msg_buf.items;
+            const plain = wire.decompress(server.gpa, msg_buf.items) catch |err| {
+                std.debug.print("multiforadb: undecompressable request on conn {d}: {s}\n", .{
+                    connection_id, @errorName(err),
+                });
+                return;
+            };
+            unwrapped = plain;
+            break :blk plain;
+        };
+
+        var msg = wire.Message.parse(server.gpa, request) catch |err| {
             // Unparseable request: close the connection.
-            const op: i32 = if (msg_buf.items.len >= 16) std.mem.readInt(i32, msg_buf.items[12..16], .little) else 0;
+            const op: i32 = if (request.len >= 16) std.mem.readInt(i32, request[12..16], .little) else 0;
             std.debug.print("multiforadb: bad message on conn {d}: {s} (opCode {d})\n", .{
                 connection_id,
                 @errorName(err),
@@ -238,7 +258,19 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
         };
         if (!sending) continue;
         reply_request_id +%= 1;
-        writer.interface.writeAll(out_buf.items) catch |err| {
+        // Compressed only if the handshake agreed to it, and only the reply --
+        // the request's own framing is the client's choice, not ours. A failure
+        // to compress sends the message plain rather than dropping it: the client
+        // reads either, because the opcode says which it got.
+        var compressed: ?[]u8 = null;
+        defer if (compressed) |c| server.gpa.free(c);
+        const to_send = blk: {
+            const codec = ctx.compressor orelse break :blk out_buf.items;
+            const wrapped = wire.compress(server.gpa, out_buf.items, codec) catch break :blk out_buf.items;
+            compressed = wrapped;
+            break :blk wrapped;
+        };
+        writer.interface.writeAll(to_send) catch |err| {
             std.debug.print("multiforadb: write error on conn {d}: {s}\n", .{
                 connection_id,
                 @errorName(err),
