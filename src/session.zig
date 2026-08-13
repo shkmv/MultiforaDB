@@ -588,8 +588,52 @@ pub const Table = struct {
         if (self.used_bytes - s.charged + s.footprint() + need > self.budget_bytes) {
             return error.TooManySessions;
         }
+        // **Another open transaction's intent on this document is a conflict,
+        // now, not at the commit.** This is the check that makes a
+        // write-against-write conflict arrive on the statement that caused it,
+        // which is where mongod raises it from its snapshot -- and it needs no
+        // snapshot, only the knowledge of who else has written to this `_id`
+        // and not yet committed. That knowledge is right here: every open
+        // transaction's buffer is in this table, under this mutex.
+        //
+        // It is in `txn_buffer` rather than in the four call sites so that a
+        // path which learns to buffer a write cannot forget to ask. Only the
+        // document ops are checked: `create` and `create_index` name a
+        // namespace rather than a document, and two transactions creating the
+        // same collection are settled at the commit by the catalog lock.
+        if (op != .create and op != .create_index) {
+            if (self.intent_held_by_other(s, db_name, coll_name, id_enc)) return error.WriteConflict;
+        }
         try s.txn_buffer(self.gpa, op, db_name, coll_name, id_enc, doc);
         self.recharge(s);
+    }
+
+    /// Whether some *other* open transaction has buffered a write to this
+    /// document. Caller holds the table mutex.
+    ///
+    /// Linear in open transactions times their buffered writes, which is the
+    /// shape this table already is: it is capped at `capacity` sessions and
+    /// each transaction is capped by the byte budget, so the walk is bounded by
+    /// construction rather than by hope.
+    fn intent_held_by_other(
+        self: *Table,
+        self_session: *Session,
+        db_name: []const u8,
+        coll_name: []const u8,
+        id_enc: []const u8,
+    ) bool {
+        for (self.map.values()) |other| {
+            if (other == self_session) continue;
+            if (other.txn_state != .open) continue;
+            var it = other.txn_iter();
+            while (it.next()) |e| {
+                if (e.op == .create or e.op == .create_index) continue;
+                if (!std.mem.eql(u8, e.db, db_name)) continue;
+                if (!std.mem.eql(u8, e.coll, coll_name)) continue;
+                if (std.mem.eql(u8, e.id, id_enc)) return true;
+            }
+        }
+        return false;
     }
 
     /// Record one document an open transaction read, charged against the

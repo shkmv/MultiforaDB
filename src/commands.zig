@@ -911,7 +911,15 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // a duplicate key as a `writeErrors` entry beside `ok: 1`, and that is
     // exactly the case the rule exists for.
     if (ctx.txn) |claim| {
-        if (!cmd.transactional and claim.session.txn_state == .open and reply_failed(reply)) {
+        // A write conflict travels as an *error* rather than a reply, so it is
+        // caught here where the claim is still held: `end_retry` runs from the
+        // errdefer below and clears `ctx.txn`, so by the time `execute` renders
+        // the conflict there is no session left to mark. This is what makes the
+        // conflicted transaction's next command NoSuchTransaction.
+        const conflicted = if (result) |_| false else |err| err == error.WriteConflict;
+        if (!cmd.transactional and claim.session.txn_state == .open and
+            (conflicted or reply_failed(reply)))
+        {
             claim.session.txn_state = .aborted;
             ctx.engine.sessions.txn_clear(ctx.io, claim.session);
         }
@@ -1036,15 +1044,40 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
     var failed: ?anyerror = null;
     dispatch(ctx, msg, reply) catch |err| {
-        failed = err;
         // Discard any partial reply -- the client would read the first `ok`
         // field, which may already say 1 -- and answer one clean error.
         reply.pairs.clearRetainingCapacity();
-        reply.put_error(
-            @intFromEnum(ErrorCode.internal_error),
-            "InternalError",
-            "internal error",
-        ) catch {};
+        // **A write conflict is an answer, not a failure.** It travels as an
+        // error because it can be raised from any of the seven places a
+        // transaction buffers a write, and rendering it in each of them is how
+        // one of them ends up not rendering it. mongod's sentence here names
+        // WiredTiger internals, so this one says the thing rather than copying
+        // it -- codes and labels are what a driver reads, and both are exact.
+        //
+        // The transaction is left aborted by the same rule every other error
+        // inside one follows, which is what makes the client's next command
+        // NoSuchTransaction rather than a second conflict.
+        if (err == error.WriteConflict) {
+            put_transient_error(
+                reply,
+                .write_conflict,
+                "WriteConflict",
+                "another transaction has an uncommitted write on this document",
+            ) catch {};
+            if (ctx.txn) |claim| {
+                if (claim.session.txn_state == .open) {
+                    claim.session.txn_state = .aborted;
+                    ctx.engine.sessions.txn_clear(ctx.io, claim.session);
+                }
+            }
+        } else {
+            failed = err;
+            reply.put_error(
+                @intFromEnum(ErrorCode.internal_error),
+                "InternalError",
+                "internal error",
+            ) catch {};
+        }
     };
     // After every path through dispatch including the ones that wrote an error:
     // measured, a replica set puts these on an error reply too, so they belong to
@@ -12322,6 +12355,86 @@ test "a command with no collection name errors and holds no lock" {
     try dispatch_insert(&tdb, io, "after", &.{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
     });
+}
+
+test "two transactions writing one document conflict at the write" {
+    // Measured on a single-node replica set: the *second* transaction's insert
+    // is refused with WriteConflict and a TransientTransactionError label, and
+    // its next command is NoSuchTransaction because the conflict ended it.
+    // mongod raises this from its snapshot; this raises it from the knowledge
+    // of who else has an uncommitted write on the document, which needs no
+    // snapshot and lives in the session table.
+    //
+    // Mutation check: have `intent_held_by_other` answer false and the second
+    // insert succeeds -- both transactions then buffer the same `_id` and the
+    // loser finds out at its commit, which is the behaviour this replaces.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const doc = [_]bson.Value{.{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} }};
+    // Static, not built in a helper: an lsid's bytes are pointed at by the
+    // message, so a local array would be a dangling pointer the moment the
+    // helper returned -- which it was, and the test crashed rather than failed.
+    const uuid_a = [_]u8{0xA1} ** 16;
+    const uuid_b = [_]u8{0xB2} ** 16;
+    const a = [_]bson.Pair{
+        .{ .key = "lsid", .value = .{ .doc = &.{
+            .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid_a } } },
+        } } },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    const b = [_]bson.Pair{
+        .{ .key = "lsid", .value = .{ .doc = &.{
+            .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid_b } } },
+        } } },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    const open_insert = [_]bson.Pair{
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+        .{ .key = "documents", .value = .{ .array = &doc } },
+    };
+
+    // A buffers the document; B is refused for it.
+    // Through `execute`, not `dispatch`: a write conflict travels as an error
+    // and is rendered by the envelope, which is the same path a connection
+    // takes. A test that called dispatch directly would see the raw error and
+    // learn nothing about what a client is told.
+    const Run = struct {
+        fn code(c: *Context, name: []const u8, value: bson.Value, extra: []const bson.Pair) !?i32 {
+            var msg = try parse_fake_msg(name, value, extra);
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            defer reply.deinit();
+            _ = execute(c, &msg, &reply);
+            if (bson.get_pair(reply.pairs.items, "code")) |v| return v.int32;
+            return null;
+        }
+    };
+    try testing.expectEqual(@as(?i32, null), try Run.code(&ctx, "insert", .{ .string = "c" }, &(a ++ open_insert)));
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.write_conflict)),
+        try Run.code(&ctx, "insert", .{ .string = "c" }, &(b ++ open_insert)),
+    );
+    // ...and B is over: its next command says so, which is what makes a driver
+    // retry the transaction instead of writing into a corpse.
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.no_such_transaction)),
+        try Run.code(&ctx, "insert", .{ .string = "c" }, &(b ++ [_]bson.Pair{
+            .{ .key = "documents", .value = .{ .array = &doc } },
+        })),
+    );
+    // A is untouched and commits.
+    try testing.expectEqual(
+        @as(?i32, null),
+        try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &a, "admin"),
+    );
+    try testing.expectEqual(@as(u64, 1), tdb.engine.get_collection("test", "c").?.doc_count);
 }
 
 test "a multi-update inside a transaction survives the buffer growing under it" {
