@@ -2073,6 +2073,35 @@ explains what a corpus over storage figures can and cannot assert.
   collection only when the stage is one this server has, precisely so it does
   not claim a collection was the problem when it was not.
 
+### `$lookup` needs a lock set, not a stage
+
+`$facet` landed; `$lookup` did not, and the reason is not the join. Measured on
+mongod 8.3.7 first, so the semantics are known and written down: an equality
+lookup matches with array semantics (an array `localField` matches on any
+element), a **missing** `localField` is treated as null and matches a foreign
+`null`, `as` overwrites and may be dotted, a `from` naming a collection that does
+not exist answers an empty array rather than an error, and the refusals are
+FailedToParse (9) for `from`/`localField`/`foreignField` shape problems,
+IDLFailedToParse (40414) for a missing `as`, and IDLUnknownField (40415) for
+anything else in the spec.
+
+**What blocks it is this engine's lock rule.** A lookup reads a *second*
+collection, and dispatch already holds the source's lock; `Collection.lock`'s
+rule is one collection lock at a time, relaxed by M4.5 only for a *sorted* set
+(`Engine.LockSet`). Taking the foreign lock ad hoc admits a cycle -- two
+concurrent lookups, `a → b` and `b → a` -- and reading the foreign collection
+*without* its lock is not an option either: a concurrent writer moves B+tree
+pages under copy-on-write and can reallocate `node_pages`, so an unlocked reader
+is a real race rather than a stale answer.
+
+The shape of the fix is clear and is deliberately not being improvised: an
+`aggregate` whose pipeline names other collections must acquire **all** of them
+up front in sorted order, which is what `LockSet` exists for. That changes what
+`Command.locks` means for one command, so it belongs in its own commit with its
+own thinking rather than as a rider on a stage implementation. Refusing to
+improvise it is the same rule that kept `updateLookup` honest: shipping a race to
+close a row is worse than shipping the row late.
+
 - **M5 change streams** — *reviewed, see
   `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`.* The review retired this row's own
   guess: **the feed cannot be log-seq based**, and not for a performance reason.

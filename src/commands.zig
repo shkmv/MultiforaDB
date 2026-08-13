@@ -359,6 +359,12 @@ pub const ErrorCode = enum(i32) {
     /// the stream, and raised when an event flows rather than when the stage is
     /// parsed.
     change_stream_fatal_error = 280,
+    /// `Location40600`: `$facet`, `$out` and `$merge` inside a `$facet`.
+    location_not_allowed_in_facet = 40600,
+    /// `Location40169`: a `$facet` specification that is not a non-empty object.
+    location_facet_spec = 40169,
+    /// `Location40170`: a `$facet` field whose value is not an array.
+    location_facet_not_array = 40170,
     /// `Location40602`: `$collStats` anywhere but first in a pipeline.
     location_stage_must_be_first = 40602,
     /// `Location5447000`: a `$collStats` whose argument is not a document.
@@ -3191,7 +3197,10 @@ fn rendered_scalar(arena: std.mem.Allocator, v: bson.Value) ![]const u8 {
         .string => |s| try std.fmt.allocPrint(arena, "\"{s}\"", .{s}),
         .bool => |b| if (b) "true" else "false",
         .null => "null",
-        .array => "[ ]",
+        .array => |a| if (a.len == 0) "[]" else "[ ... ]",
+        // An empty document renders as itself, which is what mongod prints for
+        // `$facet: {}` -- the type name would be true and unhelpful.
+        .doc => |d| if (d.len == 0) "{}" else "{ ... }",
         else => v.type_name(),
     };
 }
@@ -6691,6 +6700,68 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         } else if (std.mem.eql(u8, stage_name, "$limit")) {
             const n = try stage_count(reply, stage[0].value, "$limit") orelse return;
             end = @min(end, start + n);
+        } else if (std.mem.eql(u8, stage_name, "$facet")) {
+            // Every sub-pipeline sees the *same* input, so the stream is
+            // materialized once and each facet gets the whole list. That is also
+            // why a facet cannot be pushed down or streamed: it is N pipelines
+            // over one window, and the window has to exist before any of them
+            // runs.
+            const spec = switch (stage[0].value) {
+                .doc => |d| if (d.len > 0) d else null,
+                else => null,
+            } orelse {
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "the $facet specification must be a non-empty object, but found: $facet: {s}",
+                    .{try rendered_scalar(reply.arena_alloc(), stage[0].value)},
+                );
+                return reply.put_error(
+                    @intFromEnum(ErrorCode.location_facet_spec),
+                    "Location40169",
+                    text,
+                );
+            };
+            const arena = reply.arena_alloc();
+            var materialized: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            if (in_trees) {
+                try materialized.appendSlice(arena, trees.items[start..end]);
+            } else {
+                for (offs.items[start..end]) |off| {
+                    try materialized.append(arena, try doc_tree(arena, coll, off));
+                }
+            }
+            const out_pairs = try arena.alloc(bson.Pair, spec.len);
+            for (spec, 0..) |facet, fi| {
+                const sub = switch (facet.value) {
+                    .array => |a| a,
+                    else => |v| {
+                        const text = try std.fmt.allocPrint(
+                            arena,
+                            "arguments to $facet must be arrays, {s} is type {s}",
+                            .{ facet.key, v.type_name() },
+                        );
+                        return reply.put_error(
+                            @intFromEnum(ErrorCode.location_facet_not_array),
+                            "Location40170",
+                            text,
+                        );
+                    },
+                };
+                const produced = try run_facet_pipeline(ctx, reply, coll, sub, materialized.items) orelse return;
+                const values = try arena.alloc(bson.Value, produced.len);
+                for (produced, 0..) |d, i| values[i] = .{ .doc = d.pairs };
+                out_pairs[fi] = .{ .key = try arena.dupe(u8, facet.key), .value = .{ .array = values } };
+            }
+            // One document out, whatever came in: later stages see it and the
+            // cursor reports a batch of one.
+            offs.deinit(ctx.gpa);
+            offs = .empty;
+            trees.deinit(ctx.gpa);
+            trees = .empty;
+            try trees.append(ctx.gpa, try doc_from_pairs(arena, out_pairs));
+            in_trees = true;
+            start = 0;
+            end = trees.items.len;
         } else if (std.mem.eql(u8, stage_name, "$group")) {
             const gp = doc_arg(stage[0].value) orelse return bad_value(reply, "$group requires a document");
             const src: Stream = if (in_trees)
@@ -7952,6 +8023,136 @@ const AccState = struct {
 
 /// Minimal $group: `_id` of a constant or "$field", and `$sum` accumulators
 /// over the same. Everything else is refused rather than answered.
+/// One `$facet` sub-pipeline, run over documents the outer pipeline has already
+/// materialized. Null on a refusal already written.
+///
+/// **A small runner rather than a recursive call into the walk**, and the reason
+/// is worth stating: the outer walk owns a stream that may be slab offsets, a
+/// `$match` push-down, a transaction's merged view and a cursor's resume point,
+/// none of which a sub-pipeline has or needs. What a facet needs is a list of
+/// documents and the stages that reshape one -- which are exactly the pieces the
+/// walk already factors out (`compile_rewrite`, `run_group`, `sort_docs`), so
+/// this shares those and not the bookkeeping around them.
+///
+/// Everything it does not implement is refused, never ignored: a facet whose
+/// stage was dropped answers a plausible list that is not the one asked for.
+fn run_facet_pipeline(
+    ctx: *Context,
+    reply: *wire.Reply,
+    coll: *const Collection,
+    stages: []const bson.Value,
+    input: []const *const bson.Document,
+) !?[]const *const bson.Document {
+    const arena = reply.arena_alloc();
+    var docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+    try docs.appendSlice(arena, input);
+
+    for (stages) |stage_v| {
+        const stage = switch (stage_v) {
+            .doc => |d| d,
+            else => {
+                try bad_value(reply, "pipeline stages must be documents");
+                return null;
+            },
+        };
+        if (stage.len == 0) continue;
+        const name = stage[0].key;
+        if (std.mem.eql(u8, name, "$match")) {
+            const filter = doc_arg(stage[0].value) orelse {
+                try bad_value(reply, "$match requires a document");
+                return null;
+            };
+            if (try refuse_filter(reply, filter)) return null;
+            var kept: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            for (docs.items) |d| {
+                if (try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = filter }, d)) {
+                    try kept.append(arena, d);
+                }
+            }
+            docs = kept;
+        } else if (std.mem.eql(u8, name, "$sort")) {
+            const keys = try parse_sort_keys(reply, stage[0].value);
+            if (keys.len > 0) try query.sort_docs(arena, docs.items, keys);
+        } else if (std.mem.eql(u8, name, "$skip")) {
+            const n: usize = @intCast(@max(0, int_value(stage[0].value) orelse 0));
+            docs.items = docs.items[@min(n, docs.items.len)..];
+        } else if (std.mem.eql(u8, name, "$limit")) {
+            const n: usize = @intCast(@max(0, int_value(stage[0].value) orelse 0));
+            docs.items = docs.items[0..@min(n, docs.items.len)];
+        } else if (std.mem.eql(u8, name, "$count")) {
+            const field = switch (stage[0].value) {
+                .string => |v| v,
+                else => {
+                    try bad_value(reply, "$count requires a string");
+                    return null;
+                },
+            };
+            // `$count` of nothing is *nothing*, not zero -- the same rule the
+            // outer walk follows, because a count is a group and no documents
+            // make no groups.
+            var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            if (docs.items.len > 0) {
+                const pairs = try arena.alloc(bson.Pair, 1);
+                pairs[0] = .{ .key = try arena.dupe(u8, field), .value = number_value(docs.items.len) };
+                try out.append(arena, try doc_from_pairs(arena, pairs));
+            }
+            docs = out;
+        } else if (std.mem.eql(u8, name, "$group")) {
+            const gp = doc_arg(stage[0].value) orelse {
+                try bad_value(reply, "$group requires a document");
+                return null;
+            };
+            const grouped = try run_group(ctx, reply, coll, gp, .{ .docs = docs.items }) orelse return null;
+            docs = .empty;
+            try docs.appendSlice(arena, grouped.items);
+        } else if (std.mem.eql(u8, name, "$addFields") or std.mem.eql(u8, name, "$set") or
+            std.mem.eql(u8, name, "$unset") or std.mem.eql(u8, name, "$replaceRoot") or
+            std.mem.eql(u8, name, "$replaceWith") or std.mem.eql(u8, name, "$unwind") or
+            std.mem.eql(u8, name, "$project"))
+        {
+            const rewrite = try compile_rewrite(ctx, reply, arena, name, stage[0].value) orelse return null;
+            var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            for (docs.items, 0..) |d, i| {
+                const ec: EvalCtx = .{ .arena = arena, .coll = coll, .src = .{ .docs = docs.items }, .i = i };
+                apply_rewrite(ec, rewrite, d, &built, ctx.gpa) catch |err| {
+                    try report_eval_error(reply, err);
+                    return null;
+                };
+            }
+            docs = built;
+        } else if (std.mem.eql(u8, name, "$facet") or std.mem.eql(u8, name, "$out") or
+            std.mem.eql(u8, name, "$merge"))
+        {
+            // mongod's sentence, measured: these three are refused *for being
+            // inside a facet* rather than for being unknown.
+            const text = try std.fmt.allocPrint(
+                arena,
+                "{s} is not allowed to be used within a $facet stage",
+                .{name},
+            );
+            try reply.put_error(
+                @intFromEnum(ErrorCode.location_not_allowed_in_facet),
+                "Location40600",
+                text,
+            );
+            return null;
+        } else {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "Unrecognized pipeline stage name: '{s}'",
+                .{name},
+            );
+            try reply.put_error(
+                @intFromEnum(ErrorCode.location_unrecognized_stage),
+                "Location40324",
+                text,
+            );
+            return null;
+        }
+    }
+    return docs.items;
+}
+
 fn run_group(
     ctx: *Context,
     reply: *wire.Reply,
@@ -8832,6 +9033,7 @@ const collection_stages = [_][]const u8{
     "$match",     "$sort",    "$skip",  "$limit",       "$group",
     "$addFields", "$set",     "$unset", "$replaceRoot", "$replaceWith",
     "$unwind",    "$project", "$out",   "$merge",       "$count",
+    "$facet",
 };
 
 /// `{aggregate: 1}` -- a pipeline with no collection. mongod names the stage
