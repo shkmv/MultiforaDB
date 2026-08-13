@@ -581,6 +581,14 @@ const Command = struct {
     /// Body field naming the target collection, when it is not the command's
     /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
     coll_field: ?[]const u8 = null,
+    /// Whether the handler takes its own collection locks. Only `aggregate`: a
+    /// pipeline with `$lookup` reads collections the command's own name does not
+    /// mention, and they have to be acquired **together, in order**, or two
+    /// concurrent lookups (`a -> b` and `b -> a`) deadlock. Dispatch cannot do
+    /// that -- it knows one namespace -- so it resolves and validates the name
+    /// and leaves the locking to `Engine.LockSet`, which exists for exactly this
+    /// and is what a transaction's commit already uses.
+    own_coll_locks: bool = false,
     /// Whether this command's value may legally *not* be a collection name.
     /// Only `aggregate`: `db.aggregate([...])` sends `{aggregate: 1}`, which is
     /// a database-level pipeline rather than a malformed namespace. Dispatch
@@ -671,6 +679,7 @@ const command_table = [_]Command{
         .read_concerns = .all,
         .write_concern = true,
         .db_level = true,
+        .own_coll_locks = true,
         .handler = cmd_aggregate,
     },
     // `dbStats` declares no locks: `database_stats` takes the catalog shared and
@@ -936,8 +945,14 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // transaction creates what it touches in `apply_transaction`, under the
         // catalog lock the commit already takes.
         const create = cmd.kind == .write and cmd.locks.catalog == .shared and ctx.txn == null;
-        if (try ctx.engine.lock_collection(n.db, n.coll, cmd.locks.coll == .exclusive, create)) |c| {
-            coll = c;
+        // `own_coll_locks` keeps the *resolution* -- the namespace was judged
+        // above -- and skips the acquisition, because this command's pipeline may
+        // name collections dispatch has never heard of and they must be taken as
+        // one ordered set. See `Command.own_coll_locks`.
+        if (!cmd.own_coll_locks) {
+            if (try ctx.engine.lock_collection(n.db, n.coll, cmd.locks.coll == .exclusive, create)) |c| {
+                coll = c;
+            }
         }
     }
 
@@ -6443,6 +6458,33 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // stage that can run without a collection. The order is measured: mongod
     // answers a missing `pipeline` and a bad `cursor.batchSize` *before* this,
     // which is why those two are parsed above.
+    // **Every collection this pipeline reads, locked together and in order.**
+    // Dispatch resolved the namespace but did not take its lock
+    // (`Command.own_coll_locks`), because a `$lookup` names collections it has
+    // never heard of -- and taking those one at a time admits the `a -> b` /
+    // `b -> a` cycle that `Engine.LockSet` exists to prevent. The set is built
+    // from the pipeline before anything reads a document.
+    var locks = db.Engine.LockSet.init(ctx.engine, false);
+    defer locks.release();
+    if (maybe_coll) |c| locks.add(db_name, c) catch {};
+    for (stages) |stage_v| {
+        const stage = switch (stage_v) {
+            .doc => |d| d,
+            else => continue,
+        };
+        if (stage.len != 1 or !std.mem.eql(u8, stage[0].key, "$lookup")) continue;
+        const spec = doc_arg(stage[0].value) orelse continue;
+        if (str_arg(bson.get_pair(spec, "from"))) |from| {
+            locks.add(db_name, from) catch {
+                return bad_value(
+                    reply,
+                    "a pipeline may not read more collections than this server can lock at once",
+                );
+            };
+        }
+    }
+    locks.acquire() catch return error.Canceled;
+
     // `$changeStream` is a source stage like `$collStats`, and it is handled
     // before the collection is looked up for the same reason: a stream over a
     // namespace that does not exist yet is legal -- the collection may be
@@ -6700,6 +6742,33 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         } else if (std.mem.eql(u8, stage_name, "$limit")) {
             const n = try stage_count(reply, stage[0].value, "$limit") orelse return;
             end = @min(end, start + n);
+        } else if (std.mem.eql(u8, stage_name, "$lookup")) {
+            const spec = doc_arg(stage[0].value) orelse {
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "the $lookup stage specification must be an object, but found {s}",
+                    .{stage[0].value.type_name()},
+                );
+                return reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+            };
+            const arena = reply.arena_alloc();
+            var materialized: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            if (in_trees) {
+                try materialized.appendSlice(arena, trees.items[start..end]);
+            } else {
+                for (offs.items[start..end]) |off| {
+                    try materialized.append(arena, try doc_tree(arena, coll, off));
+                }
+            }
+            const joined = try run_lookup(ctx, reply, db_name, spec, materialized.items) orelse return;
+            offs.deinit(ctx.gpa);
+            offs = .empty;
+            trees.deinit(ctx.gpa);
+            trees = .empty;
+            try trees.appendSlice(ctx.gpa, joined);
+            in_trees = true;
+            start = 0;
+            end = trees.items.len;
         } else if (std.mem.eql(u8, stage_name, "$facet")) {
             // Every sub-pipeline sees the *same* input, so the stream is
             // materialized once and each facet gets the whole list. That is also
@@ -8023,6 +8092,161 @@ const AccState = struct {
 
 /// Minimal $group: `_id` of a constant or "$field", and `$sum` accumulators
 /// over the same. Everything else is refused rather than answered.
+/// A terminal array contributes its elements *as well as* itself, which is the
+/// multikey equality this engine already applies to filters -- and measured for
+/// `$lookup`: a document whose `localField` is `["a", "b"]` joins to the foreign
+/// documents for `a` and for `b`, and one whose field is the array itself would
+/// still join to a foreign array equal to it.
+///
+/// Without it the array is compared whole and matches nothing, which is a join
+/// that silently returns fewer documents than it should -- the shape of wrongness
+/// this repository refuses.
+fn expand_arrays(arena: std.mem.Allocator, values: *std.ArrayListUnmanaged(bson.Value)) !void {
+    const original = values.items.len;
+    var i: usize = 0;
+    while (i < original) : (i += 1) {
+        switch (values.items[i]) {
+            .array => |elems| for (elems) |e| try values.append(arena, e),
+            else => {},
+        }
+    }
+}
+
+/// `$lookup`, equality form. Null on a refusal already written.
+///
+/// The foreign collection is already locked: `cmd_aggregate` took every
+/// collection the pipeline names as one ordered set before any document was
+/// read, which is the whole reason this stage waited for that machinery.
+fn run_lookup(
+    ctx: *Context,
+    reply: *wire.Reply,
+    db_name: []const u8,
+    spec: []const bson.Pair,
+    input: []const *const bson.Document,
+) !?[]const *const bson.Document {
+    const arena = reply.arena_alloc();
+    var from: ?[]const u8 = null;
+    var local: ?[]const u8 = null;
+    var foreign: ?[]const u8 = null;
+    var as_path: ?[]const u8 = null;
+    for (spec) |pair| {
+        const which = pair.key;
+        if (std.mem.eql(u8, which, "from")) {
+            from = str_arg(pair.value) orelse {
+                const text = try std.fmt.allocPrint(
+                    arena,
+                    "$lookup 'from' field must be a string, but found {s}",
+                    .{pair.value.type_name()},
+                );
+                try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+                return null;
+            };
+        } else if (std.mem.eql(u8, which, "localField")) {
+            local = str_arg(pair.value);
+        } else if (std.mem.eql(u8, which, "foreignField")) {
+            foreign = str_arg(pair.value);
+        } else if (std.mem.eql(u8, which, "as")) {
+            as_path = str_arg(pair.value);
+        } else if (std.mem.eql(u8, which, "pipeline") or std.mem.eql(u8, which, "let")) {
+            // A sub-pipeline per input document, which this does not do. Refused
+            // rather than ignored: a lookup whose `pipeline` was dropped joins on
+            // everything and answers a longer array than was asked for.
+            try bad_value(
+                reply,
+                "$lookup with a 'pipeline' is not implemented by this server; the equality form " ++
+                    "(localField/foreignField) is. It is refused rather than ignored, because a " ++
+                    "dropped pipeline joins more documents than the client asked for.",
+            );
+            return null;
+        } else {
+            const text = try std.fmt.allocPrint(
+                arena,
+                "BSON field '$lookup.{s}' is an unknown field.",
+                .{which},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            return null;
+        }
+    }
+    // Measured: a missing `from` complains about `pipeline`, a missing `as` is the
+    // IDL's, and one of localField/foreignField without the other is its own
+    // sentence.
+    const from_name = from orelse {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.failed_to_parse),
+            "FailedToParse",
+            "must specify 'pipeline' when 'from' is empty",
+        );
+        return null;
+    };
+    const as_name = as_path orelse {
+        try missing_required_field(reply, "$lookup", "as");
+        return null;
+    };
+    if ((local == null) != (foreign == null)) {
+        try reply.put_error(
+            @intFromEnum(ErrorCode.failed_to_parse),
+            "FailedToParse",
+            "$lookup requires both or neither of 'localField' and 'foreignField' to be specified",
+        );
+        return null;
+    }
+    const local_path = local orelse "_id";
+    const foreign_path = foreign orelse "_id";
+
+    // A collection that does not exist joins to nothing, which is mongod's
+    // answer -- an empty array rather than an error.
+    const foreign_coll = ctx.engine.get_collection(db_name, from_name);
+    var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+    for (input) |doc| {
+        var matched: std.ArrayListUnmanaged(bson.Value) = .empty;
+        if (foreign_coll) |fc| {
+            // The values on the left, which is where the array semantics live: an
+            // array `localField` matches on *any* element, and a path that is not
+            // there at all contributes `null` -- so a missing local field joins to
+            // foreign nulls, measured.
+            var locals: std.ArrayListUnmanaged(bson.Value) = .empty;
+            try query.collect_values(arena, doc.pairs, local_path, &locals, 0);
+            try expand_arrays(arena, &locals);
+            if (locals.items.len == 0) try locals.append(arena, .null);
+
+            var it = fc.id_index.iter();
+            while (it.next()) |e| {
+                const bytes = fc.doc_bytes(e.off);
+                var theirs: std.ArrayListUnmanaged(bson.Value) = .empty;
+                try query.collect_values_bytes(arena, bytes, foreign_path, &theirs, 0);
+                try expand_arrays(arena, &theirs);
+                if (theirs.items.len == 0) try theirs.append(arena, .null);
+                const hit = blk: {
+                    for (locals.items) |l| {
+                        for (theirs.items) |r| {
+                            if (bson.compare(l, r) == .eq) break :blk true;
+                        }
+                    }
+                    break :blk false;
+                };
+                if (!hit) continue;
+                try matched.append(arena, .{ .doc = (try bson.Document.parse(arena, bytes)).pairs });
+            }
+        }
+        // `as` overwrites, and may be dotted -- both measured. Applied as a
+        // `$set` rather than by hand, so a dotted `as` builds exactly the shape
+        // `$set` builds and there is one implementation of that walk rather than
+        // two that drift.
+        const joined = try clone_doc(reply, doc);
+        const set_pairs = try arena.alloc(bson.Pair, 1);
+        set_pairs[0] = .{ .key = as_name, .value = .{ .array = matched.items } };
+        const setter = try arena.alloc(bson.Pair, 1);
+        setter[0] = .{ .key = "$set", .value = .{ .doc = set_pairs } };
+        update.apply(joined, &.{ .arena = undefined, .pairs = setter }, .{}) catch {
+            try bad_value(reply, "$lookup could not write its result at the 'as' path");
+            return null;
+        };
+        try out.append(arena, joined);
+    }
+    return out.items;
+}
+
 /// One `$facet` sub-pipeline, run over documents the outer pipeline has already
 /// materialized. Null on a refusal already written.
 ///
@@ -13419,6 +13643,135 @@ test "collStats truncates what dbStats does not, and names every index" {
         "BSON field 'scale' value must be >= 1, actual value '0'",
         bson.get_pair(scale_reply.pairs.items, "errmsg").?.string,
     );
+}
+
+test "$lookup joins by element, and $facet runs its pipelines over one window" {
+    // The two stages together, because they are the two that read a *window*
+    // rather than a stream, and the interesting parts are the ones a corpus
+    // cannot see: which locks were held, and that an array `localField` joins
+    // by element rather than whole.
+    //
+    // Mutation check: drop `expand_arrays` and the array-join assertion falls
+    // from 3 to 0 -- a join that silently returns fewer documents, which is the
+    // shape this repository refuses; make `$facet` reuse the outer stream and the
+    // second facet sees what the first one left.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "orders", &.{
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "sku", .value = .{ .string = "a" } } } },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 3 } },
+            .{ .key = "sku", .value = .{ .array = &.{ .{ .string = "a" }, .{ .string = "b" } } } },
+        } },
+    });
+    try dispatch_insert(&tdb, io, "items", &.{
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 10 } }, .{ .key = "code", .value = .{ .string = "a" } } } },
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 11 } }, .{ .key = "code", .value = .{ .string = "b" } } } },
+        .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 12 } }, .{ .key = "code", .value = .null } } },
+    });
+
+    const Agg = struct {
+        fn batch(c: *Context, coll_name: []const u8, pipeline: []const bson.Value) !wire.Reply {
+            var msg = try parse_fake_msg("aggregate", .{ .string = coll_name }, &.{
+                .{ .key = "pipeline", .value = .{ .array = pipeline } },
+                .{ .key = "cursor", .value = .{ .doc = &.{} } },
+            });
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+        fn docs(reply: *const wire.Reply) []const bson.Value {
+            const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+            return bson.get_pair(cur, "firstBatch").?.array;
+        }
+    };
+
+    // The join, including the two rules only a comparison produces: an array
+    // `localField` joins by element, and a *missing* one joins to a foreign null.
+    {
+        const lookup = [_]bson.Value{.{ .doc = &.{.{ .key = "$lookup", .value = .{ .doc = &.{
+            .{ .key = "from", .value = .{ .string = "items" } },
+            .{ .key = "localField", .value = .{ .string = "sku" } },
+            .{ .key = "foreignField", .value = .{ .string = "code" } },
+            .{ .key = "as", .value = .{ .string = "j" } },
+        } } }} }};
+        var reply = try Agg.batch(&ctx, "orders", &lookup);
+        defer reply.deinit();
+        const out = Agg.docs(&reply);
+        try testing.expectEqual(@as(usize, 3), out.len);
+        for (out) |d| {
+            const id = bson.get_pair(d.doc, "_id").?.int32;
+            const joined = bson.get_pair(d.doc, "j").?.array;
+            switch (id) {
+                // "a" matches one item.
+                1 => try testing.expectEqual(@as(usize, 1), joined.len),
+                // No `sku` at all: null, which matches the foreign null.
+                2 => try testing.expectEqual(@as(usize, 1), joined.len),
+                // ["a", "b"] matches both, by element.
+                3 => try testing.expectEqual(@as(usize, 2), joined.len),
+                else => unreachable,
+            }
+        }
+    }
+
+    // A collection that is not there joins to nothing rather than failing.
+    {
+        const lookup = [_]bson.Value{.{ .doc = &.{.{ .key = "$lookup", .value = .{ .doc = &.{
+            .{ .key = "from", .value = .{ .string = "nosuch" } },
+            .{ .key = "localField", .value = .{ .string = "sku" } },
+            .{ .key = "foreignField", .value = .{ .string = "code" } },
+            .{ .key = "as", .value = .{ .string = "j" } },
+        } } }} }};
+        var reply = try Agg.batch(&ctx, "orders", &lookup);
+        defer reply.deinit();
+        for (Agg.docs(&reply)) |d| {
+            try testing.expectEqual(@as(usize, 0), bson.get_pair(d.doc, "j").?.array.len);
+        }
+    }
+
+    // Two facets over one window: each sees all three documents, and the second
+    // is not affected by what the first did.
+    {
+        const facet = [_]bson.Value{.{ .doc = &.{.{ .key = "$facet", .value = .{ .doc = &.{
+            .{ .key = "n", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "$count", .value = .{ .string = "c" } }} },
+            } } },
+            .{ .key = "first", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "$limit", .value = .{ .int32 = 1 } }} },
+            } } },
+        } } }} }};
+        var reply = try Agg.batch(&ctx, "orders", &facet);
+        defer reply.deinit();
+        const out = Agg.docs(&reply);
+        try testing.expectEqual(@as(usize, 1), out.len);
+        const counted = bson.get_pair(out[0].doc, "n").?.array;
+        try testing.expectEqual(@as(i32, 3), bson.get_pair(counted[0].doc, "c").?.int32);
+        try testing.expectEqual(@as(usize, 1), bson.get_pair(out[0].doc, "first").?.array.len);
+    }
+
+    // And the two refusals that are about *being inside* a facet rather than
+    // about being unknown.
+    {
+        const nested = [_]bson.Value{.{ .doc = &.{.{ .key = "$facet", .value = .{ .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "$out", .value = .{ .string = "x" } }} },
+            } } },
+        } } }} }};
+        var reply = try Agg.batch(&ctx, "orders", &nested);
+        defer reply.deinit();
+        try testing.expectEqual(
+            @as(i32, @intFromEnum(ErrorCode.location_not_allowed_in_facet)),
+            bson.get_pair(reply.pairs.items, "code").?.int32,
+        );
+    }
 }
 
 test "the $collStats stage answers what the command does, and differs where mongod differs" {

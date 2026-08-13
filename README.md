@@ -55,7 +55,8 @@ mongosh --port 27017
 - **CRUD**: `insert`, `find` (filter, sort, skip/limit, projection),
   `update` (multi/upsert), `delete`, `findAndModify`, `count`,
   `aggregate` (`$match`, `$sort`, `$skip`, `$limit`, `$project`, `$count`,
-  `$group` with `$sum`), plus `create`/`drop`/`listCollections`/
+  `$group` with `$sum`, `$lookup`'s equality form and `$facet`), plus
+  `create`/`drop`/`listCollections`/
   `listDatabases`/`dropDatabase`.
 - **Admin/ops**: `dbStats`, `collStats` and the `$collStats` aggregation
   stage — which is what `db.c.stats()` sends in `mongosh` 2.x, so the shell's
