@@ -15,6 +15,7 @@ pub const cursor = @import("cursor.zig");
 pub const feed = @import("feed.zig");
 pub const versions = @import("versions.zig");
 pub const scram = @import("scram.zig");
+pub const auth = @import("auth.zig");
 pub const session = @import("session.zig");
 pub const pager = @import("pager.zig");
 
@@ -34,6 +35,7 @@ test {
     _ = @import("feed.zig");
     _ = @import("versions.zig");
     _ = @import("scram.zig");
+    _ = @import("auth.zig");
     _ = @import("session.zig");
     _ = @import("pager.zig");
 }
