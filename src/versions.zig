@@ -165,6 +165,64 @@ pub const Index = struct {
         }
     }
 
+    /// The offsets no snapshot at or above `horizon` may lose: every superseded
+    /// version a reader below the newest write could still be sent to.
+    ///
+    /// This is the *precise* reclamation horizon's input. Without it a
+    /// checkpoint has to choose between freeing a window a snapshot still reads
+    /// -- which is not a wrong answer but a read of whatever was written there
+    /// next, and it would parse -- and freeing nothing at all while any
+    /// transaction is open.
+    pub fn pinned_offsets(
+        self: *Index,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        horizon: u64,
+        out: *std.ArrayListUnmanaged(u64),
+    ) !void {
+        self.mutex.lock(io) catch return;
+        defer self.mutex.unlock(io);
+        var it = self.map.valueIterator();
+        while (it.next()) |list| {
+            for (list.items) |v| {
+                // A write at or below the horizon is one every live snapshot is
+                // already past, so the version it superseded is unreachable.
+                if (v.seq <= horizon) continue;
+                if (v.off) |off| try out.append(gpa, off);
+            }
+        }
+    }
+
+    /// Forget history no snapshot can ask for any more. Bounds the index by the
+    /// horizon rather than only by its two caps, which is what stops a server
+    /// with no open transactions from carrying versions for ever.
+    pub fn trim_below(self: *Index, io: std.Io, horizon: u64) void {
+        self.mutex.lock(io) catch return;
+        defer self.mutex.unlock(io);
+        var it = self.map.iterator();
+        var emptied: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer emptied.deinit(self.gpa);
+        while (it.next()) |e| {
+            const list = e.value_ptr;
+            var w: usize = 0;
+            for (list.items) |v| {
+                if (v.seq <= horizon) continue;
+                list.items[w] = v;
+                w += 1;
+            }
+            list.shrinkRetainingCapacity(w);
+            if (w == 0) emptied.append(self.gpa, e.key_ptr.*) catch {};
+        }
+        for (emptied.items) |k| {
+            if (self.map.fetchRemove(k)) |kv| {
+                var list = kv.value;
+                list.deinit(self.gpa);
+                self.gpa.free(kv.key);
+            }
+        }
+        if (horizon > self.horizon) self.horizon = horizon;
+    }
+
     /// Which version of this document a reader at `snapshot` should see.
     pub fn as_of(
         self: *Index,

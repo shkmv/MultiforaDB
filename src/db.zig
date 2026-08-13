@@ -128,6 +128,16 @@ const SlabRun = struct {
     }
 };
 
+/// Whether any pinned offset falls in `[from, to)`. Linear in the pinned list,
+/// which is empty on every ordinary reclamation -- so this is a length check
+/// unless a snapshot is open.
+fn offset_in_range(pinned: []const u64, from: u64, to: u64) bool {
+    for (pinned) |off| {
+        if (off >= from and off < to) return true;
+    }
+    return false;
+}
+
 pub const Collection = struct {
     /// Documents live as canonical BSON bytes in the data file, in extents this
     /// collection owns; the map holds each document's offset. Those are
@@ -446,7 +456,7 @@ pub const Collection = struct {
     /// Fallible, and arranged so a failure changes nothing: the replacement
     /// list is built whole before the old one is touched. The garbage simply
     /// stays and the next checkpoint tries again.
-    fn reclaim_windows(self: *Collection, gpa: std.mem.Allocator) !u64 {
+    fn reclaim_windows(self: *Collection, gpa: std.mem.Allocator, pinned: []const u64) !u64 {
         assert_msg(
             self.slab_used >= self.live_bytes,
             "a collection cannot hold more live bytes than it ever appended",
@@ -476,7 +486,7 @@ pub const Collection = struct {
                 try keep_piece(&out, gpa, r, r.first, r.first + r.pages);
                 continue;
             }
-            freed += try self.reclaim_run(gpa, r, &out, &give);
+            freed += try self.reclaim_run(gpa, r, &out, &give, pinned);
         }
         // `full_windows` is the gate that decides whether a collection is
         // scanned at all, so a drift low silently stops reclaiming it -- and the
@@ -496,9 +506,13 @@ pub const Collection = struct {
         free_window_maps(gpa, self.slab_runs.items);
         self.slab_runs.deinit(gpa);
         self.slab_runs = out;
-        // Every full window was given back, so nothing is left for the next
-        // checkpoint to find.
-        self.full_windows = 0;
+        // What survived, not zero: a window pinned by a live snapshot is still
+        // full and the next checkpoint must still find it. Assuming none
+        // survived is what would have broken the invariant this function opens
+        // by asserting.
+        var still_full: u32 = 0;
+        for (self.slab_runs.items) |r| still_full += r.full;
+        self.full_windows = still_full;
         for (give.items) |e| self.pager.free_pages(e.first, e.pages) catch {};
         assert_msg(self.slab_used >= self.live_bytes + freed, "reclaiming more slab than the collection has");
         self.slab_used -= freed;
@@ -514,6 +528,7 @@ pub const Collection = struct {
         r: SlabRun,
         out: *std.ArrayListUnmanaged(SlabRun),
         give: *std.ArrayListUnmanaged(pgr.Extent),
+        pinned: []const u64,
     ) !u64 {
         const window_first = r.window_first();
         var freed: u64 = 0;
@@ -536,6 +551,13 @@ pub const Collection = struct {
                 to <= self.slab_tail or from >= self.slab_end,
                 "reclaiming a slab window the append cursor is still walking",
             );
+            // A window holding a version some snapshot still reads stays, even
+            // though every byte in it is dead by the accounting: "dead" means
+            // unreachable from the `_id` index, and a snapshot reaches past it.
+            if (offset_in_range(pinned, from, to)) {
+                i = j;
+                continue;
+            }
             const p_from: u32 = @intCast(from >> pgr.page_shift);
             const p_to: u32 = @intCast(to >> pgr.page_shift);
             if (p_from > keep_from) try keep_piece(out, gpa, r, keep_from, p_from);
@@ -850,6 +872,10 @@ pub const Engine = struct {
     /// Zero until the first write, which is the seq a reader gets for "before
     /// anything happened".
     last_write_seq: u64 = 0,
+    /// Slab offsets a live snapshot may still be sent to, for the duration of one
+    /// reclamation pass. Empty otherwise, which is why a window check is a
+    /// comparison against nothing on the ordinary path.
+    pinned_offsets: []const u64 = &.{},
     /// Which version of a document a snapshot should read. Filled by the write
     /// paths below and read by nothing yet: slice 2 of
     /// `docs/M4_5_MVCC_DESIGN_REVIEW.md`, deliberately additive.
@@ -3606,9 +3632,29 @@ pub const Engine = struct {
     }
 
     fn reclaim_slabs(self: *Engine) void {
-        // The horizon, checked once for the whole pass: a checkpoint that ran
-        // half a reclamation would be worse than one that ran none.
-        if (self.snapshot_open()) return;
+        // **The horizon, precisely.** It used to be "any open transaction stops
+        // reclamation entirely", which was correct and coarse: a long-open
+        // transaction meant a server that never gave back a byte. What actually
+        // has to hold still is narrower -- the *offsets* a live snapshot could
+        // still be sent to -- so those are pinned and everything else is freed.
+        //
+        // With no snapshot open there is nothing to pin and nothing to keep, so
+        // the index is trimmed to empty on the way: history nobody can ask for is
+        // history worth forgetting.
+        var pinned: std.ArrayListUnmanaged(u64) = .empty;
+        defer pinned.deinit(self.gpa);
+        if (self.sessions.oldest_snapshot(self.io)) |horizon| {
+            self.doc_versions.trim_below(self.io, horizon);
+            self.doc_versions.pinned_offsets(self.io, self.gpa, horizon, &pinned) catch {
+                // Could not enumerate what to keep, so keep everything: the
+                // coarse behaviour, reached only when an allocation fails.
+                return;
+            };
+        } else {
+            self.doc_versions.trim_below(self.io, self.last_write_seq);
+        }
+        self.pinned_offsets = pinned.items;
+        defer self.pinned_offsets = &.{};
         self.catalog_lock.lockSharedUncancelable(self.io);
         defer self.catalog_lock.unlockShared(self.io);
         var db_it = self.dbs.iterator();
@@ -3626,7 +3672,7 @@ pub const Engine = struct {
         if (coll.full_windows == 0) return;
         // Out of memory here means the garbage stays where it is. Nothing is
         // lost and the next checkpoint tries again.
-        const freed = coll.reclaim_windows(self.gpa) catch return;
+        const freed = coll.reclaim_windows(self.gpa, self.pinned_offsets) catch return;
         if (freed == 0) return;
         self.counter_lock.lockUncancelable(self.io);
         assert_msg(self.dead_bytes >= freed, "reclaiming more slab than the engine counts as dead");
@@ -4006,6 +4052,133 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
     pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
     pairs[1] = .{ .key = try arena.allocator().dupe(u8, "name"), .value = .{ .string = try arena.allocator().dupe(u8, name) } };
     return .{ .arena = arena, .pairs = pairs };
+}
+
+test "reclamation keeps what a snapshot reads and frees the rest" {
+    // The precise horizon. It used to be "any open transaction stops reclamation
+    // entirely", which was correct and coarse -- a long-open transaction meant a
+    // server that never gave back a byte. What has to hold still is narrower: the
+    // offsets a live snapshot could still be sent to.
+    //
+    // Mutation check: drop the pinned-window check in `reclaim_run` and the
+    // snapshot's read fails, because the version it needed was handed back to the
+    // pager -- and it fails by reading whatever was written there next, which is
+    // why this is asserted on the *document* rather than on a byte count.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/hor.log", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var engine = try Engine.open(std.testing.allocator, io, path);
+    defer engine.deinit();
+    var gen = bson.ObjectIdGen.init(io);
+
+    // A document, and a snapshot taken while it holds its first value.
+    const v1 = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "v", .value = .{ .int32 = 1 } },
+    } };
+    try engine.insert("d", "c", &v1, &gen);
+    const snapshot = engine.last_write_seq;
+
+    // Rewrite it many times, so its earlier versions become garbage the
+    // reclamation would like to have.
+    var i: i32 = 2;
+    while (i <= 200) : (i += 1) {
+        const v = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "v", .value = .{ .int32 = i } },
+            .{ .key = "pad", .value = .{ .string = "0123456789abcdef0123456789abcdef" } },
+        } };
+        _ = try engine.replace("d", "c", &v, &gen);
+    }
+
+    var id_enc: std.ArrayListUnmanaged(u8) = .empty;
+    defer id_enc.deinit(std.testing.allocator);
+    try bson.encode_key(.{ .int32 = 1 }, std.testing.allocator, &id_enc);
+
+    // Two hundred rewrites is past the per-document chain cap, so this snapshot
+    // is already `too_old` on its own -- which is the bound doing its job, and
+    // the reason the pinned half below uses one rewrite instead of two hundred.
+    try std.testing.expectEqual(
+        versions_mod.Resolved.too_old,
+        engine.doc_versions.as_of(io, "d", "c", id_enc.items, snapshot),
+    );
+
+    // A checkpoint with no snapshot open: the version index is trimmed to
+    // nothing, because nobody can ask for any of it.
+    try engine.checkpoint();
+    try std.testing.expectEqual(
+        versions_mod.Resolved.too_old,
+        engine.doc_versions.as_of(io, "d", "c", id_enc.items, snapshot),
+    );
+
+    // Now with a snapshot open: what it needs stays readable across a
+    // checkpoint, which is the claim.
+    const v2 = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 2 } },
+        .{ .key = "v", .value = .{ .int32 = 1 } },
+    } };
+    try engine.insert("d", "c", &v2, &gen);
+    const live = engine.last_write_seq;
+    var s = try engine.sessions.checkout(io, [_]u8{0xE1} ** 16, 1, now_ms_for_test(io));
+    s.txn_state = .open;
+    s.txn_snapshot = live;
+    engine.sessions.checkin(io, s, now_ms_for_test(io));
+    // Big enough, and often enough, that whole windows of garbage accumulate --
+    // a window is `pgr.map_align` bytes and reclamation only frees full ones, so
+    // a handful of small rewrites would leave nothing for the pinning to protect
+    // and the test would pass whether or not the pin worked. Fewer rewrites than
+    // the per-document chain cap, so the snapshot's version is still named.
+    const pad = try std.testing.allocator.alloc(u8, pgr.map_align);
+    defer std.testing.allocator.free(pad);
+    @memset(pad, 'x');
+    var k: i32 = 2;
+    while (k <= 40) : (k += 1) {
+        const vn = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "_id", .value = .{ .int32 = 2 } },
+            .{ .key = "v", .value = .{ .int32 = k } },
+            .{ .key = "pad", .value = .{ .string = pad } },
+        } };
+        _ = try engine.replace("d", "c", &vn, &gen);
+    }
+
+    var id2: std.ArrayListUnmanaged(u8) = .empty;
+    defer id2.deinit(std.testing.allocator);
+    try bson.encode_key(.{ .int32 = 2 }, std.testing.allocator, &id2);
+    const pinned_before = engine.doc_versions.as_of(io, "d", "c", id2.items, live);
+    try std.testing.expect(pinned_before == .older);
+
+    try engine.checkpoint();
+
+    // **Then write enough to make the pager hand the freed pages back out.** A
+    // window that was freed but not yet reused still holds its old bytes, so a
+    // test that read the snapshot straight after the checkpoint would pass
+    // whether or not the pin worked -- which it did, until this loop was added.
+    var f: i32 = 1000;
+    while (f < 1100) : (f += 1) {
+        const fill = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "_id", .value = .{ .int32 = f } },
+            .{ .key = "pad", .value = .{ .string = pad } },
+        } };
+        try engine.insert("d", "c", &fill, &gen);
+    }
+
+    // The snapshot still resolves, and the bytes it points at still parse to the
+    // document it was promised.
+    const pinned_after = engine.doc_versions.as_of(io, "d", "c", id2.items, live);
+    try std.testing.expect(pinned_after == .older);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const coll = engine.get_collection("d", "c").?;
+    const doc = try bson.Document.parse(arena.allocator(), coll.doc_bytes(pinned_after.older));
+    try std.testing.expectEqual(@as(i32, 1), bson.get_pair(doc.pairs, "v").?.int32);
+}
+
+fn now_ms_for_test(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .real).toMilliseconds();
 }
 
 test "a rename moves the catalog, survives a reopen, and tells the watchers" {

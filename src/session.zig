@@ -647,6 +647,21 @@ pub const Table = struct {
     /// Whether any session holds an open transaction, which is what the
     /// engine's reclamation horizon asks: while one does, a superseded document
     /// version may still be read and its slab window may not be given back.
+    /// The oldest snapshot any open transaction reads as of, or null when none
+    /// is open. The reclamation horizon: nothing a snapshot at or above this
+    /// could still need may be given back.
+    pub fn oldest_snapshot(self: *Table, io: std.Io) ?u64 {
+        self.mutex.lock(io) catch return 0;
+        defer self.mutex.unlock(io);
+        var oldest: ?u64 = null;
+        for (self.map.values()) |s| {
+            if (s.txn_state != .open) continue;
+            const at = s.txn_snapshot;
+            if (oldest == null or at < oldest.?) oldest = at;
+        }
+        return oldest;
+    }
+
     pub fn any_open_transaction(self: *Table, io: std.Io) bool {
         self.mutex.lock(io) catch return true;
         defer self.mutex.unlock(io);
