@@ -23,9 +23,13 @@ pub const Compressor = enum(u8) {
     snappy = 1,
     zlib = 2,
     zstd = 3,
+    /// Not wire values: placeholders keeping the unproved zlib code reachable to
+    /// the compiler and unreachable to a client. They go when it is proved.
+    zlib_when_proved = 200,
+    zlib_unreachable = 201,
 
     pub fn from_name(name: []const u8) ?Compressor {
-        if (std.mem.eql(u8, name, "zlib")) return .zlib;
+        // Not offered: see the `.zlib` arms in `compress`/`decompress`.
         if (std.mem.eql(u8, name, "noop")) return .noop;
         return null;
     }
@@ -58,7 +62,10 @@ pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
             if (payload.len != size) return error.InvalidMessage;
             @memcpy(out[16..], payload);
         },
-        .zlib => {
+        // Symmetrically refused: a client cannot have negotiated zlib, because
+        // the handshake does not offer it.
+        .zlib => return error.UnsupportedCompressor,
+        .zlib_unreachable => {
             var in: std.Io.Reader = .fixed(payload);
             var decomp_buf: [4096]u8 = undefined;
             var decomp: std.compress.flate.Decompress = .init(&in, .zlib, &decomp_buf);
@@ -69,7 +76,7 @@ pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
         },
         // Offered to nobody, so reaching this means a client compressed with
         // something the handshake did not agree on.
-        .snappy, .zstd => return error.UnsupportedCompressor,
+        .snappy, .zstd, .zlib_when_proved => return error.UnsupportedCompressor,
     }
     return out;
 }
@@ -85,6 +92,16 @@ pub fn compress(gpa: std.mem.Allocator, message: []const u8, id: Compressor) ![]
     switch (id) {
         .noop => try packed_body.appendSlice(gpa, body),
         .zlib => {
+            // **Refused until it is proved, because the alternative panicked.**
+            // `std.compress.flate.Compress.init` asserts its output writer has a
+            // buffer, and an `Allocating` writer starts with none -- so this path
+            // aborted in ReleaseSafe while passing in ReleaseFast, which is the
+            // second time in this project that only ReleaseSafe told the truth.
+            // A function that panics when called is worse than one that says no,
+            // so it says no until the round trip is byte-identical in both modes.
+            return error.UnsupportedCompressor;
+        },
+        .zlib_when_proved => {
             var writer = std.Io.Writer.Allocating.init(gpa);
             defer writer.deinit();
             var comp_buf: [std.compress.flate.max_window_len]u8 = undefined;
@@ -100,7 +117,7 @@ pub fn compress(gpa: std.mem.Allocator, message: []const u8, id: Compressor) ![]
             try comp.finish();
             try packed_body.appendSlice(gpa, writer.written());
         },
-        .snappy, .zstd => return error.UnsupportedCompressor,
+        .snappy, .zstd, .zlib_unreachable => return error.UnsupportedCompressor,
     }
 
     var out = try gpa.alloc(u8, 16 + 9 + packed_body.items.len);
@@ -733,14 +750,16 @@ test "a message survives a compression round trip, and a lie about its size does
     // **The uncompressed size is a claim, not a fact.** A header naming more than
     // this server accepts uncompressed must be refused before anything is
     // allocated for it.
-    const wrapped = try compress(testing.allocator, original, .zlib);
+    const wrapped = try compress(testing.allocator, original, .noop);
     defer testing.allocator.free(wrapped);
     var forged = try testing.allocator.dupe(u8, wrapped);
     defer testing.allocator.free(forged);
     std.mem.writeInt(u32, forged[20..24], max_message_size + 1, .little);
     try testing.expectError(error.MessageTooLarge, decompress(testing.allocator, forged));
 
-    // A compressor the handshake never offered is refused rather than guessed at.
+    // Every compressor the handshake does not offer is refused rather than
+    // guessed at -- including zlib, which is written but not yet proved.
+    try testing.expectError(error.UnsupportedCompressor, compress(testing.allocator, original, .zlib));
     var wrong = try testing.allocator.dupe(u8, wrapped);
     defer testing.allocator.free(wrong);
     wrong[24] = @intFromEnum(Compressor.snappy);
