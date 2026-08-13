@@ -26,6 +26,7 @@ const cursor = @import("cursor.zig");
 const session = @import("session.zig");
 const clock = @import("clock.zig");
 const feed_mod = @import("feed.zig");
+const versions_mod = @import("versions.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -848,6 +849,10 @@ pub const Engine = struct {
     /// Zero until the first write, which is the seq a reader gets for "before
     /// anything happened".
     last_write_seq: u64 = 0,
+    /// Which version of a document a snapshot should read. Filled by the write
+    /// paths below and read by nothing yet: slice 2 of
+    /// `docs/M4_5_MVCC_DESIGN_REVIEW.md`, deliberately additive.
+    doc_versions: versions_mod.Index = undefined,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -956,6 +961,7 @@ pub const Engine = struct {
             // resumable rather than accidentally valid: the feed's seq space
             // restarts at 1 here, and without a generation a stale token would
             // name a real position in a feed that never held its event.
+            .doc_versions = versions_mod.Index.init(gpa),
             .feed = feed_mod.Feed.init(gpa, blk: {
                 var bytes: [4]u8 = undefined;
                 io.random(&bytes);
@@ -963,6 +969,7 @@ pub const Engine = struct {
             }),
         };
         errdefer {
+            engine.doc_versions.deinit();
             engine.feed.deinit();
             engine.cursors.deinit();
             engine.sessions.deinit();
@@ -1041,6 +1048,7 @@ pub const Engine = struct {
         self.cursors.deinit();
         self.sessions.deinit();
         self.feed.deinit();
+        self.doc_versions.deinit();
         self.pager.deinit();
         self.gpa.destroy(self.pager);
         self.log.close();
@@ -1773,6 +1781,13 @@ pub const Engine = struct {
         // thing that cannot be recomputed from anything that survives.
         var old_copy: ?[]u8 = null;
         defer if (old_copy) |b| self.gpa.free(b);
+        // The offset this document had *before* this write, which is the whole
+        // of what a snapshot needs: the bytes are still in the slab until a
+        // rebuild or a window takes them, so naming the offset names the
+        // version. `null` for an insert, which is how a reader older than the
+        // insert is told "not there" rather than shown a document from its
+        // future.
+        const prev_off: ?u64 = if (mode == .insert) null else coll.id_index.lookup_exact(id_enc);
         if (mode != .insert) {
             if (coll.id_index.lookup_exact(id_enc)) |old_off| {
                 const old_bytes = coll.doc_bytes(old_off);
@@ -1882,6 +1897,7 @@ pub const Engine = struct {
             .cluster_time = self.clock.read(self.io),
             .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         });
+        self.doc_versions.note(self.io, db_name, coll_name, id_enc, self.last_write_seq, prev_off);
         return .modified;
     }
 
@@ -1934,6 +1950,7 @@ pub const Engine = struct {
         // that the document's bytes are still readable here: `id_doc` is
         // exactly the `{_id: ...}` the log record carries, which is also the
         // event's `documentKey`.
+        const removed_off = off;
         self.last_write_seq = self.feed.publish(self.io, .{
             .verb = .delete,
             .db = db_name,
@@ -1942,6 +1959,7 @@ pub const Engine = struct {
             .cluster_time = self.clock.read(self.io),
             .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         });
+        self.doc_versions.note(self.io, db_name, coll_name, id_enc, self.last_write_seq, removed_off);
         self.evict_doc(coll, id_enc);
         // Deletes grow the log too. Without this a delete-heavy workload
         // never compacts, because only upsert and ttl_sweep used to check.
@@ -2003,6 +2021,7 @@ pub const Engine = struct {
             .cluster_time = ct,
             .wall_ms = wall,
         });
+        self.doc_versions.forget_namespace(self.io, db_name, coll_name);
         self.last_write_seq = self.feed.publish(self.io, .{
             .verb = .invalidate,
             .db = db_name,
@@ -3837,6 +3856,72 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
     pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
     pairs[1] = .{ .key = try arena.allocator().dupe(u8, "name"), .value = .{ .string = try arena.allocator().dupe(u8, name) } };
     return .{ .arena = arena, .pairs = pairs };
+}
+
+test "a snapshot taken before a write still reads the document it saw" {
+    // Slices 2 and 3 end to end, through the engine rather than the index's own
+    // unit: a write records what the document's offset *was*, and asking as of a
+    // sequence before that write hands back bytes that still parse to the older
+    // document. That the old bytes are still there is not luck -- a replace
+    // writes the new document at a new offset and nothing reclaims the old one
+    // until a rebuild or a window does.
+    //
+    // Mutation check: pass `null` for `prev_off` on a replace and the
+    // `.older` assertion fails; drop the `note` call and it comes back
+    // `.current`, which is the answer that would silently show a reader its own
+    // future.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/mvcc.log", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var engine = try Engine.open(std.testing.allocator, io, path);
+    defer engine.deinit();
+    var gen = bson.ObjectIdGen.init(io);
+
+    const v1 = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "v", .value = .{ .int32 = 1 } },
+    } };
+    try engine.insert("d", "c", &v1, &gen);
+    const after_insert = engine.last_write_seq;
+
+    const v2 = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "v", .value = .{ .int32 = 2 } },
+    } };
+    _ = try engine.replace("d", "c", &v2, &gen);
+
+    var id_enc: std.ArrayListUnmanaged(u8) = .empty;
+    defer id_enc.deinit(std.testing.allocator);
+    try bson.encode_key(.{ .int32 = 1 }, std.testing.allocator, &id_enc);
+
+    // A reader from before the insert sees nothing.
+    try std.testing.expectEqual(
+        versions_mod.Resolved.absent,
+        engine.doc_versions.as_of(io, "d", "c", id_enc.items, after_insert - 1),
+    );
+    // A reader from between the two writes sees the first version, and its
+    // bytes are still readable.
+    const resolved = engine.doc_versions.as_of(io, "d", "c", id_enc.items, after_insert);
+    try std.testing.expect(resolved == .older);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const coll = engine.get_collection("d", "c").?;
+    const old_doc = try bson.Document.parse(arena.allocator(), coll.doc_bytes(resolved.older));
+    try std.testing.expectEqual(@as(i32, 1), bson.get_pair(old_doc.pairs, "v").?.int32);
+    // And the current version is the second one.
+    const cur_off = coll.id_index.lookup_exact(id_enc.items).?;
+    const cur = try bson.Document.parse(arena.allocator(), coll.doc_bytes(cur_off));
+    try std.testing.expectEqual(@as(i32, 2), bson.get_pair(cur.pairs, "v").?.int32);
+
+    // A reader as of now needs no older version at all.
+    try std.testing.expectEqual(
+        versions_mod.Resolved.current,
+        engine.doc_versions.as_of(io, "d", "c", id_enc.items, engine.last_write_seq),
+    );
 }
 
 test "the write sequence is the engine's, and it is the feed's own" {

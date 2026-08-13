@@ -13,6 +13,7 @@ pub const index = @import("index.zig");
 pub const clock = @import("clock.zig");
 pub const cursor = @import("cursor.zig");
 pub const feed = @import("feed.zig");
+pub const versions = @import("versions.zig");
 pub const session = @import("session.zig");
 pub const pager = @import("pager.zig");
 
@@ -30,6 +31,7 @@ test {
     _ = @import("clock.zig");
     _ = @import("cursor.zig");
     _ = @import("feed.zig");
+    _ = @import("versions.zig");
     _ = @import("session.zig");
     _ = @import("pager.zig");
 }
