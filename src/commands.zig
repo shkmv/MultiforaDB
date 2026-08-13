@@ -711,6 +711,15 @@ const command_table = [_]Command{
         .handler = cmd_drop,
     },
     .{
+        // The catalog exclusively and no collection lock: this moves the maps,
+        // which is the same shape `drop` has and for the same reason.
+        .name = "renameCollection",
+        .kind = .write,
+        .locks = .{ .catalog = .exclusive },
+        .write_concern = true,
+        .handler = cmd_rename_collection,
+    },
+    .{
         .name = "dropDatabase",
         .kind = .write,
         .locks = .{ .catalog = .exclusive },
@@ -3350,6 +3359,89 @@ fn cmd_coll_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("totalSize", scaled_int(s.storage_size + s.index_bytes, scale));
     try reply.put("scaleFactor", .{ .int32 = @intCast(scale) });
     try reply.put_ok();
+}
+
+/// `renameCollection`, which is a catalog move and not a copy: the documents stay
+/// where they are in the slab and the indexes stay attached to the same
+/// collection. Measured against mongod 8.3.7 across twelve shapes.
+fn cmd_rename_collection(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    // **Only on `admin`**, like `listDatabases` -- measured, and the sentence is
+    // mongod's.
+    const on = msg.db_name() orelse return invalid_arg(reply, "renameCollection requires $db");
+    if (!std.mem.eql(u8, on, "admin")) {
+        return reply.put_error(
+            @intFromEnum(ErrorCode.unauthorized),
+            "Unauthorized",
+            "renameCollection may only be run against the admin database.",
+        );
+    }
+    const from = str_arg(msg.body.get("renameCollection")) orelse
+        return wrong_type_dynamic(
+            reply,
+            "renameCollection.renameCollection",
+            msg.body.get("renameCollection") orelse .null,
+            "string",
+        );
+    const to_value = msg.body.get("to") orelse
+        return missing_required_field(reply, "renameCollection", "to");
+    const to = str_arg(to_value) orelse
+        return wrong_type_dynamic(reply, "renameCollection.to", to_value, "string");
+    const drop_target = query.truthy(msg.body.get("dropTarget") orelse .{ .bool = false });
+
+    // Both names are *fully qualified*, and an unqualified one is
+    // InvalidNamespace naming the source -- which is the only place in this
+    // server where a command takes a namespace as one string.
+    const from_dot = std.mem.indexOfScalar(u8, from, '.') orelse
+        return invalid_namespace_named(reply, "source", from);
+    const to_dot = std.mem.indexOfScalar(u8, to, '.') orelse
+        return invalid_namespace_named(reply, "target", to);
+    const from_db = from[0..from_dot];
+    const from_coll = from[from_dot + 1 ..];
+    const to_db = to[0..to_dot];
+    const to_coll = to[to_dot + 1 ..];
+    if (from_coll.len == 0) return invalid_namespace_named(reply, "source", from);
+    if (to_coll.len == 0) return invalid_namespace_named(reply, "target", to);
+
+    if (std.mem.eql(u8, from, to)) {
+        return reply.put_error(
+            @intFromEnum(ErrorCode.illegal_operation),
+            "IllegalOperation",
+            "Can't rename a collection to itself",
+        );
+    }
+
+    ctx.engine.rename_collection(from_db, from_coll, to_db, to_coll, drop_target) catch |err| switch (err) {
+        error.SourceMissing => {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Source collection {s} does not exist",
+                .{from},
+            );
+            return reply.put_error(
+                @intFromEnum(ErrorCode.namespace_not_found),
+                "NamespaceNotFound",
+                text,
+            );
+        },
+        error.TargetExists => return reply.put_error(
+            @intFromEnum(ErrorCode.namespace_exists),
+            "NamespaceExists",
+            "target namespace exists",
+        ),
+        else => return err,
+    };
+    try reply.put_ok();
+}
+
+/// `Invalid source namespace: a` / `Invalid target namespace: b`, which is what
+/// an unqualified name answers.
+fn invalid_namespace_named(reply: *wire.Reply, which: []const u8, ns: []const u8) !void {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "Invalid {s} namespace: {s}",
+        .{ which, ns },
+    );
+    return reply.put_error(@intFromEnum(ErrorCode.invalid_namespace), "InvalidNamespace", text);
 }
 
 fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {

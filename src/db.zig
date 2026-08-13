@@ -55,6 +55,7 @@ const LogKind = enum {
     session,
     drop_collection,
     drop_database,
+    rename,
 };
 
 /// Dead bytes in one `map_align` window. The window is the unit of reclamation
@@ -1539,6 +1540,7 @@ pub const Engine = struct {
             .index_drop => try self.log.append_index_drop(db, coll, doc, self.seq),
             .session => try self.log.append_session(doc, self.seq),
             .drop_collection, .drop_database => try self.log.append_drop(db, coll, doc, self.seq),
+            .rename => try self.log.append_rename(db, coll, doc, self.seq),
         }
     }
 
@@ -1989,6 +1991,117 @@ pub const Engine = struct {
         const coll = self.get_collection(db_name, coll_name) orelse return null;
         const off = coll.id_index.lookup_exact(id_enc) orelse return null;
         return coll.doc_bytes(off);
+    }
+
+    pub const RenameError = error{ SourceMissing, TargetExists };
+
+    /// Move a collection to another name, and possibly to another database --
+    /// mongod allows both through one command and so does this.
+    ///
+    /// The move is a catalog operation and nothing else: the documents stay
+    /// where they are in the slab, the indexes stay attached to the same
+    /// `*Collection`, and no offset changes. That is what makes it cheap here and
+    /// what makes it *safe* -- a rename that rewrote documents would have to
+    /// renumber every index leaf (PLAN amendment A3).
+    ///
+    /// Logged before the catalog moves, like every drop: a rename the client was
+    /// told about has to survive the next open, and replay must make the same
+    /// decision about an existing target rather than re-decide it.
+    pub fn rename_collection(
+        self: *Engine,
+        from_db: []const u8,
+        from_coll: []const u8,
+        to_db: []const u8,
+        to_coll: []const u8,
+        drop_target: bool,
+    ) !void {
+        const src = self.dbs.getPtr(from_db) orelse return error.SourceMissing;
+        if (!src.collections.contains(from_coll)) return error.SourceMissing;
+        if (self.get_collection(to_db, to_coll) != null) {
+            if (!drop_target) return error.TargetExists;
+        }
+
+        var rec: std.ArrayListUnmanaged(u8) = .empty;
+        defer rec.deinit(self.gpa);
+        try bson.write_doc(&[_]bson.Pair{
+            .{ .key = "toDb", .value = .{ .string = to_db } },
+            .{ .key = "toColl", .value = .{ .string = to_coll } },
+            .{ .key = "dropTarget", .value = .{ .bool = drop_target } },
+        }, self.gpa, &rec);
+        try self.log_append(.rename, from_db, from_coll, rec.items);
+
+        try self.rename_in_catalog(from_db, from_coll, to_db, to_coll);
+
+        // Cursors hold namespace *names*, so one open on the old name can never
+        // answer again; killing them is what turns that into an error the client
+        // sees rather than an empty batch. The version index is keyed by name
+        // too, and a snapshot of a namespace that no longer exists is not a
+        // snapshot of anything.
+        _ = self.cursors.kill_namespace(self.io, from_db, from_coll);
+        self.doc_versions.forget_namespace(self.io, from_db, from_coll);
+
+        const ct = self.clock.read(self.io);
+        const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        // **Two events, and the second closes every stream on the old name** --
+        // the same pair a drop publishes, because to a watcher of the old
+        // namespace a rename is a disappearance. `to` is what tells it where the
+        // documents went.
+        self.last_write_seq = self.feed.publish(self.io, .{
+            .verb = .rename,
+            .db = from_db,
+            .coll = from_coll,
+            .to_db = to_db,
+            .to_coll = to_coll,
+            .cluster_time = ct,
+            .wall_ms = wall,
+        });
+        self.last_write_seq = self.feed.publish(self.io, .{
+            .verb = .invalidate,
+            .db = from_db,
+            .coll = from_coll,
+            .cluster_time = ct,
+            .wall_ms = wall,
+        });
+        self.note_compact();
+    }
+
+    /// The catalog half, shared with replay so the two cannot disagree.
+    fn rename_in_catalog(
+        self: *Engine,
+        from_db: []const u8,
+        from_coll: []const u8,
+        to_db: []const u8,
+        to_coll: []const u8,
+    ) !void {
+        // The target goes first: `drop_target` was decided by the caller, and by
+        // here the decision is made.
+        if (self.dbs.getPtr(to_db)) |dst| {
+            if (dst.collections.fetchRemove(to_coll)) |old| {
+                self.free_collection(old.value);
+                self.gpa.free(old.key);
+            }
+        }
+        const src = self.dbs.getPtr(from_db) orelse return error.SourceMissing;
+        const moved = src.collections.fetchRemove(from_coll) orelse return error.SourceMissing;
+        errdefer {
+            // Put it back rather than lose it: a failure between the two halves
+            // would otherwise drop a collection the log says was renamed.
+            src.collections.put(self.gpa, moved.key, moved.value) catch {};
+        }
+        const dst_db = self.dbs.getPtr(to_db) orelse blk: {
+            const key = try self.gpa.dupe(u8, to_db);
+            errdefer self.gpa.free(key);
+            try self.dbs.put(self.gpa, key, .{ .collections = .empty });
+            break :blk self.dbs.getPtr(to_db).?;
+        };
+        const new_key = try self.gpa.dupe(u8, to_coll);
+        errdefer self.gpa.free(new_key);
+        try dst_db.collections.put(self.gpa, new_key, moved.value);
+        self.gpa.free(moved.key);
+        // A rename is a layout change to every cursor that saved a position:
+        // the namespace it recorded is gone.
+        self.layout_epoch_seq += 1;
+        moved.value.layout_epoch = self.layout_epoch_seq;
     }
 
     pub fn drop_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) !bool {
@@ -3781,6 +3894,23 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             _ = self.drop_collection_replay(record.db, record.coll);
             return;
         },
+        storage.record_type_rename => {
+            // `doc` here is the already-parsed record document.
+            const to_db = switch (bson.get_pair(doc.pairs, "toDb") orelse return) {
+                .string => |v| v,
+                else => return,
+            };
+            const to_coll = switch (bson.get_pair(doc.pairs, "toColl") orelse return) {
+                .string => |v| v,
+                else => return,
+            };
+            // The decision about an existing target was made when the command
+            // ran and is in the record; replay performs it rather than deciding
+            // again, which is the difference between replaying a rename and
+            // re-running one.
+            self.rename_in_catalog(record.db, record.coll, to_db, to_coll) catch {};
+            return;
+        },
         storage.record_type_drop_database => {
             _ = self.drop_database_replay(record.db);
             return;
@@ -3876,6 +4006,80 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
     pairs[0] = .{ .key = try arena.allocator().dupe(u8, "_id"), .value = .{ .int32 = id } };
     pairs[1] = .{ .key = try arena.allocator().dupe(u8, "name"), .value = .{ .string = try arena.allocator().dupe(u8, name) } };
     return .{ .arena = arena, .pairs = pairs };
+}
+
+test "a rename moves the catalog, survives a reopen, and tells the watchers" {
+    // Three claims in one, because they fail independently: the documents and
+    // indexes follow the name, the log carries the rename so the next open agrees
+    // -- the mistake drops made once, where replay rebuilt the collection from
+    // the records still in the log -- and a watcher of the old namespace is told
+    // `rename` and then `invalidate`.
+    //
+    // Mutation check: skip the `log_append` and the reopen assertion fails with
+    // the collection back under its old name; drop the invalidate publish and the
+    // event count falls to one.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/ren.log", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var seq_before: u64 = 0;
+    {
+        var engine = try Engine.open(std.testing.allocator, io, path);
+        defer engine.deinit();
+        var gen = bson.ObjectIdGen.init(io);
+        const doc = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "x", .value = .{ .int32 = 7 } },
+        } };
+        try engine.insert("d", "from", &doc, &gen);
+        const spec = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "x", .value = .{ .int32 = 1 } }} } },
+            .{ .key = "name", .value = .{ .string = "x_1" } },
+        } };
+        _ = try engine.create_index("d", "from", &spec);
+        seq_before = engine.last_write_seq;
+
+        try engine.rename_collection("d", "from", "d", "to", false);
+
+        // The documents and the index went with the name, and the old name is
+        // gone rather than emptied.
+        try std.testing.expect(engine.get_collection("d", "from") == null);
+        const moved = engine.get_collection("d", "to").?;
+        try std.testing.expectEqual(@as(u64, 1), moved.doc_count);
+        try std.testing.expectEqual(@as(usize, 1), moved.indexes.items.len);
+
+        // A watcher of the old namespace gets both events, in order.
+        const batch = try engine.feed.read(io, arena.allocator(), seq_before, .{ .db = "d", .coll = "from" }, 10);
+        try std.testing.expectEqual(@as(usize, 2), batch.docs.len);
+        const first = try bson.Document.parse(arena.allocator(), batch.docs[0]);
+        try std.testing.expectEqualStrings("rename", bson.get_pair(first.pairs, "operationType").?.string);
+        const to = bson.get_pair(first.pairs, "to").?.doc;
+        try std.testing.expectEqualStrings("to", bson.get_pair(to, "coll").?.string);
+        const second = try bson.Document.parse(arena.allocator(), batch.docs[1]);
+        try std.testing.expectEqualStrings("invalidate", bson.get_pair(second.pairs, "operationType").?.string);
+        try std.testing.expect(batch.invalidated);
+
+        // A rename is a layout change: a cursor that saved a position under the
+        // old name cannot be resumed against the new one.
+        try std.testing.expect(moved.layout_epoch > 0);
+    }
+
+    // And the next open agrees, which is the half a missing log record would
+    // have taken away.
+    {
+        var engine = try Engine.open(std.testing.allocator, io, path);
+        defer engine.deinit();
+        try std.testing.expect(engine.get_collection("d", "from") == null);
+        const moved = engine.get_collection("d", "to").?;
+        try std.testing.expectEqual(@as(u64, 1), moved.doc_count);
+        try std.testing.expectEqual(@as(usize, 1), moved.indexes.items.len);
+    }
 }
 
 test "a snapshot taken before a write still reads the document it saw" {

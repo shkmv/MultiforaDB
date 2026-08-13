@@ -28,6 +28,7 @@ pub const Verb = enum {
     update,
     replace,
     delete,
+    rename,
     drop,
     drop_database,
     invalidate,
@@ -38,6 +39,7 @@ pub const Verb = enum {
             .update => "update",
             .replace => "replace",
             .delete => "delete",
+            .rename => "rename",
             .drop => "drop",
             .drop_database => "dropDatabase",
             .invalidate => "invalidate",
@@ -93,6 +95,10 @@ pub const Change = struct {
     /// `{updatedFields: {...}, removedFields: [...], truncatedArrays: []}` as
     /// serialized BSON, for `update` only.
     update_description: []const u8 = &.{},
+    /// Where a renamed collection went. Only a `rename` carries them, and the
+    /// event is the only place a watcher of the old namespace learns it.
+    to_db: []const u8 = &.{},
+    to_coll: []const u8 = &.{},
     /// The cluster time the write took, so an event and the `operationTime` the
     /// same write reported are the same number rather than two readings.
     cluster_time: u64,
@@ -405,6 +411,13 @@ pub const Feed = struct {
             ns[0] = .{ .key = "db", .value = .{ .string = change.db } };
             if (change.coll.len > 0) ns[1] = .{ .key = "coll", .value = .{ .string = change.coll } };
             try pairs.append(a, .{ .key = "ns", .value = .{ .doc = ns } });
+        }
+        // `to` names where the documents went, and only a rename has one.
+        if (change.to_coll.len > 0) {
+            const to = try a.alloc(bson.Pair, 2);
+            to[0] = .{ .key = "db", .value = .{ .string = change.to_db } };
+            to[1] = .{ .key = "coll", .value = .{ .string = change.to_coll } };
+            try pairs.append(a, .{ .key = "to", .value = .{ .doc = to } });
         }
         if (change.document_key.len > 0) {
             try pairs.append(a, .{

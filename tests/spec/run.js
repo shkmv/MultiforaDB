@@ -444,6 +444,19 @@ async function runOperation(op, entities) {
         // stream is a cursor on the server *and* a poll loop in the driver: a
         // case that fails midway would otherwise leave both running, and the
         // suite would hang rather than fail.
+        // `rename` names only the target *collection*: the database is the one
+        // the entity is already in. The command itself takes two fully qualified
+        // namespaces and runs on `admin`, which is the conversion this does --
+        // the driver has no helper for it.
+        case 'rename': {
+            const from = `${target.dbName}.${target.collectionName}`;
+            const to = `${target.dbName}.${args.to}`;
+            const opts = options(args, ['to']) || {};
+            // Through the collection's own client, so the command is observed by
+            // whatever `observeEvents` the case set up on it.
+            const client = target.client ?? target.s.db.client;
+            return await client.db('admin').command(Object.assign({ renameCollection: from, to }, opts));
+        }
         case 'createChangeStream': {
             const stream = target.watch(args.pipeline || [], options(args, ['pipeline']));
             entities.streams.push(stream);
