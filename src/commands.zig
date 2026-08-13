@@ -12,6 +12,8 @@ const update = @import("update.zig");
 const index = @import("index.zig");
 const cursor = @import("cursor.zig");
 const feed_mod = @import("feed.zig");
+const auth_mod = @import("auth.zig");
+const scram_mod = @import("scram.zig");
 const session = @import("session.zig");
 const clock = @import("clock.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
@@ -32,6 +34,13 @@ pub const Context = struct {
     /// batches all come from the same instant -- which is the only place a
     /// single-command read could have differed anyway, since one command scans
     /// under the collection lock.
+    /// Whether this deployment requires authentication, and whether this
+    /// connection has provided it. Per connection, because that is what
+    /// authentication is scoped to.
+    auth_required: bool = false,
+    authenticated: bool = false,
+    /// The in-flight SCRAM exchange, if one has started.
+    conversation: auth_mod.Conversation = .{},
     read_snapshot: ?struct {
         seq: u64,
         /// The cluster time the snapshot was taken at, which is what the reply
@@ -359,6 +368,12 @@ pub const ErrorCode = enum(i32) {
     /// the stream, and raised when an event flows rather than when the stage is
     /// parsed.
     change_stream_fatal_error = 280,
+    authentication_failed = 18,
+    mechanism_unavailable = 334,
+    protocol_error = 17,
+    user_not_found = 11,
+    /// `Location51003`, measured: `createUser` for a name that is taken.
+    location_user_exists = 51003,
     /// `Location40600`: `$facet`, `$out` and `$merge` inside a `$facet`.
     location_not_allowed_in_facet = 40600,
     /// `Location40169`: a `$facet` specification that is not a non-empty object.
@@ -581,6 +596,11 @@ const Command = struct {
     /// Body field naming the target collection, when it is not the command's
     /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
     coll_field: ?[]const u8 = null,
+    /// Whether this command answers before a connection has authenticated.
+    /// **False by default, which is the point**: a command added later requires
+    /// authentication by omission, and the three exceptions are named because a
+    /// driver has to send them before it can authenticate at all.
+    no_auth: bool = false,
     /// Whether the handler takes its own collection locks. Only `aggregate`: a
     /// pipeline with `$lookup` reads collections the command's own name does not
     /// mention, and they have to be acquired **together, in order**, or two
@@ -604,10 +624,18 @@ const Command = struct {
 /// together so a new command cannot be given a handler but no lock.
 const command_table = [_]Command{
     // Handshake, admin info, no-ops: never touch the engine.
-    .{ .name = "hello", .kind = .none, .handler = cmd_hello },
-    .{ .name = "isMaster", .kind = .none, .handler = cmd_is_master },
-    .{ .name = "ismaster", .kind = .none, .handler = cmd_is_master },
-    .{ .name = "ping", .kind = .none, .handler = cmd_ping },
+    .{ .name = "hello", .kind = .none, .no_auth = true, .handler = cmd_hello },
+    .{ .name = "isMaster", .kind = .none, .no_auth = true, .handler = cmd_is_master },
+    .{ .name = "ismaster", .kind = .none, .no_auth = true, .handler = cmd_is_master },
+    // The three a driver must be able to send *before* it can authenticate, and
+    // the only three. Measured: `buildInfo` looks like one and is not.
+    .{ .name = "ping", .kind = .none, .no_auth = true, .handler = cmd_ping },
+    .{ .name = "saslStart", .kind = .none, .no_auth = true, .handler = cmd_sasl_start },
+    .{ .name = "saslContinue", .kind = .none, .no_auth = true, .handler = cmd_sasl_continue },
+    .{ .name = "logout", .kind = .none, .handler = cmd_logout },
+    .{ .name = "createUser", .kind = .write, .handler = cmd_create_user },
+    .{ .name = "dropUser", .kind = .write, .handler = cmd_drop_user },
+    .{ .name = "usersInfo", .kind = .read, .handler = cmd_users_info },
     .{ .name = "buildInfo", .kind = .none, .handler = cmd_build_info },
     .{ .name = "getParameter", .kind = .none, .handler = cmd_get_parameter },
     .{ .name = "whatsmyuri", .kind = .none, .handler = cmd_whatsmyuri },
@@ -844,6 +872,26 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // error is: the read-concern check below is what *sets* it, and clearing it
     // after that check threw away the snapshot it had just taken.
     ctx.read_snapshot = null;
+    // **Authentication, before anything else looks at the request.** Dispatch is
+    // the only place that sees every command, which is the property this check
+    // needs above all others: a command that forgets to ask is a command that
+    // answers without credentials.
+    //
+    // The empty-table exception is mongod's localhost one, narrowed: with `--auth`
+    // and no users at all, `createUser` is allowed, or there would be no way to
+    // create the first user and the server would be a brick.
+    if (ctx.auth_required and !ctx.authenticated and !cmd.no_auth) {
+        const first_user = std.mem.eql(u8, cmd.name, "createUser") and
+            ctx.engine.users.is_empty(ctx.io);
+        if (!first_user) {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Command {s} requires authentication",
+                .{cmd.name},
+            );
+            return reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+        }
+    }
     if (try take_gossiped_time(ctx, msg, reply)) return;
     if (try reject_bad_read_concern(ctx, msg, reply, cmd)) return;
     if (try reject_bad_session_fields(msg, reply, cmd)) return;
@@ -3478,6 +3526,190 @@ fn invalid_namespace_named(reply: *wire.Reply, which: []const u8, ns: []const u8
         .{ which, ns },
     );
     return reply.put_error(@intFromEnum(ErrorCode.invalid_namespace), "InvalidNamespace", text);
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+/// `createUser`. Roles are **refused rather than stored and ignored**: this
+/// server authenticates and does not authorize, so a client that asks for a
+/// read-only user and is told `ok` has been told something false
+/// (`docs/M7_AUTH_DESIGN_REVIEW.md` §5).
+fn cmd_create_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "createUser requires $db");
+    const name = str_arg(msg.body.get("createUser")) orelse
+        return wrong_type_dynamic(reply, "createUser.createUser", msg.body.get("createUser") orelse .null, "string");
+    const pwd = str_arg(msg.body.get("pwd")) orelse
+        return missing_required_field(reply, "createUser", "pwd");
+    if (msg.body.get("roles")) |roles| {
+        const empty = switch (roles) {
+            .array => |a| a.len == 0,
+            else => false,
+        };
+        if (!empty) {
+            return bad_value(
+                reply,
+                "this server authenticates but does not authorize: roles are refused rather " ++
+                    "than stored and ignored, because a read-only user that can write is a " ++
+                    "worse answer than a refusal. Pass 'roles: []'.",
+            );
+        }
+    }
+    // A fresh salt per user, from the same source the ObjectIds come from.
+    var salt: [scram_mod.max_salt]u8 = undefined;
+    ctx.io.random(salt[0..]);
+    const cred = scram_mod.derive(
+        .sha256,
+        name,
+        pwd,
+        salt[0..scram_mod.Mechanism.sha256.salt_len()],
+        scram_mod.Mechanism.sha256.default_iterations(),
+    ) catch return bad_value(reply, "the password could not be salted");
+
+    ctx.engine.create_user(db_name, name, cred, &.{}) catch |err| switch (err) {
+        error.UserExists => return reply.put_error(
+            @intFromEnum(ErrorCode.location_user_exists),
+            "Location51003",
+            "User already exists",
+        ),
+        error.TooManyUsers => return bad_value(reply, "this server holds no more users"),
+        else => return err,
+    };
+    try reply.put_ok();
+}
+
+fn cmd_drop_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "dropUser requires $db");
+    const name = str_arg(msg.body.get("dropUser")) orelse
+        return wrong_type_dynamic(reply, "dropUser.dropUser", msg.body.get("dropUser") orelse .null, "string");
+    const gone = ctx.engine.drop_user(db_name, name) catch return bad_value(reply, "the user could not be dropped");
+    if (!gone) {
+        const text = try std.fmt.allocPrint(reply.arena_alloc(), "User '{s}@{s}' not found", .{ name, db_name });
+        return reply.put_error(@intFromEnum(ErrorCode.user_not_found), "UserNotFound", text);
+    }
+    try reply.put_ok();
+}
+
+/// `usersInfo`. Credentials are **never** in the reply -- mongod omits them
+/// unless `showCredentials` is asked for, and this server omits them always,
+/// because there is no reason for a wire protocol to carry a stored key.
+fn cmd_users_info(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "usersInfo requires $db");
+    const arena = reply.arena_alloc();
+    var found: std.ArrayListUnmanaged(auth_mod.Table.Row) = .empty;
+    try ctx.engine.users.list(ctx.io, arena, db_name, &found);
+    const values = try arena.alloc(bson.Value, found.items.len);
+    for (found.items, 0..) |u, i| {
+        const pairs = try arena.alloc(bson.Pair, 4);
+        pairs[0] = .{ .key = "_id", .value = .{ .string = try std.fmt.allocPrint(arena, "{s}.{s}", .{ u.db, u.name }) } };
+        pairs[1] = .{ .key = "user", .value = .{ .string = u.name } };
+        pairs[2] = .{ .key = "db", .value = .{ .string = u.db } };
+        pairs[3] = .{ .key = "roles", .value = .{ .array = &.{} } };
+        values[i] = .{ .doc = pairs };
+    }
+    try reply.put("users", .{ .array = values });
+    try reply.put_ok();
+}
+
+/// The client-first half of SCRAM. A user that does not exist and a wrong
+/// password must cost the same and say the same, so a missing user is *not*
+/// answered here -- the conversation proceeds against a credential derived from
+/// nothing, and the proof fails at `saslContinue` like any other wrong proof.
+fn cmd_sasl_start(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "saslStart requires $db");
+    const mech = str_arg(msg.body.get("mechanism")) orelse
+        return missing_required_field(reply, "saslStart", "mechanism");
+    if (!std.mem.eql(u8, mech, "SCRAM-SHA-256")) {
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "Received authentication for mechanism {s} which is not enabled",
+            .{mech},
+        );
+        return reply.put_error(@intFromEnum(ErrorCode.mechanism_unavailable), "MechanismUnavailable", text);
+    }
+    const payload = switch (msg.body.get("payload") orelse bson.Value.null) {
+        .binary => |b| b.data,
+        else => return authentication_failed(reply),
+    };
+
+    // The user name is inside the payload, so it is parsed before the table is
+    // consulted -- and the table is consulted with a *decoy* on a miss.
+    var conv: auth_mod.Conversation = .{ .id = 1 };
+    const probe = auth_mod.peek_user(payload) orelse return authentication_failed(reply);
+    const cred = ctx.engine.users.credential(ctx.io, db_name, probe) orelse blk: {
+        // A credential nothing can prove, derived so that a nonexistent user
+        // costs what a real one does -- the timing and the sentence are the only
+        // things an attacker gets, and neither may differ.
+        var salt: [scram_mod.max_salt]u8 = undefined;
+        ctx.io.random(salt[0..]);
+        break :blk scram_mod.derive(
+            .sha256,
+            probe,
+            "",
+            salt[0..scram_mod.Mechanism.sha256.salt_len()],
+            scram_mod.Mechanism.sha256.default_iterations(),
+        ) catch return authentication_failed(reply);
+    };
+
+    var nonce_bytes: [18]u8 = undefined;
+    ctx.io.random(&nonce_bytes);
+    var nonce_b64: [32]u8 = undefined;
+    const nonce = std.base64.standard.Encoder.encode(&nonce_b64, &nonce_bytes);
+
+    var out: [512]u8 = undefined;
+    const len = auth_mod.start(&conv, payload, nonce, cred, &out) catch return authentication_failed(reply);
+    if (db_name.len <= conv.db.len) {
+        @memcpy(conv.db[0..db_name.len], db_name);
+        conv.db_len = @intCast(db_name.len);
+    }
+    ctx.conversation = conv;
+
+    try reply.put("conversationId", .{ .int32 = 1 });
+    try reply.put("done", .{ .bool = false });
+    try reply.put("payload", .{ .binary = .{ .subtype = 0, .data = try reply.arena_alloc().dupe(u8, out[0..len]) } });
+    try reply.put_ok();
+}
+
+fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const payload = switch (msg.body.get("payload") orelse bson.Value.null) {
+        .binary => |b| b.data,
+        else => return authentication_failed(reply),
+    };
+    const cid = int_value(msg.body.get("conversationId")) orelse 0;
+    if (ctx.conversation.id == 0 or cid != ctx.conversation.id) {
+        // A continue naming a conversation that never started is a protocol
+        // mistake rather than a failed proof, and mongod separates the two.
+        return reply.put_error(
+            @intFromEnum(ErrorCode.protocol_error),
+            "ProtocolError",
+            "No SASL session state found",
+        );
+    }
+    var out: [256]u8 = undefined;
+    const len = auth_mod.finish(&ctx.conversation, payload, &out) catch return authentication_failed(reply);
+    ctx.authenticated = true;
+    try reply.put("conversationId", .{ .int32 = ctx.conversation.id });
+    try reply.put("done", .{ .bool = true });
+    try reply.put("payload", .{ .binary = .{ .subtype = 0, .data = try reply.arena_alloc().dupe(u8, out[0..len]) } });
+    try reply.put_ok();
+}
+
+fn cmd_logout(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    ctx.authenticated = false;
+    ctx.conversation = .{};
+    try reply.put_ok();
+}
+
+/// mongod's single sentence for every authentication failure. Deliberately
+/// uninformative: a server that says which half was wrong tells an attacker
+/// which half to change.
+fn authentication_failed(reply: *wire.Reply) !void {
+    return reply.put_error(
+        @intFromEnum(ErrorCode.authentication_failed),
+        "AuthenticationFailed",
+        "Authentication failed.",
+    );
 }
 
 fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {

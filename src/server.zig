@@ -27,6 +27,10 @@ pub const Server = struct {
     /// standalone. What it turns on is not cosmetic -- a driver that sees a
     /// `setName` attaches a transaction number to every write it sends.
     repl_set: []const u8 = "",
+    /// Whether a connection must authenticate before it may do anything but
+    /// `ping`, `hello` and `isMaster`. Off by default, which keeps every
+    /// existing gate meaningful and makes the new behaviour testable on its own.
+    auth_required: bool = false,
     /// `hosts`/`me`/`primary`, built once from the bound address by `run`.
     advertised: []const u8 = "",
 
@@ -161,6 +165,7 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
         .engine = server.engine,
         .server_start = server.start_time,
         .repl_set = if (server.repl_set.len > 0) server.repl_set else null,
+        .auth_required = server.auth_required,
         .me = server.advertised,
     };
 

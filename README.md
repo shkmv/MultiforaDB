@@ -216,7 +216,14 @@ matched nothing, and that is the one class of wrong answer a client cannot
 detect. Several of these refusals exist because the silent version was found
 and removed.
 
-- Authentication (SCRAM) — run without credentials
+- **Authentication works, authorization does not.** `--auth` requires every
+  connection to prove a user with SCRAM-SHA-256 before it may do more than
+  `ping`, `hello` and `isMaster`; `createUser`, `dropUser` and `usersInfo`
+  manage them and they survive a restart. What is **not** implemented is roles:
+  `createUser` refuses any role rather than storing one it will not enforce,
+  because a read-only user that can write is a worse answer than a refusal. Only
+  SCRAM-SHA-256 is offered, since `saslSupportedMechs` answers the mechanisms a
+  user has credentials *for*.
 - **Transactions are optimistic, and snapshot-isolated within a window.** They
   are real — writes are invisible until `commitTransaction` and gone on
   `abortTransaction`, they land together across collections, and a transaction

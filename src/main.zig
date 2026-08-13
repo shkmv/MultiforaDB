@@ -6,6 +6,7 @@ const usage =
     \\
     \\usage: multiforadb [options]
     \\  --port <n>    listen port (default 27017)
+    \\  --auth        require SCRAM authentication (see docs/M7_AUTH_DESIGN_REVIEW.md)
     \\  --bind <ip>   bind address (default 127.0.0.1)
     \\  --db <path>   database file (default multiforadb.log)
     \\  --repl-set <name>       call itself a replica set member (default
@@ -66,6 +67,9 @@ const Options = struct {
     db_path: []const u8 = "multiforadb.log",
     ttl_sweep_secs: i64 = 60,
     repl_set: []const u8 = "multifora",
+    /// `--auth`: every connection must prove a user before it may do more than
+    /// `ping`, `hello` and `isMaster`.
+    auth: bool = false,
     compact_threshold: u64 = 16 * 1024 * 1024,
     cursor_timeout_ms: i64 = mongo.cursor.default_idle_timeout_ms,
     cursor_sweep_secs: i64 = 4,
@@ -103,6 +107,7 @@ pub fn main(init: std.process.Init) !void {
         .start_time = std.Io.Timestamp.now(init.io, .real),
         .ttl_sweep_secs = opts.ttl_sweep_secs,
         .repl_set = opts.repl_set,
+        .auth_required = opts.auth,
         .cursor_sweep_secs = opts.cursor_sweep_secs,
     };
     try server.run();
@@ -127,6 +132,9 @@ fn parse_args(init: std.process.Init) !?Options {
             o.db_path = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--repl-set")) {
             o.repl_set = it.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--auth")) {
+            // No value: the flag's presence is the setting, like mongod's.
+            o.auth = true;
         } else if (std.mem.eql(u8, arg, "--ttl-sweep-secs")) {
             const v = it.next() orelse return error.MissingValue;
             // i64 is the width std.Io.Duration.fromSeconds takes, so the value

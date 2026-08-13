@@ -130,13 +130,22 @@ pub const Table = struct {
         return self.count(io) == 0;
     }
 
+    /// One row of `list`, named so a caller can declare the same type rather
+    /// than an anonymous struct the compiler treats as a different one.
+    pub const Row = struct {
+        db: []const u8,
+        name: []const u8,
+        cred: scram.Credential,
+        roles: []const u8,
+    };
+
     /// Every `<db>.<name>` the table holds, for `usersInfo`. Caller frees.
     pub fn list(
         self: *Table,
         io: std.Io,
         arena: std.mem.Allocator,
         db_filter: ?[]const u8,
-        out: *std.ArrayListUnmanaged(struct { db: []const u8, name: []const u8, cred: scram.Credential, roles: []const u8 }),
+        out: *std.ArrayListUnmanaged(Row),
     ) !void {
         self.mutex.lock(io) catch return;
         defer self.mutex.unlock(io);
@@ -189,6 +198,21 @@ pub const Conversation = struct {
         return self.db[0..self.db_len];
     }
 };
+
+/// The user name a client-first payload names, without starting a conversation.
+/// It exists so the table can be consulted *before* `start`, which is what lets a
+/// missing user be answered with a decoy credential rather than with a different
+/// error -- §7's rule that a nonexistent user must cost what a wrong password
+/// costs.
+pub fn peek_user(payload: []const u8) ?[]const u8 {
+    if (payload.len < 3) return null;
+    const bare = payload[3..];
+    var it = std.mem.splitScalar(u8, bare, ',');
+    while (it.next()) |field| {
+        if (field.len >= 2 and field[0] == 'n' and field[1] == '=') return field[2..];
+    }
+    return null;
+}
 
 pub const StartError = error{ BadPayload, TooLong };
 
