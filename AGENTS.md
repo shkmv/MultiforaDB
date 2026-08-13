@@ -29,7 +29,8 @@ summary a new session needs before it can read anything else usefully):
 | M4.5 replica-set advertisement + transactions | done, with one recorded divergence — retryable writes, the cluster clock, the advertisement and transactions have landed: optimistic, writes buffered until commit, read set validated there, upstream gate 18/9 from 8/75. What remains is recorded in PLAN §6 and is mostly one divergence — mongod detects conflicts eagerly from a snapshot, this detects them at commit — which needs MVCC rather than more of this work. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6 is the design it was built from |
 | M5 change streams | done — `src/feed.zig`, `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`; the upstream suite at 20 pass / 0 fail |
 | M6 admin/ops commands | done — `tests/spec/admin/`, `tests/e2e/mongosh-smoke.js` |
-| M7-M9 auth, collation, compression | not started, and refused honestly rather than half-answered |
+| M7 auth | done — `src/scram.zig`, `src/auth.zig`, `tests/e2e/auth.js` 23/23. Authentication only: roles are refused rather than stored unenforced |
+| M8-M9 collation, compression | not started, and refused honestly rather than half-answered |
 
 A construct this server does not implement is **refused**, never answered
 with an empty result — amendment A6, and the reason several corpora exist.
@@ -151,6 +152,8 @@ is an aggregation in mongosh 2.x and a driver-level suite cannot see that:
 
 ```sh
 mongosh --port 27020 --quiet --file tests/e2e/mongosh-smoke.js   # 28/28, and 28/28 against mongod
+node tests/e2e/auth.js          # M7's gate: spawns its own --auth server, 23/23
+node tests/e2e/soak-horizon.js  # what a long-open transaction costs in file growth
 ```
 
 `tests/spec/retryable/` has a harness of its own and **`--suite-dir` reports

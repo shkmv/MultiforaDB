@@ -39,6 +39,7 @@ source/crud/tests/
 source/unified-test-format/
 source/transactions/tests/
 source/change-streams/tests/
+source/auth/tests/
 EOF
 
 echo "fetching $SPEC_COMMIT ..."

@@ -583,7 +583,7 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7); the retryable-write half is reviewed in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` and lands *with* the advertisement, not before it | a **raw-wire corpus** for retryable writes — 31 of the 35 upstream files need a failpoint and none runs on `single`, and the driver owns `txnNumber` so `run.js` cannot express a retry — then the 104 failpoint-free cases in `source/transactions/` |
 | M5 | **Change streams** | the harness first, because the suite could see nothing (**done**); the design review that retired this row's own parenthesis (**done**); the feed, published by the write path (**done**); `$changeStream`, the cursor that survives an empty batch, the waiting `getMore`, `postBatchResumeToken`, drop→invalidate, `$match`/`$project` over events and `updateDescription` (**done**) — **the row is closed** | change-streams suite **20 pass, 0 fail**, from 0 pass / 21 fail; the only reachable cases still skipping are the two `rename` ones, which skip against mongod too. Runner validated at 44/0 against mongod 8.3.7 first |
 | M6 | **Admin/ops commands** | dbStats (**done**), collStats (**done**) and the `$collStats` stage beside it, which is what `db.c.stats()` actually sends (**done**); listDatabases' `nameOnly`/`filter`/`authorizedDatabases`, which were accepted and ignored (**done**); serverStatus, ping, buildInfo and dropDatabase durability were already in place — **the row is closed** | `tests/e2e/mongosh-smoke.js` **28/28, and 28/28 against mongod**; `tests/spec/admin/` 58 pass with one deliberate red (the filesystem fields, see §6); e2e green |
-| M7 | **Auth** | SCRAM-SHA-1/256, user management commands | auth spec suite (subset) green |
+| M7 | **Auth** | SCRAM-SHA-256 (**done**), `createUser`/`dropUser`/`usersInfo` durable through their own log record (**done**), `--auth` and the dispatch check (**done**); roles are **refused** rather than stored unenforced, and SHA-1 is derived but not offered — **the row is closed** | `tests/e2e/auth.js` **23/23**, and it is local because the upstream suite cannot grade a server: `source/auth/tests/` is an OIDC file needing a provider and a connection-string file testing how a *driver* parses a URI |
 | M8 | **Collation** | `simple` locale + hand-rolled subset (case-insensitive etc.) | collation spec suite (passing files) green |
 | M9 | **OP_COMPRESSED** | snappy/zstd codecs, negotiation | driver handshake with compression on |
 | — | **C API** (after M9 or when demanded) | stable C surface over the engine; the seam preserved since D1 | C smoke tests |
@@ -2072,6 +2072,23 @@ explains what a corpus over storage figures can and cannot assert.
   the real case. The database-level refusal names the stage that needed a
   collection only when the stage is one this server has, precisely so it does
   not claim a collection was the problem when it was not.
+
+### M7's gate could not grade a server
+
+The row's gate was written as "auth spec suite (subset) green". Fetched, it is
+two files: `mongodb-oidc-no-retry.json`, which needs an OIDC provider, and
+`connection-string.json`, which asserts how a *driver* parses a URI. Neither says
+anything about whether this server authenticates anybody.
+
+That is the third time an upstream suite could not see the row it was assigned to
+-- M3's three features, retryable writes' 31-of-35 failpoint files, and now this
+-- and the answer is the same one: a local gate that drives the real driver.
+`tests/e2e/auth.js` is 23 checks and asserts the things that would be silently
+wrong: that the *only* commands answering without credentials are `ping`, `hello`
+and `isMaster`, that a wrong password and an unknown user are indistinguishable,
+that `usersInfo` never carries a credential, that `logout` really
+de-authenticates, and that a user survives a restart -- without which `--auth`
+would lock everyone out of a database they can no longer open.
 
 ### `$lookup` and `$facet`, and the lock set the first one needed
 
