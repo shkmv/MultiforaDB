@@ -335,6 +335,10 @@ pub const ErrorCode = enum(i32) {
     /// What a resume point outside the change feed's window owes. mongod's
     /// window is its oplog's; this one is memory, so a restart empties it.
     change_stream_history_lost = 286,
+    /// A snapshot older than the retained version history. mongod answers this
+    /// for a snapshot outside its oplog window; this one's window is the version
+    /// index's.
+    snapshot_too_old = 239,
     /// An event that cannot carry its resume token past a pipeline. Fatal to
     /// the stream, and raised when an event flows rather than when the stage is
     /// parsed.
@@ -1057,7 +1061,23 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
         // The transaction is left aborted by the same rule every other error
         // inside one follows, which is what makes the client's next command
         // NoSuchTransaction rather than a second conflict.
-        if (err == error.WriteConflict) {
+        if (err == error.SnapshotTooOld) {
+            // The transaction cannot be served the world it began in, so it
+            // cannot be served at all. Transient, because retrying it takes a
+            // fresh snapshot and that one is inside the window.
+            put_transient_error(
+                reply,
+                .snapshot_too_old,
+                "SnapshotTooOld",
+                "the version history this transaction reads as of is no longer retained",
+            ) catch {};
+            if (ctx.txn) |claim| {
+                if (claim.session.txn_state == .open) {
+                    claim.session.txn_state = .aborted;
+                    ctx.engine.sessions.txn_clear(ctx.io, claim.session);
+                }
+            }
+        } else if (err == error.WriteConflict) {
             put_transient_error(
                 reply,
                 .write_conflict,
@@ -1263,6 +1283,7 @@ fn transaction_step(
                     try ctx.engine.commit();
                 }
                 s.txn_state = if (committing) .committed else .aborted;
+                s.txn_snapshot = 0;
                 ctx.engine.sessions.txn_clear(ctx.io, s);
                 try reply.put_ok();
             },
@@ -1301,6 +1322,12 @@ fn transaction_step(
             return true;
         } else {
             s.txn_state = .open;
+            // **The snapshot is taken here, when the transaction opens.** Taking
+            // it at the first read would be closer to mongod, which defers it,
+            // but it would also mean two reads in one transaction could straddle
+            // a commit -- and the transaction's *own* first write already fixes
+            // what it must not see. Recorded in PLAN §6 as the narrower choice.
+            s.txn_snapshot = ctx.engine.last_write_seq;
         },
     }
 
@@ -4395,7 +4422,32 @@ fn transaction_view(
         for (matched) |off| {
             const bytes = c.doc_bytes(off);
             const id = try encoded_id(arena, bytes) orelse continue;
-            try out.append(arena, .{ .id = id, .bytes = bytes, .committed = true });
+            // **What this document was when the transaction began.** The scan
+            // found what is current; a transaction must see its own world, so a
+            // document written after the snapshot resolves to the version before
+            // that write -- or to nothing, if the write was its insert. This is
+            // what makes a second transaction's read still answer nothing after
+            // the first one commits.
+            switch (ctx.engine.doc_versions.as_of(
+                ctx.io,
+                db_name,
+                coll_name,
+                id,
+                claim.session.txn_snapshot,
+            )) {
+                .current => try out.append(arena, .{ .id = id, .bytes = bytes, .committed = true }),
+                .older => |old_off| try out.append(arena, .{
+                    .id = id,
+                    .bytes = c.doc_bytes(old_off),
+                    .committed = true,
+                }),
+                // It did not exist yet, so it is not in this transaction's view.
+                .absent => {},
+                // The history this read needed is gone. Refused rather than
+                // answered from the present, which is the whole point of having
+                // a horizon.
+                .too_old => return error.SnapshotTooOld,
+            }
         }
     }
 
@@ -12355,6 +12407,91 @@ test "a command with no collection name errors and holds no lock" {
     try dispatch_insert(&tdb, io, "after", &.{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
     });
+}
+
+test "a transaction reads the world it began in, after another commits" {
+    // Slice 4: the isolation case, which is the one failure items 1-4 could not
+    // reach without a snapshot. B opens, A inserts and *commits*, and B's read
+    // must still answer nothing -- because the document did not exist when B
+    // began, and the version index says so with `absent` rather than with a
+    // missing entry.
+    //
+    // Mutation check: read `0` instead of `claim.session.txn_snapshot` in
+    // `transaction_view` and B sees the document, which is the wrong answer this
+    // slice exists to prevent.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const uuid_a = [_]u8{0xC1} ** 16;
+    const uuid_b = [_]u8{0xD2} ** 16;
+    const a = [_]bson.Pair{
+        .{ .key = "lsid", .value = .{ .doc = &.{
+            .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid_a } } },
+        } } },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    const b = [_]bson.Pair{
+        .{ .key = "lsid", .value = .{ .doc = &.{
+            .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid_b } } },
+        } } },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+
+    // The namespace exists before either transaction, so neither has to create
+    // it -- this case is about a document, not a collection.
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 99 } }} },
+    });
+
+    // B opens first, by reading. Its snapshot is taken here.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "find", .{ .string = "c" }, &(b ++ [_]bson.Pair{
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+    })));
+
+    // A inserts the document and commits it.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "c" }, &(a ++ [_]bson.Pair{
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+        .{ .key = "documents", .value = .{ .array = &.{
+            .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
+        } } },
+    })));
+    try testing.expectEqual(
+        @as(?i32, null),
+        try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &a, "admin"),
+    );
+
+    // Outside any transaction it is there.
+    {
+        var msg = try parse_fake_msg("find", .{ .string = "c" }, &.{
+            .{ .key = "filter", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+        });
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+        try testing.expectEqual(@as(usize, 1), bson.get_pair(cur, "firstBatch").?.array.len);
+    }
+
+    // Inside B, which began before it existed, it is not.
+    {
+        var msg = try parse_fake_msg("find", .{ .string = "c" }, &(b ++ [_]bson.Pair{
+            .{ .key = "filter", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
+        }));
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+        try testing.expectEqual(@as(usize, 0), bson.get_pair(cur, "firstBatch").?.array.len);
+    }
 }
 
 test "two transactions writing one document conflict at the write" {

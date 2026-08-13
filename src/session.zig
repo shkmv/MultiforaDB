@@ -127,6 +127,10 @@ pub const Session = struct {
     /// hangs off this table rather than a registry of its own
     /// (`docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6).
     txn_state: TxnState = .none,
+    /// The write sequence this transaction reads as of. Taken when it opens, so
+    /// every read it makes sees the same world -- which is what "repeatable"
+    /// means and what a snapshot is for. Zero outside a transaction.
+    txn_snapshot: u64 = 0,
     /// What an open transaction has written and not yet applied.
     ///
     /// A transaction cannot apply as it goes: there is no undo in this engine
@@ -640,6 +644,18 @@ pub const Table = struct {
     /// table's budget. A transaction that reads past it is refused: a read set
     /// this cannot hold is a validation it cannot perform, and performing none
     /// while answering `ok` is the shape §5 refuses.
+    /// Whether any session holds an open transaction, which is what the
+    /// engine's reclamation horizon asks: while one does, a superseded document
+    /// version may still be read and its slab window may not be given back.
+    pub fn any_open_transaction(self: *Table, io: std.Io) bool {
+        self.mutex.lock(io) catch return true;
+        defer self.mutex.unlock(io);
+        for (self.map.values()) |s| {
+            if (s.txn_state == .open) return true;
+        }
+        return false;
+    }
+
     pub fn txn_read(
         self: *Table,
         io: std.Io,

@@ -3475,7 +3475,27 @@ pub const Engine = struct {
     ///
     /// Catalog shared, then each collection exclusive, one at a time -- the
     /// order `compact` and `write_catalog` both use.
+    /// Whether any snapshot is open, i.e. whether a superseded document version
+    /// may still be read. **This is the reclamation horizon**, in its
+    /// conservative form: while a transaction is open, no slab window is given
+    /// back at all.
+    ///
+    /// A precise horizon would free the windows below the oldest open snapshot
+    /// and keep the rest; this frees none, which is correct and coarse. The
+    /// review (`docs/M4_5_MVCC_DESIGN_REVIEW.md` §7) prices the difference: what
+    /// this costs is that a long-open transaction stops reclamation entirely
+    /// rather than partly, and what it buys is that a version index full of
+    /// offsets can never point into a window that has been handed back -- which
+    /// would not be a wrong answer but a read of whatever was written there
+    /// next, and it would parse.
+    fn snapshot_open(self: *Engine) bool {
+        return self.sessions.any_open_transaction(self.io);
+    }
+
     fn reclaim_slabs(self: *Engine) void {
+        // The horizon, checked once for the whole pass: a checkpoint that ran
+        // half a reclamation would be worse than one that ran none.
+        if (self.snapshot_open()) return;
         self.catalog_lock.lockSharedUncancelable(self.io);
         defer self.catalog_lock.unlockShared(self.io);
         var db_it = self.dbs.iterator();
