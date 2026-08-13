@@ -72,8 +72,9 @@ mongosh --port 27017
   feed is **in memory and bounded**, so a resume token older than the window --
   or from before a restart -- answers `ChangeStreamHistoryLost` (286), which is
   mongod's own answer for a token outside its oplog. `fullDocument:
-  "updateLookup"` is refused rather than answered with the document's *current*
-  value, which would be a different document than the event describes.
+  "updateLookup"` works and answers what mongod answers: the document as it is
+  *now*, not as it was at the event -- which is what that option promises, and
+  the exact version at a change is what 6.0's pre- and post-images are for.
 - **Query operators**: `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin`
   `$exists` `$regex` (hand-rolled engine: anchors, `.`, `* + ?`, character
   classes, groups, alternation, `i`/`s` options) `$not` `$and` `$or` `$nor`
