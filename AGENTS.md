@@ -270,9 +270,16 @@ Project-specific rules and deliberate deviations from TigerStyle:
   document parser is still recursive (nested docs/arrays); keep new code
   iterative and do not extend the recursion depth usage without a design
   note. Bounding parser depth is tracked work.
-- **Functions stay under 70 lines** (TigerStyle hard limit). A handful of
-  pre-existing offenders remain (see the reflow/refactor backlog in
-  ROADMAP notes); new code must not add to the count.
+- **Functions stay under 70 lines** (TigerStyle hard limit). **31 pre-existing
+  offenders remain**, counted by a brace sweep on 2026-08-14, and the number
+  matters more than the adjective this line used to carry ("a handful"): the
+  largest are `commands.cmd_aggregate` at ~536 lines, `commands.dispatch` at
+  ~307, `commands.update_refusal` at ~277, `commands.cmd_update` at ~271 and
+  `db.apply_record` at ~202. New code must not add to the count. Splitting the
+  existing ones is a refactor with regression risk across the dispatch and the
+  replay path and no behavioural gain, so it is deliberately unscheduled — but it
+  should be described accurately while it waits, because "a handful" is the kind
+  of sentence that lets a number reach 31.
 
 ## Source map
 
