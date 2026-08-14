@@ -186,7 +186,41 @@ const Parser = struct {
     /// the borrowed spine of slab-resident documents; the full `parse`
     /// keeps the owned, self-contained behavior.
     borrow: bool,
+    /// How many documents and arrays deep this parse currently is.
+    ///
+    /// Carried on the parser rather than threaded through eight signatures
+    /// because the parser is already passed by value into every descent.
+    depth: u32 = 0,
+
+    /// The same parser one level further in.
+    fn deeper(self: Parser) Parser {
+        var next = self;
+        next.depth += 1;
+        return next;
+    }
 };
+
+/// How deeply a document may nest before it is refused.
+///
+/// **This parser is recursive over client input and was unbounded, which is a
+/// remote denial of service and was measured as one**: an `insert` whose
+/// document nests ~30,000 levels killed the server process outright -- no panic,
+/// no log line, every other connection gone with it, from one command any
+/// unauthenticated client could send. Nothing stored it, so nothing brought it
+/// back on reopen; what it cost was availability.
+///
+/// TigerStyle bans recursion and this file's parser is the repository's
+/// standing exception (AGENTS.md records it, and "bounding parser depth is
+/// tracked work"). A bound is what an exception owes, and it is what every other
+/// walk over client input here already has -- `query.zig`'s filter depth, the
+/// value collectors' 8.
+///
+/// 200 rather than mongod's documented 100: refusing a document mongod accepts
+/// would be a new wrong answer, and being laxer than the reference is a recorded
+/// divergence rather than one. PLAN §6 carries it, along with the fact that the
+/// refusal is this server's `InvalidBson` rather than mongod's own code for the
+/// same input, which nobody has read off the wire yet.
+pub const max_nesting_depth: u32 = 200;
 
 const ParseError = error{ InvalidBson, OutOfMemory };
 
@@ -217,6 +251,10 @@ fn doc_extent(p: Parser, start: usize) ParseError!usize {
 }
 
 fn parse_doc_inner(p: Parser, idx: *usize) ParseError![]const Pair {
+    // Checked on entry rather than at each descent: an array descends through
+    // `parse_array` and a document through `parse_value`, and a check at one
+    // call site is a check the other can be added without.
+    if (p.depth > max_nesting_depth) return error.InvalidBson;
     const start = idx.*;
     const end = try doc_extent(p, start);
 
@@ -276,8 +314,8 @@ fn parse_value(p: Parser, tag: u8, idx: *usize) ParseError!Value {
             break :blk .{ .double = v };
         },
         0x02 => .{ .string = try parse_string(p, idx) },
-        0x03 => .{ .doc = try parse_doc_inner(p, idx) },
-        0x04 => .{ .array = try parse_array(p, idx) },
+        0x03 => .{ .doc = try parse_doc_inner(p.deeper(), idx) },
+        0x04 => .{ .array = try parse_array(p.deeper(), idx) },
         0x05 => blk: {
             try ensure_available(p.bytes, idx.*, 5);
             const len: u32 = std.mem.readInt(u32, p.bytes[idx.*..][0..4], .little);
@@ -368,6 +406,10 @@ fn parse_value(p: Parser, tag: u8, idx: *usize) ParseError!Value {
 }
 
 fn parse_array(p: Parser, idx: *usize) ParseError![]const Value {
+    // The same check as `parse_doc_inner`, and not redundant with it: an array
+    // of arrays never passes through a document, so a chain of `[[[...]]]`
+    // recurses here alone.
+    if (p.depth > max_nesting_depth) return error.InvalidBson;
     const start = idx.*;
     const end = try doc_extent(p, start);
 
@@ -1126,6 +1168,71 @@ fn compare_binary(a: Binary, b: Binary) std.math.Order {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "nesting is bounded, because the parser is recursive over client input" {
+    // Measured before the bound existed: an `insert` whose document nested
+    // ~30,000 levels killed the server process -- no panic, no log line, every
+    // other connection gone with it, from one command any client could send.
+    // TigerStyle bans recursion; this parser is the repository's standing
+    // exception, and a bound is what an exception owes.
+    const gpa = testing.allocator;
+
+    // Build the bytes from the inside out: a document is int32(total) ++
+    // elements ++ 0x00, and one element is tag ++ key ++ value.
+    const nest = struct {
+        fn go(a: std.mem.Allocator, levels: usize, tag: u8, key: []const u8) ![]u8 {
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer buf.deinit(a);
+            try buf.appendSlice(a, &[_]u8{ 5, 0, 0, 0, 0 }); // the innermost {}
+            var i: usize = 0;
+            while (i < levels) : (i += 1) {
+                const inner = try a.dupe(u8, buf.items);
+                defer a.free(inner);
+                buf.clearRetainingCapacity();
+                const total: u32 = @intCast(4 + 1 + key.len + 1 + inner.len + 1);
+                var len: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len, total, .little);
+                try buf.appendSlice(a, &len);
+                try buf.append(a, tag);
+                try buf.appendSlice(a, key);
+                try buf.append(a, 0);
+                try buf.appendSlice(a, inner);
+                try buf.append(a, 0);
+            }
+            return buf.toOwnedSlice(a);
+        }
+    }.go;
+
+    // Documents: at the bound, parsed; one past it, refused rather than fatal.
+    {
+        const ok_bytes = try nest(gpa, max_nesting_depth - 1, 0x03, "a");
+        defer gpa.free(ok_bytes);
+        var d = try Document.parse(gpa, ok_bytes);
+        d.deinit();
+    }
+    {
+        const deep = try nest(gpa, max_nesting_depth + 2, 0x03, "a");
+        defer gpa.free(deep);
+        try testing.expectError(error.InvalidBson, Document.parse(gpa, deep));
+    }
+
+    // Arrays, separately: a chain of `[[[...]]]` never passes through a
+    // document, so it recurses through `parse_array` alone and a check on the
+    // document path would not have seen it.
+    {
+        const deep = try nest(gpa, max_nesting_depth + 2, 0x04, "0");
+        defer gpa.free(deep);
+        try testing.expectError(error.InvalidBson, Document.parse(gpa, deep));
+    }
+
+    // And the depth that actually killed the server, which must now be an
+    // error and not a stack.
+    {
+        const absurd = try nest(gpa, 30_000, 0x03, "a");
+        defer gpa.free(absurd);
+        try testing.expectError(error.InvalidBson, Document.parse(gpa, absurd));
+    }
+}
 
 test "document round-trip" {
     var out: std.ArrayListUnmanaged(u8) = .empty;

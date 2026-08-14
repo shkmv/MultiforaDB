@@ -1836,6 +1836,33 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   refusals where the row predicted `ok: 1`. Two rows in this section described
   the same work from opposite ends and only one of them was struck.
 
+- **An unbounded recursive parser was a remote denial of service, and it was
+  reachable from an ordinary insert.** `bson.zig`'s document parser is the
+  repository's standing exception to TigerStyle's ban on recursion -- AGENTS.md
+  records the exception and calls bounding it "tracked work" -- and it had no
+  bound at all. Measured on 2026-08-14 over raw OP_MSG: a document nesting
+  ~20,000 levels was accepted, and one nesting ~30,000 **killed the server
+  process**. No panic, no log line, every other connection gone with it, from one
+  command any unauthenticated client could send. Nothing was stored, so nothing
+  came back on reopen; what it cost was availability, which no other bug in this
+  file has been able to reach since the M0 lock leak.
+
+  Bounded at 200 levels, checked on entry to both the document and the array
+  path -- separately, because a chain of `[[[...]]]` never passes through a
+  document and would have walked past a check on the document path alone.
+  Mutation-checked one guard at a time. 400,000 levels is now an error and the
+  server stays up.
+
+  Two things left recorded rather than fixed. **200 rather than mongod's
+  documented 100**: refusing a document mongod accepts would be a new wrong
+  answer, so the laxer side is the safe one, and the band 101..200 is a
+  divergence pending a measurement. And **the refusal closes the connection
+  rather than answering**, because the parse happens in `wire.Message.parse`
+  before dispatch and §3 already records that this server answers a message it
+  cannot parse by closing the socket. A dropped connection is a far better
+  failure than a dead process and a worse one than a reply; turning it into a
+  reply is the server loop's change, not the parser's.
+
 - **Refusal messages that name the offending value.** mongod renders BSON as
   shell text inside several sentences this server now matches in every other
   respect: "Cannot create field 'b' in element {a: 7}", "Error in
