@@ -53,11 +53,14 @@ pub const Verb = enum {
 /// reader too slow for either gets `ChangeStreamHistoryLost`, which is a
 /// refusal rather than an unbounded allocation -- PLAN D5.
 ///
-/// The numbers are a policy nobody has data for yet (the review says so in §9);
-/// they are here as named constants so that turning them into a flag is a
-/// change of surface rather than a change of design.
-pub const capacity: usize = 1024;
-pub const max_bytes: usize = 4 << 20;
+/// The numbers are a policy nobody has data for, which is the argument for
+/// making them a *flag* rather than picking better constants: the right window
+/// is a property of the deployment -- how fast its writers are and how far
+/// behind its watchers may fall -- and nothing in this repository can measure
+/// that for someone else. These are the defaults, and `--change-stream-events`
+/// and `--change-stream-bytes` are how a deployment disagrees.
+pub const default_capacity: usize = 1024;
+pub const default_max_bytes: usize = 4 << 20;
 
 const Entry = struct {
     seq: u64,
@@ -132,9 +135,28 @@ pub const Feed = struct {
     /// space restarts at 1 on every open, so without a generation a stale token
     /// would name a real position in a feed that never held its event.
     generation: u32,
+    /// How many events the ring holds and how many bytes they may occupy.
+    /// Per feed rather than global: the C API and the browser front-end each
+    /// open their own engine, and a process holding two should not have to
+    /// agree with itself about a window.
+    capacity: usize = default_capacity,
+    max_bytes: usize = default_max_bytes,
 
     pub fn init(gpa: std.mem.Allocator, generation: u32) Feed {
         return .{ .gpa = gpa, .generation = generation };
+    }
+
+    /// The same, with the window a deployment asked for. Zero means "the
+    /// default", not "no history": a feed with no room drops every event and
+    /// answers `ChangeStreamHistoryLost` to everything, which is a way to break
+    /// change streams rather than a way to configure them.
+    pub fn init_with_window(gpa: std.mem.Allocator, generation: u32, events: usize, bytes: usize) Feed {
+        return .{
+            .gpa = gpa,
+            .generation = generation,
+            .capacity = if (events == 0) default_capacity else events,
+            .max_bytes = if (bytes == 0) default_max_bytes else bytes,
+        };
     }
 
     pub fn deinit(self: *Feed) void {
@@ -176,7 +198,7 @@ pub const Feed = struct {
         };
         var entry: Entry = .{ .seq = seq, .db = db_copy, .coll = coll_copy, .bytes = doc };
 
-        if (self.entries.items.len < capacity) {
+        if (self.entries.items.len < self.capacity) {
             self.entries.append(self.gpa, entry) catch {
                 entry.deinit(self.gpa);
                 return 0;
@@ -188,7 +210,7 @@ pub const Feed = struct {
             self.bytes -= victim.bytes.len;
             victim.deinit(self.gpa);
             self.entries.items[self.head] = entry;
-            self.head = (self.head + 1) % capacity;
+            self.head = (self.head + 1) % self.capacity;
         }
         self.bytes += entry.bytes.len;
         self.next_seq = seq + 1;
@@ -201,7 +223,7 @@ pub const Feed = struct {
     /// Drop from the oldest end until the byte bound holds. Count and bytes are
     /// two bounds because they bound different mistakes.
     fn trim(self: *Feed) void {
-        while (self.bytes > max_bytes and self.entries.items.len > 1) {
+        while (self.bytes > self.max_bytes and self.entries.items.len > 1) {
             var victim = &self.entries.items[self.head];
             self.bytes -= victim.bytes.len;
             victim.deinit(self.gpa);
@@ -448,7 +470,7 @@ test "the ring keeps a window and refuses what has fallen out of it" {
     try std.testing.expectEqual(@as(usize, 0), empty.docs.len);
 
     var i: usize = 0;
-    while (i < capacity + 10) : (i += 1) {
+    while (i < default_capacity + 10) : (i += 1) {
         _ = feed.publish(io, .{
             .verb = .insert,
             .db = "d",
@@ -469,6 +491,59 @@ test "the ring keeps a window and refuses what has fallen out of it" {
     var other = Feed.init(std.testing.allocator, 8);
     defer other.deinit();
     try std.testing.expectEqual(@as(?u64, null), other.parse_token(tok));
+}
+
+test "the window is a flag, and a smaller one loses history sooner" {
+    // The two bounds are `--change-stream-events` and `--change-stream-bytes`.
+    // What a flag has to be worth is *observable behaviour*: a four-event window
+    // must lose history after four events, where the default would not have.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var small = Feed.init_with_window(std.testing.allocator, 1, 4, default_max_bytes);
+    defer small.deinit();
+    var i: usize = 0;
+    while (i < 9) : (i += 1) {
+        _ = small.publish(io, .{ .verb = .insert, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
+    }
+    // Nine events into a window of four: the first five are gone, and asking
+    // for one is ChangeStreamHistoryLost rather than a quiet restart.
+    try std.testing.expectError(error.HistoryLost, small.read(io, arena.allocator(), 1, .{}, 20));
+    const tail = try small.read(io, arena.allocator(), small.next_seq - 5, .{}, 20);
+    try std.testing.expectEqual(@as(usize, 4), tail.docs.len);
+
+    // The same nine events in the default window are all still there, which is
+    // what makes the assertion above about the flag and not about the ring.
+    var big = Feed.init(std.testing.allocator, 1);
+    defer big.deinit();
+    i = 0;
+    while (i < 9) : (i += 1) {
+        _ = big.publish(io, .{ .verb = .insert, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
+    }
+    const all = try big.read(io, arena.allocator(), 0, .{}, 20);
+    try std.testing.expectEqual(@as(usize, 9), all.docs.len);
+
+    // The byte budget bounds a different mistake, so it is checked separately:
+    // one event is always kept, because a feed that can hold nothing is a
+    // broken feed rather than a configured one.
+    var tiny = Feed.init_with_window(std.testing.allocator, 1, default_capacity, 1);
+    defer tiny.deinit();
+    _ = tiny.publish(io, .{ .verb = .insert, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
+    _ = tiny.publish(io, .{ .verb = .insert, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
+    // The ring itself, not a read: `read` is "events after this seq", so the
+    // question "how much history survived" is asked of the entries.
+    try std.testing.expectEqual(@as(usize, 1), tiny.entries.items.len);
+    try std.testing.expectEqual(@as(u64, 2), tiny.oldest_seq);
+
+    // Zero means the default and not "no history": a flag that could switch
+    // change streams off by looking like a small number is a footgun.
+    var zeroed = Feed.init_with_window(std.testing.allocator, 1, 0, 0);
+    defer zeroed.deinit();
+    try std.testing.expectEqual(default_capacity, zeroed.capacity);
+    try std.testing.expectEqual(default_max_bytes, zeroed.max_bytes);
 }
 
 test "a scope filters events but the position advances past them" {

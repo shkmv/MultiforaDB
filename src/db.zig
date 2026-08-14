@@ -1111,6 +1111,21 @@ pub const Engine = struct {
         return self.single_fiber or self.catalog_exclusive.load(.acquire);
     }
 
+    /// Set the change-stream window: how many events the feed keeps and how many
+    /// bytes they may occupy. Zero on either means the default.
+    ///
+    /// Only legal before the first event is published, and asserted rather than
+    /// commented for the same reason `reconfigure_cursors` asserts: the entries
+    /// list is used as a ring and `head` is an index modulo the capacity, so
+    /// changing it under a non-empty ring would not lose history, it would
+    /// misread it -- a reader would be handed another event's bytes, which is
+    /// the worst answer a change stream can give.
+    pub fn reconfigure_feed(self: *Engine, events: usize, bytes: usize) void {
+        assert_msg(self.feed.entries.items.len == 0, "resized the change-stream window with events in it");
+        if (events != 0) self.feed.capacity = events;
+        if (bytes != 0) self.feed.max_bytes = bytes;
+    }
+
     /// Replace the cursor registry with one of a different shape. Only legal
     /// before the server starts accepting connections, because it drops every
     /// cursor -- asserted rather than left to the comment, since the method is

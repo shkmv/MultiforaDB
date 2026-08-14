@@ -25,6 +25,16 @@ const usage =
     \\                least recently used cursor is evicted, and its client
     \\                sees CursorNotFound -- the same answer an idle timeout
     \\                gives, which every driver already handles.
+    \\  --change-stream-events <n>
+    \\                events the change-stream feed keeps (default 1024). A
+    \\                watcher that falls further behind is answered
+    \\                ChangeStreamHistoryLost (286), which is mongod's answer
+    \\                for a token outside its oplog window.
+    \\  --change-stream-bytes <bytes>
+    \\                bytes those events may occupy; suffixes k/m/g (default
+    \\                4m). Two bounds because they bound different mistakes: a
+    \\                burst of tiny deletes exhausts the count, one 16 MB
+    \\                document exhausts the bytes.
     \\  --compact-threshold <bytes>
     \\                minimum log bytes between compactions; suffixes k/m/g
     \\                (default 16m). The actual trigger also scales with the
@@ -71,6 +81,8 @@ const Options = struct {
     /// `ping`, `hello` and `isMaster`.
     auth: bool = false,
     compact_threshold: u64 = 16 * 1024 * 1024,
+    change_stream_events: usize = mongo.feed.default_capacity,
+    change_stream_bytes: usize = mongo.feed.default_max_bytes,
     cursor_timeout_ms: i64 = mongo.cursor.default_idle_timeout_ms,
     cursor_sweep_secs: i64 = 4,
     max_open_cursors: u32 = mongo.cursor.default_capacity,
@@ -91,6 +103,7 @@ pub fn main(init: std.process.Init) !void {
     // The engine builds its registry with the defaults so an embedded caller
     // needs no configuration; the CLI replaces it when asked for something else.
     try engine.reconfigure_cursors(opts.max_open_cursors, opts.cursor_timeout_ms);
+    engine.reconfigure_feed(opts.change_stream_events, opts.change_stream_bytes);
     std.debug.print("multiforadb v{s}: opened database '{s}' (compact threshold {d})\n", .{
         mongo.commands.multifora_version,
         opts.db_path,
@@ -184,6 +197,20 @@ fn parse_cursor_flag(arg: []const u8, it: *std.process.Args.Iterator, o: *Option
         if (o.cursor_sweep_secs < 0) {
             std.debug.print("multiforadb: invalid cursor sweep interval '{s}'\n", .{v});
             return error.InvalidCursorSweepSecs;
+        }
+    } else if (std.mem.eql(u8, arg, "--change-stream-events")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.change_stream_events = std.fmt.parseInt(usize, v, 10) catch 0;
+        if (o.change_stream_events == 0) {
+            std.debug.print("multiforadb: invalid change stream event count '{s}'\n", .{v});
+            return error.InvalidChangeStreamEvents;
+        }
+    } else if (std.mem.eql(u8, arg, "--change-stream-bytes")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.change_stream_bytes = @intCast(parse_size_suffix(v) orelse 0);
+        if (o.change_stream_bytes == 0) {
+            std.debug.print("multiforadb: invalid change stream byte budget '{s}'\n", .{v});
+            return error.InvalidChangeStreamBytes;
         }
     } else if (std.mem.eql(u8, arg, "--max-open-cursors")) {
         const v = it.next() orelse return error.MissingValue;

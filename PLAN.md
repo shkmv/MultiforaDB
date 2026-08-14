@@ -2384,9 +2384,21 @@ everything and answer a longer array than was asked for. `$facet` refuses
   point worth noting — the upstream suite's dotted-path cases are gated above
   4.4 and could not have caught this either way.
 
-  Still left: **the ring's capacity is a constant**, `feed.zig`'s
+  ~~Still left: **the ring's capacity is a constant**, `feed.zig`'s
   `capacity = 1024`, which is a policy nobody has data for and should become a
-  flag.
+  flag.~~ **Closed**, and the "nobody has data for it" is the argument rather
+  than the obstacle: the right window is a property of a deployment -- how fast
+  its writers are and how far behind its watchers may fall -- and nothing here
+  can measure that for someone else. `--change-stream-events` and
+  `--change-stream-bytes` are how a deployment disagrees with the defaults; the
+  two bounds stay two because they bound different mistakes. Zero means the
+  default rather than "no history", since a flag that switches change streams off
+  by looking like a small number is a footgun. `Engine.reconfigure_feed` refuses
+  after the first event with an assertion, for a sharper reason than tidiness:
+  `head` is an index modulo the capacity, so resizing a non-empty ring would not
+  lose history, it would *misread* it and hand a reader another event's bytes.
+  Per feed rather than global, because the C API and the browser front-end each
+  open their own engine.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
   error reporting) — after the compat milestones, on the D1 seam.
   *Reviewed, see `docs/C_API_DESIGN_REVIEW.md`; written before any code and
