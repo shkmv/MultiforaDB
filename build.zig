@@ -192,6 +192,22 @@ pub fn build(b: *std.Build) void {
     const test_help = b.step("test", "Run unit tests");
     test_help.dependOn(&run_tests.step);
 
+    // AGENTS.md lists `zig fmt` clean among the mechanical rules it calls
+    // enforced, and nothing enforced it -- `src/commands.zig` had drifted out
+    // and every diff touching the file was paying for it, in ~170 lines of
+    // churn that had to be either swept into an unrelated commit or reverted by
+    // hand. A rule nobody checks is a rule that decays quietly, which is the
+    // shape of half of PLAN §6.
+    //
+    // Wired into `test` rather than a step of its own, because a check that has
+    // to be remembered is the situation this replaces. `zig build fmt` (below)
+    // is the fix-it counterpart, so the failure comes with its own remedy.
+    const fmt_paths = [_][]const u8{ "src", "tools", "build.zig" };
+    const fmt_check = b.addFmt(.{ .paths = &fmt_paths, .check = true });
+    test_help.dependOn(&fmt_check.step);
+    const fmt_step = b.step("fmt", "Format src/, tools/ and build.zig in place");
+    fmt_step.dependOn(&b.addFmt(.{ .paths = &fmt_paths }).step);
+
     // serve.zig's tests join `zig build test` rather than living only under the
     // tutorial step. `src/lib.zig`'s test block cannot reach them -- it is the
     // library root and a dev tool does not belong in it -- so they are their own

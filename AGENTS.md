@@ -62,6 +62,7 @@ zig build test                     # unit tests + serve.zig's + the C API gate, 
 zig build test -Doptimize=ReleaseSafe   # the same with safety checks on
 zig-out/bin/multiforadb --port 27017 --db data.log
 
+zig build fmt                      # format src/, tools/ and build.zig in place
 zig build capi                     # libmultiforadb.a + include/multiforadb.h
 zig build capi-smoke               # the C lifecycle gate (in `test` too)
 zig build capi-diff                # the C library's replies vs a real TCP server's
@@ -242,6 +243,12 @@ enforced: `zig fmt` clean, 4-space indent, hard 100-column line limit, no
 `if` without braces unless it fits on one line, snake_case for functions/
 variables/files, units last in names (`latency_ms_max`), and always-on
 assertions (the repo's `assert.zig`, see below).
+
+`zig fmt` clean is the one of those a machine can check, and `zig build test`
+now does: it depends on a `zig fmt --check` over `src/`, `tools/` and
+`build.zig`. `zig build fmt` is the fix. This used to be a claim rather than a
+check, and `src/commands.zig` had drifted out of it far enough that any diff
+touching the file dragged ~170 lines of unrelated churn along.
 
 Project-specific rules and deliberate deviations from TigerStyle:
 
