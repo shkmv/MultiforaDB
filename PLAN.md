@@ -1066,7 +1066,18 @@ has to be its own commit with its own re-recorded scorecard.
 
 ## 6. Deferred designs (grill each at its milestone)
 
-*Swept on 2026-08-14, when §3's last row closed.* One design is still deferred —
+*Swept on 2026-08-14, when §3's last row closed.*
+
+**What the remaining rows are waiting on, stated once so it is not rediscovered
+per row: a running mongod.** Seven of the entries below are "this server answers
+X where mongod answers Y", and D2 plus ground rule 1 say the fix is recorded from
+the reference rather than reasoned from the documentation. A session without
+`mongod 8.3.7` on the path can close a row whose target behaviour a *previous*
+measurement already wrote down here, and cannot close one whose target is a
+sentence nobody has read off the wire — the BSON-value renderer, `$bit`,
+`distinct`'s 16 MB cap and the five unmeasured transaction refusals are all in
+the second group. Guessing at them is how a divergence gets replaced with a
+different divergence and a green corpus recorded against it. One design is still deferred —
 the **C API** — and the rest of this section is a record of what the delivered
 ones settled, plus the divergences and leftovers each left behind. A row that
 has since closed is struck through with what closed it rather than deleted,
