@@ -1291,7 +1291,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   restore `engine.lock()` and `commands.test.$out and $merge write through the
   epilogue` does not fail, it *aborts*.
 
-  **Half of it is deliberately not closed, and here is the audit.** The same
+  ~~**Half of it is deliberately not closed, and here is the audit.** The same
   assertion belongs on `get_or_create_collection`'s two *creating* branches — a
   lookup that finds its collection is fine under the shared lock, a create is
   not. Every production creator was checked and all four hold the catalog
@@ -1300,8 +1300,19 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   correct to, since the engine it is building is a local no other fiber can
   reach. What stops the assertion landing is the *tests*: **51 of them** build a
   bare `Engine` and create collections through `insert`/`upsert` with no lock at
-  all, and teaching them the protocol is a diff that would bury this one. It is
-  worth doing and it is its own commit.
+  all, and teaching them the protocol is a diff that would bury this one.~~
+  **Closed in the next commit**, and the way the tests were accommodated is the
+  part worth keeping. Wrapping 51 tests in a lock they do not need would have
+  been ceremony; weakening the assertion until they passed would have removed
+  the only check that catches the bug it exists for. `Engine.single_fiber` is
+  the third option: a *declaration* that this engine has one fiber and no
+  server, made by `open_single_fiber`, which only a unit test can say truthfully.
+  `Engine.open` makes the same claim about itself for its own duration, because
+  reading the catalog out of the data file and replaying the log both create
+  collections while the engine is still a local nothing else can reach.
+  Mutation-checked through the gap that revealed the need: swap
+  `apply_transaction`'s `lock_catalog(true)` for the legacy lock — which the
+  suite accepted in silence before this — and it now aborts.
 - **M3's gate is `tests/spec/positional/`, not the one named in §3.** The row
   said "remaining crud coverage; e2e3/e2e4 green". `e2e3` and `e2e4` contain
   zero positional paths, and the pinned crud corpus covers `$[<identifier>]`

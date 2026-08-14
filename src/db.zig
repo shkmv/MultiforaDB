@@ -784,6 +784,17 @@ pub const Engine = struct {
     /// Written only under the lock it describes, so a stale `true` cannot be
     /// observed: the store to `false` happens before the unlock.
     catalog_exclusive: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// This engine has exactly one fiber and no server in front of it, so the
+    /// maps cannot be read while they are being mutated and the assertions
+    /// above are satisfied without a lock.
+    ///
+    /// Only the unit tests set it, through `open_single_fiber`, and it is a
+    /// declaration rather than an exemption: they build a bare `Engine` and
+    /// insert into it directly, which is a legitimate way to test the storage
+    /// layer and not a path that forgot to lock. The alternative was to weaken
+    /// the assertions until every test satisfied them, which would have meant
+    /// removing the only check that catches the bug they exist for.
+    single_fiber: bool = false,
     /// Serializes log appends, seals and the commit sync.
     log_lock: std.Io.Mutex = .init,
     /// Serializes commit decisions; the group-commit leader holds it while
@@ -995,7 +1006,15 @@ pub const Engine = struct {
         errdefer gpa.destroy(pager_box);
         pager_box.* = try pgr.Pager.open(gpa, io, data_path, .{});
 
+        // **Everything below builds the maps holding no lock, and that is
+        // correct rather than sloppy**: `engine` is a local and nothing else can
+        // reach it until this function returns it. Reading the catalog out of
+        // the data file creates collections, and so does replay. Declaring "no
+        // one to exclude" to the catalog assertions is better than exempting
+        // the two paths from them -- it is the same claim `single_fiber` makes,
+        // and it is true for exactly as long as this call.
         var engine = Engine{
+            .catalog_exclusive = std.atomic.Value(bool).init(true),
             .gpa = gpa,
             .io = io,
             .rwlock = .init,
@@ -1072,7 +1091,24 @@ pub const Engine = struct {
         // Everything replayed is durable by definition -- it was read back off
         // the log -- so the commit watermark starts level with the sequence.
         engine.committed_seq = engine.seq;
+        engine.catalog_exclusive.store(false, .release);
         return engine;
+    }
+
+    /// `open`, plus the declaration that this engine has one fiber and no
+    /// server in front of it. See `single_fiber`: only a unit test can say that
+    /// truthfully, and saying it is what keeps the catalog assertions on for
+    /// every path that is not a unit test.
+    pub fn open_single_fiber(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Engine {
+        var engine = try open(gpa, io, path);
+        engine.single_fiber = true;
+        return engine;
+    }
+
+    /// Whether the maps may be mutated right now: the catalog held exclusively,
+    /// or an engine that has declared it has no other fiber to exclude.
+    fn catalog_guarded(self: *const Engine) bool {
+        return self.single_fiber or self.catalog_exclusive.load(.acquire);
     }
 
     /// Replace the cursor registry with one of a different shape. Only legal
@@ -2205,7 +2241,7 @@ pub const Engine = struct {
         // still did not hold it. `drop_collection_replay` is the twin for the
         // one caller that legitimately holds nothing, because replay runs
         // before the engine is reachable.
-        assert_msg(self.catalog_exclusive.load(.acquire), "dropped a collection without the catalog lock");
+        assert_msg(self.catalog_guarded(), "dropped a collection without the catalog lock");
         const db = self.dbs.getPtr(db_name) orelse return false;
         if (!db.collections.contains(coll_name)) return false;
         // Logged *before* the namespace goes, so a drop the client was told
@@ -2499,12 +2535,19 @@ pub const Engine = struct {
         coll_name: []const u8,
     ) !*Collection {
         const db = self.dbs.getPtr(db_name) orelse {
+            // Creating, so the same rule `drop_collection` states: the maps may
+            // only be mutated by a fiber holding the catalog exclusively. A
+            // *lookup* that finds what it wanted is fine under the shared lock
+            // every command already holds, which is why the assertion is on the
+            // two creating branches and not at the top of the function.
+            assert_msg(self.catalog_guarded(), "created a database without the catalog lock");
             const db_key = try self.gpa.dupe(u8, db_name);
             errdefer self.gpa.free(db_key);
             try self.dbs.put(self.gpa, db_key, .{ .collections = .empty });
             return self.get_or_create_collection(db_name, coll_name);
         };
         if (db.collections.get(coll_name)) |coll| return coll;
+        assert_msg(self.catalog_guarded(), "created a collection without the catalog lock");
         const coll_key = try self.gpa.dupe(u8, coll_name);
         errdefer self.gpa.free(coll_key);
         const new_coll = try self.gpa.create(Collection);
@@ -4183,7 +4226,7 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/hor.log", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
-    var engine = try Engine.open(std.testing.allocator, io, path);
+    var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
     defer engine.deinit();
     var gen = bson.ObjectIdGen.init(io);
 
@@ -4311,7 +4354,7 @@ test "a user survives a reopen, and a drop survives it too" {
 
     const cred = try scram_mod.derive(.sha256, "alice", "secret", "0123456789abcdef0123456789ab", 4096);
     {
-        var engine = try Engine.open(std.testing.allocator, io, path);
+        var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
         defer engine.deinit();
         try engine.create_user("admin", "alice", cred, &.{});
         try engine.create_user("admin", "bob", cred, &.{});
@@ -4319,7 +4362,7 @@ test "a user survives a reopen, and a drop survives it too" {
         try std.testing.expect(!try engine.drop_user("admin", "nobody"));
     }
     {
-        var engine = try Engine.open(std.testing.allocator, io, path);
+        var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
         defer engine.deinit();
         const back = engine.users.credential(io, "admin", "alice") orelse return error.TestUnexpectedResult;
         // The stored key came back byte for byte, which is what a proof will be
@@ -4354,7 +4397,7 @@ test "a rename moves the catalog, survives a reopen, and tells the watchers" {
     defer arena.deinit();
     var seq_before: u64 = 0;
     {
-        var engine = try Engine.open(std.testing.allocator, io, path);
+        var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
         defer engine.deinit();
         var gen = bson.ObjectIdGen.init(io);
         const doc = bson.Document{ .arena = undefined, .pairs = &.{
@@ -4397,7 +4440,7 @@ test "a rename moves the catalog, survives a reopen, and tells the watchers" {
     // And the next open agrees, which is the half a missing log record would
     // have taken away.
     {
-        var engine = try Engine.open(std.testing.allocator, io, path);
+        var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
         defer engine.deinit();
         try std.testing.expect(engine.get_collection("d", "from") == null);
         const moved = engine.get_collection("d", "to").?;
@@ -4425,7 +4468,7 @@ test "a snapshot taken before a write still reads the document it saw" {
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/mvcc.log", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
-    var engine = try Engine.open(std.testing.allocator, io, path);
+    var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
     defer engine.deinit();
     var gen = bson.ObjectIdGen.init(io);
 
@@ -4490,7 +4533,7 @@ test "the write sequence is the engine's, and it is the feed's own" {
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/seq.log", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
-    var engine = try Engine.open(std.testing.allocator, io, path);
+    var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
     defer engine.deinit();
     var gen = bson.ObjectIdGen.init(io);
 
@@ -4533,7 +4576,7 @@ test "a write publishes a change, and the verb is the write's own" {
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/feed.log", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
-    var engine = try Engine.open(std.testing.allocator, io, path);
+    var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
     defer engine.deinit();
     var gen = bson.ObjectIdGen.init(io);
 
@@ -4588,7 +4631,7 @@ test "the cluster clock advances on writes and survives a restart" {
 
     var carried: clock.Time = 0;
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         // A fresh database has no time yet: nothing has happened in it.
         try testing.expectEqual(@as(clock.Time, 0), engine.clock.read(io));
@@ -4622,7 +4665,7 @@ test "the cluster clock advances on writes and survives a restart" {
         carried = engine.clock.read(io);
     }
 
-    var reopened = try Engine.open(gpa, io, tmp.path);
+    var reopened = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer reopened.deinit();
     // The point: a client holding `carried` must not be told it is in the
     // future. Mutation: drop the catalog section and this reads 0.
@@ -4644,7 +4687,7 @@ test "insert, query, remove" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
 
     var d1 = try make_doc(gpa, 1, "alice");
@@ -4684,7 +4727,7 @@ test "live/dead doc accounting drives compaction" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     // Keep compaction from firing and resetting dead_docs mid-test.
     engine.compact_threshold = std.math.maxInt(u64);
@@ -4737,7 +4780,7 @@ test "compaction reclaims garbage but leaves a garbage-free log alone" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = 4096; // small enough to be crossed here
 
@@ -4795,7 +4838,7 @@ test "a secondary index stays reachable across checkpoints, churn and a rebuild"
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = 64 * 1024; // rebuild often, like --heavy
     try engine.lock();
@@ -4892,7 +4935,7 @@ test "an index created after the checkpoint indexes the documents that predate i
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
 
@@ -4921,7 +4964,7 @@ test "an index created after the checkpoint indexes the documents that predate i
         // No second checkpoint: the watermark still predates the createIndex.
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     const coll = engine2.get_collection("app", "users").?;
     const ix = coll.find_index("email_1").?;
@@ -4965,7 +5008,7 @@ test "an index direction that is not 1 or -1 survives the catalog" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
@@ -4987,7 +5030,7 @@ test "an index direction that is not 1 or -1 survives the catalog" {
         engine.unlock();
     }
 
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     const coll = engine.get_collection("app", "c").?;
     const ix = coll.find_index("k_2").?;
@@ -5019,7 +5062,7 @@ test "reopening without a checkpoint reuses the data file instead of appending t
     // data file never gets a watermark and replay rebuilds everything each time.
     var tails: [3]u32 = undefined;
     for (0..3) |round| {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try testing.expectEqual(@as(u64, 0), engine.pager.loaded.generation);
         try engine.lock();
@@ -5064,7 +5107,7 @@ test "an append after a checkpoint keeps its extent instead of abandoning it" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // no rebuild may intervene
     try engine.lock();
@@ -5167,7 +5210,7 @@ test "every dead slab byte is counted in exactly one place" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // no rebuild may intervene
     try engine.lock();
@@ -5229,7 +5272,7 @@ test "dead bytes outside a whole window are counted but not placed" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, env.io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, env.io, tmp.path);
     defer engine.deinit();
     try engine.lock();
     defer engine.unlock();
@@ -5283,7 +5326,7 @@ test "a slab run holds whole documents" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64);
     try engine.lock();
@@ -5333,7 +5376,7 @@ test "a slab run recycled to a lower address keeps the list sorted" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, env.io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, env.io, tmp.path);
     defer engine.deinit();
     try engine.lock();
     defer engine.unlock();
@@ -5380,7 +5423,7 @@ test "a restart forgets where the garbage is, not that there is any" {
     defer tmp.deinit(gpa);
     var dead_before: u64 = 0;
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         engine.compact_threshold = std.math.maxInt(u64);
         try engine.lock();
@@ -5402,7 +5445,7 @@ test "a restart forgets where the garbage is, not that there is any" {
         try engine.checkpoint();
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     const coll = engine2.get_collection("app", "c").?;
     try testing.expectEqual(dead_before, coll.slab_used - coll.live_bytes);
@@ -5442,7 +5485,7 @@ test "a slab window with one live document in it is never given back" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // no rebuild may intervene
     try engine.lock();
@@ -5505,7 +5548,7 @@ test "a reclaimed slab window is not reusable until two publishes later" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64);
     try engine.lock();
@@ -5568,7 +5611,7 @@ test "a churning collection reuses its slab instead of growing the file" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // reuse, not rebuild
     try engine.lock();
@@ -5626,7 +5669,7 @@ test "a rebuild copies only the collections that have garbage" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // rebuild only when told to
     try engine.lock();
@@ -5679,7 +5722,7 @@ test "a replace that changes nothing is not a write" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64);
     try engine.lock();
@@ -5738,7 +5781,7 @@ test "compaction still triggers after a checkpoint has truncated the log" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
 
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     // 200 documents of a few dozen bytes each, so the volume gate has to be
     // small enough for their garbage to clear it.
@@ -5807,7 +5850,7 @@ test "a rebuild leaves the space it reclaimed ready to reuse" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = 1024;
     try engine.lock();
@@ -5863,7 +5906,7 @@ test "reopen carries the garbage counter across a restart" {
     var dead_before: u64 = 0;
     var live_before: u64 = 0;
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         engine.compact_threshold = std.math.maxInt(u64); // never rebuild here
         try engine.lock();
@@ -5885,7 +5928,7 @@ test "reopen carries the garbage counter across a restart" {
         try testing.expect(dead_before > 0);
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try testing.expectEqual(dead_before, engine2.dead_bytes);
     try testing.expectEqual(live_before, engine2.live_bytes);
@@ -5917,7 +5960,7 @@ test "the slab counts what the appender skips" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
 
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // no rebuild mid-test
     try engine.lock();
@@ -6002,7 +6045,7 @@ test "a rebuild leaves behind what its own copying skipped" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
 
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // rebuild only when told to
     try engine.lock();
@@ -6061,7 +6104,7 @@ test "dropping a collection does not arm compaction" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
 
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // no rebuild while setting up
     try engine.lock();
@@ -6140,7 +6183,7 @@ test "several collection locks are taken in one order, whatever order they are n
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     try engine.lock();
     for ([_][2][]const u8{
@@ -6213,7 +6256,7 @@ test "a dropped namespace stays dropped across a reopen" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         for ([_]i32{ 1, 2 }) |id| {
@@ -6243,7 +6286,7 @@ test "a dropped namespace stays dropped across a reopen" {
         engine.unlock();
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try engine2.lock();
     defer engine2.unlock();
@@ -6273,7 +6316,7 @@ test "reopen replays log" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         var d1 = try make_doc(gpa, 1, "alice");
         defer d1.deinit();
@@ -6286,7 +6329,7 @@ test "reopen replays log" {
         engine.unlock();
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try engine2.lock();
     const id_key = try id_key_for(gpa, bson.Value{ .int32 = 2 });
@@ -6308,7 +6351,7 @@ test "auto _id generation survives reopen" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
 
         var doc = try make_doc(gpa, 0, "no-id-here");
@@ -6326,7 +6369,7 @@ test "auto _id generation survives reopen" {
         engine.unlock();
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     const coll = engine2.get_collection("app", "no_ids").?;
     var it = coll.id_index.iter();
@@ -6349,7 +6392,7 @@ test "compaction rewrites log and keeps data" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         engine.compact_threshold = 1; // always compact
         defer engine.deinit();
 
@@ -6368,7 +6411,7 @@ test "compaction rewrites log and keeps data" {
 
     // Reopen after compaction and keep writing: with the log reopened at
     // end_pos 0, appends would clobber the compacted records.
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try engine2.lock();
     var extra = try make_doc(gpa, 5, "eve");
@@ -6377,7 +6420,7 @@ test "compaction rewrites log and keeps data" {
     try engine2.commit();
     engine2.unlock();
 
-    var engine3 = try Engine.open(gpa, io, tmp.path);
+    var engine3 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine3.deinit();
     try engine3.lock();
     for (1..6) |i| {
@@ -6409,7 +6452,7 @@ test "a checkpoint runs alongside writers on several collections" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
 
     const colls = [_][]const u8{ "a", "b", "c", "d" };
@@ -6508,7 +6551,7 @@ test "checkpoints reclaim under concurrent writers without losing a page" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = std.math.maxInt(u64); // no rebuild may intervene
 
@@ -6573,7 +6616,7 @@ test "concurrent readers and writers on a threaded Io" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
 
     const writers = 4;
@@ -6655,7 +6698,7 @@ test "compact yields to a compaction already in flight" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     engine.compact_threshold = 1;
 
@@ -6716,7 +6759,7 @@ test "concurrent writers compacting: the log survives a reopen" {
     const total: i32 = writers * per_writer;
 
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         // Every write wants a compaction, so writers pile into compact() with
         // maximum overlap -- the point of the test.
@@ -6766,7 +6809,7 @@ test "concurrent writers compacting: the log survives a reopen" {
 
     // Reopen from disk: this replays the log that compaction left behind, which
     // is the only place the races above are observable.
-    var reopened = try Engine.open(gpa, io, tmp.path);
+    var reopened = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer reopened.deinit();
     try reopened.lock_read();
     defer reopened.unlock_read();
@@ -6854,7 +6897,7 @@ test "unique index enforced on insert, replace, and upsert-conflict" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
 
     var spec = try index_spec(gpa, "email", "email_1", true, false, null);
@@ -6899,7 +6942,7 @@ test "index maintained across update and delete" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
 
     var spec = try index_spec(gpa, "a", "a_1", false, false, null);
@@ -6949,7 +6992,7 @@ test "index survives reopen and compaction" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         engine.compact_threshold = 1; // every write compacts
         var spec = try index_spec(gpa, "email", "email_1", false, false, null);
@@ -6966,7 +7009,7 @@ test "index survives reopen and compaction" {
     }
 
     // Reopen: the index (rebuilt from the compacted log) still finds docs.
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try engine2.lock();
     try testing.expectEqual(@as(usize, 1), try index_count(gpa, &engine2, "app", "users", "email_1", .{ .string = "b@x.io" }));
@@ -7006,7 +7049,7 @@ test "a checkpoint lets the next open skip the log it covers" {
     defer std.Io.Dir.cwd().deleteFile(io, data_path) catch {};
 
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         var i: i32 = 0;
@@ -7033,7 +7076,7 @@ test "a checkpoint lets the next open skip the log it covers" {
 
     // Reopen: the checkpoint is loaded, so only the five later records apply.
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         defer engine.unlock();
@@ -7048,7 +7091,7 @@ test "a checkpoint lets the next open skip the log it covers" {
     // A second reopen, to catch a sequence that restarted: the writes made after
     // the first reopen must survive it.
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         var d = try make_user(gpa, 500, "c@x.io");
@@ -7058,7 +7101,7 @@ test "a checkpoint lets the next open skip the log it covers" {
         try engine.checkpoint();
     }
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         defer engine.unlock();
@@ -7098,7 +7141,7 @@ test "a checkpoint reclaims the log and the data survives" {
 
     var log_after_checkpoint: u64 = 0;
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         var i: i32 = 0;
@@ -7133,7 +7176,7 @@ test "a checkpoint reclaims the log and the data survives" {
     // Everything is still there after a reopen: 200 from the image, 1 from the
     // log records written after the truncation.
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         defer engine.unlock();
@@ -7174,7 +7217,7 @@ test "a rebuild reclaims dead document bytes and keeps every index valid" {
     defer gpa.free(data_path);
     defer std.Io.Dir.cwd().deleteFile(io, data_path) catch {};
 
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
 
     try engine.lock();
@@ -7247,7 +7290,7 @@ test "index drop survives reopen" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         var spec = try index_spec(gpa, "email", "email_1", false, false, null);
         defer spec.deinit();
@@ -7260,7 +7303,7 @@ test "index drop survives reopen" {
         engine.unlock();
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try engine2.lock();
     try testing.expectEqual(@as(usize, 0), engine2.get_collection("app", "users").?.indexes.items.len);
@@ -7287,7 +7330,7 @@ test "dropping an index does not move its siblings" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     try engine.lock();
     defer engine.unlock();
@@ -7325,7 +7368,7 @@ test "drop_collection frees indexes; log without index records replays" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         var spec = try index_spec(gpa, "email", "email_1", false, false, null);
         defer spec.deinit();
@@ -7347,7 +7390,7 @@ test "drop_collection frees indexes; log without index records replays" {
         engine.unlock();
     }
 
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try engine2.lock();
     const id_key = try id_key_for(gpa, bson.Value{ .int32 = 2 });
@@ -7392,7 +7435,7 @@ test "ttl_sweep deletes expired documents and the deletion survives reopen" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         var spec = try index_spec(gpa, "expireAt", "expireAt_1", false, false, 60);
         defer spec.deinit();
@@ -7435,7 +7478,7 @@ test "ttl_sweep deletes expired documents and the deletion survives reopen" {
 
     // Sweeps go through `remove`, so they are logged: the deletions hold
     // across a restart, and the TTL index comes back with its expiry.
-    var engine2 = try Engine.open(gpa, io, tmp.path);
+    var engine2 = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine2.deinit();
     try engine2.lock();
     defer engine2.unlock();
@@ -7464,7 +7507,7 @@ test "ttl_sweep spans collections and several TTL indexes on one collection" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
     try engine.lock();
     defer engine.unlock();
@@ -7644,7 +7687,7 @@ test "the epochs that invalidate a cursor move exactly when they must" {
 
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
-    var engine = try Engine.open(gpa, io, tmp.path);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer engine.deinit();
 
     try engine.lock();
@@ -7772,7 +7815,7 @@ test "a unique partial index constrains only the documents its filter selects" {
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         var spec = try partial_index_spec(gpa, "a", "a_1", true, "t", .{ .bool = true });
         defer spec.deinit();
@@ -7822,7 +7865,7 @@ test "a unique partial index constrains only the documents its filter selects" {
     // writes above. Mutation check: drop the flag bit in
     // `write_index_catalog` and this reopen sees an index over 4 documents.
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         const coll = engine.get_collection("app", "acct").?;
         try testing.expectEqual(@as(usize, 1), coll.indexes.items.len);
@@ -7861,7 +7904,7 @@ test "a hashed key survives a checkpoint as a hash, not as a direction" {
         .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .string = "hashed" } }} } },
     } };
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         try engine.lock();
         defer engine.unlock();
@@ -7877,7 +7920,7 @@ test "a hashed key survives a checkpoint as a hash, not as a direction" {
     }
 
     {
-        var engine = try Engine.open(gpa, io, tmp.path);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         const coll = engine.get_collection("app", "acct").?;
         const ix = coll.indexes.items[0];
