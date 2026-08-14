@@ -1548,8 +1548,9 @@ fn transaction_step(
     // back because its three write points now buffer; the list and the code
     // have to move together.
     const runs_in_txn = [_][]const u8{
-        "insert",   "find",      "update",        "delete",
-        "distinct", "aggregate", "findAndModify", "create", "createIndexes",
+        "insert",        "find",      "update",        "delete",
+        "distinct",      "aggregate", "findAndModify", "create",
+        "createIndexes",
         // A cursor opened inside a transaction is continued inside it --
         // measured, mongod allows this. It works here for a reason worth
         // naming: a transaction's `find` answers from a *snapshot* source
@@ -8407,7 +8408,6 @@ fn eval_arithmetic(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     return numeric_value(acc);
 }
 
-
 /// A running total as MongoDB reports it: an integral value inside int32 range
 /// comes back an int32, anything else a double. The count fast path in
 /// `cmd_aggregate` mirrors this exactly, and a divergence between them would
@@ -8427,10 +8427,10 @@ const AccKind = enum { sum, avg, min, max, first, last, push, add_to_set, count 
 
 fn acc_kind(name: []const u8) ?AccKind {
     const table = .{
-        .{ "$sum", AccKind.sum },       .{ "$avg", AccKind.avg },
-        .{ "$min", AccKind.min },       .{ "$max", AccKind.max },
-        .{ "$first", AccKind.first },   .{ "$last", AccKind.last },
-        .{ "$push", AccKind.push },     .{ "$addToSet", AccKind.add_to_set },
+        .{ "$sum", AccKind.sum },     .{ "$avg", AccKind.avg },
+        .{ "$min", AccKind.min },     .{ "$max", AccKind.max },
+        .{ "$first", AccKind.first }, .{ "$last", AccKind.last },
+        .{ "$push", AccKind.push },   .{ "$addToSet", AccKind.add_to_set },
         .{ "$count", AccKind.count },
     };
     inline for (table) |e| {
@@ -8946,15 +8946,18 @@ fn run_group(
         pairs[0] = .{ .key = "_id", .value = try bson.copy_value(arena, entry.value_ptr.id_value) };
         for (accs.items, 0..) |acc, a| {
             const st = entry.value_ptr.states[a];
-            pairs[1 + a] = .{ .key = acc.key, .value = switch (acc.kind) {
-                .sum => numeric_value(st.total),
-                // Nothing numeric seen is `null`, not zero: an average of no
-                // values is not an average of zero.
-                .avg => if (st.n == 0) .null else numeric_value(st.total / @as(f64, @floatFromInt(st.n))),
-                .count => numeric_value(@floatFromInt(st.n)),
-                .min, .max, .first, .last => st.value orelse .null,
-                .push, .add_to_set => .{ .array = st.items.items },
-            } };
+            pairs[1 + a] = .{
+                .key = acc.key,
+                .value = switch (acc.kind) {
+                    .sum => numeric_value(st.total),
+                    // Nothing numeric seen is `null`, not zero: an average of no
+                    // values is not an average of zero.
+                    .avg => if (st.n == 0) .null else numeric_value(st.total / @as(f64, @floatFromInt(st.n))),
+                    .count => numeric_value(@floatFromInt(st.n)),
+                    .min, .max, .first, .last => st.value orelse .null,
+                    .push, .add_to_set => .{ .array = st.items.items },
+                },
+            };
         }
         const doc = try arena.create(bson.Document);
         doc.* = bson.Document{ .arena = undefined, .pairs = pairs };
@@ -9165,18 +9168,20 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // means on this wire.
         if (batch.invalidated) done = true;
         const ns_str = try format_namespace(reply, c.ns().db, c.ns().coll);
-        try reply.put("cursor", .{ .doc = try change_cursor_doc(
-            ctx,
-            reply,
-            if (batch.invalidated) 0 else id,
-            ns_str,
-            "nextBatch",
-            // The cursor remembers the stream's `fullDocument` mode the same way
-            // it remembers its filter: a change stream's later batches must be
-            // shaped like its first.
-            try shape_events(ctx, reply, batch.docs, q.filter, q.proj, c.source.change.lookup) orelse return,
-            batch.next,
-        ) });
+        try reply.put("cursor", .{
+            .doc = try change_cursor_doc(
+                ctx,
+                reply,
+                if (batch.invalidated) 0 else id,
+                ns_str,
+                "nextBatch",
+                // The cursor remembers the stream's `fullDocument` mode the same way
+                // it remembers its filter: a change stream's later batches must be
+                // shaped like its first.
+                try shape_events(ctx, reply, batch.docs, q.filter, q.proj, c.source.change.lookup) orelse return,
+                batch.next,
+            ),
+        });
         return reply.put_ok();
     }
 
@@ -9885,8 +9890,8 @@ fn contains_name(names: []const []const u8, name: []const u8) bool {
 /// the difference between "not here" (72) and "not at all" (40324).
 fn is_known_pipeline_stage(name: []const u8) bool {
     const known = [_][]const u8{
-        "$match",  "$group", "$sort",  "$limit", "$skip",
-        "$unwind", "$count", "$out",   "$merge", "$lookup",
+        "$match",  "$group",  "$sort",        "$limit",     "$skip",
+        "$unwind", "$count",  "$out",         "$merge",     "$lookup",
         "$facet",  "$sample", "$sortByCount", "$documents",
     };
     return contains_name(&known, name);
@@ -10042,48 +10047,48 @@ fn filter_refusal(reply: *wire.Reply, diag: query.FilterDiagnostic) !void {
 /// by `$pull`'s condition, which is one too.
 fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]const u8 {
     return switch (diag.kind) {
-                .unknown => try std.fmt.allocPrint(
-                    arena,
-                    "unknown operator: {s}",
-                    .{diag.operator},
-                ),
-                .unknown_top_level => try std.fmt.allocPrint(
-                    arena,
-                    "unknown top level operator: {s}. If you have a field name that starts " ++
-                        "with a '$' symbol, consider using $getField or $setField.",
-                    .{diag.operator},
-                ),
-                // No mongod counterpart: it answers these, and this server
-                // cannot. Saying so is amendment A6's rule -- the alternative
-                // is the empty result that made this whole class invisible.
-                .unsupported => try std.fmt.allocPrint(
-                    arena,
-                    "{s} is a MongoDB query operator this server does not implement. It is " ++
-                        "refused rather than answered, because an unimplemented operator that " ++
-                        "matched nothing would be indistinguishable from a query with no matches.",
-                    .{diag.operator},
-                ),
-                .operand_not_array => try std.fmt.allocPrint(
-                    arena,
-                    "{s} argument must be an array",
-                    .{diag.operator},
-                ),
-                .operand_empty_array => try std.fmt.allocPrint(
-                    arena,
-                    "{s} argument must be a non-empty array",
-                    .{diag.operator},
-                ),
-                .branch_not_document => try std.fmt.allocPrint(
-                    arena,
-                    "{s} argument's entries must be objects",
-                    .{diag.operator},
-                ),
-                .not_operand => "$not argument must be a regex or an object",
-                .in_needs_array => try std.fmt.allocPrint(
-                    arena,
-                    "{s} needs an array",
-                    .{diag.operator},
-                ),
+        .unknown => try std.fmt.allocPrint(
+            arena,
+            "unknown operator: {s}",
+            .{diag.operator},
+        ),
+        .unknown_top_level => try std.fmt.allocPrint(
+            arena,
+            "unknown top level operator: {s}. If you have a field name that starts " ++
+                "with a '$' symbol, consider using $getField or $setField.",
+            .{diag.operator},
+        ),
+        // No mongod counterpart: it answers these, and this server
+        // cannot. Saying so is amendment A6's rule -- the alternative
+        // is the empty result that made this whole class invisible.
+        .unsupported => try std.fmt.allocPrint(
+            arena,
+            "{s} is a MongoDB query operator this server does not implement. It is " ++
+                "refused rather than answered, because an unimplemented operator that " ++
+                "matched nothing would be indistinguishable from a query with no matches.",
+            .{diag.operator},
+        ),
+        .operand_not_array => try std.fmt.allocPrint(
+            arena,
+            "{s} argument must be an array",
+            .{diag.operator},
+        ),
+        .operand_empty_array => try std.fmt.allocPrint(
+            arena,
+            "{s} argument must be a non-empty array",
+            .{diag.operator},
+        ),
+        .branch_not_document => try std.fmt.allocPrint(
+            arena,
+            "{s} argument's entries must be objects",
+            .{diag.operator},
+        ),
+        .not_operand => "$not argument must be a regex or an object",
+        .in_needs_array => try std.fmt.allocPrint(
+            arena,
+            "{s} needs an array",
+            .{diag.operator},
+        ),
         .all_needs_array => "$all needs an array",
         .size_needs_number => "Failed to parse $size. Expected a number",
         .regex_needs_string => "$regex has to be a string",
@@ -13157,13 +13162,20 @@ test "a pipeline may group what an earlier stage generated" {
         .{ .key = "_id", .value = .{ .string = "$k" } },
         .{ .key = "n", .value = .{ .doc = &.{.{ .key = "$sum", .value = .{ .int32 = 1 } }} } },
     } } }} };
-    const count_groups = bson.Value{ .doc = &.{.{ .key = "$group", .value = .{ .doc = &.{
-        .{ .key = "_id", .value = .null },
-        .{ .key = "groups", .value = .{ .doc = &.{.{ .key = "$sum", .value = .{ .int32 = 1 } }} } },
-        // And a path that only resolves against the *generated* document,
-        // which is what makes this more than a bounds check.
-        .{ .key = "docs", .value = .{ .doc = &.{.{ .key = "$sum", .value = .{ .string = "$n" } }} } },
-    } } }} };
+    const count_groups = bson.Value{
+        .doc = &.{.{
+            .key = "$group",
+            .value = .{
+                .doc = &.{
+                    .{ .key = "_id", .value = .null },
+                    .{ .key = "groups", .value = .{ .doc = &.{.{ .key = "$sum", .value = .{ .int32 = 1 } }} } },
+                    // And a path that only resolves against the *generated* document,
+                    // which is what makes this more than a bounds check.
+                    .{ .key = "docs", .value = .{ .doc = &.{.{ .key = "$sum", .value = .{ .string = "$n" } }} } },
+                },
+            },
+        }},
+    };
     const stages = [_]bson.Value{ by_k, count_groups };
 
     var ctx = tdb.ctx(io);
