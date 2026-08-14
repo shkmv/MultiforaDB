@@ -1794,14 +1794,18 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   `name` is refused by mongod outright, so this server's name generator is a
   fallback nothing reaches.
 
-- **An update's refusal is a command error here and a `writeError` there.**
+- ~~**An update's refusal is a command error here and a `writeError` there.**
   Measured while implementing the array-filter operators, and it is not about
   them: mongod answers a malformed update with `ok: 1` and a per-statement
   `writeErrors` entry, where this server answers a top-level command error.
   Same code, same message, different shape — and it decides whether the rest
-  of a batch runs. The machinery exists (duplicate keys and the hashed-array
-  refusal both take the `writeErrors` shape); it is `update_refusal` that does
-  not. A driver raises either way, which is why four corpora agree through it.
+  of a batch runs.~~ **Closed, and this entry outlived it.** Re-measured on
+  2026-08-14 against a two-statement `ordered: false` batch whose first
+  statement is a malformed `$pop`: the reply is `ok: 1, n: 1, nModified: 1`
+  with a `writeErrors` entry at index 0, and the *second* statement ran — the
+  surviving documents say so, which is the assertion that matters here rather
+  than the reply's shape. It was closed by the `ordered`/`writeErrors` work
+  further up this section and nobody came back to strike this row.
 
 - **mongod counts a no-op `$sort` as a modification.** `{$each: [], $sort:
   {x: 1}}` over an already-sorted non-empty array answers `nModified: 1`
@@ -1810,12 +1814,16 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   reporting whether the bytes changed; reproducing mongod's answer means
   logging a write that changes nothing, which is the worse trade.
 
-- **Only `$push`'s operands are judged before the scan.** mongod parses the
+- ~~**Only `$push`'s operands are judged before the scan.** mongod parses the
   whole update document before looking for a match; this server now does the
   same for `$push`'s modifiers and still defers the rest, so `{$pop: {a: 5}}`
   against a filter matching nothing answers ok: 1 here and FailedToParse
-  there. One walk in `validate` would close the class; it was left out of the
-  `$sort` commit rather than widened into it.
+  there. One walk in `validate` would close the class.~~ **Closed by the
+  "eight more operands" entry above**, which is the walk this row asked for.
+  Re-measured on 2026-08-14 against a filter matching nothing: `$pop` 9,
+  `$inc` 14, `$mul` 14, `$pullAll` 2, `$currentDate` 2, `$rename` 2 — six
+  refusals where the row predicted `ok: 1`. Two rows in this section described
+  the same work from opposite ends and only one of them was struck.
 
 - **Refusal messages that name the offending value.** mongod renders BSON as
   shell text inside several sentences this server now matches in every other
@@ -1858,12 +1866,35 @@ was written — §3's gate column and the corpus READMEs are the current ones.
     `minKey`/`maxKey` bound as it already was for a null one, because both
     reach a document that has no field at all. `tests/spec/operators/
     brackets.json`, 25 cases.
-  - **A dotted path through an empty array is treated as absent.**
+  - ~~**A dotted path through an empty array is treated as absent.**
     `{"a.b": null}` now matches `{a: []}` here and does not on mongod: an
     array traversed with no elements yields no values, which mongod does not
-    read as a missing field. Distinguishing the two needs the collector to
-    report that it stepped through an array — the same question
-    `index.array_on_path` answers for hashed components.
+    read as a missing field.~~ **Closed.** The row asked for the collector to
+    report that it stepped through an array; what it actually needed was
+    narrower and cheaper. `query.path_absent` is a second walk asking only
+    "was this path *missing*, or did it distribute onto nothing", and it runs
+    **only when the collector came back empty** — threading a flag out of both
+    collectors would have put an out-parameter on the hot path of every filter
+    field of every scanned document to answer a question that only matters when
+    there is nothing to answer it about. Written for both layers, because a
+    rule in one and not the other is a filter that changes its mind after a
+    checkpoint.
+
+    The measured table, now a unit test: `{a: 7}` and `{a: [{}]}` match
+    `{"a.b": null}` (missing, and an element missing it); `{a: []}` and
+    `{a: [1, 2]}` do not (nothing to descend into); `$exists: false` is
+    unmoved, since "has no `a.b`" is a different question from "counts as
+    null"; and `{"a.5": null}` matches an array of two, because a numeric
+    segment addresses one element rather than distributing and past the end is
+    missing. Mutation-checked in both walkers separately.
+
+    **And the fix's own measurement found a narrower gap, which is now this
+    row.** `{"a.b": null}` against `{a: [{b: 1}, {}]}` matches on mongod — the
+    second element is missing `b` — and does not here, because the first
+    element yields a value and `path_absent` is never consulted. Closing it
+    means substituting per element rather than per path, which is the collector
+    change this row originally proposed; it was not a regression and is not
+    worth that walk on its own.
   - **A key-pattern direction may be any non-zero, non-NaN number.** mongod
     accepts `{a: 2}` and `{a: -0.5}`, takes the sign as the direction and
     echoes the value back verbatim from `listIndexes`; `{a: 0}` and `{a: NaN}`

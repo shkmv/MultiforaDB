@@ -438,7 +438,10 @@ fn field_matches(
     defer candidates.deinit(alloc);
     try collect_values(alloc, doc.pairs, path, &candidates, 0);
     try expand_arrays(alloc, &candidates);
-    return apply_expected(gpa, expected, candidates.items);
+    // Only asked when nothing was collected, which is the only case it can
+    // change: a path that yielded values is present by construction.
+    const absent = candidates.items.len == 0 and path_absent(doc.pairs, path, 0);
+    return apply_expected(gpa, expected, candidates.items, absent);
 }
 
 /// The byte counterpart of field_matches: collects values by walking the
@@ -460,7 +463,8 @@ fn field_matches_bytes(
     var candidates: std.ArrayListUnmanaged(bson.Value) = .empty;
     try collect_values_bytes(alloc, bytes, path, &candidates, 0);
     try expand_arrays(alloc, &candidates);
-    return apply_expected(gpa, expected, candidates.items);
+    const absent = candidates.items.len == 0 and path_absent_bytes(bytes, path, 0);
+    return apply_expected(gpa, expected, candidates.items, absent);
 }
 
 /// MongoDB applies queries to array elements as well as the array itself.
@@ -486,6 +490,7 @@ fn apply_expected(
     gpa: std.mem.Allocator,
     expected: bson.Value,
     candidates: []const bson.Value,
+    absent: bool,
 ) QueryError!bool {
     if (is_operator_doc(expected)) |pairs| {
         // $options modifies $regex wherever it appears in the document, so
@@ -497,7 +502,7 @@ fn apply_expected(
         for (pairs) |p| {
             const op = parse_op(p.key);
             if (op == .options) continue;
-            if (!try match_operator(gpa, op, p.value, candidates, options)) return false;
+            if (!try match_operator(gpa, op, p.value, candidates, options, absent)) return false;
         }
         return true;
     }
@@ -509,7 +514,7 @@ fn apply_expected(
         return false;
     }
     // Bare equality — matches if any candidate equals the expected value.
-    for (equality_candidates(candidates)) |actual| {
+    for (equality_candidates(candidates, absent)) |actual| {
         if (bson.compare(actual, expected) == .eq) return true;
     }
     return false;
@@ -531,8 +536,148 @@ fn apply_expected(
 /// guard was defending a behaviour that did not exist.
 const missing_as_null = [_]bson.Value{.null};
 
-fn equality_candidates(candidates: []const bson.Value) []const bson.Value {
-    return if (candidates.len == 0) &missing_as_null else candidates;
+fn equality_candidates(candidates: []const bson.Value, absent: bool) []const bson.Value {
+    return if (candidates.len == 0 and absent) &missing_as_null else candidates;
+}
+
+/// Whether a path that yielded no values is *missing* rather than *present and
+/// empty*, which is the difference between `{a: 7}` and `{a: []}` under
+/// `{"a.b": null}`.
+///
+/// Measured: mongod matches the first and not the second. Both yield no values
+/// here, so "nothing collected" cannot be the test -- an array on the path
+/// *distributes*, and an array with no document to descend into has no values
+/// rather than a missing field. A path that never had to distribute, or that
+/// distributed onto an element genuinely missing the rest of the path, is
+/// missing and reads as null to the equality family.
+///
+/// Walked separately instead of reported by the collector, and only when the
+/// collector came back empty: threading it through both collectors would put a
+/// second out-parameter on the hot path of every filter field of every scanned
+/// document, to answer a question that only matters when there is nothing to
+/// answer it about.
+fn path_absent(pairs: []const bson.Pair, path: []const u8, depth: usize) bool {
+    if (depth > 8) return false;
+    var it = std.mem.splitScalar(u8, path, '.');
+    const first = it.next() orelse return false;
+    const rest = it.rest();
+    var found = false;
+    for (pairs) |p| {
+        if (!std.mem.eql(u8, p.key, first)) continue;
+        found = true;
+        // The field is here and it is the whole path, so it produced a value
+        // and this function should not have been called.
+        if (rest.len == 0) return false;
+        if (value_absent(p.value, rest, depth + 1)) return true;
+    }
+    return !found;
+}
+
+fn value_absent(v: bson.Value, path: []const u8, depth: usize) bool {
+    if (depth > 8) return false;
+    switch (v) {
+        .doc => |pairs| return path_absent(pairs, path, depth),
+        .array => |items| {
+            // A numeric segment addresses one element; past the end is missing,
+            // exactly as a missing field is.
+            var pit = std.mem.splitScalar(u8, path, '.');
+            const seg = pit.next() orelse return false;
+            if (std.fmt.parseInt(usize, seg, 10)) |idx| {
+                if (idx >= items.len) return true;
+                const rest = pit.rest();
+                if (rest.len == 0) return false;
+                return value_absent(items[idx], rest, depth + 1);
+            } else |_| {}
+            // Distributing. Only a document element can be *missing* the rest
+            // of the path; a scalar element contributes nothing at all, and an
+            // array with no document elements is where this whole function
+            // earns its place.
+            for (items) |item| {
+                if (item == .doc and path_absent(item.doc, path, depth)) return true;
+            }
+            return false;
+        },
+        // The path descends into something that cannot hold it.
+        else => return true,
+    }
+}
+
+/// The byte counterpart, kept beside it: the two collectors disagreeing about
+/// a path is the bug class this file's header warns about.
+fn path_absent_bytes(bytes: []const u8, path: []const u8, depth: usize) bool {
+    if (depth > 8) return false;
+    var it = std.mem.splitScalar(u8, path, '.');
+    const first = it.next() orelse return false;
+    const rest = it.rest();
+    var found = false;
+    var idx: usize = 4;
+    while (idx + 1 < bytes.len and bytes[idx] != 0) {
+        const tag = bytes[idx];
+        idx += 1;
+        const key = bson.element_key(bytes, &idx) orelse return !found;
+        if (std.mem.eql(u8, key, first)) {
+            found = true;
+            if (rest.len == 0) return false;
+            if (value_absent_bytes(bytes, &idx, tag, rest, depth + 1)) return true;
+        } else {
+            bson.skip_value(bytes, &idx, tag) catch return !found;
+        }
+    }
+    return !found;
+}
+
+fn value_absent_bytes(bytes: []const u8, idx: *usize, tag: u8, path: []const u8, depth: usize) bool {
+    if (depth > 8) {
+        bson.skip_value(bytes, idx, tag) catch {};
+        return false;
+    }
+    switch (tag) {
+        0x03 => {
+            const start = idx.*;
+            const total: u32 = std.mem.readInt(u32, bytes[start..][0..4], .little);
+            idx.* = start + total;
+            return path_absent_bytes(bytes[start..], path, depth);
+        },
+        0x04 => {
+            const start = idx.*;
+            const total: u32 = std.mem.readInt(u32, bytes[start..][0..4], .little);
+            const array_end = start + total;
+            idx.* = array_end;
+            var pit = std.mem.splitScalar(u8, path, '.');
+            const seg = pit.next() orelse return false;
+            const rest = pit.rest();
+            if (std.fmt.parseInt(usize, seg, 10)) |want| {
+                var e: usize = 0;
+                var a = start + 4;
+                while (a < array_end - 1 and bytes[a] != 0) {
+                    const atag = bytes[a];
+                    a += 1;
+                    _ = bson.element_key(bytes, &a) orelse return false;
+                    if (e == want) {
+                        if (rest.len == 0) return false;
+                        return value_absent_bytes(bytes, &a, atag, rest, depth + 1);
+                    }
+                    bson.skip_value(bytes, &a, atag) catch return false;
+                    e += 1;
+                }
+                // Past the end of the array, which is missing.
+                return true;
+            } else |_| {}
+            var a = start + 4;
+            while (a < array_end - 1 and bytes[a] != 0) {
+                const atag = bytes[a];
+                a += 1;
+                _ = bson.element_key(bytes, &a) orelse return false;
+                if (atag == 0x03 and path_absent_bytes(bytes[a..], path, depth)) return true;
+                bson.skip_value(bytes, &a, atag) catch return false;
+            }
+            return false;
+        },
+        else => {
+            bson.skip_value(bytes, idx, tag) catch {};
+            return true;
+        },
+    }
 }
 
 /// Whether `op` compares for equality, which is what decides that a missing
@@ -833,8 +978,9 @@ fn match_operator(
     value: bson.Value,
     actuals_at_path: []const bson.Value,
     regex_options: []const u8,
+    absent: bool,
 ) QueryError!bool {
-    const actuals = if (equality_family(op)) equality_candidates(actuals_at_path) else actuals_at_path;
+    const actuals = if (equality_family(op)) equality_candidates(actuals_at_path, absent) else actuals_at_path;
     if (op == .eq) {
         for (actuals) |a| if (bson.compare(a, value) == .eq) return true;
         return false;
@@ -950,7 +1096,7 @@ fn match_operator(
             return false;
         };
         for (pairs) |p| {
-            if (try match_operator(gpa, parse_op(p.key), p.value, actuals, regex_options)) return false;
+            if (try match_operator(gpa, parse_op(p.key), p.value, actuals, regex_options, absent)) return false;
         }
         return true;
     }
@@ -995,7 +1141,7 @@ fn match_operator(
                     var single: [1]bson.Value = .{elem};
                     var ok = true;
                     for (operand) |p| {
-                        if (!try match_operator(gpa, parse_op(p.key), p.value, single[0..], "")) {
+                        if (!try match_operator(gpa, parse_op(p.key), p.value, single[0..], "", false)) {
                             ok = false;
                             break;
                         }
@@ -1990,6 +2136,76 @@ test "array index dot path and bare regex value" {
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .regex = .{ .pattern = "^z", .options = "" } } }}), &d));
 }
 
+test "a path that distributes over an array with nothing to descend into is not a missing field" {
+    const gpa = testing.allocator;
+    // The rule `path_absent` exists for, measured against mongod and recorded
+    // in PLAN §6: `{"a.b": null}` matches a document whose path is *missing*
+    // and not one whose path *distributed onto nothing*. Both yield no values,
+    // which is why "nothing collected" cannot be the test.
+    const Case = struct { what: []const u8, doc: []const bson.Pair, want: bool };
+    const cases = [_]Case{
+        // Missing: nothing on the path, or a path that descends into a scalar.
+        .{ .what = "{}", .want = true, .doc = &.{.{ .key = "z", .value = .{ .int32 = 1 } }} },
+        .{ .what = "{a: 7}", .want = true, .doc = &.{.{ .key = "a", .value = .{ .int32 = 7 } }} },
+        // An array element that is a document and lacks `b` is missing `b`.
+        .{ .what = "{a: [{}]}", .want = true, .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{.{ .doc = &.{} }} } },
+        } },
+        // Distributed onto nothing: no document to be missing anything.
+        .{ .what = "{a: []}", .want = false, .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{} } },
+        } },
+        .{ .what = "{a: [1, 2]}", .want = false, .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
+        } },
+        // Present, so nothing is substituted either way.
+        .{ .what = "{a: {b: null}}", .want = true, .doc = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "b", .value = .null }} } },
+        } },
+        .{ .what = "{a: {b: 1}}", .want = false, .doc = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} } },
+        } },
+    };
+
+    const filter: []const bson.Pair = &.{.{ .key = "a.b", .value = .null }};
+    // Both matchers, for the reason the test below gives: a rule in one and not
+    // the other is a filter that changes its mind after a checkpoint.
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.what});
+        const d = doc_of(c.doc);
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer bytes.deinit(gpa);
+        try bson.write_doc(d.pairs, gpa, &bytes);
+        try testing.expectEqual(c.want, try matches(gpa, &doc_of(filter), &d));
+        try testing.expectEqual(c.want, try matches_bytes(gpa, filter, bytes.items));
+    }
+
+    // `$exists` is not in the equality family and must not have moved: an
+    // empty array still has no `a.b`, which is a different question from
+    // whether that counts as a null.
+    const exists_false: []const bson.Pair = &.{
+        .{ .key = "a.b", .value = .{ .doc = &.{.{ .key = "$exists", .value = .{ .bool = false } }} } },
+    };
+    const empty = doc_of(&.{.{ .key = "a", .value = .{ .array = &.{} } }});
+    var eb: std.ArrayListUnmanaged(u8) = .empty;
+    defer eb.deinit(gpa);
+    try bson.write_doc(empty.pairs, gpa, &eb);
+    try testing.expect(try matches(gpa, &doc_of(exists_false), &empty));
+    try testing.expect(try matches_bytes(gpa, exists_false, eb.items));
+
+    // An index past the end of an array is missing, exactly as a missing field
+    // is -- the numeric segment addresses one element rather than distributing.
+    const past: []const bson.Pair = &.{.{ .key = "a.5", .value = .null }};
+    const two = doc_of(&.{
+        .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
+    });
+    var tb: std.ArrayListUnmanaged(u8) = .empty;
+    defer tb.deinit(gpa);
+    try bson.write_doc(two.pairs, gpa, &tb);
+    try testing.expect(try matches(gpa, &doc_of(past), &two));
+    try testing.expect(try matches_bytes(gpa, past, tb.items));
+}
+
 test "a missing field is null to equality and to the inequalities that include it" {
     const gpa = testing.allocator;
     // No `a` at all. The index layer has always stored this document under
@@ -2424,5 +2640,5 @@ pub fn value_matches_operator(
     actual: bson.Value,
 ) QueryError!bool {
     var single: [1]bson.Value = .{actual};
-    return match_operator(gpa, parse_op(op), value, single[0..], "");
+    return match_operator(gpa, parse_op(op), value, single[0..], "", false);
 }
