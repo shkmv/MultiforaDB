@@ -2960,11 +2960,14 @@ pub const Engine = struct {
     }
 
     /// `{updatedFields: {...}, removedFields: [...], truncatedArrays: []}` for
-    /// two versions of one document. Top-level paths only: a nested change is
-    /// reported as the whole subdocument having changed, where mongod reports
-    /// the dotted path inside it. Recorded in PLAN §6 -- it is a coarser answer,
-    /// never a wrong one, and a client that re-reads the field sees the same
-    /// value either way.
+    /// two versions of one document.
+    ///
+    /// Paths are dotted into subdocuments, which is what mongod reports and
+    /// what a client parses: setting `a.b` reports `{"a.b": 2}` and not
+    /// `{a: {b: 2, c: 1}}`. The coarser answer this used to give was never
+    /// wrong -- a client re-reading the field saw the same value -- but it made
+    /// a watcher that diffs `updatedFields` believe every sibling of the
+    /// changed field had changed too.
     fn build_update_description(
         self: *Engine,
         old_bytes: []const u8,
@@ -2978,18 +2981,8 @@ pub const Engine = struct {
         const new_doc = try bson.Document.parse(a, new_bytes);
 
         var updated: std.ArrayListUnmanaged(bson.Pair) = .empty;
-        for (new_doc.pairs) |p| {
-            const before = bson.get_pair(old_doc.pairs, p.key);
-            if (before == null or bson.compare(before.?, p.value) != .eq) {
-                try updated.append(a, p);
-            }
-        }
         var removed: std.ArrayListUnmanaged(bson.Value) = .empty;
-        for (old_doc.pairs) |p| {
-            if (bson.get_pair(new_doc.pairs, p.key) == null) {
-                try removed.append(a, .{ .string = p.key });
-            }
-        }
+        try diff_pairs(a, old_doc.pairs, new_doc.pairs, "", &updated, &removed, 0);
         const pairs = try a.alloc(bson.Pair, 3);
         pairs[0] = .{ .key = "updatedFields", .value = .{ .doc = updated.items } };
         pairs[1] = .{ .key = "removedFields", .value = .{ .array = removed.items } };
@@ -2998,6 +2991,59 @@ pub const Engine = struct {
         // regardless.
         pairs[2] = .{ .key = "truncatedArrays", .value = .{ .array = &.{} } };
         try bson.write_doc(pairs, self.gpa, out);
+    }
+
+    /// One level of the diff, dotted into subdocuments.
+    ///
+    /// Two rules decide the shape, and both are mongod's. A field present in
+    /// both versions and a *document* in both is descended into, so only the
+    /// leaves that changed are reported. Anything else that differs is reported
+    /// whole at its own path -- including an array, and including a field whose
+    /// type changed, because "this array is now that array" is the honest
+    /// summary of a change this engine does not track element by element.
+    ///
+    /// `depth` is bounded for the reason every walk over client input in this
+    /// repository is: a document nested past it reports the subtree whole,
+    /// which is the coarser answer rather than a wrong one.
+    fn diff_pairs(
+        a: std.mem.Allocator,
+        old_pairs: []const bson.Pair,
+        new_pairs: []const bson.Pair,
+        prefix: []const u8,
+        updated: *std.ArrayListUnmanaged(bson.Pair),
+        removed: *std.ArrayListUnmanaged(bson.Value),
+        depth: usize,
+    ) !void {
+        const max_depth = 16;
+        for (new_pairs) |p| {
+            const path = if (prefix.len == 0)
+                p.key
+            else
+                try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, p.key });
+            const before = bson.get_pair(old_pairs, p.key);
+            if (before == null) {
+                try updated.append(a, .{ .key = path, .value = p.value });
+                continue;
+            }
+            if (bson.compare(before.?, p.value) == .eq) continue;
+            if (before.? == .doc and p.value == .doc and depth < max_depth) {
+                try diff_pairs(a, before.?.doc, p.value.doc, path, updated, removed, depth + 1);
+                continue;
+            }
+            try updated.append(a, .{ .key = path, .value = p.value });
+        }
+        for (old_pairs) |p| {
+            const still = bson.get_pair(new_pairs, p.key);
+            // A field that survived is not removed, and one that survived as a
+            // document has already had its own removals reported by the descent
+            // above.
+            if (still != null) continue;
+            const path = if (prefix.len == 0)
+                p.key
+            else
+                try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, p.key });
+            try removed.append(a, .{ .string = path });
+        }
     }
 
     /// The same, for a caller that already holds the catalog lock -- which is
@@ -4556,6 +4602,117 @@ test "the write sequence is the engine's, and it is the feed's own" {
     const batch = try engine.feed.read(io, arena.allocator(), 1, .{}, 10);
     try std.testing.expectEqual(@as(usize, 1), batch.docs.len);
     try std.testing.expectEqual(engine.last_write_seq, batch.next);
+}
+
+test "updateDescription dots into subdocuments and reports only the leaves that moved" {
+    // The shape a watcher parses. `$set: {"a.b": 5}` on `{a: {b: 1, c: 2}}` is
+    // `{"a.b": 5}` on mongod; this used to report `{a: {b: 5, c: 2}}`, which is
+    // not a wrong *value* but tells a client that `a.c` changed too.
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
+    defer engine.deinit();
+
+    const Case = struct { what: []const u8, old: []const bson.Pair, new: []const bson.Pair, want: []const u8 };
+    const cases = [_]Case{
+        .{
+            .what = "a leaf inside a subdocument",
+            .old = &.{.{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "b", .value = .{ .int32 = 1 } },
+                .{ .key = "c", .value = .{ .int32 = 2 } },
+            } } }},
+            .new = &.{.{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "b", .value = .{ .int32 = 5 } },
+                .{ .key = "c", .value = .{ .int32 = 2 } },
+            } } }},
+            .want = "a.b",
+        },
+        .{
+            .what = "two levels down",
+            .old = &.{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "b", .value = .{ .doc = &.{
+                .{ .key = "c", .value = .{ .int32 = 1 } },
+            } } }} } }},
+            .new = &.{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "b", .value = .{ .doc = &.{
+                .{ .key = "c", .value = .{ .int32 = 2 } },
+            } } }} } }},
+            .want = "a.b.c",
+        },
+        .{
+            .what = "a top-level scalar is still top-level",
+            .old = &.{.{ .key = "z", .value = .{ .int32 = 1 } }},
+            .new = &.{.{ .key = "z", .value = .{ .int32 = 2 } }},
+            .want = "z",
+        },
+        .{
+            // An array is reported whole: this engine does not track which
+            // element moved, and "this array is now that array" is the honest
+            // summary rather than a guess.
+            .what = "an array is reported whole",
+            .old = &.{.{ .key = "t", .value = .{ .array = &.{.{ .int32 = 1 }} } }},
+            .new = &.{.{ .key = "t", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } }},
+            .want = "t",
+        },
+        .{
+            // A document replaced by a scalar is not a descent: the field
+            // itself changed, so the field is what is reported.
+            .what = "a subdocument replaced by a scalar",
+            .old = &.{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} } }},
+            .new = &.{.{ .key = "a", .value = .{ .int32 = 7 } }},
+            .want = "a",
+        },
+    };
+
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.what});
+        var old_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer old_bytes.deinit(gpa);
+        var new_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer new_bytes.deinit(gpa);
+        try bson.write_doc(c.old, gpa, &old_bytes);
+        try bson.write_doc(c.new, gpa, &new_bytes);
+        var desc: std.ArrayListUnmanaged(u8) = .empty;
+        defer desc.deinit(gpa);
+        try engine.build_update_description(old_bytes.items, new_bytes.items, &desc);
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const parsed = try bson.Document.parse(arena.allocator(), desc.items);
+        const fields = bson.get_pair(parsed.pairs, "updatedFields").?.doc;
+        try testing.expectEqual(@as(usize, 1), fields.len);
+        try testing.expectEqualStrings(c.want, fields[0].key);
+    }
+
+    // A removal inside a subdocument is dotted too, and the surviving sibling
+    // is not reported as having changed.
+    {
+        const old_pairs: []const bson.Pair = &.{.{ .key = "a", .value = .{ .doc = &.{
+            .{ .key = "b", .value = .{ .int32 = 1 } },
+            .{ .key = "c", .value = .{ .int32 = 2 } },
+        } } }};
+        const new_pairs: []const bson.Pair = &.{.{ .key = "a", .value = .{ .doc = &.{
+            .{ .key = "b", .value = .{ .int32 = 1 } },
+        } } }};
+        var old_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer old_bytes.deinit(gpa);
+        var new_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer new_bytes.deinit(gpa);
+        try bson.write_doc(old_pairs, gpa, &old_bytes);
+        try bson.write_doc(new_pairs, gpa, &new_bytes);
+        var desc: std.ArrayListUnmanaged(u8) = .empty;
+        defer desc.deinit(gpa);
+        try engine.build_update_description(old_bytes.items, new_bytes.items, &desc);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const parsed = try bson.Document.parse(arena.allocator(), desc.items);
+        try testing.expectEqual(@as(usize, 0), bson.get_pair(parsed.pairs, "updatedFields").?.doc.len);
+        const gone = bson.get_pair(parsed.pairs, "removedFields").?.array;
+        try testing.expectEqual(@as(usize, 1), gone.len);
+        try testing.expectEqualStrings("a.c", gone[0].string);
+    }
 }
 
 test "a write publishes a change, and the verb is the write's own" {

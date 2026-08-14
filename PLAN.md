@@ -2370,12 +2370,23 @@ everything and answer a longer array than was asked for. `$facet` refuses
     way a watcher of the old namespace learns where the documents went -- and
     then `invalidate`, which closes every stream on the old name.
 
-  What is still left, re-checked on 2026-08-14 in the source: **`updateDescription`
-  reports top-level paths** where mongod reports the dotted path inside a
-  subdocument (`db.zig`'s `build_update_description` says so and points here) --
-  a coarser answer, never a wrong one; and **the ring's capacity is still a
-  constant**, `feed.zig`'s `capacity = 1024`, which is a policy nobody has data
-  for and should become a flag.
+  ~~What is still left: **`updateDescription` reports top-level paths** where
+  mongod reports the dotted path inside a subdocument -- a coarser answer, never
+  a wrong one~~ — **closed.** `build_update_description` descends while both
+  sides are documents, so `$set: {"a.b": 5}` reports `{"a.b": 5}` rather than
+  the whole `a`. It was never a wrong *value*, and that is exactly why it
+  survived: a client re-reading the field saw the same thing, while a client
+  *diffing* `updatedFields` was told every sibling of the changed field had
+  changed too. Removals are dotted with it. An array is still reported whole,
+  which is the honest summary of a change this engine does not track element by
+  element, and a subdocument replaced by a scalar reports the field rather than
+  descending. Mutation-checked; the change-streams gate stays 22/0, which is the
+  point worth noting — the upstream suite's dotted-path cases are gated above
+  4.4 and could not have caught this either way.
+
+  Still left: **the ring's capacity is a constant**, `feed.zig`'s
+  `capacity = 1024`, which is a policy nobody has data for and should become a
+  flag.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
   error reporting) — after the compat milestones, on the D1 seam.
   *Reviewed, see `docs/C_API_DESIGN_REVIEW.md`; written before any code and
