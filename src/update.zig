@@ -39,6 +39,9 @@ pub const UpdateError = error{
     BadPullCondition,
     /// `$each` that is not an array.
     BadEach,
+    /// More distinct paths in one update than the conflict check can hold. A
+    /// refusal rather than an unchecked update: see `max_written_paths`.
+    TooManyUpdatePaths,
     /// A name that is not in the operator table. mongod's `FailedToParse` (9),
     /// and a refusal rather than a silent skip.
     UnknownModifier,
@@ -430,11 +433,23 @@ fn is_known_operator(name: []const u8) bool {
     return false;
 }
 
-/// How many distinct paths one update may write. Well past anything a driver
-/// sends, and the bound is what keeps the conflict check on the stack: it is
-/// quadratic in the number of paths, which is fine at this size and would not
-/// be at an unbounded one.
-const max_written_paths = 64;
+/// How many distinct paths one update may write.
+///
+/// The bound is what keeps the conflict check on the stack: it is quadratic in
+/// the number of paths, which is fine at this size and would not be at an
+/// unbounded one. 512 slices is 8 KiB of frame, and 512 fields in one update
+/// document is already past anything a driver sends.
+///
+/// **What changed is the failure at the bound, not the bound's existence.** It
+/// was 64 and past it the check simply *stopped*, on the argument that refusing
+/// a legal 65-field update is worse than missing a conflict in one. That trades
+/// a visible refusal for a silent wrong answer -- `{$set: {a: 1, ...}, $inc:
+/// {a: 1}}` with 64 fields in front of it was accepted and applied both
+/// operators to `a` -- which is the trade amendment A6 exists to refuse. So the
+/// number moved far enough out that no real update meets it, and meeting it is
+/// now an error that says so. mongod has no such limit; that divergence is
+/// recorded in PLAN §6 and is a refusal rather than a wrong answer.
+pub const max_written_paths = 512;
 
 /// Record a path this update writes, refusing a second one that collides.
 ///
@@ -452,11 +467,11 @@ const WrittenPaths = struct {
         return self.items[0..self.n];
     }
 
-    fn append(self: *WrittenPaths, path: []const u8) void {
-        // Past the bound the check stops rather than the update: refusing a
-        // legal update because it names 65 fields would be a worse answer than
-        // missing a conflict in one, and no driver writes updates that wide.
-        if (self.n == self.items.len) return;
+    fn append(self: *WrittenPaths, path: []const u8) UpdateError!void {
+        // Past the bound the *update* stops, not the check. Silently stopping
+        // the check accepts a conflict it can no longer see, and an update that
+        // applies two operators to one path is a wrong answer in the data.
+        if (self.n == self.items.len) return error.TooManyUpdatePaths;
         self.items[self.n] = path;
         self.n += 1;
     }
@@ -472,7 +487,10 @@ fn note_written(
         if (opts.diag) |d| d.* = .{ .path = path, .segment = common };
         return error.ConflictingUpdate;
     }
-    written.append(path);
+    written.append(path) catch |err| {
+        note(opts.diag, path, "");
+        return err;
+    };
 }
 
 /// The shorter of two paths when one is a prefix of the other at a segment
@@ -1915,6 +1933,54 @@ const testing = std.testing;
 
 fn doc_of(pairs: []const bson.Pair) bson.Document {
     return .{ .arena = undefined, .pairs = pairs };
+}
+
+test "a conflict past the path bound is refused, not skipped" {
+    // The bound used to stop the *check*: fill it with harmless paths and a
+    // conflict behind them was accepted, applying two operators to one path.
+    // That is a wrong answer in the data, so the bound now stops the update.
+    const gpa = testing.allocator;
+    var set_pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    defer set_pairs.deinit(gpa);
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var i: usize = 0;
+    while (i < max_written_paths) : (i += 1) {
+        const name = try std.fmt.allocPrint(gpa, "f{d}", .{i});
+        try names.append(gpa, name);
+        try set_pairs.append(gpa, .{ .key = name, .value = .{ .int32 = 1 } });
+    }
+    // Exactly at the bound: legal, and the check saw every one of them.
+    {
+        const update: []const bson.Pair = &.{
+            .{ .key = "$set", .value = .{ .doc = set_pairs.items } },
+        };
+        try validate(update, .{});
+    }
+    // One past it: refused, and refused by *count* rather than by conflict --
+    // the extra path collides with nothing.
+    {
+        try set_pairs.append(gpa, .{ .key = "spare", .value = .{ .int32 = 1 } });
+        const update: []const bson.Pair = &.{
+            .{ .key = "$set", .value = .{ .doc = set_pairs.items } },
+        };
+        try testing.expectError(error.TooManyUpdatePaths, validate(update, .{}));
+    }
+    // And the case the old behaviour got wrong: a real conflict behind a full
+    // bound. Refused either way now, which is the point -- what must not happen
+    // is `ok`.
+    {
+        set_pairs.items[set_pairs.items.len - 1] = .{ .key = "f0.inner", .value = .{ .int32 = 2 } };
+        const update: []const bson.Pair = &.{
+            .{ .key = "$set", .value = .{ .doc = set_pairs.items } },
+        };
+        const err = validate(update, .{});
+        try testing.expect(err == error.TooManyUpdatePaths or err == error.ConflictingUpdate);
+        try testing.expect(std.meta.isError(err));
+    }
 }
 
 test "$set, $inc, $unset, $rename" {

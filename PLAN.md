@@ -1929,9 +1929,18 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   stage compiler is shared.
 
   Left open, measured and deliberate: `$bit` is not implemented (mongod has it,
-  no driver in `tests/` sends it, and it is not in the M3 row); and the
+  no driver in `tests/` sends it, and it is not in the M3 row); ~~and the
   conflict check stops after 64 distinct paths in one update rather than
-  refusing a legal wide update.
+  refusing a legal wide update.~~ **The second is closed, and the reasoning in
+  it was the bug.** "Refusing a legal wide update would be worse than missing a
+  conflict" trades a visible refusal for a silent wrong answer: 64 harmless
+  paths followed by `{$set: {"f0.inner": 2}}` was *accepted*, and an update that
+  applies two operators to one path is wrong in the data rather than in the
+  reply. That is the trade amendment A6 exists to refuse. The bound moved to 512
+  -- 8 KiB of frame, and past anything a driver sends -- and meeting it is now
+  `BadValue` with a sentence naming the limit. mongod has no such limit, so this
+  is a divergence, but it is a refusal instead of a wrong answer, which is the
+  whole of A6. Mutation-checked: restore the silent stop and the new test reds.
 
   **`$push`'s `$sort` was on that list and is closed.** It was larger than
   "accepts only a one-field key document": a pattern may name any number of

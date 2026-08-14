@@ -9575,6 +9575,20 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 .{ diag.path, diag.segment },
             ),
         ),
+        // No mongod code to copy: it has no such limit. `BadValue` is what it
+        // answers for an update it will not parse, and the sentence says the
+        // number rather than leaving a client to guess which field was too
+        // many.
+        error.TooManyUpdatePaths => return reply.put_error(
+            @intFromEnum(ErrorCode.bad_value),
+            "BadValue",
+            try std.fmt.allocPrint(
+                arena,
+                "an update may name at most {d} distinct paths; '{s}' is past that, " ++
+                    "and the conflict check cannot be skipped for the rest",
+                .{ update.max_written_paths, diag.path },
+            ),
+        ),
         error.PathNotViable => return reply.put_error(
             @intFromEnum(ErrorCode.path_not_viable),
             "PathNotViable",
