@@ -1,9 +1,14 @@
 # MultiforaDB
 
 A lightweight, embedded MongoDB-compatible document database written in
-Zig 0.16. Like SQLite, it stores everything in a single file; unlike SQLite,
-it speaks the MongoDB wire protocol, so real clients — `mongosh`, the Node.js
-driver, PyMongo — connect over TCP and just work.
+Zig 0.16. Like SQLite, it stores everything in a single file and links into
+your process as a C library; unlike SQLite, it speaks the MongoDB wire
+protocol, so real clients — `mongosh`, the Node.js driver, PyMongo — connect
+over TCP and just work.
+
+Both are the same engine. The server and the library are two thin front-ends
+over one dispatcher, and a gate compares their replies byte for byte, so an
+embedded answer is the answer a driver would have got.
 
 ## Forward plan
 
@@ -78,6 +83,15 @@ behind your back.
   for the driver handshake, and OP_COMPRESSED (2012) with zlib, negotiated in
   `hello` and unwrapped before the dispatch sees a message; hello/isMaster with `maxWireVersion: 9`, so
   modern drivers (Node, Python, mongosh) connect without workarounds.
+- **Embedding**: a C library (`zig build capi`) with ten functions — open a
+  handle, send a BSON command document, read a BSON reply document, close.
+  No cursor type and no typed CRUD: a cursor is a `getMore`, exactly as it is
+  over the wire, so there is one command surface rather than two that drift.
+  A handle is single-threaded, the reply is borrowed until the next call on
+  it, and the TTL and idle-cursor sweeps the server runs on its own timers
+  become calls the host makes — a library does not start threads behind your
+  back. `tests/capi/diff.c` sends 24 commands through the library and through
+  a real server over TCP and compares the reply bytes.
 - **BSON**: full parse/serialize round-trip for all common types
   (including binary, regex, timestamps, ObjectId), canonical MongoDB
   comparison order for sorting and range queries.
@@ -139,18 +153,33 @@ behind your back.
 
 ## Layout
 
+Three front-ends over one dispatcher, which is the shape the whole project is
+built around: `commands.execute` has always been bytes in, bytes out, and none
+of the three knows what the others are.
+
 ```
 src/
   bson.zig     BSON parse/serialize, ObjectId, canonical comparison order
   wire.zig     OP_MSG/OP_QUERY/OP_COMPRESSED framing, message + reply builders
   commands.zig command dispatch (hello, CRUD, aggregate, admin, indexes)
-  server.zig   TCP accept loop, per-connection handlers, TTL sweep monitor
-  db.zig       in-memory engine: db → collection → _id → document maps
-  storage.zig  append-only log: records, replay, CRC validation
   query.zig    filter matcher, regex engine, sort, projection
-  index.zig    secondary indexes: entries, search, query planner
   update.zig   update operators with dot-path navigation
-  main.zig     CLI: --port, --bind, --db, --ttl-sweep-secs, --compact-threshold
+  index.zig    B+tree indexes: entries, search, query planner, scan resume
+  cursor.zig   server-side cursor state: registry, batch policy, expiry
+  db.zig       the engine: db → collection → _id → document, slab storage
+  pager.zig    the mmap'd data file: pages, extents, copy-on-write, checkpoint
+  storage.zig  append-only log as the WAL: blocks, LZ4, replay, compaction
+  session.zig  sessions, retryable writes, transaction state and write buffers
+  versions.zig the version index behind a transaction's snapshot
+  clock.zig    the cluster clock: $clusterTime, operationTime
+  feed.zig     the change-stream ring, published by the write path
+  auth.zig     the user table; scram.zig  SCRAM-SHA-256
+
+  server.zig   front-end 1: TCP accept loop, per-connection handlers, the monitors
+  wasm.zig     front-end 2: the wasm32 exports behind web/ (a demonstration only)
+  capi.zig     front-end 3: the C library -- handle, BSON in, BSON out
+  main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --ttl-sweep-secs,
+               --cursor-timeout-ms, --max-open-cursors, --compact-threshold
 ```
 
 ## Indexes
