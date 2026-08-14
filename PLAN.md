@@ -2305,3 +2305,19 @@ everything and answer a longer array than was asked for. `$facet` refuses
   for and should become a flag.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
   error reporting) — after the compat milestones, on the D1 seam.
+  *Reviewed, see `docs/C_API_DESIGN_REVIEW.md`; written before any code and
+  awaiting its grilling.* Two decisions were taken going in: the surface takes a
+  **BSON command document** rather than a wire frame (`wasm.zig` takes a frame
+  because its host was already building them for the byte diff; a C caller has
+  no such reason), and a **handle is single-threaded**, with the reply borrowed
+  until the next call on it. Three things the review found by reading rather
+  than assuming: `wire.Message` needs no frame to be built, so the bare-document
+  surface costs one parse and no synthesised header; the reply body is rendered
+  one step *earlier* than `wire.finish` renders it, which is a third rendering
+  path and is what the gate has to be aimed at; and **the TTL and cursor sweeps
+  are `server.zig`'s fibers, not engine state**, so a C API that says nothing
+  about them ships a database where TTL indexes never expire — they become
+  host-driven calls, and `wasm.zig` has the same gap unrecorded. The word
+  overruled in the line above is *cursor iteration*: a cursor here is a
+  `getMore`, and a typed iterator would be a second command layer to keep in
+  step with the first.
