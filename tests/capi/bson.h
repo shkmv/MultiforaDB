@@ -19,6 +19,14 @@
 #include <stdint.h>
 #include <string.h>
 
+/*
+ * Every helper is `maybe_unused`: this is a header-only set and its two
+ * consumers use different halves of it. Without the attribute, -Werror turns
+ * "smoke.c does not read arrays" into a build failure, and the fix for that
+ * would be to split the header along a line neither file cares about.
+ */
+#define BSON_FN static __attribute__((unused))
+
 typedef struct {
     uint8_t *p;
     size_t len;
@@ -29,84 +37,84 @@ typedef struct {
     static uint8_t name##_storage[n];         \
     bson_buf name = { name##_storage, 0, n }
 
-static void bw_bytes(bson_buf *b, const void *src, size_t n) {
+BSON_FN void bw_bytes(bson_buf *b, const void *src, size_t n) {
     assert(b->len + n <= b->cap);
     memcpy(b->p + b->len, src, n);
     b->len += n;
 }
 
-static void bw_i32_raw(bson_buf *b, int32_t v) {
+BSON_FN void bw_i32_raw(bson_buf *b, int32_t v) {
     uint8_t t[4] = { (uint8_t)(v), (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
     bw_bytes(b, t, 4);
 }
 
-static void bw_i64_raw(bson_buf *b, int64_t v) {
+BSON_FN void bw_i64_raw(bson_buf *b, int64_t v) {
     uint8_t t[8];
     for (int i = 0; i < 8; i++) t[i] = (uint8_t)(v >> (8 * i));
     bw_bytes(b, t, 8);
 }
 
 /* Every element is a type byte, a NUL-terminated key, then the value. */
-static void bw_head(bson_buf *b, uint8_t type, const char *key) {
+BSON_FN void bw_head(bson_buf *b, uint8_t type, const char *key) {
     bw_bytes(b, &type, 1);
     bw_bytes(b, key, strlen(key) + 1);
 }
 
 /* Open a document (or array): reserve the length, remember where. */
-static size_t bw_open(bson_buf *b) {
+BSON_FN size_t bw_open(bson_buf *b) {
     size_t at = b->len;
     bw_i32_raw(b, 0);
     return at;
 }
 
 /* Close it: the terminator, then patch the length that was reserved. */
-static void bw_close(bson_buf *b, size_t at) {
+BSON_FN void bw_close(bson_buf *b, size_t at) {
     uint8_t zero = 0;
     bw_bytes(b, &zero, 1);
     int32_t total = (int32_t)(b->len - at);
     for (int i = 0; i < 4; i++) b->p[at + i] = (uint8_t)(total >> (8 * i));
 }
 
-static void bw_i32(bson_buf *b, const char *key, int32_t v) {
+BSON_FN void bw_i32(bson_buf *b, const char *key, int32_t v) {
     bw_head(b, 0x10, key);
     bw_i32_raw(b, v);
 }
 
-static void bw_i64(bson_buf *b, const char *key, int64_t v) {
+BSON_FN void bw_i64(bson_buf *b, const char *key, int64_t v) {
     bw_head(b, 0x12, key);
     bw_i64_raw(b, v);
 }
 
-static void bw_str(bson_buf *b, const char *key, const char *v) {
+BSON_FN void bw_str(bson_buf *b, const char *key, const char *v) {
     bw_head(b, 0x02, key);
     bw_i32_raw(b, (int32_t)(strlen(v) + 1));
     bw_bytes(b, v, strlen(v) + 1);
 }
 
 /* A UTC datetime, milliseconds since the epoch -- what a TTL index reads. */
-static void bw_date(bson_buf *b, const char *key, int64_t ms) {
+BSON_FN void bw_date(bson_buf *b, const char *key, int64_t ms) {
     bw_head(b, 0x09, key);
     bw_i64_raw(b, ms);
 }
 
-static size_t bw_doc(bson_buf *b, const char *key) {
+BSON_FN size_t bw_doc(bson_buf *b, const char *key) {
     bw_head(b, 0x03, key);
     return bw_open(b);
 }
 
 /* An array is a document whose keys are "0", "1", ... -- the caller writes them. */
-static size_t bw_arr(bson_buf *b, const char *key) {
+BSON_FN size_t bw_arr(bson_buf *b, const char *key) {
     bw_head(b, 0x04, key);
     return bw_open(b);
 }
 
 /* ---- reading ---------------------------------------------------------- */
 
-static int32_t br_i32_at(const uint8_t *p) {
+BSON_FN int32_t br_i32_at(const uint8_t *p) {
     return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
 }
 
-static int64_t br_i64_at(const uint8_t *p) {
+BSON_FN int64_t br_i64_at(const uint8_t *p) {
     uint64_t v = 0;
     for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
     return (int64_t)v;
@@ -118,7 +126,7 @@ static int64_t br_i64_at(const uint8_t *p) {
  * guess walks the reader into the middle of a value and reports nonsense about
  * a field that was never there.
  */
-static size_t br_value_len(uint8_t type, const uint8_t *v) {
+BSON_FN size_t br_value_len(uint8_t type, const uint8_t *v) {
     switch (type) {
         case 0x01: return 8;                              /* double */
         case 0x02: return 4 + (size_t)br_i32_at(v);       /* string */
@@ -135,7 +143,7 @@ static size_t br_value_len(uint8_t type, const uint8_t *v) {
 }
 
 /* The value bytes of `key`, or NULL. `type_out` may be NULL. */
-static const uint8_t *br_find(const uint8_t *doc, const char *key, uint8_t *type_out) {
+BSON_FN const uint8_t *br_find(const uint8_t *doc, const char *key, uint8_t *type_out) {
     size_t total = (size_t)br_i32_at(doc);
     size_t at = 4;
     while (at < total - 1) {
@@ -153,7 +161,7 @@ static const uint8_t *br_find(const uint8_t *doc, const char *key, uint8_t *type
 }
 
 /* `ok` is a double on every reply mongod sends, and so on every reply here. */
-static double br_ok(const uint8_t *doc) {
+BSON_FN double br_ok(const uint8_t *doc) {
     uint8_t type = 0;
     const uint8_t *v = br_find(doc, "ok", &type);
     if (v == NULL) return -1;
@@ -167,7 +175,7 @@ static double br_ok(const uint8_t *doc) {
 }
 
 /* A numeric field as a long, whichever width it was written in. */
-static int64_t br_num(const uint8_t *doc, const char *key) {
+BSON_FN int64_t br_num(const uint8_t *doc, const char *key) {
     uint8_t type = 0;
     const uint8_t *v = br_find(doc, key, &type);
     if (v == NULL) return -1;
@@ -182,7 +190,7 @@ static int64_t br_num(const uint8_t *doc, const char *key) {
 }
 
 /* How many elements an array holds -- its keys are "0", "1", ... */
-static int br_count(const uint8_t *arr) {
+BSON_FN int br_count(const uint8_t *arr) {
     size_t total = (size_t)br_i32_at(arr);
     size_t at = 4;
     int n = 0;

@@ -139,6 +139,11 @@ int32_t     mfdb_sweep_ttl(int32_t h);
 int32_t     mfdb_sweep_cursors(int32_t h);
 int32_t     mfdb_checkpoint(int32_t h);
 
+/* The server's --max-open-cursors and --cursor-timeout-ms, which an embedder
+   has no command line to pass. Added while answering the options-struct
+   question below; legal only before the first cursor is opened. */
+int32_t     mfdb_configure_cursors(int32_t h, uint32_t capacity, int64_t idle_timeout_ms);
+
 /* Build metadata, so a host can refuse a library it was not compiled against. */
 const char *mfdb_version(void);
 ```
@@ -202,7 +207,11 @@ and the diff must go red on the second command; drop `mfdb_sweep_ttl`'s call
 into the engine and the smoke test's TTL case must fail rather than pass on a
 sweep that happened for another reason.
 
-## 6. What this review does not settle
+## 6. What this review does not settle — answered on the way through
+
+*Written before the code, as D8 requires; this section is what building it
+settled, appended rather than folded in, so the four open questions still read
+as open questions and the answers as answers.*
 
 - **Linkage and distribution.** Static, shared, or both, and whether the header
   is generated or hand-written. Hand-written is the recommendation — ten
@@ -218,3 +227,46 @@ sweep that happened for another reason.
 - **Whether the reported version should stay 4.4.0 here.** Over TCP it is what
   makes drivers skip features this server lacks. An embedder has no driver doing
   that reasoning for it.
+
+### The answers
+
+- **Linkage:** static, header hand-written. An embedded database is linked into
+  its host rather than shipped beside it, and the recommendation above held.
+  `zig build capi` produces `zig-out/lib/libmultiforadb.a` and installs
+  `include/multiforadb.h`; `zig build` is unchanged and still produces only the
+  server.
+- **The options struct: no**, and this is the one answered differently from
+  either option offered. `mfdb_configure_cursors(h, capacity, idle_timeout_ms)`
+  is the narrower shape — it covers the pair a host actually needs, commits to no
+  struct layout in the ABI, and can be joined by a second call later without
+  breaking the first. It also earns its place in the gate: with the timeout set
+  to a millisecond, `tests/capi/smoke.c` reaches the reaping half of
+  `mfdb_sweep_cursors`, which no other harness in this repository can.
+
+  It refuses with `CursorsOpen` rather than calling `reconfigure_cursors` with a
+  cursor live. **Mutation-checked, and it is the sharpest check here**: remove
+  the guard and the gate does not fail, it *dies* — the engine's always-on assert
+  aborts the host process. A library that aborts its host over an argument is not
+  an acceptable answer, and an assert is exactly what an embedder cannot catch.
+- **`mfdb_version` reports the library's version.** A host refusing a library it
+  was not built against needs that one; a host deciding which commands to send
+  asks `buildInfo`, like every other client. Answering both with one string is
+  how a host ends up comparing the wrong one.
+- **4.4.0 stays.** It is what makes a driver skip features this engine lacks, the
+  three front-ends must not disagree about what the engine is, and an embedder
+  that wants to reason about it has `buildInfo`. Changing it is a decision about
+  the engine and not about this row.
+
+### And what the gate cost on its first run
+
+**The server defaults to `--repl-set multifora`.** `tests/capi/diff.c` spawned it
+with no flag, so every reply carried `$clusterTime` and `operationTime`, and all
+24 comparisons came out exactly 125 bytes apart. Both sides run standalone now —
+which is not a way of making the test easier: `add_cluster_time` returns early
+with no set name, so there is then nothing volatile in a reply at all and the
+comparison is against the bytes rather than against a mask. `web/tools/wire-diff.js`
+passes `--repl-set ""` for the same reason and its comment says so; reading it
+first would have saved a run.
+
+24 commands, every reply body byte-identical, one `cursor.id` masked and asserted
+to differ. Mutation-checked: render the body from `pairs[1..]` and all 24 red.

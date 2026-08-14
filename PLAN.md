@@ -597,7 +597,7 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M7 | **Auth** | SCRAM-SHA-256 (**done**), `createUser`/`dropUser`/`usersInfo` durable through their own log record (**done**), `--auth` and the dispatch check (**done**); roles are **refused** rather than stored unenforced, and SHA-1 is derived but not offered — **the row is closed** | `tests/e2e/auth.js` **23/23**, and it is local because the upstream suite cannot grade a server: `source/auth/tests/` is an OIDC file needing a provider and a connection-string file testing how a *driver* parses a URI |
 | M8 | **Collation** | this row's own claim was the bug: it read "refused", and the measurement said collation was **accepted on every command and thrown away** — `{locale: "en_US", strength: 2}` answered `ok` and compared bytes. Now refused in the dispatch, which sees every command, including the per-statement collations in `update`/`delete`/`createIndexes` that a top-level check missed. `{locale: "simple"}` is accepted because it *is* byte comparison, and nothing may ride along with it. A real ICU subset is **not** in this row and is not planned: the comparator, the sort and the index key encoder would each have to carry it | the scorecard's collation rows now record a refusal with a reason instead of a wrong count; 244 → 243 pass, and the one lost case counts an exact match where the collation could not change the answer |
 | M9 | **OP_COMPRESSED** | zlib, negotiated in `hello`/`isMaster` and applied by the transport rather than the dispatch, so no handler knows compression exists (**done**); snappy and zstd are **refused symmetrically** — not offered in the handshake, and an error rather than a guess if a client sends one anyway — **the row is closed** | the official driver on `compressors=zlib` inserts, counts, reads by `_id` and round-trips a 2 KB field over OP_COMPRESSED both ways; `offered zlib+snappy -> ["zlib"]`, `offered snappy+zstd -> []` |
-| — | **C API** (after M9 or when demanded) | stable C surface over the engine; the seam preserved since D1 | C smoke tests |
+| — | **C API** (after M9 or when demanded) | stable C surface over the engine, the seam preserved since D1: ten functions, a BSON command document in and a BSON reply document out (**done**); the handle single-threaded and the reply borrowed (**done**); the TTL and cursor sweeps handed to the host, because they are `server.zig`'s fibers and not engine state (**done**); `renameCollection`-style typed helpers and a cursor iterator **refused** — a cursor here is a `getMore`, and a second command layer would drift from the first. Reviewed in `docs/C_API_DESIGN_REVIEW.md` before any code — **the row is closed** | the row said "C smoke tests" and that is the smaller half: `tests/capi/smoke.c` is **38 checks** on what a diff cannot see (handles, the borrowed reply, the two error channels, TTL, cursor reaping), and `tests/capi/diff.c` sends **24 commands** through the library and through a real `zig-out/bin/multiforadb` over TCP and compares the reply *bodies* byte for byte, masking only `cursor.id` while asserting it differed. Both mutation-checked |
 
 Cross-cutting in every milestone: **error-code parity** with MongoDB for
 the commands touched (the spec tests assert codes), scorecard + benchmark
@@ -2327,3 +2327,28 @@ everything and answer a longer array than was asked for. `$facet` refuses
   overruled in the line above is *cursor iteration*: a cursor here is a
   `getMore`, and a typed iterator would be a second command layer to keep in
   step with the first.
+
+  **Built, and the four questions the review left open are answered.** Linkage
+  is static with a hand-written header (`include/multiforadb.h`), because an
+  embedded database is linked into its host and ten functions do not need a
+  generator. `mfdb_version` reports the *library's* version and not the 4.4.0
+  this engine tells clients: two questions, and one string answering both is how
+  a host compares the wrong one — `buildInfo` still answers the other, and the
+  4.4.0 stays as it is, since it is what makes a driver skip features this
+  engine lacks and nothing about an embedder changes that. The fourth was
+  answered differently from either option offered: **`mfdb_open` does not grow an
+  options struct**, and `mfdb_configure_cursors` is the narrower answer for the
+  one pair of knobs a host needs, which commits to no struct layout in the ABI.
+  It refuses with `CursorsOpen` rather than reaching `reconfigure_cursors` with a
+  cursor live — mutation-checked, and this is the sharp one: remove the guard and
+  the gate does not fail, it *dies*, because the engine's always-on assert aborts
+  the host process. A library that aborts its host over an argument is not an
+  acceptable answer.
+
+  One thing the byte diff cost on its first run, worth keeping because the shape
+  recurs: **the server defaults to `--repl-set multifora`**, so every reply
+  carried `$clusterTime` and `operationTime` and all 24 comparisons were exactly
+  125 bytes apart. Both sides standalone is not a way of making the test easier —
+  `add_cluster_time` returns early with no set name, so there is then nothing
+  volatile in a reply at all and the comparison is against the bytes rather than
+  against a mask.

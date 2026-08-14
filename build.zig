@@ -154,6 +154,31 @@ pub fn build(b: *std.Build) void {
     const capi_smoke_step = b.step("capi-smoke", "Run the C library's lifecycle gate");
     capi_smoke_step.dependOn(&b.addRunArtifact(capi_smoke).step);
 
+    // The other half of the gate: the same commands through the library and
+    // through a real TCP server, compared body for body. It spawns
+    // zig-out/bin/multiforadb, so it depends on the install step -- running it
+    // against a stale server binary would measure the drift of a past commit.
+    const capi_diff_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    capi_diff_mod.addCSourceFile(.{
+        .file = b.path("tests/capi/diff.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    capi_diff_mod.addIncludePath(b.path("include"));
+    capi_diff_mod.addIncludePath(b.path("tests/capi"));
+    capi_diff_mod.linkLibrary(capi);
+    const capi_diff = b.addExecutable(.{
+        .name = "capi-diff",
+        .root_module = capi_diff_mod,
+    });
+    const capi_diff_run = b.addRunArtifact(capi_diff);
+    capi_diff_run.step.dependOn(b.getInstallStep());
+    const capi_diff_step = b.step("capi-diff", "Diff the C library's replies against a TCP server's");
+    capi_diff_step.dependOn(&capi_diff_run.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,

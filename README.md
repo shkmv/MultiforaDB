@@ -44,6 +44,34 @@ mongosh --port 27017
 > db.sessions.createIndex({expireAt: 1}, {expireAfterSeconds: 3600})
 ```
 
+### Embedded, without a socket
+
+The same engine is a C library. No server, no port, no driver: a handle, a BSON
+command document in, a BSON reply document out — the same documents a driver
+would have put on the wire, answered by the same dispatcher.
+
+```sh
+zig build capi     # zig-out/lib/libmultiforadb.a + zig-out/include/multiforadb.h
+```
+
+```c
+#include <multiforadb.h>
+
+int32_t h = mfdb_open("data.log", NULL);
+int64_t n = mfdb_command(h, doc, doc_len);   /* {insert: "users", ...} */
+if (n < 0) fprintf(stderr, "%s\n", mfdb_error());
+const uint8_t *reply = mfdb_reply(h);        /* borrowed until the next call */
+mfdb_close(h);
+```
+
+Three things the header states and are worth knowing before the first call: a
+handle is single-threaded (concurrency means more handles, not more threads on
+one), a MongoDB error comes back as an ordinary reply with `ok: 0` rather than
+through `mfdb_error`, and **TTL expiry and idle-cursor reaping are the host's to
+drive** — the server runs them on timers of its own, a library has none, so
+`mfdb_sweep_ttl` and `mfdb_sweep_cursors` are calls rather than threads started
+behind your back.
+
 ## Features
 
 - **Wire protocol**: OP_MSG (2013) plus legacy OP_QUERY/OP_REPLY (2004/2001)

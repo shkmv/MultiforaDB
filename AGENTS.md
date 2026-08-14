@@ -32,6 +32,7 @@ summary a new session needs before it can read anything else usefully):
 | M7 auth | done — `src/scram.zig`, `src/auth.zig`, `tests/e2e/auth.js` 23/23. Authentication only: roles are refused rather than stored unenforced |
 | M8 collation | done — refused in the dispatch, top level and per statement. `{locale: "simple"}` is accepted because it is the byte comparison this server already does; every other locale and every other field is refused. Before this it was accepted and silently ignored |
 | M9 compression | done — `src/wire.zig` OP_COMPRESSED + zlib, negotiated in `hello`, applied in `src/server.zig` so no command handler knows about it. snappy/zstd refused |
+| C API (the last row) | done — `src/capi.zig`, `include/multiforadb.h`, reviewed in `docs/C_API_DESIGN_REVIEW.md` first. Ten functions: a BSON command document in, a BSON reply document out, a single-threaded handle, a borrowed reply, and the two sweeps handed to the host. No cursor type: a cursor is a `getMore` |
 
 A construct this server does not implement is **refused**, never answered
 with an empty result — amendment A6, and the reason several corpora exist.
@@ -57,10 +58,20 @@ PLAN §6 keeps the list of what is refused and why.
 
 ```sh
 zig build                          # builds zig-out/bin/multiforadb (ReleaseFast by default)
-zig build test                     # unit tests, ReleaseFast
-zig build test -Doptimize=ReleaseSafe   # unit tests with safety checks on
+zig build test                     # unit tests + serve.zig's + the C API gate, ReleaseFast
+zig build test -Doptimize=ReleaseSafe   # the same with safety checks on
 zig-out/bin/multiforadb --port 27017 --db data.log
+
+zig build capi                     # libmultiforadb.a + include/multiforadb.h
+zig build capi-smoke               # the C lifecycle gate (in `test` too)
+zig build capi-diff                # the C library's replies vs a real TCP server's
+zig build wasm                     # the browser module
 ```
+
+**`--repl-set` defaults to `multifora`, not to empty.** Anything comparing this
+server's replies against another process's must pass `--repl-set ""` to both
+sides, or every reply differs by the 125 bytes of `$clusterTime` and
+`operationTime`. It has cost two harnesses a first run.
 
 **Critical traps:**
 
@@ -276,7 +287,8 @@ src/clock.zig    the cluster clock: $clusterTime, operationTime, drift bound
 src/feed.zig     the change-stream ring, published by the write path
 src/auth.zig     the user table, durable through its own log record
 src/scram.zig    SCRAM-SHA-256 credentials and the exchange
-src/wasm.zig     the wasm32 export surface (amendment A8), a preview of the C API
+src/wasm.zig     the wasm32 export surface (amendment A8), where the C API was previewed
+src/capi.zig     the C library: handle, BSON document in, BSON document out
 src/main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --ttl-sweep-secs,
                  --cursor-timeout-ms, --cursor-sweep-secs, --max-open-cursors,
                  --compact-threshold
@@ -285,16 +297,17 @@ src/main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --ttl-sweep-secs
 ## Working on a milestone
 
 1. Re-read PLAN.md (and this file). Confirm which milestone is current: as of
-   2026-08-14 every row M0-M9 in PLAN §3 is closed and the only row left is
-   the **C API**, whose export surface is previewed by `src/wasm.zig`
-   (amendment A8) and whose seam is D1.
+   2026-08-14 **every row in PLAN §3 is closed**, the C API included. New work
+   is therefore either a divergence recorded in §6 or something the human
+   brings; do not invent a milestone.
 2. Per-milestone gates are in PLAN.md's §3 gate column, and they are the
    authority over any number quoted in prose here or in §6.
 3. Commit scorecard and benchmark results with each milestone (PLAN D9) so
    progress stays verifiable across sessions.
 4. Deferred designs are grilled with the human before they are implemented
-   (PLAN §6). Only the **C API** is still deferred; aggregation, cursors,
-   transactions and change streams have each been through that and are written
+   (PLAN §6). Nothing is deferred any more: aggregation, cursors, transactions,
+   change streams and the C API have each been through that and are written
    down where they landed — `src/cursor.zig`'s module comment, and the reviews
-   under `docs/`. §6 is now mostly a record of what those settled, and every
-   row in §3 is closed.
+   under `docs/`. §6 is now a record of what those settled and of the
+   divergences they left behind, which is where the next piece of work comes
+   from.
