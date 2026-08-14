@@ -108,6 +108,52 @@ pub fn build(b: *std.Build) void {
     const tutorial_step = b.step("tutorial", "Build the wasm module and serve the browser tutorial");
     tutorial_step.dependOn(&serve_run.step);
 
+    // The C library (PLAN §3's last row). A third root beside src/main.zig and
+    // src/wasm.zig, and a root rather than part of src/lib.zig for the reason
+    // the wasm one is: the exports have no business being linked into the
+    // server binary, and keeping the roots separate makes that structural.
+    //
+    // Static, because an embedded database is linked into its host rather than
+    // shipped beside it, and libc because `std.heap.c_allocator` is the host's
+    // own heap -- a library that brought its own would be a second one the host
+    // cannot see or replace.
+    const capi_mod = b.createModule(.{
+        .root_source_file = b.path("src/capi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const capi = b.addLibrary(.{
+        .name = "multiforadb",
+        .root_module = capi_mod,
+        .linkage = .static,
+    });
+    capi.installHeader(b.path("include/multiforadb.h"), "multiforadb.h");
+    const capi_step = b.step("capi", "Build the C library and install its header");
+    capi_step.dependOn(&b.addInstallArtifact(capi, .{}).step);
+
+    // The C gate, compiled against the header a consumer gets rather than
+    // against the Zig source -- a header that drifts from the exports is the
+    // one failure a Zig-side test cannot see.
+    const capi_smoke_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    capi_smoke_mod.addCSourceFile(.{
+        .file = b.path("tests/capi/smoke.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    capi_smoke_mod.addIncludePath(b.path("include"));
+    capi_smoke_mod.addIncludePath(b.path("tests/capi"));
+    capi_smoke_mod.linkLibrary(capi);
+    const capi_smoke = b.addExecutable(.{
+        .name = "capi-smoke",
+        .root_module = capi_smoke_mod,
+    });
+    const capi_smoke_step = b.step("capi-smoke", "Run the C library's lifecycle gate");
+    capi_smoke_step.dependOn(&b.addRunArtifact(capi_smoke).step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
@@ -129,6 +175,12 @@ pub fn build(b: *std.Build) void {
     // content type that makes it loadable.
     const serve_tests = b.addTest(.{ .root_module = serve_mod });
     test_help.dependOn(&b.addRunArtifact(serve_tests).step);
+
+    // The C gate joins `zig build test` for the reason serve.zig's tests did:
+    // a surface nothing runs is a surface that rots, and this one is compiled
+    // against the installed header rather than the Zig source, so it is the
+    // only thing that can catch the header drifting from the exports.
+    test_help.dependOn(capi_smoke_step);
 
     // The B+tree harnesses were in no build step, so `zig build test` -- which
     // only compiles src/lib.zig's test block -- could not see an API break in
