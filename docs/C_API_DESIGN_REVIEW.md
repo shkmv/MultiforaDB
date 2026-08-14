@@ -87,13 +87,26 @@ no fibers, so a C API that says nothing about it silently ships a database where
 are M1 and M3 features. The honest answer is to hand them to the host:
 
 ```c
-int32_t mfdb_sweep_ttl(int32_t h, int64_t now_ms);   /* documents expired, or -1 */
-int32_t mfdb_sweep_cursors(int32_t h, int64_t now_ms);
+int32_t mfdb_sweep_ttl(int32_t h);       /* documents expired, or -1 */
+int32_t mfdb_sweep_cursors(int32_t h);
 ```
 
 which is also the more embeddable shape — a library that spawns threads behind
-its host's back is a library an embedder has to fight. `wasm.zig` has the same
-gap and does not record it; that is a comment it should gain in this row.
+its host's back is a library an embedder has to fight.
+
+**Neither takes a `now_ms`, and the first draft of this review had both taking
+one.** A host-supplied clock is the more testable shape and it is the one thing
+on this surface that could make a front-end delete documents the server would
+have kept. The engine's `ttl_sweep(now_ms)` keeps its parameter — the unit tests
+need it — and the front-end reads the same clock line the monitor reads.
+
+**`wasm.zig` had the identical gap and it is closed** (`mfdb_sweep_ttl`,
+`mfdb_sweep_cursors`, and the host driving them once per snippet in
+`web/src/worker.js`), so the shape above is not a proposal any more: it is the
+one already running, and this row's job is to put a header on it. The gap was
+worth the finding — `web/tools/smoke.js` now creates a TTL index, watches the
+document survive, sweeps, and watches it go, and mutation-checking it (return
+`0` without sweeping) reds exactly those two lines.
 
 **The reply buffer's lifetime is `Reply.reset`, not the next `mfdb_command`.**
 `reset` resets the arena `retain_capacity` and drops the pairs buffer
@@ -122,8 +135,8 @@ const uint8_t *mfdb_reply(int32_t h);       /* borrowed until the next call */
 const char *mfdb_error(void);
 
 /* What the server's fibers do and a library's host must. */
-int32_t     mfdb_sweep_ttl(int32_t h, int64_t now_ms);
-int32_t     mfdb_sweep_cursors(int32_t h, int64_t now_ms);
+int32_t     mfdb_sweep_ttl(int32_t h);
+int32_t     mfdb_sweep_cursors(int32_t h);
 int32_t     mfdb_checkpoint(int32_t h);
 
 /* Build metadata, so a host can refuse a library it was not compiled against. */
@@ -174,7 +187,10 @@ one risk this row actually carries — a body rendered one step earlier than
    handle survives close/reopen with its documents, `mfdb_reply` is invalidated
    by the next call (checked by keeping a copy), a TTL index expires only after
    `mfdb_sweep_ttl`, and `mfdb_error` names the failure for a bad handle and a
-   truncated document.
+   truncated document. `web/tools/smoke.js`'s TTL block is the shape to port;
+   the cursor half of it can only assert that a live cursor is *not* reaped
+   until the options question below is settled, since reaching the reaping path
+   needs an idle timeout the host can shorten.
 
 Both compiled by `build.zig` against the installed header and run by
 `zig build test`, on the pattern the wasm step already establishes: a module of

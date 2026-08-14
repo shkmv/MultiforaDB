@@ -2317,7 +2317,13 @@ everything and answer a longer array than was asked for. `$facet` refuses
   path and is what the gate has to be aimed at; and **the TTL and cursor sweeps
   are `server.zig`'s fibers, not engine state**, so a C API that says nothing
   about them ships a database where TTL indexes never expire — they become
-  host-driven calls, and `wasm.zig` has the same gap unrecorded. The word
+  host-driven calls. `wasm.zig` had the identical gap and **it is closed in the
+  same pass** rather than left for the row that found it: `mfdb_sweep_ttl` and
+  `mfdb_sweep_cursors`, the tutorial worker driving them once per snippet, and a
+  `web/tools/smoke.js` case that mutation-checks red. Neither export takes a
+  `now_ms`, and the review's first draft had both taking one: a host-supplied
+  clock is the more testable shape and the one thing on that surface that could
+  make a front-end delete documents the server would have kept. The word
   overruled in the line above is *cursor iteration*: a cursor here is a
   `getMore`, and a typed iterator would be a second command layer to keep in
   step with the first.

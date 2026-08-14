@@ -104,6 +104,21 @@ export class Engine {
         return n === 0 ? new Uint8Array(0) : this.#take();
     }
 
+    /// Expire documents under TTL indexes, and reap idle cursors. Returns how
+    /// many of each went.
+    ///
+    /// The server runs both on timers of its own (`ttl_monitor` and
+    /// `cursor_monitor` in src/server.zig); a wasm module has no fibers, so
+    /// without a caller here a TTL index accepts `expireAfterSeconds` and then
+    /// never expires anything. See mfdb_sweep_ttl in src/wasm.zig.
+    sweep() {
+        const expired = this.e.mfdb_sweep_ttl(this.handle);
+        if (expired < 0) throw new Error(this.error());
+        const cursors = this.e.mfdb_sweep_cursors(this.handle);
+        if (cursors < 0) throw new Error(this.error());
+        return { expired, cursors };
+    }
+
     stats() {
         if (this.e.mfdb_stats(this.handle) < 0) throw new Error(this.error());
         return this.#take();

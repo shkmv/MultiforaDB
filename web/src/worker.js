@@ -169,6 +169,12 @@ function frames() {
 
 async function run(source) {
     if (shell === null) await boot();
+    // The server sweeps TTL indexes and idle cursors on timers; a wasm module
+    // has no fibers, so the host is the timer. Before the snippet rather than
+    // after it, so a lesson that inserts an expired document and runs again
+    // sees what a real server would have done in between -- and so a snippet's
+    // own writes are never swept out from under the output it just printed.
+    engine.sweep();
     shell.log.length = 0;
     const out = [];
     const { env, counters } = scope(out);

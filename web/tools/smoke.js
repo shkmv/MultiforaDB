@@ -80,6 +80,33 @@ try {
     });
     check('aggregate $min', agg.cursor.firstBatch[0].oldest, 1815);
 
+    // The two sweeps, which are fibers in the server and exports here. This is
+    // the case a front-end that only forwards commands gets silently wrong: the
+    // createIndexes answers ok: 1 and the document then never expires.
+    const ttl = run(engine, {
+        createIndexes: 'sessions',
+        indexes: [{ key: { created: 1 }, name: 'created_1', expireAfterSeconds: 0 }],
+        $db: 'test',
+    });
+    check('ttl createIndexes ok', ttl.ok, 1);
+    run(engine, { insert: 'sessions', documents: [{ _id: 1, created: new Date(0) }], $db: 'test' });
+    const before_sweep = run(engine, { find: 'sessions', filter: {}, $db: 'test' });
+    check('ttl doc is there before the sweep', before_sweep.cursor.firstBatch.length, 1);
+    check('sweep expired it', engine.sweep().expired, 1);
+    const after_sweep = run(engine, { find: 'sessions', filter: {}, $db: 'test' });
+    check('ttl doc is gone after the sweep', after_sweep.cursor.firstBatch.length, 0);
+
+    // A live cursor is not reaped: the store's idle timeout is ten minutes and
+    // this one was used a moment ago. What reaping does once that has passed is
+    // cursor.zig's own unit tests -- reaching it from here needs an idle timeout
+    // the host can shorten, which is the open options-struct question in
+    // docs/C_API_DESIGN_REVIEW.md. What this asserts is the wiring.
+    const batched = run(engine, { find: 'users', filter: {}, batchSize: 1, $db: 'test' });
+    check('cursor stayed open', Number(batched.cursor.id) > 0, true);
+    check('sweep reaped no live cursor', engine.sweep().cursors, 0);
+    const more = run(engine, { getMore: batched.cursor.id, collection: 'users', $db: 'test' });
+    check('the cursor the sweep passed over still answers', more.ok, 1);
+
     // The storage surface: a checkpoint publishes a watermark, and the files exist.
     const before = BSON.deserialize(engine.stats());
     engine.checkpoint();

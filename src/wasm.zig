@@ -26,6 +26,18 @@
 //! instead of `std.debug.print`. The gate on the rest is a byte-for-byte
 //! comparison against a real TCP reply (`web/tools/wire-diff.js`), not this
 //! comment.
+//!
+//! **And one thing that differs by omission, which is the harder kind.** Two of
+//! the server's behaviours are not the engine's at all: `ttl_monitor` and
+//! `cursor_monitor` are fibers `server.zig` spawns into the connection group,
+//! and nothing under `dispatch` ever calls either sweep. A second front-end that
+//! forwards commands and stops there therefore ships a database where **TTL
+//! indexes never expire** and idle cursors are never reclaimed -- with `ok: 1`
+//! on the `createIndexes` that asked for the expiry, which is the class of wrong
+//! answer amendment A6 exists about. It is a missing caller rather than a
+//! missing feature, and `mfdb_sweep_ttl`/`mfdb_sweep_cursors` below are that
+//! caller. This file shipped without them and did not say so; the C API review
+//! found it by reading `server.zig` rather than by anything going red.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -329,6 +341,76 @@ fn run_command(inst: *Instance, request: []const u8) ![]const u8 {
     }
     inst.reply_request_id +%= 1;
     return inst.out.items;
+}
+
+// ---------------------------------------------------------------------------
+// The monitors, which the host drives here
+// ---------------------------------------------------------------------------
+
+/// Expire documents under TTL indexes and then do what `ttl_monitor` does after
+/// its own sweep. Returns how many documents were removed, or -1.
+///
+/// Why this is an export at all is in the module comment: there are no fibers
+/// under `global_single_threaded`, so the sweep has no caller unless the host is
+/// one. *When* to call it is the host's policy and deliberately not this file's
+/// -- `web/src/worker.js` sweeps before each snippet, which is the server's
+/// timer at a coarser granularity.
+///
+/// The clock is read here rather than taken as an argument. A host-supplied
+/// `now_ms` is the more testable shape and it is the one thing that could make
+/// this front-end delete documents the server would have kept, which is the
+/// divergence the whole file exists to avoid.
+export fn mfdb_sweep_ttl(handle: i32) i32 {
+    const inst = enter(handle) orelse return -1;
+    const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
+    const deleted = inst.engine.ttl_sweep(now_ms) catch |err| {
+        last_error = @errorName(err);
+        return -1;
+    };
+    maintain(inst);
+    // A count, not a status. Saturating is what a 32-bit return can honestly do
+    // with a number it cannot represent; the alternative is a `@intCast` that
+    // panics in a safe build on a database nobody has built yet.
+    return @intCast(@min(deleted, std.math.maxInt(i32)));
+}
+
+/// Reap cursors nobody has touched for the store's idle timeout. Returns how
+/// many were reclaimed, or -1.
+///
+/// Zero is an answer and not a failure, exactly as it is for `mfdb_dispatch`'s
+/// empty reply: an engine with no idle cursors swept correctly.
+export fn mfdb_sweep_cursors(handle: i32) i32 {
+    const inst = enter(handle) orelse return -1;
+    const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
+    const reaped = inst.engine.cursors.sweep(engine_io(), now_ms);
+    return @intCast(@min(reaped, std.math.maxInt(i32)));
+}
+
+/// What `ttl_monitor` does after its sweep, for the reason `ttl_sweep`'s own
+/// comment gives: a TTL-only workload never reaches the threshold checks in
+/// `upsert`, so without this the log grows without bound and nothing reclaims
+/// the slab the expired documents left behind. `ttl_sweep` arms both flags when
+/// it deleted anything; this is what takes them.
+///
+/// A failure is recorded and not returned. The sweep already happened and its
+/// deletes are already durable -- `remove` logs and syncs before it evicts -- so
+/// answering -1 would report the wrong event. **A non-negative return with a
+/// non-empty `mfdb_error` means exactly this: the sweep worked, the maintenance
+/// behind it did not.** The checkpoint is re-armed as the monitor re-arms it,
+/// and a failed compaction is left for the next caller to note, also as the
+/// monitor leaves it: mirroring is the rule here, not improving.
+fn maintain(inst: *Instance) void {
+    if (inst.engine.take_checkpoint()) {
+        inst.engine.checkpoint() catch |err| {
+            last_error = @errorName(err);
+            inst.engine.checkpoint_pending.store(true, .release);
+        };
+    }
+    if (inst.engine.take_compact()) {
+        inst.engine.compact() catch |err| {
+            last_error = @errorName(err);
+        };
+    }
 }
 
 // ---------------------------------------------------------------------------
