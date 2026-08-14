@@ -1,12 +1,17 @@
 # The read/write-concern corpus
 
-**Re-recorded against a replica set, and red on purpose: 53 of 57.** This
-server calls itself a replica set as of M4.5, so a standalone's answers stopped
-being the ones it owes. The three sections below say what each red is and which
-of them is a refusal rather than a gap. The only reds left are the four that
-cannot be fixed without MVCC.
+**Re-recorded against a replica set, and green: 57 of 57.** This server calls
+itself a replica set as of M4.5, so a standalone's answers stopped being the
+ones it owes, and re-recording put the corpus at 53/57 — red on purpose. The
+three sections below say what each of those four reds was and which of them was
+a refusal rather than a gap; all four were `readConcern: snapshot` and all four
+closed when MVCC landed later in M4.5.
 
-## Where it stands
+## What the four reds were
+
+The state on the day of the re-recording, kept because the sections below are
+about these four cases. The current numbers are further down, under *Where it
+stands*.
 
 ```
 read-concern      16 pass   4 fail
@@ -14,11 +19,15 @@ session-commands  18 pass   0 fail
 write-concern     19 pass   0 fail
 ```
 
-**`readConcern: snapshot` — 4 cases, a refusal to fix.** A real set accepts it;
-this engine has no MVCC, and serving a non-snapshot read under a name that
-promises one is the lie M4's review would not ship for transactions. These stay
-red until there is something to snapshot, and that is a milestone rather than a
-commit.
+**`readConcern: snapshot` — 4 cases, and they were a refusal rather than a gap.**
+A real set accepts it; this engine had no MVCC, and serving a non-snapshot read
+under a name that promises one is the lie M4's review would not ship for
+transactions. The note here said they stayed red "until there is something to
+snapshot, and that is a milestone rather than a commit" — which was right, and
+that milestone was M4.5's own MVCC row: `src/versions.zig` names the versions
+the slab already kept, a transaction takes a snapshot when it opens, and the
+four are green. **`atClusterTime` is still refused**, since a snapshot at an
+instant the client names is not the same promise.
 
 **The other two are closed.** An unsatisfiable `writeConcern` is now reported
 the way mongod reports it -- the write happens and the failure rides beside

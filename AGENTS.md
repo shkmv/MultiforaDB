@@ -25,9 +25,9 @@ summary a new session needs before it can read anything else usefully):
 | M1 cursors + wire polish | done — `src/cursor.zig`, `tests/e2e/e2e7.js` |
 | M2 / M2.5 the aggregate surface and engine | done — `tests/spec/aggregate/` |
 | M3 update operators + index types | done, including the leftovers §6 recorded |
-| M4 the honest standalone | done — `tests/spec/concerns/` 53/57, and the four reds are `readConcern: "snapshot"` on purpose (that corpus's README says why) |
-| M4.5 replica-set advertisement + transactions | done, with one recorded divergence — retryable writes, the cluster clock, the advertisement and transactions have landed: optimistic, writes buffered until commit, read set validated there, upstream gate 18/9 from 8/75. What remains is recorded in PLAN §6 and is mostly one divergence — mongod detects conflicts eagerly from a snapshot, this detects them at commit — which needs MVCC rather than more of this work. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6 is the design it was built from |
-| M5 change streams | done — `src/feed.zig`, `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`; the upstream suite at 20 pass / 0 fail |
+| M4 the honest standalone | done — `tests/spec/concerns/` 57/57. It carried four deliberate reds, `readConcern: "snapshot"`, until M4.5's MVCC row landed |
+| M4.5 replica-set advertisement + transactions | done — retryable writes, the cluster clock, the advertisement, transactions and MVCC: optimistic, writes buffered until commit, a snapshot taken when the transaction opens, a write-write conflict answered at the write and the read set validated at the commit. Upstream gate **70 pass / 3 fail** from 8/75, and two of the three fail against mongod too. What remains is recorded in PLAN §6: the read-write half is judged at the commit and is stricter than mongod, on purpose. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` and `docs/M4_5_MVCC_DESIGN_REVIEW.md` are the designs it was built from |
+| M5 change streams | done — `src/feed.zig`, `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`; the upstream suite at 22 pass / 0 fail, the last two closing when `renameCollection` landed |
 | M6 admin/ops commands | done — `tests/spec/admin/`, `tests/e2e/mongosh-smoke.js` |
 | M7 auth | done — `src/scram.zig`, `src/auth.zig`, `tests/e2e/auth.js` 23/23. Authentication only: roles are refused rather than stored unenforced |
 | M8 collation | done — refused in the dispatch, top level and per statement. `{locale: "simple"}` is accepted because it is the byte comparison this server already does; every other locale and every other field is refused. Before this it was accepted and silently ignored |
@@ -139,8 +139,8 @@ a runner that fails the reference measures nothing:
 
 ```sh
 node tests/spec/run.js --suite-dir tests/spec/specifications/source/change-streams/tests/unified
-#   20 pass / 0 fail here; 44 / 0 against mongod, where 27 more cases are not
-#   gated above the 4.4.0 this server reports
+#   22 pass / 0 fail here; 47 / 0 against mongod, where the difference is
+#   cases gated above the 4.4.0 this server reports
 ```
 
 `tests/spec/admin/` is the one corpus that **masks values** — its commands
@@ -167,10 +167,17 @@ node tests/spec/retryable/run.js      # 22 cases
 node tests/spec/retryable/crash.js    # the session table across a kill -9
 ```
 
-`tests/spec/concerns/` is **53/57 and red on purpose**: the four are
-`readConcern: snapshot`, which needs MVCC. Its README says which reds are
-refusals rather than gaps -- worth reading before treating a red there as a
-regression.
+`tests/spec/concerns/` is **57/57**. It was 53/57 and red on purpose for two
+milestones -- the four were `readConcern: snapshot` -- and MVCC closed them. Its
+README says which of its answers are refusals rather than gaps, worth reading
+before treating a red there as a regression.
+
+The transaction gate is upstream's and is **70 pass / 3 fail**, two of the three
+failing against mongod too:
+
+```sh
+node tests/spec/run.js --suite-dir tests/spec/specifications/source/transactions/tests/unified
+```
 
 Each directory's README says what it measures and what recording it settled.
 `record.js` in each regenerates the expectations against a mongod you point it
@@ -251,32 +258,43 @@ Project-specific rules and deliberate deviations from TigerStyle:
 
 ## Source map
 
-## Source map
-
 ```
 src/bson.zig     BSON parse/serialize, ObjectId, canonical comparison/key encoding
-src/wire.zig     OP_MSG/OP_QUERY framing, message + reply builders
+src/wire.zig     OP_MSG/OP_QUERY framing, OP_COMPRESSED + zlib, message + reply builders
 src/commands.zig command dispatch (hello, CRUD, aggregate, admin, indexes)
-src/server.zig   TCP accept loop, per-connection handlers, TTL sweep monitor
+src/server.zig   TCP accept loop, per-connection handlers, compression, TTL sweep monitor
 src/db.zig       engine: db → collection → _id → document maps, slab storage
+src/pager.zig    mmap'd data file: pages, extents, copy-on-write, checkpoint (.buffer for wasm)
 src/storage.zig  append-only log: blocks, LZ4, XxHash3, replay, compaction
 src/query.zig    filter matcher, regex engine, sort, projection
 src/index.zig    B+tree indexes: entries, search, query planner, scan resume
 src/cursor.zig   server-side cursor state: registry, batch policy, expiry
 src/update.zig   update operators with dot-path navigation
-src/main.zig     CLI: --port, --bind, --db, --ttl-sweep-secs, --compact-threshold
+src/session.zig  sessions, retryable writes, transaction state and write buffers
+src/versions.zig the version index behind a transaction's snapshot (MVCC)
+src/clock.zig    the cluster clock: $clusterTime, operationTime, drift bound
+src/feed.zig     the change-stream ring, published by the write path
+src/auth.zig     the user table, durable through its own log record
+src/scram.zig    SCRAM-SHA-256 credentials and the exchange
+src/wasm.zig     the wasm32 export surface (amendment A8), a preview of the C API
+src/main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --ttl-sweep-secs,
+                 --cursor-timeout-ms, --cursor-sweep-secs, --max-open-cursors,
+                 --compact-threshold
 ```
 
 ## Working on a milestone
 
-1. Re-read PLAN.md (and this file). Confirm which milestone is current.
-2. Per-milestone gates are in PLAN.md; the M0 gate is 6 items ending with
-   benchmark parity (phase8 baseline) and the spec-test runner red
-   baseline.
+1. Re-read PLAN.md (and this file). Confirm which milestone is current: as of
+   2026-08-14 every row M0-M9 in PLAN §3 is closed and the only row left is
+   the **C API**, whose export surface is previewed by `src/wasm.zig`
+   (amendment A8) and whose seam is D1.
+2. Per-milestone gates are in PLAN.md's §3 gate column, and they are the
+   authority over any number quoted in prose here or in §6.
 3. Commit scorecard and benchmark results with each milestone (PLAN D9) so
    progress stays verifiable across sessions.
-4. Deferred designs (aggregation, transactions, change streams, C API) are
-   deliberately *not* specified yet — grill the design with the human before
-   implementing (PLAN section 6). Cursors are no longer among them: the
-   design was settled and implemented in M1, and `src/cursor.zig`'s module
-   comment is where it is written down.
+4. Deferred designs are grilled with the human before they are implemented
+   (PLAN §6). Only the **C API** is still deferred; aggregation, cursors,
+   transactions and change streams have each been through that and are written
+   down where they landed — `src/cursor.zig`'s module comment, and the reviews
+   under `docs/`. §6 is now mostly a record of what those settled, and every
+   row in §3 is closed.

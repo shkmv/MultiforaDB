@@ -515,6 +515,17 @@ it does not give is a stable read snapshot against concurrent
 non-transactional writers, which is measurably what mongod does give. Recorded
 as a divergence to be measured against `isolation.json`, not papered over.
 
+**Overturned, 2026-08-13, and the amendment is left standing to say so.** Two
+paragraphs above are written in the present tense about a server that no longer
+exists: `readConcern: snapshot` is accepted rather than told a lie, and there
+*is* MVCC to build it on — `src/versions.zig` names the versions the slab was
+already keeping, a transaction takes a snapshot when it opens, and
+`isolation.json`'s "two transactions" case is green. A conflict is likewise not
+"never needed": a write-write one is answered at the write with WriteConflict
+and its retry label. `docs/M4_5_MVCC_DESIGN_REVIEW.md` is what replaced this
+reasoning, and §6's M4.5 entry tracks where each row of it ended. What survives
+unchanged is the *ordering* argument, which was the amendment's actual subject.
+
 ### Amendment A8 — the pager grows a second backing, for a browser (amends D4, adds to the C API row)
 
 Not a milestone and not on the M5–M9 path. A demonstration surface: the engine
@@ -579,9 +590,9 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M2 | **The `aggregate` command surface** | `$out` and `$merge` (7 of the 13 failures), and refusing every pipeline construct the engine does not implement instead of answering `0` (amendment A6). The other 6 failures are blocked on M2.5, M4 and M8 — see `docs/M2_DESIGN_REVIEW.md` §7 | `aggregate-*.json`: 0 fail among the 7 reachable cases |
 | M2.5 | **The aggregation engine** | expression evaluator, per-stage document iterator, the accumulators, `$unwind`; `$lookup`/`$facet` explicitly out of the first cut (amendment A6) | a purpose-built stage corpus, every expectation measured against mongod |
 | M3 | **Update operators + index types** | `distinct` (**done**); positional paths refused rather than destructive (**done**); `$`/`$[]`/`$[<ident>]` + `arrayFilters`, logical operators inside a filter included (**done**); $setOnInsert, $addToSet, $mul, $min/$max, $pop, $pullAll, $currentDate + `$push`'s modifiers, `$sort`'s full grammar included (**done**); pipeline-style updates (**done**); partial indexes (**done**); hashed indexes (**done**); the implication test that lets a partial index serve a read (**done**); the update path's creation rules (**done**); key-pattern directions (**done**) — **the row is closed** | `tests/spec/positional/` 0 fail (69), `tests/spec/operators/` 0 fail (167) and `tests/spec/indexes/` 0 fail (78), all recorded from mongod — **green**; the named gate could not see any of the three, see below; remaining crud coverage; e2e3/e2e4 green |
-| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **53/57** and red on purpose: re-recorded against a replica set once M4.5's advertisement landed, and the four remaining are `readConcern: snapshot`, which needs MVCC. That corpus's README says so; the pinned scorecard did not move, and §6 says why that was a surprise |
+| M4 | **An honest standalone** | `commitTransaction`/`abortTransaction` refused as mongod refuses them (**done**), `startSession`/`refreshSessions` implemented (**done**), `readConcern` and `writeConcern` validated instead of accepted and ignored (**done**) — amendment A7, **the row is closed** | `tests/spec/concerns/` **57/57**: re-recorded against a replica set once M4.5's advertisement landed, and carried four deliberate reds — `readConcern: snapshot` — until M4.5's MVCC row gave them something to snapshot. The pinned scorecard did not move either time, and §6 says why that was a surprise |
 | M4.5 | **Replica-set advertisement + transactions** | retryable writes first (the advertisement turns them on), then the cluster clock, the `hello` change, transactions, and the suites (amendment A7); the retryable-write half is reviewed in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` and lands *with* the advertisement, not before it | a **raw-wire corpus** for retryable writes — 31 of the 35 upstream files need a failpoint and none runs on `single`, and the driver owns `txnNumber` so `run.js` cannot express a retry — then the 104 failpoint-free cases in `source/transactions/` |
-| M5 | **Change streams** | the harness first, because the suite could see nothing (**done**); the design review that retired this row's own parenthesis (**done**); the feed, published by the write path (**done**); `$changeStream`, the cursor that survives an empty batch, the waiting `getMore`, `postBatchResumeToken`, drop→invalidate, `$match`/`$project` over events and `updateDescription` (**done**) — **the row is closed** | change-streams suite **20 pass, 0 fail**, from 0 pass / 21 fail; the only reachable cases still skipping are the two `rename` ones, which skip against mongod too. Runner validated at 44/0 against mongod 8.3.7 first |
+| M5 | **Change streams** | the harness first, because the suite could see nothing (**done**); the design review that retired this row's own parenthesis (**done**); the feed, published by the write path (**done**); `$changeStream`, the cursor that survives an empty batch, the waiting `getMore`, `postBatchResumeToken`, drop→invalidate, `$match`/`$project` over events and `updateDescription` (**done**) — **the row is closed** | change-streams suite **22 pass, 0 fail**, from 0 pass / 21 fail; it stood at 20/0 until `renameCollection` landed and closed the last two reachable cases. Runner validated at 44/0 against mongod 8.3.7 first, 47/0 once it learned the `rename` operation |
 | M6 | **Admin/ops commands** | dbStats (**done**), collStats (**done**) and the `$collStats` stage beside it, which is what `db.c.stats()` actually sends (**done**); listDatabases' `nameOnly`/`filter`/`authorizedDatabases`, which were accepted and ignored (**done**); serverStatus, ping, buildInfo and dropDatabase durability were already in place — **the row is closed** | `tests/e2e/mongosh-smoke.js` **28/28, and 28/28 against mongod**; `tests/spec/admin/` 58 pass with one deliberate red (the filesystem fields, see §6); e2e green |
 | M7 | **Auth** | SCRAM-SHA-256 (**done**), `createUser`/`dropUser`/`usersInfo` durable through their own log record (**done**), `--auth` and the dispatch check (**done**); roles are **refused** rather than stored unenforced, and SHA-1 is derived but not offered — **the row is closed** | `tests/e2e/auth.js` **23/23**, and it is local because the upstream suite cannot grade a server: `source/auth/tests/` is an OIDC file needing a provider and a connection-string file testing how a *driver* parses a URI |
 | M8 | **Collation** | this row's own claim was the bug: it read "refused", and the measurement said collation was **accepted on every command and thrown away** — `{locale: "en_US", strength: 2}` answered `ok` and compared bytes. Now refused in the dispatch, which sees every command, including the per-statement collations in `update`/`delete`/`createIndexes` that a top-level check missed. `{locale: "simple"}` is accepted because it *is* byte comparison, and nothing may ride along with it. A real ICU subset is **not** in this row and is not planned: the comparator, the sort and the index key encoder would each have to carry it | the scorecard's collation rows now record a refusal with a reason instead of a wrong count; 244 → 243 pass, and the one lost case counts an exact match where the collation could not change the answer |
@@ -1055,6 +1066,15 @@ has to be its own commit with its own re-recorded scorecard.
 
 ## 6. Deferred designs (grill each at its milestone)
 
+*Swept on 2026-08-14, when §3's last row closed.* One design is still deferred —
+the **C API** — and the rest of this section is a record of what the delivered
+ones settled, plus the divergences and leftovers each left behind. A row that
+has since closed is struck through with what closed it rather than deleted,
+because the reason a prediction was wrong is the part worth keeping; a row that
+is still open says so in bold and names where in the source it was last checked.
+Where a number appears without a date it is the number at the time that entry
+was written — §3's gate column and the corpus READMEs are the current ones.
+
 - **(closed) The advertisement made three concern answers wrong, and `tests/spec/concerns/`
   now passes for the wrong reason.** That corpus recorded a *standalone* mongod,
   and its answers were right while this server was one. Measured side by side
@@ -1078,6 +1098,13 @@ has to be its own commit with its own re-recorded scorecard.
   the separate entry above. Re-recording also found two things that were not
   about concerns at all: the transaction commands' admin-database rule (fixed)
   and `commitQuorum` (above).
+
+  *And the snapshot cell closed two days later.* The MVCC row gave it something
+  to snapshot, so `readConcern: "snapshot"` is accepted rather than refused and
+  `tests/spec/concerns/` is **57/57** — measured again on 2026-08-14. What the
+  refusal above said is still true of `atClusterTime`, which is a snapshot at an
+  instant the client names and stays refused. Anything in this file still
+  reading "the four deliberate reds" predates that and is wrong.
 - **A torn commit can leave a retryable write applied but not recorded.** The
   session record is appended after the writes it describes and lands in the same
   fsync, so the only exposure is a command whose records span more than one
@@ -1235,14 +1262,15 @@ has to be its own commit with its own re-recorded scorecard.
   never held a collection lock**, so it had never reached the commit and
   checkpoint epilogue at all. Now keyed on `kind == .write`.
 
-  Still open, and deliberately not fixed here: `drop_collection` writes no log
-  record, so a dropped collection resurrects on reopen unless a checkpoint
-  happened to run — a pre-existing limitation with its own test at
-  `db.zig:5542`. Separately, `apply_pending_write` (`$out`/`$merge`) calls
-  `drop_collection` under `engine.rwlock` rather than the catalog lock, so it
-  is not excluded by the reasoning above; it holds no collection lock, so it
-  is not this crash, but the two drops disagree about which lock protects the
-  namespace and that wants one answer.
+  Two things were left open here, and only one of them still is. ~~`drop_collection`
+  writes no log record, so a dropped collection resurrects on reopen unless a
+  checkpoint happened to run~~ — **closed**; record types 6 and 7 are the entry
+  further down this list, and `$out`'s replace logs its drop with them.
+  **Still open:** `apply_pending_write` (`$out`/`$merge`) calls `drop_collection`
+  under `engine.rwlock` rather than the catalog lock, so it is not excluded by
+  the reasoning above; it holds no collection lock, so it is not this crash, but
+  the two drops disagree about which lock protects the namespace and that wants
+  one answer. Re-checked at `commands.zig:7521` on 2026-08-14: still `engine.lock()`.
 - **M3's gate is `tests/spec/positional/`, not the one named in §3.** The row
   said "remaining crud coverage; e2e3/e2e4 green". `e2e3` and `e2e4` contain
   zero positional paths, and the pinned crud corpus covers `$[<identifier>]`
@@ -1474,13 +1502,15 @@ has to be its own commit with its own re-recorded scorecard.
   repository writes itself.
 
 - **What is still refused rather than answered in a filter**, and therefore
-  what a client sees as an error where mongod returns documents: `$type`,
-  `$mod`, the `$bits*` family, `$expr`, `$where`, `$text`, `$jsonSchema`, the
-  geo family, `$alwaysTrue`/`$alwaysFalse`, `$rand`, `$sampleRate`. `$type`
-  and `$mod` are the two a real client is likely to send and the two that are
-  small enough to implement in an afternoon; the rest are features. Amendment
-  A6 is why they are refusals: the alternative is the empty result that hid
-  this whole class.
+  what a client sees as an error where mongod returns documents: the `$bits*`
+  family, `$expr`, `$where`, `$text`, `$jsonSchema`, the geo family,
+  `$alwaysTrue`/`$alwaysFalse`, `$rand`, `$sampleRate`. `$type` and `$mod` used
+  to head this list — they were the two a real client actually sends — and the
+  entry above is where they landed; the rest are features. The list is
+  `query.zig`'s `unsupported_top_level` and `unsupported_field_ops`, which is
+  the authority when this paragraph and the code disagree. Amendment A6 is why
+  they are refusals: the alternative is the empty result that hid this whole
+  class.
 
 - **NaN sorts above every number here and below every number on mongod.**
   Measured beside the bracketing work and left alone, because it is a
@@ -1597,9 +1627,17 @@ has to be its own commit with its own re-recorded scorecard.
   cursor is self-contained and resuming it needs neither the buffer nor the
   slab.
 
-  Still open, in the order they matter:
-  - **five cases where mongod refuses what this server accepts**, unmeasured so
-    far.
+  **The gate stands at 70 pass / 3 fail** (measured 2026-08-14,
+  `--suite-dir tests/spec/specifications/source/transactions/tests/unified`),
+  from the 18/9 this entry was written at. Two of the three fail against mongod
+  as well and are the driver's.
+
+  What this entry listed as open, in the order it mattered, and where each row
+  ended: five of the six have closed, and three of those closed by contradicting
+  the reason they were opened for, which is why they are struck through here
+  rather than deleted:
+  - **five cases where mongod refuses what this server accepts**, still
+    unmeasured. The only row here nothing has touched.
   - ~~**no snapshot, so reads are not repeatable**~~ **Closed.** There is a
     snapshot: `src/versions.zig` names the versions the slab already keeps, a
     transaction takes one when it opens, and `readConcern: "snapshot"` is
@@ -1617,12 +1655,29 @@ has to be its own commit with its own re-recorded scorecard.
     "updateLookup"` can now be answered as of the event, and mongod answers it
     with the **current** document. The precise answer was the wrong one; the
     lookup matches mongod and the version index is not consulted for it.
-  - **an error inside a transaction does not abort it here.** mongod aborts on
+  - ~~**an error inside a transaction does not abort it here.** mongod aborts on
     WriteConflict; this server leaves the transaction open and lets the client
-    abort. Recorded rather than guessed at.
-  - **`readConcern: snapshot` on `abortTransaction`** answers NotAReplicaSet
+    abort.~~ **Closed**, and the rule turned out to be wider than the row: it
+    counts a failed *statement*, not only a failed command, so an insert
+    reporting a duplicate key as a `writeErrors` entry beside `ok: 1` ends the
+    transaction too — which is the case it exists for. It lives in dispatch,
+    after the handler, so no handler has to remember it. A write-write conflict
+    is answered **at the write** now rather than at the commit, with
+    WriteConflict (112) and a TransientTransactionError label, and it needed no
+    MVCC: every open transaction's buffer already sits in the session table
+    under one mutex, so the check is a walk of the others and lives in
+    `txn_buffer` rather than at the seven call sites that buffer a write. The
+    *read*-write half is still judged at the commit and is still stricter than
+    mongod — that one is the entry above and is deliberate.
+  - ~~**`readConcern: snapshot` on `abortTransaction`** answers NotAReplicaSet
     (123) here and 125 there — the same deliberate snapshot refusal the
-    concerns corpus is red on, reached through a command that does not read.
+    concerns corpus is red on, reached through a command that does not read.~~
+    **Closed with the snapshot itself.** Probed on 2026-08-14 over raw OP_MSG:
+    `abortTransaction` with `readConcern: {level: "snapshot"}` against an open
+    transaction answers `{ok: 1}`, and `commitTransaction` with the same
+    refuses with InvalidOptions (72) "read concern snapshot not supported",
+    which is the measured mongod rule that a commit takes `local` and nothing
+    else. Neither command answers 123 for anything any more.
   - ~~**`create` inside a transaction**, which needs the catalog lock
     exclusively — the one lock a design built on deferring writes cannot
     defer.~~ **Closed, and the reasoning was backwards**: a transaction buffers
@@ -1817,7 +1872,8 @@ has to be its own commit with its own re-recorded scorecard.
   nothing is still an error, where this server answered ok: 1 with n: 0.
   `push-modifiers.json` 21 → 36.
 
-- **M3 update operators** — open. `distinct` landed first because it was a
+- **M3 update operators** — *closed*, and this entry is what the row cost on
+  the way. `distinct` landed first because it was a
   whole missing command with no dependencies, and measuring it turned up three
   things worth keeping, none of which are `distinct`'s to fix:
   - **An unknown query operator matches nothing instead of erroring.**
@@ -1857,8 +1913,10 @@ has to be its own commit with its own re-recorded scorecard.
   wants a *document*-valued `comment` refused, because this server reports
   4.4.0 and mongod only accepted one from 4.4.14. `estimatedDocumentCount`
   already carries the identical standing failure, and emulating a bug fixed in
-  4.4.14 for one command would make the two disagree. `distinct-collation`
-  needs M8 and now fails with the honest "expected 1 elements, got 2".
+  4.4.14 for one command would make the two disagree. `distinct-collation` was
+  waiting on M8 and failing with the honest "expected 1 elements, got 2"; since
+  M8 it fails with the refusal instead, which is the shape every collation row
+  in the scorecard now has.
 - **M4, the honest standalone** — *done.* `commitTransaction`/`abortTransaction`
   answer IllegalOperation instead of CommandNotFound, `startSession` and
   `refreshSessions` are implemented, and `readConcern`/`writeConcern` are
@@ -1910,17 +1968,35 @@ has to be its own commit with its own re-recorded scorecard.
     buffer until commit or the log grows an abort record — a log-format
     question, not a command-layer one, and the write path's stated order
     (`db.zig:1510`: log and fsync, *then* publish) is what forces it.
+    *Half-wrong, and the half that was wrong is the conclusion*: buffering was
+    the right answer and still is, but "no MVCC either way" followed from
+    looking at the pager, and the versions were in the **slab**. A replace
+    writes the new document at a new offset and leaves the old bytes where they
+    are until a rebuild or a window reclamation takes them, so the engine
+    already had the versions and lacked only a way to *name* them —
+    `src/versions.zig` is that name and not a version chain, which the record
+    format (no header, amendment A3) could not have carried anyway.
   - **Snapshot isolation is not on offer cheaply**; a serialised design gives
     something stronger, minus a stable read snapshot against non-transactional
-    writers. Measured against mongod, which does hold one.
+    writers. Measured against mongod, which does hold one. *Overturned by
+    `docs/M4_5_MVCC_DESIGN_REVIEW.md`*: it was on offer, and the price was the
+    reclamation horizon — while a transaction is open no slab window is handed
+    back — and `tests/e2e/soak-horizon.js` is what measures that price.
   - **Retryable writes come first**, because advertising `setName` turns them
     on for every write whether or not anyone asked.
 
-  Still open at M4.5: the collection-lock model. A transaction spanning two
+  ~~Still open at M4.5: the collection-lock model. A transaction spanning two
   collections needs two collection locks, against `Collection.lock`'s stated
   one-at-a-time invariant (`db.zig:199`) — the same objection that kept
   `$lookup` out of M2.5's first cut and that `$out`/`$merge` raised in A6.
-  Three milestones have now hit it; it is one decision, not three.
+  Three milestones have now hit it; it is one decision, not three.~~
+  **Settled, and it was one decision**: `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md`,
+  implemented as `Engine.LockSet` — the `(db, coll)` ordering is structural, an
+  unordered acquisition cannot be written, and the always-on assertion between
+  neighbours is the mechanical half. `$lookup` is the third caller and needed
+  nothing new beyond `Command.own_coll_locks`, which lets a handler build the
+  set from its own pipeline; see the `$lookup` entry near the end of this
+  section.
 - **A virgin database reports no `operationTime` at all.** The clock starts at
   zero and only a write moves it, so a database that has never been written to
   sends neither field where a real replica set always has *something* —
@@ -2073,39 +2149,65 @@ explains what a corpus over storage figures can and cannot assert.
   collection only when the stage is one this server has, precisely so it does
   not claim a collection was the problem when it was not.
 
-### M9: the framing lands, the codec does not (yet)
+### M9: the framing landed first, and then the codec
 
-OP_COMPRESSED's wire format is implemented and tested -- the wrap/unwrap round
-trip, the *original* opcode being restored so the rest of the server never sees
-that a message arrived compressed, the uncompressed size treated as a **claim**
-rather than a fact (a header naming more than `max_message_size` is refused
-before anything is allocated), and a compressor the handshake never offered
-refused rather than guessed at.
+OP_COMPRESSED's wire format came in one commit ahead of any codec -- the
+wrap/unwrap round trip, the *original* opcode being restored so the rest of the
+server never sees that a message arrived compressed, the uncompressed size
+treated as a **claim** rather than a fact (a header naming more than
+`max_message_size` is refused before anything is allocated), and a compressor
+the handshake never offered refused rather than guessed at. At that point the
+row was groundwork and this section said so: `noop` (id 0) round-tripped, no
+driver offers `noop`, so nothing real could reach it.
 
-**What is missing is the codec, and the choice of codec was forced.** Of
-MongoDB's three, `snappy` is not in Zig's standard library at all and
-`std.compress.zstd` only *decompresses* -- accepting either would promise a reply
-this server cannot produce. That leaves `zlib`, which `std.compress.flate` does
-in both directions, and whose round trip does not yet come back byte-identical
-through that API. `noop` (id 0) round-trips and is what the test covers.
+**The choice of codec was forced, and the row closed on it.** Of MongoDB's
+three, `snappy` is not in Zig's standard library at all and `std.compress.zstd`
+only *decompresses*; accepting either would promise a reply this server cannot
+produce, so both are refused **symmetrically** -- not offered in the handshake,
+and an error rather than a guess if a client sends one anyway. That leaves
+`zlib`, which `std.compress.flate` does in both directions and which every
+driver speaks. Two commits were spent on the codec, and what cost them is worth
+keeping: **both halves failed on the same assert, in the same mode-dependent
+silence.** `Compress.init` asserts its output writer has a buffer and the
+`Allocating` writer it was handed starts with none; fixing that exposed the twin
+in `Decompress.init`, whose window buffer was 4096 where the algorithm requires
+`max_window_len`. Both aborted in ReleaseSafe and ran green in ReleaseFast --
+the third time in this project that only ReleaseSafe told the truth, and the
+reason both modes are gates. The output buffer is sized to zlib's documented
+worst case (input + 0.1% + 12, plus header and footer), because deflate can
+exceed its input on incompressible data.
 
-So this is honest groundwork rather than a delivered row: until zlib round-trips
-and `hello` advertises it, no real driver will ever send this server an
-OP_COMPRESSED, because drivers offer snappy, zlib and zstd and none of them
-offers `noop`. The remaining work is one function's worth -- the `Compress`/
-`Decompress` pairing in `src/wire.zig` -- plus the `compression` field in the
-handshake, and it should not be called done before a driver has actually spoken
-it.
+**Negotiated in `hello`/`isMaster` and applied by the transport**, so no command
+handler knows compression exists -- which is the seam the row is worth having.
+`offered zlib+snappy -> ["zlib"]`, `offered snappy+zstd -> []` and the
+connection talks plain OP_MSG. The gate is the official driver on
+`compressors=zlib` inserting, counting, reading by `_id` and round-tripping a
+2 KB field over OP_COMPRESSED both ways, which is the "a driver has actually
+spoken it" this section demanded before calling the row done.
 
-### M8 collation is untouched
+### M8 collation was accepted and thrown away
 
-`collation` is still refused on every command that takes one, which is the honest
-state and not a regression. The cheap half is worth naming for whoever picks it
-up: `{locale: "simple"}` is *byte comparison*, which is exactly what this server
-already does, so accepting that one value changes no behaviour and removes a
-refusal clients hit for no reason. Everything past it -- `strength`, case folding,
-locale tailoring -- needs the comparator, the sort and the index key encoder to
-agree, which is a real row and not a parameter.
+This section used to read "collation is still refused on every command that
+takes one, which is the honest state and not a regression". It was neither: the
+measurement said `{locale: "en_US", strength: 2}` answered `ok` and compared
+bytes, so a client asking for case-insensitive matching got a case-sensitive
+answer with nothing to tell it so. The section describing the intent instead of
+the behaviour is how that survived eight milestones -- the same failure the M8
+row in §3 had, and the reason both were rewritten together.
+
+The refusal is now in the **dispatch**, which sees every command, including the
+per-statement collations in `update`, `delete` and `createIndexes` that a
+top-level check missed. `{locale: "simple"}` is accepted because it *is* the byte
+comparison this server already does, and nothing may ride along with it: a
+`strength` or a `caseLevel` beside `simple` is refused too, because those are
+the fields that would change the answer. The pinned scorecard went 244 -> 243,
+and the one lost case counts an exact match where the collation could not have
+changed the result.
+
+Everything past `simple` -- `strength`, case folding, locale tailoring -- needs
+the comparator, the sort and the index key encoder to agree. That is **declined
+rather than deferred**: it is a real row and not a parameter, and nothing in the
+plan schedules it.
 
 ### M7's gate could not grade a server
 
@@ -2178,12 +2280,28 @@ everything and answer a longer array than was asked for. `$facet` refuses
   **All of that landed** -- `$changeStream` and the cursor source behind it, a
   `getMore` that waits holding no lock, `postBatchResumeToken` advancing past
   events a `$match` filtered out, and drop → invalidate through the ring so a
-  parked reader is woken by the same mechanism that delivers to it. What is left
-  is smaller and named: `updateDescription` reports top-level paths where mongod
-  reports the dotted path inside a subdocument; `fullDocument: "updateLookup"`
-  is refused for want of a snapshot; `renameCollection` does not exist, so the
-  two `rename` cases skip (they skip against mongod too, for want of the
-  operation in the runner); and the ring's capacity, which is a policy nobody
-  has data for and should become a flag rather than stay a constant.
+  parked reader is woken by the same mechanism that delivers to it.
+
+  Two of the four things this entry listed as left have since closed, and
+  neither closed as its own row:
+  - **`fullDocument: "updateLookup"`** was refused for want of a snapshot. The
+    snapshot arrived with MVCC and the obvious implementation -- answer the
+    document *as of the event* -- turned out to be the wrong one: mongod
+    reports the **current** document and says so, because the version at the
+    change is what 6.0's pre- and post-images are for. So the lookup is a
+    lookup and the version index is not consulted for it. Being more precise
+    than the contract is still not the contract.
+  - **`renameCollection`** exists now, and with it the change-streams gate went
+    **20 pass / 0 fail -> 22 / 0**: the two `rename` cases were the last
+    reachable ones in it. A rename publishes `rename` carrying `to` -- the only
+    way a watcher of the old namespace learns where the documents went -- and
+    then `invalidate`, which closes every stream on the old name.
+
+  What is still left, re-checked on 2026-08-14 in the source: **`updateDescription`
+  reports top-level paths** where mongod reports the dotted path inside a
+  subdocument (`db.zig`'s `build_update_description` says so and points here) --
+  a coarser answer, never a wrong one; and **the ring's capacity is still a
+  constant**, `feed.zig`'s `capacity = 1024`, which is a policy nobody has data
+  for and should become a flag.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
   error reporting) — after the compat milestones, on the D1 seam.
