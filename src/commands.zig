@@ -7519,8 +7519,26 @@ fn write_stage_target(
 /// half of this decision rather than papered over: the shape that fixes it is
 /// write-to-temp-and-rename, and rename is a command this server does not have.
 fn apply_pending_write(ctx: *Context, pending: PendingWrite) !void {
-    try ctx.engine.lock();
-    defer ctx.engine.unlock();
+    // **The catalog lock, exclusively, and this used to be `engine.lock()`.**
+    // That is the legacy whole-engine lock, and `db.zig`'s field comment says
+    // what it is: something the unit tests take and no production path does. So
+    // this excluded nobody. What it does here is drop a collection -- freeing a
+    // `*Collection` other fibers hold pointers to -- and then create and write
+    // one, all of which mutate the maps every other command reads under the
+    // catalog lock. An `$out` concurrent with a `drop`, a `create`, or a write
+    // to the target was the same use-after-free `drop` itself had at `3c5eee2`,
+    // reachable from any pipeline.
+    //
+    // Exclusive on the catalog is enough and a collection lock is not also
+    // needed, for the reason `cmd_drop` gives: every collection lock in the
+    // engine is taken while holding the catalog at least shared, so holding it
+    // exclusively already keeps every one of them out.
+    //
+    // Taking it here is not a second lock: the epilogue released the command's
+    // own locks two statements ago, precisely so this could be a fresh
+    // acquisition in the declared order (session -> catalog -> collection -> log).
+    try ctx.engine.lock_catalog(true);
+    defer ctx.engine.unlock_catalog(true);
     if (pending.mode == .replace) {
         // `$out` means "the target holds this and nothing else". A missing
         // target is not an error here -- `drop_collection` answers false --

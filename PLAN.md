@@ -1266,11 +1266,42 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   writes no log record, so a dropped collection resurrects on reopen unless a
   checkpoint happened to run~~ — **closed**; record types 6 and 7 are the entry
   further down this list, and `$out`'s replace logs its drop with them.
-  **Still open:** `apply_pending_write` (`$out`/`$merge`) calls `drop_collection`
+  ~~**Still open:** `apply_pending_write` (`$out`/`$merge`) calls `drop_collection`
   under `engine.rwlock` rather than the catalog lock, so it is not excluded by
   the reasoning above; it holds no collection lock, so it is not this crash, but
   the two drops disagree about which lock protects the namespace and that wants
-  one answer. Re-checked at `commands.zig:7521` on 2026-08-14: still `engine.lock()`.
+  one answer.~~ **Closed, and it was worse than this entry priced it.**
+  `engine.rwlock` is not a coarser lock than the catalog one — `db.zig`'s field
+  comment says it is *legacy*, taken by the unit tests' explicit `lock()` calls
+  and by **no other production path**. So `apply_pending_write` excluded nobody
+  at all: it dropped a collection (freeing a `*Collection` other fibers hold
+  pointers to), created one, and wrote documents and index entries, while every
+  other command was reading those maps under the catalog lock. An `$out`
+  concurrent with a `drop`, a `create`, or a write to the target is the same
+  use-after-free `drop` itself had at `3c5eee2`, reachable from any pipeline.
+  The fix is `lock_catalog(true)`, and exclusive on the catalog is enough for
+  the reason `cmd_drop` already gives: every collection lock in this engine is
+  taken while holding the catalog at least shared.
+
+  **The comment was the thing that failed, so the rule is now an assertion.**
+  `drop_collection` takes no lock of its own and never did — it says in its own
+  header that the caller must hold the catalog exclusively, and one caller did
+  not for five milestones. `Engine.catalog_exclusive` is a flag written only
+  under the lock it describes, and `drop_collection` asserts it. Mutation-checked:
+  restore `engine.lock()` and `commands.test.$out and $merge write through the
+  epilogue` does not fail, it *aborts*.
+
+  **Half of it is deliberately not closed, and here is the audit.** The same
+  assertion belongs on `get_or_create_collection`'s two *creating* branches — a
+  lookup that finds its collection is fine under the shared lock, a create is
+  not. Every production creator was checked and all four hold the catalog
+  exclusively: `lock_collection`'s upgrade window, `cmd_create`,
+  `apply_transaction`, and now `apply_pending_write`; replay holds nothing and is
+  correct to, since the engine it is building is a local no other fiber can
+  reach. What stops the assertion landing is the *tests*: **51 of them** build a
+  bare `Engine` and create collections through `insert`/`upsert` with no lock at
+  all, and teaching them the protocol is a diff that would bury this one. It is
+  worth doing and it is its own commit.
 - **M3's gate is `tests/spec/positional/`, not the one named in §3.** The row
   said "remaining crud coverage; e2e3/e2e4 green". `e2e3` and `e2e4` contain
   zero positional paths, and the pinned crud corpus covers `$[<identifier>]`

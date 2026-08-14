@@ -769,6 +769,21 @@ pub const Engine = struct {
     /// whole duration so a concurrent DDL cannot mutate the maps under
     /// them; DDL takes it exclusive.
     catalog_lock: std.Io.RwLock = .init,
+    /// Whether `catalog_lock` is held *exclusively* right now, so a path that
+    /// mutates the maps can assert it rather than trust its callers.
+    ///
+    /// `std.Io.RwLock` cannot be asked what it is holding, and the question is
+    /// worth asking: `drop_collection` frees a `*Collection` other fibers may
+    /// be reading, and it takes no lock of its own because every caller was
+    /// *written* to hold the catalog exclusive. One of them did not
+    /// (`apply_pending_write`, the `$out`/`$merge` epilogue), and nothing said
+    /// so for five milestones -- it took a legacy engine-wide lock that no
+    /// other production path takes, so it excluded nobody. A comment is what
+    /// failed here; this is the same claim in a form that fails loudly.
+    ///
+    /// Written only under the lock it describes, so a stale `true` cannot be
+    /// observed: the store to `false` happens before the unlock.
+    catalog_exclusive: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Serializes log appends, seals and the commit sync.
     log_lock: std.Io.Mutex = .init,
     /// Serializes commit decisions; the group-commit leader holds it while
@@ -1304,13 +1319,19 @@ pub const Engine = struct {
     pub fn lock_catalog(self: *Engine, exclusive: bool) !void {
         if (exclusive) {
             try self.catalog_lock.lock(self.io);
+            self.catalog_exclusive.store(true, .release);
         } else {
             try self.catalog_lock.lockShared(self.io);
         }
     }
 
     pub fn unlock_catalog(self: *Engine, exclusive: bool) void {
-        if (exclusive) self.catalog_lock.unlock(self.io) else self.catalog_lock.unlockShared(self.io);
+        if (exclusive) {
+            self.catalog_exclusive.store(false, .release);
+            self.catalog_lock.unlock(self.io);
+        } else {
+            self.catalog_lock.unlockShared(self.io);
+        }
     }
 
     /// With the catalog lock held, resolve the target collection and take
@@ -1330,8 +1351,10 @@ pub const Engine = struct {
         if (coll == null and create) {
             self.catalog_lock.unlockShared(self.io);
             try self.catalog_lock.lock(self.io);
+            self.catalog_exclusive.store(true, .release);
             coll = try self.get_or_create_collection(db_name, coll_name);
             try self.lock_one(coll.?, write);
+            self.catalog_exclusive.store(false, .release);
             self.catalog_lock.unlock(self.io);
             try self.catalog_lock.lockShared(self.io);
             return coll;
@@ -2175,6 +2198,14 @@ pub const Engine = struct {
     }
 
     pub fn drop_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) !bool {
+        // This frees a `*Collection` that any other fiber may be holding a
+        // pointer to, and it takes no lock of its own -- the catalog lock held
+        // exclusively is what makes that safe, and it is the caller's to hold.
+        // Asserted rather than commented: the comment was there and one caller
+        // still did not hold it. `drop_collection_replay` is the twin for the
+        // one caller that legitimately holds nothing, because replay runs
+        // before the engine is reachable.
+        assert_msg(self.catalog_exclusive.load(.acquire), "dropped a collection without the catalog lock");
         const db = self.dbs.getPtr(db_name) orelse return false;
         if (!db.collections.contains(coll_name)) return false;
         // Logged *before* the namespace goes, so a drop the client was told
@@ -4690,7 +4721,9 @@ test "live/dead doc accounting drives compaction" {
 
     // Dropping the collection accounts for everything it still held, and
     // must leave live_docs at zero rather than wrapping.
+    try engine.lock_catalog(true);
     try testing.expect(try engine.drop_collection("app", "users"));
+    engine.unlock_catalog(true);
     try testing.expectEqual(@as(u64, 0), engine.live_docs);
     try testing.expectEqual(@as(u64, 3), engine.dead_docs);
 }
@@ -6070,7 +6103,9 @@ test "dropping a collection does not arm compaction" {
     engine.note_compact();
     try testing.expect(engine.take_compact());
 
+    try engine.lock_catalog(true);
     try testing.expect(try engine.drop_collection("app", "gone"));
+    engine.unlock_catalog(true);
     try testing.expectEqual(keep_dead, engine.dead_bytes);
     try testing.expectEqual(keep_live, engine.live_bytes);
 
@@ -6193,7 +6228,9 @@ test "a dropped namespace stays dropped across a reopen" {
         defer elsewhere.deinit();
         try engine.insert("scratch", "t", &elsewhere, &env.gen);
 
+        try engine.lock_catalog(true);
         try testing.expect(try engine.drop_collection("app", "users"));
+        engine.unlock_catalog(true);
         try testing.expect(try engine.drop_database("scratch"));
 
         // Re-created *after* the drop: what survives is the write that came
@@ -7299,7 +7336,9 @@ test "drop_collection frees indexes; log without index records replays" {
         try engine.insert("app", "users", &d1, &env.gen);
         // Dropped in memory; free_collection releases the index memory
         // (verified by testing.allocator at engine.deinit).
+        try engine.lock_catalog(true);
         try testing.expect(try engine.drop_collection("app", "users"));
+        engine.unlock_catalog(true);
         try testing.expect(engine.get_collection("app", "users") == null);
         // A log that only ever contained plain upserts replays fine.
         var d2 = try make_doc(gpa, 2, "bob");
@@ -7634,7 +7673,9 @@ test "the epochs that invalidate a cursor move exactly when they must" {
     // A recreated collection must not be mistaken for the one that was
     // dropped. Starting each collection's epoch at zero would fail here.
     try engine.lock();
+    try engine.lock_catalog(true);
     try testing.expect(try engine.drop_collection("app", "c"));
+    engine.unlock_catalog(true);
     var fresh_doc = try make_doc(gpa, 1, "fresh");
     defer fresh_doc.deinit();
     try engine.insert("app", "c", &fresh_doc, &env.gen);
