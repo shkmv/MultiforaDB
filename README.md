@@ -16,16 +16,20 @@ The direction from this MVP — a full-fledged embedded, tens-of-GB,
 maximally MongoDB-compatible database — its decision record, milestones
 and gates live in [PLAN.md](PLAN.md).
 
-Milestones **M0 through M4 have landed**: the mmap + WAL foundation (gate
-results in [`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt)),
-server-side cursors, the aggregation surface and engine, the update operators
-and index types, and an honest standalone that judges read and write concerns
-instead of accepting and ignoring them. **M4.5 is in progress**: this server
-advertises itself as a replica set, retryable writes and the cluster clock
-work, and multi-document transactions work — optimistically, with the writes
-buffered until commit and the reads validated there. What that costs a client
-is under "Not (yet) implemented" below, because a transaction that differs from
-MongoDB's is worth a paragraph rather than a checkmark.
+**Every milestone has landed**, M0 through M9 and the C API row after them: the
+mmap + WAL foundation (gate results in
+[`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt)), server-side
+cursors, the aggregation surface and engine, the update operators and index
+types, an honest standalone that judges read and write concerns instead of
+accepting and ignoring them, the replica-set advertisement with retryable writes,
+the cluster clock and multi-document transactions over MVCC, change streams,
+the admin commands, SCRAM authentication, collation refused rather than
+discarded, OP_COMPRESSED with zlib, and the engine as a C library.
+
+What a transaction here costs a client is under "Not (yet) implemented" below,
+because one that differs from MongoDB's is worth a paragraph rather than a
+checkmark. PLAN §6 is the standing list of every divergence that is left, and
+which of them are decisions rather than gaps.
 
 The compatibility work is measured rather than asserted. Beside the pinned
 `mongodb/specifications` corpus there are seven corpora written here, with every
