@@ -8423,16 +8423,31 @@ fn eval_expr(ec: EvalCtx, e: Expr) EvalError!?bson.Value {
     }
 }
 
+/// Compare two evaluated expressions, where `null` is *absent* rather than a
+/// BSON null.
+///
+/// **This used to coerce absent to null, and the comment said so as if it were
+/// the rule.** Measured against mongod 8.3.7: `{$eq: ["$missing", null]}` is
+/// **false**, `{$eq: ["$missing", "$alsoMissing"]}` is **true**, and
+/// `{$cmp: ["$missing", null]}` is **-1** -- missing is its own value, equal
+/// only to itself and ranked *below* null. The old rule made the first of those
+/// true, which is a wrong answer in `$project` as much as in `$expr`, and no
+/// corpus covered it: the aggregate corpus compares fields that exist.
+fn compare_absent(a: ?bson.Value, b: ?bson.Value) std.math.Order {
+    if (a == null and b == null) return .eq;
+    if (a == null) return .lt;
+    if (b == null) return .gt;
+    return bson.compare(a.?, b.?);
+}
+
 fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     switch (o.kind) {
         .literal => return o.args[0].constant,
         .add, .multiply, .subtract, .divide, .mod => return eval_arithmetic(ec, o),
         .eq, .ne, .lt, .lte, .gt, .gte, .cmp => {
-            // Absent compares as null, which is what makes
-            // `{$eq: ["$missing", null]}` true.
-            const a = (try eval_expr(ec, o.args[0])) orelse .null;
-            const b = (try eval_expr(ec, o.args[1])) orelse .null;
-            const ord = bson.compare(a, b);
+            const a = try eval_expr(ec, o.args[0]);
+            const b = try eval_expr(ec, o.args[1]);
+            const ord = compare_absent(a, b);
             if (o.kind == .cmp) return bson.Value{ .int32 = switch (ord) {
                 .lt => -1,
                 .eq => 0,
@@ -10669,6 +10684,27 @@ fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_i
         .engine = engine,
         .server_start = std.Io.Timestamp.now(io, .real),
     };
+}
+
+test "an absent field is not a null, and it ranks below one" {
+    // Measured against mongod 8.3.7, and the rule this file used to carry was
+    // the opposite: `{$eq: ["$missing", null]}` is **false** there, missing
+    // equals only missing, and `{$cmp: ["$missing", null]}` is -1. The old
+    // coercion made the first true -- a wrong answer in `$project` as much as in
+    // a `$expr` filter -- and no corpus caught it because they compare fields
+    // that exist.
+    const one: ?bson.Value = .{ .int32 = 1 };
+    const nul: ?bson.Value = .null;
+    const gone: ?bson.Value = null;
+
+    try testing.expectEqual(std.math.Order.eq, compare_absent(gone, gone));
+    try testing.expectEqual(std.math.Order.lt, compare_absent(gone, nul));
+    try testing.expectEqual(std.math.Order.gt, compare_absent(nul, gone));
+    try testing.expectEqual(std.math.Order.lt, compare_absent(gone, one));
+    try testing.expectEqual(std.math.Order.gt, compare_absent(one, gone));
+    // A present null is still a present null: the change is about absence only.
+    try testing.expectEqual(std.math.Order.eq, compare_absent(nul, nul));
+    try testing.expectEqual(std.math.Order.lt, compare_absent(nul, one));
 }
 
 test "ping and hello replies parse" {
