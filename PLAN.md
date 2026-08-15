@@ -2215,13 +2215,32 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   nothing new beyond `Command.own_coll_locks`, which lets a handler build the
   set from its own pipeline; see the `$lookup` entry near the end of this
   section.
-- **A virgin database reports no `operationTime` at all.** The clock starts at
+- ~~**A virgin database reports no `operationTime` at all.** The clock starts at
   zero and only a write moves it, so a database that has never been written to
   sends neither field where a real replica set always has *something* —
   `rs.initiate()` is itself a write. A driver reads the absence correctly (it
   simply does not enable causal consistency yet) and the first write starts the
-  clock, so this is coherent rather than broken; it is recorded because it is a
-  visible difference and the reason for it is not obvious from the code.
+  clock, so this is coherent rather than broken.~~ **Coherent, and it cost a
+  transaction case.** "A driver reads the absence correctly" was true and
+  incomplete: a driver with no `operationTime` for a session cannot attach
+  `afterClusterTime` to its next transaction, and the upstream `abort` case
+  asserts exactly that the second transaction's first command carries one.
+  Traced by dumping what the driver actually sent — against this server the whole
+  first transaction went out with no `$clusterTime` either, because nothing had
+  moved the clock: the collection is created by the transaction's own *buffered*
+  insert, and a transaction that aborts applies nothing.
+
+  The clock is seeded from the wall clock at `open` now. It cannot go backwards
+  by more than it already did — it restarted at **zero**, which is as far back as
+  a clock goes — and the seeding is monotonic against a *restored* clock by
+  construction: the checkpoint's catalog section carries the time, so it may
+  already be ahead of the wall (a client may gossip up to a year out), and
+  `tick`'s rule takes the next ordinal for an earlier wall second rather than the
+  earlier second.
+
+  **The upstream transactions gate is now 71 pass / 2 fail on both servers, with
+  identical failing sets** — "abort with majority" and "multiple commits in a
+  row", which mongod fails too. Measured side by side against mongod 8.3.7.
 - **M4.5 the cluster clock** — *reviewed, see
   `docs/M4_5_CLUSTER_CLOCK_DESIGN_REVIEW.md`.* Measured against a replica set
   and a standalone side by side. Three things the review expected and the

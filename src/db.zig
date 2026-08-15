@@ -1108,6 +1108,22 @@ pub const Engine = struct {
         // the log -- so the commit watermark starts level with the sequence.
         engine.committed_seq = engine.seq;
         engine.catalog_exclusive.store(false, .release);
+        // **The clock starts at the wall clock, not at zero.**
+        //
+        // `add_cluster_time` sends nothing while the clock reads zero, so a
+        // server that has never been written to reported no `$clusterTime` and
+        // no `operationTime` at all -- and a driver with no `operationTime` for
+        // a session cannot attach `afterClusterTime` to its next transaction.
+        // That is one upstream transaction case (`abort`), and it was the last
+        // one separating this server's score from the reference's.
+        //
+        // **Monotonic across the restore, not in spite of it.** The checkpoint's
+        // catalog section carries the clock, so by this line it may already hold
+        // a time *ahead* of the wall clock -- a client is allowed to gossip one
+        // up to a year out. `tick` is what makes seeding safe: a wall second
+        // that is earlier than the stored one takes the next ordinal instead of
+        // the earlier second, so this can only ever move the clock forward.
+        _ = engine.clock.tick(engine.io, wall_secs(engine.io));
         return engine;
     }
 
@@ -4917,8 +4933,15 @@ test "the cluster clock advances on writes and survives a restart" {
     {
         var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
-        // A fresh database has no time yet: nothing has happened in it.
-        try testing.expectEqual(@as(clock.Time, 0), engine.clock.read(io));
+        // A fresh database reports the wall clock rather than zero. It used to
+        // read 0, and `add_cluster_time` sends nothing at 0 -- so a server that
+        // had never been written to told a driver no `operationTime`, and a
+        // driver with none cannot attach `afterClusterTime` to a transaction.
+        // That cost the upstream `abort` case, which is the reason this line
+        // changed.
+        const fresh = engine.clock.read(io);
+        try testing.expect(fresh > 0);
+        try testing.expect(clock.secs_of(fresh) > 1_700_000_000);
 
         var d1 = try make_doc(gpa, 1, "alice");
         defer d1.deinit();
@@ -4926,7 +4949,7 @@ test "the cluster clock advances on writes and survives a restart" {
         try engine.insert("app", "users", &d1, &env.gen);
         engine.unlock();
         const after_one = engine.clock.read(io);
-        try testing.expect(after_one > 0);
+        try testing.expect(after_one > fresh);
 
         var d2 = try make_doc(gpa, 2, "bob");
         defer d2.deinit();
