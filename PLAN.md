@@ -1664,6 +1664,39 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   does not. Nine arity shapes compared against mongod 8.3.7 and identical on all
   nine.
 
+- **The string family, seventeen operators, every rule measured.** `$toUpper`,
+  `$toLower`, `$concat`, `$strLenCP`, `$strLenBytes`, `$substrCP`,
+  `$substrBytes`, `$substr` (which *is* `$substrBytes` — measured, its error
+  reports itself under that name), `$split`, `$trim`, `$ltrim`, `$rtrim`,
+  `$strcasecmp`, `$indexOfCP`, `$indexOfBytes`, `$replaceOne`, `$replaceAll`.
+  **58 shapes compared against mongod 8.3.7 and identical on all 58** — values,
+  codes and sentences.
+
+  **The family has five different answers to a null operand and no rule
+  connecting them**, which is the finding worth keeping and the reason this had
+  to be measured one operator at a time rather than implemented from a
+  description:
+
+  | | null / missing operand |
+  |---|---|
+  | `$toUpper`, `$toLower`, `$strcasecmp` | read as `""` — and a *number* is read as its text, so `{$toUpper: 42}` is `"42"` |
+  | `$concat`, `$split`, `$trim`, `$replace*` | one null makes the whole result `null` |
+  | `$strLenCP`, `$strLenBytes` | a **type error**, and the two have different codes (34471, 34473) |
+  | `$indexOfCP`, `$indexOfBytes` | answer `null` |
+  | `$substrCP`, `$substrBytes` | answer `""` |
+
+  An implementation that picked one policy would be wrong four times. Two more
+  that no description gives: `$substrBytes` refuses a *negative start* and
+  accepts a negative *length* as "to the end", and its UTF-8 refusal has **two
+  spaces** after the colon.
+
+  What this needed structurally: `ExprDiag`, because the older evaluator errors
+  each stand for one fixed sentence and this family names types, indices and
+  values. It lives on the `Context` and carries a **fixed buffer**, not an
+  allocation — the evaluator runs inside a per-document arena that is freed
+  before the reply is built, so an allocated message dangles exactly when it is
+  needed.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
@@ -1671,7 +1704,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   | | mongod 8.3.7 | here |
   |---|---|---|
   | pipeline stages | 39 of 39 probed | **19** |
-  | expression operators | 151 of 154 probed | **19** |
+  | expression operators | 151 of 154 probed | **19**, and **36** since the string family |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,
   `$fill`, `$geoNear`, `$graphLookup`, `$indexStats`, `$listSessions`,

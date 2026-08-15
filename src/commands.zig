@@ -113,6 +113,13 @@ pub const Context = struct {
     /// shape that answers "matched everything" when a later reader forgets --
     /// which is the class of wrong answer amendment A6 is about.
     exprs: []const Expr = &.{},
+    /// Where an expression operator writes the sentence it refused with, for
+    /// `report_eval_error` to render after the error has travelled out of the
+    /// evaluator. On the context because the two are often in different
+    /// functions -- the evaluator is called from seven places and reported from
+    /// five, and threading a local through the ones that only propagate would
+    /// put a parameter on the paths that never look at it.
+    expr_diag: ExprDiag = .{},
     write_concern_error: ?WriteConcernError = null,
     /// The replica set this server calls itself a member of, or null to keep
     /// calling itself a standalone.
@@ -5897,9 +5904,9 @@ fn shape_events(
             const rewrite = try compile_rewrite(ctx, reply, arena, "$project", .{ .doc = pp }) orelse return null;
             var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
             const ev_ptr = &ev;
-            const ec: EvalCtx = .{ .arena = arena, .coll = null, .src = .{ .docs = (&ev_ptr)[0..1] }, .i = 0 };
+            const ec: EvalCtx = .{ .arena = arena, .coll = null, .src = .{ .docs = (&ev_ptr)[0..1] }, .i = 0, .diag = &ctx.expr_diag };
             apply_rewrite(ec, rewrite, &ev, &built, ctx.gpa) catch |err| {
-                try report_eval_error(reply, err);
+                try report_eval(ctx, reply, err);
                 return null;
             };
             if (built.items.len == 0) continue;
@@ -7554,9 +7561,10 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     .coll = coll,
                     .src = .{ .docs = (&doc)[0..1] },
                     .i = 0,
+                    .diag = &ctx.expr_diag,
                 };
                 apply_rewrite(ec, rewrite, doc, &built, ctx.gpa) catch |err| {
-                    try report_eval_error(reply, err);
+                    try report_eval(ctx, reply, err);
                     return;
                 };
             }
@@ -7998,7 +8006,38 @@ const OpKind = enum {
     cond,
     if_null,
     switch_,
+    // The string family. Every one of them was measured against mongod 8.3.7
+    // rather than derived, because the family has **five different answers for a
+    // null operand** and no rule connecting them: `$toUpper` gives "",
+    // `$concat` gives null, `$strLenCP` raises, `$strcasecmp` treats it as "",
+    // and `$substrCP` gives "". A single "null in, null out" implementation
+    // would be wrong four times.
+    to_upper,
+    to_lower,
+    concat,
+    str_len_cp,
+    str_len_bytes,
+    substr_cp,
+    substr_bytes,
+    split,
+    trim,
+    ltrim,
+    rtrim,
+    strcasecmp,
+    index_of_cp,
+    index_of_bytes,
+    replace_one,
+    replace_all,
 };
+
+/// Whether this operator takes `{input: ..., ...}` rather than an array of
+/// operands. `$trim`'s family and `$replace*` do; everything else does not.
+fn op_takes_document(kind: OpKind) bool {
+    return switch (kind) {
+        .trim, .ltrim, .rtrim, .replace_one, .replace_all => true,
+        else => false,
+    };
+}
 
 const Operator = struct {
     kind: OpKind,
@@ -8030,6 +8069,26 @@ fn op_kind(name: []const u8) ?OpKind {
         .{ "$cond", OpKind.cond },
         .{ "$ifNull", OpKind.if_null },
         .{ "$switch", OpKind.switch_ },
+        .{ "$toUpper", OpKind.to_upper },
+        .{ "$toLower", OpKind.to_lower },
+        .{ "$concat", OpKind.concat },
+        .{ "$strLenCP", OpKind.str_len_cp },
+        .{ "$strLenBytes", OpKind.str_len_bytes },
+        .{ "$substrCP", OpKind.substr_cp },
+        .{ "$substrBytes", OpKind.substr_bytes },
+        // `$substr` is `$substrBytes` and not a third implementation: measured,
+        // a `$substr` that splits a UTF-8 character reports itself as
+        // `$substrBytes` in the error, which is mongod saying the same thing.
+        .{ "$substr", OpKind.substr_bytes },
+        .{ "$split", OpKind.split },
+        .{ "$trim", OpKind.trim },
+        .{ "$ltrim", OpKind.ltrim },
+        .{ "$rtrim", OpKind.rtrim },
+        .{ "$strcasecmp", OpKind.strcasecmp },
+        .{ "$indexOfCP", OpKind.index_of_cp },
+        .{ "$indexOfBytes", OpKind.index_of_bytes },
+        .{ "$replaceOne", OpKind.replace_one },
+        .{ "$replaceAll", OpKind.replace_all },
     };
     inline for (table) |e| {
         if (std.mem.eql(u8, name, e[0])) return e[1];
@@ -8059,6 +8118,9 @@ fn op_arity(kind: OpKind) ?usize {
         .literal, .not => 1,
         .subtract, .divide, .mod, .cmp => 2,
         .eq, .ne, .lt, .lte, .gt, .gte => 2,
+        .to_upper, .to_lower, .str_len_cp, .str_len_bytes => 1,
+        .split, .strcasecmp => 2,
+        .substr_cp, .substr_bytes => 3,
         .cond => 3,
         else => null,
     };
@@ -8180,6 +8242,48 @@ fn compile_operator(
         }
         return Expr{ .op = .{ .kind = kind, .args = args } };
     }
+    // `$trim`'s family and `$replace*` take a *document* of named fields, like
+    // `$cond` above. The names are flattened into `args` in a fixed order so the
+    // evaluator reads positions and not a second shape.
+    if (op_takes_document(kind)) {
+        const d = doc_arg(spec) orelse {
+            const detail = try std.fmt.allocPrint(reply.arena_alloc(), "{s} only supports an object as an argument, found {s}", .{ name, spec.type_name() });
+            try reply.put_error(@intFromEnum(ErrorCode.location_wrong_operand_count), "Location16020", detail);
+            return null;
+        };
+        const fields: []const []const u8 = switch (kind) {
+            .trim, .ltrim, .rtrim => &.{ "input", "chars" },
+            else => &.{ "input", "find", "replacement" },
+        };
+        const out = try arena.alloc(Expr, fields.len);
+        var n: usize = 0;
+        for (fields, 0..) |field, i| {
+            const sub = bson.get_pair(d, field) orelse {
+                // `chars` is the one optional field; every other name is
+                // required, and each has its own code -- measured.
+                if (i == 1 and kind != .replace_one and kind != .replace_all) break;
+                const code: i32 = if (std.mem.eql(u8, field, "input"))
+                    (if (kind == .replace_one or kind == .replace_all) 51746 else 50695)
+                else
+                    51747;
+                const detail = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "{s} requires {s}'{s}'{s}",
+                    .{
+                        name,
+                        if (kind == .replace_one or kind == .replace_all) "" else "an ",
+                        field,
+                        if (kind == .replace_one or kind == .replace_all) " to be specified" else " field",
+                    },
+                );
+                try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
+                return null;
+            };
+            out[i] = (try compile_expr(reply, arena, sub, what)) orelse return null;
+            n = i + 1;
+        }
+        return Expr{ .op = .{ .kind = kind, .args = out[0..n] } };
+    }
     // Everything else takes its operands as an array, or as a bare value when
     // there is one of them -- `{$not: "$f"}` is as legal as `{$not: ["$f"]}`.
     var args: []const Expr = undefined;
@@ -8265,7 +8369,7 @@ fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value
 
 /// A failure only a document can produce, so it cannot be caught at compile
 /// time. Both codes measured against mongod.
-const EvalError = error{ DivideByZero, SwitchNoDefault, NonNumericArithmetic, ReplaceRootNotDocument } ||
+const EvalError = error{ DivideByZero, SwitchNoDefault, NonNumericArithmetic, ReplaceRootNotDocument, ExprRefused } ||
     std.mem.Allocator.Error || error{ EndOfStream, Overflow, InvalidBson };
 
 /// A `$project` taken apart: the inclusion/exclusion flags flattened to dotted
@@ -8636,6 +8740,24 @@ fn unwind_spec(reply: *wire.Reply, v: bson.Value) !?UnwindSpec {
 
 /// Turn a failure only a document could produce into the reply mongod gives.
 fn report_eval_error(reply: *wire.Reply, err: EvalError) !void {
+    return report_eval_error_diag(reply, err, null);
+}
+
+/// The form every command uses: the diagnostic is the context's.
+fn report_eval(ctx: *Context, reply: *wire.Reply, err: EvalError) !void {
+    return report_eval_error_diag(reply, err, &ctx.expr_diag);
+}
+
+fn report_eval_error_diag(reply: *wire.Reply, err: EvalError, diag: ?*const ExprDiag) !void {
+    if (err == error.ExprRefused) {
+        const d = diag orelse return reply.put_error(
+            @intFromEnum(ErrorCode.bad_value),
+            "BadValue",
+            "an expression refused this document",
+        );
+        const name = try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{d.code});
+        return reply.put_error(d.code, name, d.text());
+    }
     switch (err) {
         error.DivideByZero => try reply.put_error(
             @intFromEnum(ErrorCode.location_divide_by_zero),
@@ -8661,12 +8783,128 @@ fn report_eval_error(reply: *wire.Reply, err: EvalError) !void {
     }
 }
 
+/// A value as `$toUpper` and friends read it: absent and null are "", a number
+/// is its own text, and a document or an array is a type error. Measured --
+/// `{$toUpper: "$num"}` over `42` answers `"42"`, which is not what "requires a
+/// string" would suggest, and `{$toUpper: "$doc"}` is 16007.
+fn string_coerced(ec: EvalCtx, v: ?bson.Value) EvalError![]const u8 {
+    const present = v orelse return "";
+    return switch (present) {
+        .null => "",
+        .string => |str| str,
+        .int32 => |n| try std.fmt.allocPrint(ec.arena, "{d}", .{n}),
+        .int64 => |n| try std.fmt.allocPrint(ec.arena, "{d}", .{n}),
+        .double => |n| try std.fmt.allocPrint(ec.arena, "{d}", .{n}),
+        .bool => |b| if (b) "true" else "false",
+        else => expr_refuse(ec, 16007, "can't convert from BSON type {s} to String", .{present.type_name()}),
+    };
+}
+
+/// `$substrCP`/`$substrBytes`'s index arguments, which are judged before the
+/// string is touched. Their codes differ by operator and by which argument, and
+/// all four were measured.
+fn substr_index(ec: EvalCtx, name: []const u8, v: bson.Value, is_start: bool) EvalError!usize {
+    const by_cp = std.mem.eql(u8, name, "$substrCP");
+    if (!v.is_number()) {
+        const code: i32 = if (by_cp) (if (is_start) 34450 else 34452) else 5155700;
+        return expr_refuse(ec, code, "{s}: {s} must be a numeric type", .{ name, if (is_start) "starting index" else "length" });
+    }
+    const n = v.as_f128();
+    if (n != @trunc(n)) {
+        const code: i32 = if (by_cp) (if (is_start) 34451 else 34453) else 5155701;
+        return expr_refuse(ec, code, "{s}: {s} cannot be represented as a 32-bit integral value", .{ name, if (is_start) "starting index" else "length" });
+    }
+    if (n < 0) {
+        if (by_cp) {
+            const code: i32 = if (is_start) 34455 else 34454;
+            return expr_refuse(ec, code, "{s}: {s} must be a nonnegative integer.", .{ name, if (is_start) "starting index" else "length" });
+        }
+        // `$substrBytes` allows a negative *length*, which means "to the end",
+        // and refuses a negative start with a sentence that quotes the number.
+        if (is_start) {
+            return expr_refuse(ec, 50752, "{s}:  starting index must be non-negative (got: {d})", .{ name, @as(i64, @intFromFloat(n)) });
+        }
+        return std.math.maxInt(u32);
+    }
+    return @intFromFloat(n);
+}
+
+/// How many code points a UTF-8 string holds. A continuation byte is one that
+/// is not the start of a character, which is the whole of the difference
+/// between `$strLenCP` and `$strLenBytes`.
+fn codepoint_len(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |b| {
+        if (b & 0xC0 != 0x80) n += 1;
+    }
+    return n;
+}
+
+fn utf8_continuation(text: []const u8, at: usize) bool {
+    if (at >= text.len) return false;
+    return text[at] & 0xC0 == 0x80;
+}
+
+/// The byte offset of code point `want`, or the end of the string.
+fn byte_of_codepoint(text: []const u8, want: usize) usize {
+    var seen: usize = 0;
+    for (text, 0..) |b, i| {
+        if (b & 0xC0 == 0x80) continue;
+        if (seen == want) return i;
+        seen += 1;
+    }
+    return text.len;
+}
+
+fn substr_by_codepoint(text: []const u8, start: usize, length: usize) []const u8 {
+    const from = byte_of_codepoint(text, start);
+    if (from >= text.len) return "";
+    if (length == std.math.maxInt(u32)) return text[from..];
+    const to = byte_of_codepoint(text[from..], length);
+    return text[from..][0..to];
+}
+
+/// A refusal an expression operator writes for itself.
+///
+/// The older errors in `EvalError` each stand for one fixed sentence, which
+/// works while every operator has exactly one way to fail. The string family
+/// does not: `$strLenCP` names the *type* it was handed, `$substrBytes` names
+/// the index, `$trim` names the value and its type. So the sentence is built
+/// where the failure happens and carried out by `error.ExprRefused`.
+const ExprDiag = struct {
+    code: i32 = 0,
+    /// The sentence, in a fixed buffer rather than an allocation. The evaluator
+    /// runs inside a per-document arena that is freed before the reply is
+    /// built, so an allocated message would dangle exactly when it is needed --
+    /// and mongod's longest sentence here is under two hundred bytes.
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn text(self: *const ExprDiag) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Refuse with a sentence of this operator's own. The code is mongod's, and its
+/// codeName is the number -- every one of these is a `Location`.
+fn expr_refuse(ec: EvalCtx, code: i32, comptime fmt: []const u8, args: anytype) EvalError {
+    if (ec.diag) |d| {
+        d.code = code;
+        const written = std.fmt.bufPrint(&d.buf, fmt, args) catch d.buf[0..0];
+        d.len = written.len;
+    }
+    return error.ExprRefused;
+}
+
 /// Where an expression reads its document from.
 const EvalCtx = struct {
     arena: std.mem.Allocator,
     coll: ?*const Collection,
     src: Stream,
     i: usize,
+    /// Null in the paths that predate the string family; those operators only
+    /// raise the fixed-sentence errors.
+    diag: ?*ExprDiag = null,
 };
 
 /// Evaluate `e` against one document. `null` is *absent*, which several
@@ -8760,6 +8998,195 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             }
             return eval_expr(ec, o.args[o.args.len - 1]);
         },
+        // -- the string family ---------------------------------------------
+        //
+        // **Five different answers to a null operand, and no rule connecting
+        // them.** Measured against mongod 8.3.7, one operator at a time:
+        //
+        //     $toUpper/$toLower/$strcasecmp   null and missing read as ""
+        //     $concat/$split/$trim/$replace*  one null makes the whole result null
+        //     $strLenCP/$strLenBytes          null is a *type error*
+        //     $indexOfCP/$indexOfBytes        null answers null
+        //     $substrCP/$substrBytes          null answers ""
+        //
+        // An implementation that picked one policy would be wrong four times, so
+        // each branch below carries the one it was measured with.
+        .to_upper, .to_lower => {
+            const text = try string_coerced(ec, try eval_expr(ec, o.args[0]));
+            const out = try ec.arena.alloc(u8, text.len);
+            for (text, 0..) |ch, i| {
+                out[i] = if (o.kind == .to_upper) std.ascii.toUpper(ch) else std.ascii.toLower(ch);
+            }
+            return bson.Value{ .string = out };
+        },
+        .concat => {
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            for (o.args) |arg| {
+                const v = try eval_expr(ec, arg);
+                const present = v orelse return bson.Value.null;
+                if (present == .null) return bson.Value.null;
+                if (present != .string) {
+                    return expr_refuse(ec, 16702, "$concat only supports strings, not {s}", .{present.type_name()});
+                }
+                try out.appendSlice(ec.arena, present.string);
+            }
+            return bson.Value{ .string = out.items };
+        },
+        .str_len_cp, .str_len_bytes => {
+            const name = if (o.kind == .str_len_cp) "$strLenCP" else "$strLenBytes";
+            const code: i32 = if (o.kind == .str_len_cp) 34471 else 34473;
+            const v = try eval_expr(ec, o.args[0]);
+            const present = v orelse return expr_refuse(ec, code, "{s} requires a string argument, found: missing", .{name});
+            if (present != .string) {
+                return expr_refuse(ec, code, "{s} requires a string argument, found: {s}", .{ name, present.type_name() });
+            }
+            const n = if (o.kind == .str_len_cp) codepoint_len(present.string) else present.string.len;
+            return bson.Value{ .int32 = @intCast(n) };
+        },
+        .substr_cp, .substr_bytes => {
+            const by_cp = o.kind == .substr_cp;
+            const name = if (by_cp) "$substrCP" else "$substrBytes";
+            const v = try eval_expr(ec, o.args[0]);
+            const present = v orelse return bson.Value{ .string = "" };
+            if (present == .null) return bson.Value{ .string = "" };
+            const text = try string_coerced(ec, present);
+            const start_v = (try eval_expr(ec, o.args[1])) orelse bson.Value.null;
+            const len_v = (try eval_expr(ec, o.args[2])) orelse bson.Value.null;
+            const start = try substr_index(ec, name, start_v, true);
+            const length = try substr_index(ec, name, len_v, false);
+            if (by_cp) return bson.Value{ .string = substr_by_codepoint(text, start, length) };
+            if (start > text.len) return bson.Value{ .string = "" };
+            const end = @min(text.len, start + length);
+            // Splitting a character is an error rather than a truncation, and
+            // the sentence has two spaces after the colon -- mongod's, not a typo.
+            if (utf8_continuation(text, start) or utf8_continuation(text, end)) {
+                return expr_refuse(ec, 28657, "$substrBytes:  Invalid range, ending index is in the middle of a UTF-8 character.", .{});
+            }
+            return bson.Value{ .string = text[start..end] };
+        },
+        .split => {
+            const input = (try eval_expr(ec, o.args[0])) orelse return bson.Value.null;
+            const sep = (try eval_expr(ec, o.args[1])) orelse return bson.Value.null;
+            if (input == .null or sep == .null) return bson.Value.null;
+            if (input != .string) {
+                return expr_refuse(ec, 40085, "$split requires an expression that evaluates to a string as a first argument, found: {s}", .{input.type_name()});
+            }
+            if (sep != .string) {
+                return expr_refuse(ec, 40086, "$split requires an expression that evaluates to a string or regular expression as a second argument, found: {s}", .{sep.type_name()});
+            }
+            if (sep.string.len == 0) return expr_refuse(ec, 40087, "$split requires a non-empty separator", .{});
+            var parts: std.ArrayListUnmanaged(bson.Value) = .empty;
+            var it = std.mem.splitSequence(u8, input.string, sep.string);
+            while (it.next()) |part| try parts.append(ec.arena, .{ .string = part });
+            return bson.Value{ .array = parts.items };
+        },
+        .trim, .ltrim, .rtrim => {
+            const input = (try eval_expr(ec, o.args[0])) orelse return bson.Value.null;
+            if (input == .null) return bson.Value.null;
+            const text = try string_coerced(ec, input);
+            var cut: []const u8 = " \t\n\r\x0b\x0c";
+            if (o.args.len > 1) {
+                const chars = (try eval_expr(ec, o.args[1])) orelse bson.Value.null;
+                if (chars != .null) {
+                    if (chars != .string) {
+                        const what = if (o.kind == .trim) "$trim" else if (o.kind == .ltrim) "$ltrim" else "$rtrim";
+                        var rendered: std.ArrayListUnmanaged(u8) = .empty;
+                        bson.render_value(chars, ec.arena, &rendered) catch return error.OutOfMemory;
+                        return expr_refuse(ec, 50700, "{s} requires 'chars' to be a string, got {s} (of type {s}) instead.", .{ what, rendered.items, chars.type_name() });
+                    }
+                    cut = chars.string;
+                }
+            }
+            const left = o.kind != .rtrim;
+            const right = o.kind != .ltrim;
+            var out = text;
+            if (left) {
+                var i: usize = 0;
+                while (i < out.len and std.mem.indexOfScalar(u8, cut, out[i]) != null) i += 1;
+                out = out[i..];
+            }
+            if (right) {
+                var j: usize = out.len;
+                while (j > 0 and std.mem.indexOfScalar(u8, cut, out[j - 1]) != null) j -= 1;
+                out = out[0..j];
+            }
+            return bson.Value{ .string = out };
+        },
+        .strcasecmp => {
+            const a = try string_coerced(ec, try eval_expr(ec, o.args[0]));
+            const b = try string_coerced(ec, try eval_expr(ec, o.args[1]));
+            var i: usize = 0;
+            while (i < a.len and i < b.len) : (i += 1) {
+                const ca = std.ascii.toUpper(a[i]);
+                const cb = std.ascii.toUpper(b[i]);
+                if (ca != cb) return bson.Value{ .int32 = if (ca < cb) -1 else 1 };
+            }
+            if (a.len == b.len) return bson.Value{ .int32 = 0 };
+            return bson.Value{ .int32 = if (a.len < b.len) -1 else 1 };
+        },
+        .index_of_cp, .index_of_bytes => {
+            const by_cp = o.kind == .index_of_cp;
+            const name = if (by_cp) "$indexOfCP" else "$indexOfBytes";
+            const bad_first: i32 = if (by_cp) 40093 else 40091;
+            const bad_start: i32 = if (by_cp) 40097 else 40096;
+            const input = (try eval_expr(ec, o.args[0])) orelse return bson.Value.null;
+            if (input == .null) return bson.Value.null;
+            if (input != .string) {
+                return expr_refuse(ec, bad_first, "{s} requires a string as the first argument, found: {s}", .{ name, input.type_name() });
+            }
+            const sub = (try eval_expr(ec, o.args[1])) orelse bson.Value.null;
+            if (sub != .string) {
+                return expr_refuse(ec, bad_first + 1, "{s} requires a string as the second argument, found: {s}", .{ name, sub.type_name() });
+            }
+            var from: usize = 0;
+            if (o.args.len > 2) {
+                const st = (try eval_expr(ec, o.args[2])) orelse bson.Value.null;
+                const n = st.as_f128();
+                if (!st.is_number() or n < 0) {
+                    return expr_refuse(ec, bad_start, "{s} requires a nonnegative starting index, found: {d}", .{ name, @as(i64, @intFromFloat(n)) });
+                }
+                from = @intFromFloat(n);
+            }
+            var upto: usize = input.string.len;
+            if (o.args.len > 3) {
+                const en = (try eval_expr(ec, o.args[3])) orelse bson.Value.null;
+                if (en.is_number()) upto = @min(input.string.len, @as(usize, @intFromFloat(@max(0, en.as_f128()))));
+            }
+            const start_byte = if (by_cp) byte_of_codepoint(input.string, from) else from;
+            if (start_byte > upto) return bson.Value{ .int32 = -1 };
+            const hit = std.mem.indexOfPos(u8, input.string[0..upto], start_byte, sub.string) orelse
+                return bson.Value{ .int32 = -1 };
+            return bson.Value{ .int32 = @intCast(if (by_cp) codepoint_len(input.string[0..hit]) else hit) };
+        },
+        .replace_one, .replace_all => {
+            const name = if (o.kind == .replace_one) "$replaceOne" else "$replaceAll";
+            const input = (try eval_expr(ec, o.args[0])) orelse return bson.Value.null;
+            const find = (try eval_expr(ec, o.args[1])) orelse return bson.Value.null;
+            const repl = (try eval_expr(ec, o.args[2])) orelse return bson.Value.null;
+            if (input == .null or find == .null or repl == .null) return bson.Value.null;
+            if (find != .string) {
+                var rendered: std.ArrayListUnmanaged(u8) = .empty;
+                bson.render_value(find, ec.arena, &rendered) catch return error.OutOfMemory;
+                return expr_refuse(ec, 10503903, "{s} requires that 'find' be a string or regular expression, found: {s}", .{ name, rendered.items });
+            }
+            if (input != .string) {
+                return expr_refuse(ec, 51746, "{s} requires that 'input' be a string, found: {s}", .{ name, input.type_name() });
+            }
+            if (repl != .string) {
+                return expr_refuse(ec, 51748, "{s} requires that 'replacement' be a string, found: {s}", .{ name, repl.type_name() });
+            }
+            if (find.string.len == 0) return input;
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            var rest = input.string;
+            while (std.mem.indexOf(u8, rest, find.string)) |at| {
+                try out.appendSlice(ec.arena, rest[0..at]);
+                try out.appendSlice(ec.arena, repl.string);
+                rest = rest[at + find.string.len ..];
+                if (o.kind == .replace_one) break;
+            }
+            try out.appendSlice(ec.arena, rest);
+            return bson.Value{ .string = out.items };
+        },
         .switch_ => {
             var i: usize = 0;
             while (i < o.args.len) : (i += 2) {
@@ -8779,7 +9206,7 @@ fn doc_matches_tree(ctx: *Context, filter: []const bson.Pair, doc: *const bson.D
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena.deinit();
     const one = [_]*const bson.Document{doc};
-    const ec = EvalCtx{ .arena = arena.allocator(), .coll = null, .src = .{ .docs = &one }, .i = 0 };
+    const ec = EvalCtx{ .arena = arena.allocator(), .coll = null, .src = .{ .docs = &one }, .i = 0, .diag = &ctx.expr_diag };
     for (ctx.exprs) |e| {
         if (!expr_truthy(try eval_expr(ec, e))) return false;
     }
@@ -9142,9 +9569,9 @@ fn run_facet_pipeline(
             const rewrite = try compile_rewrite(ctx, reply, arena, name, stage[0].value) orelse return null;
             var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
             for (docs.items, 0..) |d, i| {
-                const ec: EvalCtx = .{ .arena = arena, .coll = coll, .src = .{ .docs = docs.items }, .i = i };
+                const ec: EvalCtx = .{ .arena = arena, .coll = coll, .src = .{ .docs = docs.items }, .i = i, .diag = &ctx.expr_diag };
                 apply_rewrite(ec, rewrite, d, &built, ctx.gpa) catch |err| {
-                    try report_eval_error(reply, err);
+                    try report_eval(ctx, reply, err);
                     return null;
                 };
             }
@@ -9271,9 +9698,9 @@ fn run_group(
     defer walk_arena.deinit();
     var i: usize = 0;
     while (i < src.len()) : (i += 1) {
-        const ec: EvalCtx = .{ .arena = walk_arena.allocator(), .coll = coll, .src = src, .i = i };
+        const ec: EvalCtx = .{ .arena = walk_arena.allocator(), .coll = coll, .src = src, .i = i, .diag = &ctx.expr_diag };
         const id_value: bson.Value = (eval_expr(ec, id_class) catch |err| {
-            try report_eval_error(reply, err);
+            try report_eval(ctx, reply, err);
             return null;
         }) orelse .null;
         id_key_buf.clearRetainingCapacity();
@@ -9300,7 +9727,7 @@ fn run_group(
             // these treat differently from a present null: `$push` skips it
             // where it would push an explicit null, and `$min` ignores it.
             const found: ?bson.Value = eval_expr(ec, acc.arg) catch |err| {
-                try report_eval_error(reply, err);
+                try report_eval(ctx, reply, err);
                 return null;
             };
             switch (acc.kind) {
@@ -10350,9 +10777,9 @@ fn apply_update_pipeline(
         const rewrite = try compile_rewrite(ctx, reply, arena, name, spec[0].value) orelse return null;
         var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
         defer built.deinit(ctx.gpa);
-        const ec: EvalCtx = .{ .arena = arena, .coll = coll, .src = .{ .docs = (&current)[0..1] }, .i = 0 };
+        const ec: EvalCtx = .{ .arena = arena, .coll = coll, .src = .{ .docs = (&current)[0..1] }, .i = 0, .diag = &ctx.expr_diag };
         apply_rewrite(ec, rewrite, current, &built, ctx.gpa) catch |err| {
-            try report_eval_error(reply, err);
+            try report_eval(ctx, reply, err);
             return null;
         };
         // Every stage here is 1->1, so this holds by construction; it is an
@@ -10585,7 +11012,7 @@ fn doc_matches(ctx: *Context, filter: []const bson.Pair, bytes: []const u8) !boo
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena.deinit();
     const one = [_][]const u8{bytes};
-    const ec = EvalCtx{ .arena = arena.allocator(), .coll = null, .src = .{ .bytes = &one }, .i = 0 };
+    const ec = EvalCtx{ .arena = arena.allocator(), .coll = null, .src = .{ .bytes = &one }, .i = 0, .diag = &ctx.expr_diag };
     for (ctx.exprs) |e| {
         if (!expr_truthy(try eval_expr(ec, e))) return false;
     }
