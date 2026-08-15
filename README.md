@@ -274,6 +274,23 @@ matched nothing, and that is the one class of wrong answer a client cannot
 detect. Several of these refusals exist because the silent version was found
 and removed.
 
+- **Three bounds a client can meet, all of them refusals rather than
+  approximations.** A document may nest **200 levels** (mongod documents 100, so
+  nothing it accepts is refused here); one update may name **512 distinct
+  paths**, because the check that stops an update writing the same path twice is
+  quadratic and a bound is what keeps it on the stack; and a change stream's
+  history is **1024 events or 4 MiB**, whichever runs out first
+  (`--change-stream-events`, `--change-stream-bytes`). Past the first two the
+  command is an error; past the third a resume token is
+  `ChangeStreamHistoryLost` (286), which is mongod's own answer for a token
+  outside its oplog window.
+- **A retryable write whose reply was lost to a torn commit answers
+  `IncompleteTransactionHistory` (89) on retry** rather than running a second
+  time. Each write record carries the statement that produced it, so a crash
+  that takes the record describing what a statement *answered* still leaves the
+  fact that it *ran* -- and a retry is told the history is incomplete instead of
+  duplicating a write nobody was told about, or inventing a count nobody
+  measured.
 - **Authentication works, authorization does not.** `--auth` requires every
   connection to prove a user with SCRAM-SHA-256 before it may do more than
   `ping`, `hello` and `isMaster`; `createUser`, `dropUser` and `usersInfo`
