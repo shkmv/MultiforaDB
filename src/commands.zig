@@ -3981,6 +3981,30 @@ fn cmd_drop_database(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
 /// The type name mongod's refusal carries: the first key-pattern value that is
 /// neither a number nor a string. Re-derived here rather than threaded out of
 /// `key_component`, which answers about one value and has no room to say which.
+/// The name of the pipeline's write stage, or null. Only the last stage may be
+/// one, but this looks at all of them: a `$out` in the middle is refused
+/// elsewhere, and a refusal that depended on *where* it was would be a second
+/// rule to keep in step with the first.
+fn write_stage_name(stages: []const bson.Value) ?[]const u8 {
+    for (stages) |stage| {
+        if (stage != .doc or stage.doc.len == 0) continue;
+        const key = stage.doc[0].key;
+        if (std.mem.eql(u8, key, "$out")) return "$out";
+        if (std.mem.eql(u8, key, "$merge")) return "$merge";
+    }
+    return null;
+}
+
+/// The read concern a command asked for, by level, or `.local` when it asked
+/// for none. Shape errors are somebody else's: this runs after the envelope has
+/// judged them.
+fn read_concern_level(msg: *wire.Message) ReadLevel {
+    const rc = doc_arg(msg.body.get("readConcern")) orelse return .local;
+    const level = bson.get_pair(rc, "level") orelse return .local;
+    if (level != .string) return .local;
+    return std.meta.stringToEnum(ReadLevel, level.string) orelse .local;
+}
+
 /// mongod wraps every `createIndexes` refusal in the spec the client sent:
 /// "Error in specification { key: { x: "bogus" }, name: "x_1" } :: caused by ::
 /// Unknown index plugin 'bogus'". Measured on 8.3.7, and the spacing is the
@@ -7090,6 +7114,25 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         .array => |a| a,
         else => return bad_value(reply, "pipeline must be an array"),
     };
+
+    // **`linearizable` and a write stage are refused together**, and only
+    // together: measured on mongod 8.3.7, a plain pipeline under a linearizable
+    // read concern is accepted and one carrying `$out` or `$merge` is not. The
+    // reason is the promise -- linearizable says "no stale primary read this",
+    // and a stage that then *writes* what it read cannot be given it. The
+    // three-phase read-concern judgement above cannot see this: it knows the
+    // command, and this depends on the pipeline.
+    if (write_stage_name(stages)) |stage| {
+        if (read_concern_level(msg) == .linearizable) {
+            return invalid_arg(reply, try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Command aggregate does not support {{ readConcern: {{ level: \"linearizable\", " ++
+                    "provenance: \"clientSupplied\" }} }} :: caused by :: {s} cannot be used " ++
+                    "with a 'linearizable' read concern level",
+                .{stage},
+            ));
+        }
+    }
 
     // A database-level pipeline, refused here because this server implements no
     // stage that can run without a collection. The order is measured: mongod

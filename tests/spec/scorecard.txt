@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	266 pass	33 fail	188 skip	175 files	0 errored
+total	267 pass	32 fail	188 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -26,7 +26,7 @@ aggregate-collation.json	0	1	0
 aggregate-let.json	2	0	2
 aggregate-merge-errorResponse.json	0	0	1
 aggregate-merge.json	5	0	0
-aggregate-out-readConcern.json	3	1	0
+aggregate-out-readConcern.json	4	0	0
 aggregate-out.json	2	0	0
 aggregate-rawdata.json	1	0	1
 aggregate-write-readPreference.json	2	0	2
@@ -202,7 +202,6 @@ aggregate-collation.json	FAIL	Aggregate with collation	MongoServerError: collati
 aggregate-let.json	SKIP	Aggregate with let option	needs server >= 5.0
 aggregate-let.json	SKIP	Aggregate to collection with let option	needs server >= 5.0
 aggregate-merge-errorResponse.json	SKIP	aggregate $merge DuplicateKey error is accessible	needs server >= 5.1
-aggregate-out-readConcern.json	FAIL	readConcern linearizable with out stage	aggregate: expected an error, the operation succeeded
 aggregate-rawdata.json	SKIP	Aggregate with rawData option	needs server >= 8.2.0
 aggregate-write-readPreference.json	SKIP	Aggregate with $out includes read preference for 5.0+ server	needs server >= 5.0
 aggregate-write-readPreference.json	SKIP	Aggregate with $merge includes read preference for 5.0+ server	needs server >= 5.0

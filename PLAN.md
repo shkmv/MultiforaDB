@@ -1646,6 +1646,41 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   pinned corpus, and the corpora that now cover them are the ones this
   repository writes itself.
 
+- **What the pinned scorecard's remaining failures actually are, measured
+  against the reference rather than counted.** The same corpus, the same runner,
+  against mongod 8.3.7 in a container: **mongod scores 309 pass / 11 fail where
+  this server scores 267 / 32.** Diffing the two failing sets is what makes the
+  number mean something:
+
+  | | |
+  |---|---|
+  | fail here **and** on mongod | 11 — the runner's or the driver's, not this server's. `bypassDocumentValidation` is five of them: the driver omits the field when it is `false`, and the corpus asserts the command carries it |
+  | fail here only | 21 |
+  | …of which **collation** | 14 — the refusal M8 chose, not a gap |
+  | …genuinely open | **7** |
+
+  And those seven are individually named rather than a class: two
+  `$listLocalSessions` cases (a stage this server does not have), two
+  database-level `$out`/`$merge` read-preference event assertions, `rawData`
+  ignored on a pre-8.2 server, and the two `comment` cases §6 already records as
+  deliberate (they ask this server to emulate a bug fixed in 4.4.14).
+
+  Worth stating plainly because the raw number invites the wrong conclusion: a
+  scorecard of 267/32 against a reference that scores 309/11 with the same
+  harness is not thirty-two missing features. It is eleven harness artefacts,
+  fourteen instances of one decision, and seven small rows.
+
+- **`readConcern: linearizable` is refused with a write stage, and only with
+  one.** Measured: mongod accepts a plain pipeline under `linearizable` and
+  refuses one carrying `$out` or `$merge` — `Command aggregate does not support
+  { readConcern: { level: "linearizable", provenance: "clientSupplied" } } ::
+  caused by :: $out cannot be used with a 'linearizable' read concern level`,
+  InvalidOptions (72). The reason is the promise: linearizable says "nothing
+  stale read this", and a stage that writes back what it read cannot be given
+  it. The three-phase read-concern judgement could not see this — it knows the
+  command, and this depends on the *pipeline*. Byte-identical on all three
+  shapes now.
+
 - **Dollar-prefixed field names were stored, and the version this server reports
   may not store them.** `{_id: 1, $a: 1}` went in and could then never be
   addressed: `{$a: 1}` in a filter is an operator position, not a field. A
