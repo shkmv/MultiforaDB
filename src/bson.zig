@@ -720,10 +720,21 @@ pub fn render_element(
     out: *std.ArrayListUnmanaged(u8),
 ) SerializeError!void {
     try out.append(gpa, '{');
+    try render_pair(key, value, gpa, out);
+    try out.append(gpa, '}');
+}
+
+/// The same without the braces, which is a third shape the same server uses:
+/// `$bit`'s refusal names the document as `_id: 1` and not as `{_id: 1}`.
+pub fn render_pair(
+    key: []const u8,
+    value: Value,
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+) SerializeError!void {
     try out.appendSlice(gpa, key);
     try out.appendSlice(gpa, ": ");
     try render_value(value, gpa, out);
-    try out.append(gpa, '}');
 }
 
 pub fn render_value(

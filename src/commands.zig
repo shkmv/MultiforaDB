@@ -9695,6 +9695,52 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
         // could not be derived. When the element is unknown -- a refusal from a
         // path walk that never held one -- the older sentence naming the type is
         // still the honest answer.
+        // `$bit`'s four sentences, every one measured on mongod 8.3.7. They share
+        // `BadValue` and share nothing else, which is why the operator has four
+        // errors rather than one with a parameter.
+        error.BitNeedsDocument => return bad_value(reply, try std.fmt.allocPrint(
+            arena,
+            "The $bit modifier is not compatible with a {s}. You must pass in an embedded " ++
+                "document: {{$bit: {{field: {{and/or/xor: #}}}}",
+            .{diag.other},
+        )),
+        error.BitUnknownOperator => {
+            var text: std.ArrayListUnmanaged(u8) = .empty;
+            try text.print(
+                arena,
+                "The $bit modifier only supports 'and', 'or', and 'xor', not '{s}' which is " ++
+                    "an unknown operator: ",
+                .{diag.segment},
+            );
+            if (diag.element) |elem| try bson.render_element(elem.key, elem.value, arena, &text);
+            return bad_value(reply, text.items);
+        },
+        error.BitOperandNotIntegral => {
+            var text: std.ArrayListUnmanaged(u8) = .empty;
+            try text.print(
+                arena,
+                "The $bit modifier field must be an Integer(32/64 bit); a '{s}' is not " ++
+                    "supported here: ",
+                .{diag.other},
+            );
+            if (diag.element) |elem| try bson.render_element(elem.key, elem.value, arena, &text);
+            return bad_value(reply, text.items);
+        },
+        // The one that names the document it failed on. mongod renders the
+        // `_id` element *without* braces here, which is a third spacing rule in
+        // one server and the reason this is written out rather than shared.
+        error.BitOnNonIntegral => {
+            var text: std.ArrayListUnmanaged(u8) = .empty;
+            try text.appendSlice(arena, "Plan executor error during update :: caused by :: ");
+            try text.appendSlice(arena, "Cannot apply $bit to a value of non-integral type.");
+            if (diag.element) |elem| try bson.render_pair(elem.key, elem.value, arena, &text);
+            try text.print(
+                arena,
+                " has the field {s} of non-integer type {s}",
+                .{ diag.segment, diag.other },
+            );
+            return bad_value(reply, text.items);
+        },
         error.PathNotViable => return reply.put_error(
             @intFromEnum(ErrorCode.path_not_viable),
             "PathNotViable",

@@ -42,6 +42,12 @@ pub const UpdateError = error{
     /// More distinct paths in one update than the conflict check can hold. A
     /// refusal rather than an unchecked update: see `max_written_paths`.
     TooManyUpdatePaths,
+    /// `$bit`'s four refusals. All of them are `BadValue` (2) on mongod and each
+    /// has its own sentence, which is why they are four errors and not one.
+    BitNeedsDocument,
+    BitUnknownOperator,
+    BitOperandNotIntegral,
+    BitOnNonIntegral,
     /// A name that is not in the operator table. mongod's `FailedToParse` (9),
     /// and a refusal rather than a silent skip.
     UnknownModifier,
@@ -442,7 +448,7 @@ fn validate_operand(op_name: []const u8, p: bson.Pair, opts: Options) UpdateErro
 const known_operators = [_][]const u8{
     "$set", "$setOnInsert", "$unset",  "$inc",         "$mul",
     "$min", "$max",         "$push",   "$pull",        "$addToSet",
-    "$pop", "$pullAll",     "$rename", "$currentDate",
+    "$pop", "$pullAll",     "$rename", "$currentDate", "$bit",
 };
 
 fn is_known_operator(name: []const u8) bool {
@@ -1060,6 +1066,7 @@ fn apply_operator(
     }
     if (std.mem.eql(u8, op, "$currentDate")) return op_current_date(arena, pairs, ops, opts);
     if (std.mem.eql(u8, op, "$unset")) return op_unset(arena, pairs, ops, opts);
+    if (std.mem.eql(u8, op, "$bit")) return op_bit(arena, pairs, ops, opts);
     if (std.mem.eql(u8, op, "$inc")) return op_arith(arena, pairs, ops, opts, .add);
     if (std.mem.eql(u8, op, "$mul")) return op_arith(arena, pairs, ops, opts, .mul);
     if (std.mem.eql(u8, op, "$min")) return op_extremum(arena, pairs, ops, opts, .lt);
@@ -1164,6 +1171,107 @@ fn op_unset(
             unset_path(arena, pairs, segs);
         }
     }
+}
+
+/// `$bit`, whose every rule was measured against mongod 8.3.7 rather than
+/// reasoned about, because two of them are not what the documentation suggests.
+///
+///   - **A missing field is created**, from 0: `{$bit: {gone: {or: 4}}}` writes
+///     4. The natural guess is that `$bit` only touches what is there.
+///   - **A `long` operand widens the field.** An int32 `8` under `{or: <long>16}`
+///     comes back an int64 24, not an int32 -- so the type of the *operand*
+///     decides the type of the result whenever either is 64-bit.
+///   - The field must be integral and so must the operand; a double is refused
+///     on either side, and the two have different sentences.
+///
+/// mongod applies these to a field it will not read as a number, which is why
+/// the field check is on the *stored* value and the operand check is before the
+/// scan: the same split `$inc` makes.
+fn op_bit(
+    arena: std.mem.Allocator,
+    pairs: *std.ArrayListUnmanaged(bson.Pair),
+    ops: []const bson.Pair,
+    opts: Options,
+) UpdateError!void {
+    for (ops) |p| {
+        const spec = doc_pairs(p.value) orelse {
+            if (opts.diag) |d| d.* = .{ .path = p.key, .other = p.value.type_name() };
+            return error.BitNeedsDocument;
+        };
+        for (spec) |b| {
+            const which = bit_op_of(b.key) orelse {
+                if (opts.diag) |d| d.* = .{ .path = p.key, .segment = b.key, .element = b };
+                return error.BitUnknownOperator;
+            };
+            const operand = int_of(b.value) orelse {
+                if (opts.diag) |d| d.* = .{ .path = p.key, .other = b.value.type_name(), .element = b };
+                return error.BitOperandNotIntegral;
+            };
+            for (try resolve(arena, pairs.items, p.key, opts)) |segs| {
+                // Absent starts from 0, so `and` clears and `or`/`xor` write the
+                // operand -- which is the measured behaviour and not a shortcut.
+                const current = get_value(pairs.items, segs) orelse bson.Value{ .int32 = 0 };
+                const stored = int_of(current) orelse {
+                    // mongod names the *document* here, by its `_id`, and not
+                    // the path -- "…non-integral type._id: 1 has the field s of
+                    // non-integer type string". Measured; the path is the guess.
+                    if (opts.diag) |d| d.* = .{
+                        .path = p.key,
+                        .segment = last_segment(p.key),
+                        .other = current.type_name(),
+                        .element = find_pair_value(pairs.items, "_id"),
+                    };
+                    return error.BitOnNonIntegral;
+                };
+                const result: i64 = switch (which) {
+                    .bit_and => stored & operand,
+                    .bit_or => stored | operand,
+                    .bit_xor => stored ^ operand,
+                };
+                // The width follows the widest of the two, which is what mongod
+                // does: an int32 field under a long operand comes back a long.
+                const wide = current == .int64 or b.value == .int64;
+                const value: bson.Value = if (wide or result > std.math.maxInt(i32) or result < std.math.minInt(i32))
+                    .{ .int64 = result }
+                else
+                    .{ .int32 = @intCast(result) };
+                try set_path(arena, pairs, segs, value, p.key, opts.diag);
+            }
+        }
+    }
+}
+
+const BitOp = enum { bit_and, bit_or, bit_xor };
+
+fn bit_op_of(name: []const u8) ?BitOp {
+    if (std.mem.eql(u8, name, "and")) return .bit_and;
+    if (std.mem.eql(u8, name, "or")) return .bit_or;
+    if (std.mem.eql(u8, name, "xor")) return .bit_xor;
+    return null;
+}
+
+/// An integral value as an i64, or null. A double is *not* integral here even
+/// when it holds a whole number: mongod refuses `{and: 1.0}` by type, not by
+/// value, and its sentence names the type.
+fn int_of(v: bson.Value) ?i64 {
+    return switch (v) {
+        .int32 => |i| i,
+        .int64 => |i| i,
+        else => null,
+    };
+}
+
+/// The `_id` element of the document being updated, for the one message that
+/// names it. Null when there is none, which an upsert's in-progress document
+/// can be -- the sentence then leaves it out rather than inventing one.
+fn find_pair_value(pairs: []const bson.Pair, key: []const u8) ?bson.Pair {
+    for (pairs) |p| if (std.mem.eql(u8, p.key, key)) return p;
+    return null;
+}
+
+fn last_segment(path: []const u8) []const u8 {
+    var it = std.mem.splitBackwardsScalar(u8, path, '.');
+    return it.first();
 }
 
 /// `$inc` and `$mul`, which differ only in the operation and in what an absent
@@ -1966,6 +2074,71 @@ const testing = std.testing;
 
 fn doc_of(pairs: []const bson.Pair) bson.Document {
     return .{ .arena = undefined, .pairs = pairs };
+}
+
+test "$bit, every rule of it measured against mongod" {
+    // Values and refusals were compared side by side with mongod 8.3.7 in a
+    // container; this pins what that comparison established, including the two
+    // rules the documentation does not lead you to.
+    const gpa = testing.allocator;
+    const Case = struct { what: []const u8, doc: []const bson.Pair, op: []const bson.Pair, want: bson.Value };
+    const cases = [_]Case{
+        .{ .what = "and", .want = .{ .int32 = 1 }, .doc = &.{.{ .key = "n", .value = .{ .int32 = 5 } }}, .op = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "and", .value = .{ .int32 = 3 } }} } },
+        } },
+        .{ .what = "or", .want = .{ .int32 = 13 }, .doc = &.{.{ .key = "n", .value = .{ .int32 = 5 } }}, .op = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "or", .value = .{ .int32 = 8 } }} } },
+        } },
+        .{ .what = "xor", .want = .{ .int32 = 4 }, .doc = &.{.{ .key = "n", .value = .{ .int32 = 5 } }}, .op = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "xor", .value = .{ .int32 = 1 } }} } },
+        } },
+        // A missing field is created from 0, which is the first rule the
+        // documentation does not lead you to.
+        .{ .what = "missing field", .want = .{ .int32 = 4 }, .doc = &.{}, .op = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "or", .value = .{ .int32 = 4 } }} } },
+        } },
+        // And a long operand widens the field, which is the second.
+        .{ .what = "long operand widens", .want = .{ .int64 = 13 }, .doc = &.{.{ .key = "n", .value = .{ .int32 = 5 } }}, .op = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "or", .value = .{ .int64 = 8 } }} } },
+        } },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.what});
+        var doc = bson.Document{ .arena = std.heap.ArenaAllocator.init(gpa), .pairs = c.doc };
+        defer doc.arena.deinit();
+        const update: []const bson.Pair = &.{.{ .key = "$bit", .value = .{ .doc = c.op } }};
+        try apply(&doc, &doc_of(update), .{});
+        const got = bson.get_pair(doc.pairs, "n") orelse return error.TestExpectedField;
+        try testing.expectEqual(@as(std.meta.Tag(bson.Value), c.want), @as(std.meta.Tag(bson.Value), got));
+        try testing.expect(bson.compare(c.want, got) == .eq);
+    }
+
+    // The four refusals, each its own error because each is its own sentence.
+    const Bad = struct { what: []const u8, doc: []const bson.Pair, op: bson.Value, want: anyerror };
+    const bads = [_]Bad{
+        .{ .what = "field is a string", .want = error.BitOnNonIntegral, .doc = &.{.{ .key = "n", .value = .{ .string = "x" } }}, .op = .{ .doc = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "and", .value = .{ .int32 = 1 } }} } },
+        } } },
+        .{ .what = "field is a double", .want = error.BitOnNonIntegral, .doc = &.{.{ .key = "n", .value = .{ .double = 1.5 } }}, .op = .{ .doc = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "and", .value = .{ .int32 = 1 } }} } },
+        } } },
+        .{ .what = "unknown sub-operator", .want = error.BitUnknownOperator, .doc = &.{.{ .key = "n", .value = .{ .int32 = 1 } }}, .op = .{ .doc = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "nope", .value = .{ .int32 = 1 } }} } },
+        } } },
+        .{ .what = "operand is not a document", .want = error.BitNeedsDocument, .doc = &.{.{ .key = "n", .value = .{ .int32 = 1 } }}, .op = .{ .doc = &.{
+            .{ .key = "n", .value = .{ .int32 = 5 } },
+        } } },
+        .{ .what = "operand is a double", .want = error.BitOperandNotIntegral, .doc = &.{.{ .key = "n", .value = .{ .int32 = 1 } }}, .op = .{ .doc = &.{
+            .{ .key = "n", .value = .{ .doc = &.{.{ .key = "and", .value = .{ .double = 1.5 } }} } },
+        } } },
+    };
+    for (bads) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.what});
+        var doc = bson.Document{ .arena = std.heap.ArenaAllocator.init(gpa), .pairs = c.doc };
+        defer doc.arena.deinit();
+        const update: []const bson.Pair = &.{.{ .key = "$bit", .value = c.op }};
+        try testing.expectError(c.want, apply(&doc, &doc_of(update), .{}));
+    }
 }
 
 test "a conflict past the path bound is refused, not skipped" {

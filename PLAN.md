@@ -2043,8 +2043,17 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   work also gave `aggregate` `$replaceWith`, which it never had, since the
   stage compiler is shared.
 
-  Left open, measured and deliberate: `$bit` is not implemented (mongod has it,
-  no driver in `tests/` sends it, and it is not in the M3 row); ~~and the
+  Left open, measured and deliberate: ~~`$bit` is not implemented (mongod has it,
+  no driver in `tests/` sends it, and it is not in the M3 row)~~ — **implemented,
+  every rule of it read off mongod 8.3.7 rather than the documentation, and two
+  of them are not what the documentation leads you to: a missing field is
+  *created* from 0, so `{$bit: {gone: {or: 4}}}` writes 4; and a `long` operand
+  *widens* the field, so an int32 under `{or: <long>}` comes back an int64. All
+  four refusals are `BadValue` with four different sentences, three of them
+  byte-identical to mongod's and the fourth needing a third rendering shape --
+  it names the document as `_id: 1`, without braces, where the update sentence
+  writes `{a: 7}` and the index one writes `{ key: ... }`. Compared side by side
+  on values and refusals; identical on every shape tried; ~~and the
   conflict check stops after 64 distinct paths in one update rather than
   refusing a legal wide update.~~ **The second is closed, and the reasoning in
   it was the bug.** "Refusing a legal wide update would be worse than missing a
