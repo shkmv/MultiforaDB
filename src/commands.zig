@@ -371,6 +371,9 @@ pub const Retry = struct {
 
 pub const ErrorCode = enum(i32) {
     command_not_found = 59,
+    /// `$ifNull` with fewer than two operands. A Location code, so its name is
+    /// its number; measured on mongod 8.3.7.
+    location_1257300 = 1257300,
     /// An expression naming a variable nothing bound. A Location code, so its
     /// name is its number.
     location_17276 = 17276,
@@ -8037,10 +8040,25 @@ fn op_kind(name: []const u8) ?OpKind {
 /// Operands an operator takes, or null when it is variadic. mongod checks this
 /// at parse time and answers 16020, which is why this is a compile-time table
 /// rather than a runtime length test.
+///
+/// **The six comparisons were missing from it and the evaluator reads
+/// `args[1]` for all of them**, so `{$eq: "x"}` -- a string where an array of
+/// two belongs -- compiled to one argument and then indexed past the end. In
+/// ReleaseFast that is not a panic, it is the process: an ordinary `aggregate`
+/// from any client killed the server. Found by probing 154 operator names and
+/// watching the connection die at `$eq`.
+///
+/// The rule for reading this table: **an entry is owed by every operator whose
+/// evaluation indexes `args` at a fixed position.** `.cond` takes 3 and reads
+/// three, `.literal` and `.not` take 1 and read one, `.subtract`/`.divide`/
+/// `.mod`/`.cmp` and now the six comparisons take 2 and read two. `.all_of`,
+/// `.any_of` and the arithmetic pair iterate instead, which is what makes them
+/// legitimately variadic.
 fn op_arity(kind: OpKind) ?usize {
     return switch (kind) {
         .literal, .not => 1,
         .subtract, .divide, .mod, .cmp => 2,
+        .eq, .ne, .lt, .lte, .gt, .gte => 2,
         .cond => 3,
         else => null,
     };
@@ -8175,6 +8193,20 @@ fn compile_operator(
         const one = try arena.alloc(Expr, 1);
         one[0] = (try compile_expr(reply, arena, spec, what)) orelse return null;
         args = one;
+    }
+    // `$ifNull` is variadic with a floor rather than a fixed count, and it has
+    // its own code and sentence -- measured, because the obvious guess is that
+    // it shares 16020 with the fixed-arity operators and it does not. The floor
+    // is also what stops `o.args[o.args.len - 1]` underflowing on an empty
+    // operand list, which is the same crash `$eq` had by a different route.
+    if (kind == .if_null and args.len < 2) {
+        const detail = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "$ifNull needs at least two arguments, had: {d}",
+            .{args.len},
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.location_1257300), "Location1257300", detail);
+        return null;
     }
     if (op_arity(kind)) |want| {
         if (args.len != want) {
@@ -11034,6 +11066,32 @@ fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_i
         .engine = engine,
         .server_start = std.Io.Timestamp.now(io, .real),
     };
+}
+
+test "every operator that indexes a fixed argument declares its arity" {
+    // The rule this test exists to keep, stated as a test because a comment did
+    // not: **an operator whose evaluation reads `args` at a fixed position owes
+    // an entry in `op_arity`.** Six comparisons did not have one, the evaluator
+    // read `args[1]` for all of them, and `{$eq: "x"}` -- a string where an array
+    // of two belongs -- indexed past the end. In ReleaseFast that is not a panic,
+    // it is the process: an ordinary `aggregate` from any client killed the
+    // server.
+    const fixed = [_]OpKind{
+        .literal, .not, .subtract, .divide, .mod,
+        .cmp,     .eq,  .ne,       .lt,     .lte,
+        .gt,      .gte, .cond,
+    };
+    for (fixed) |kind| {
+        errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
+        try testing.expect(op_arity(kind) != null);
+    }
+    // And the ones that iterate are legitimately variadic, so they must *not*
+    // be pinned to a count -- `{$add: [1, 2, 3]}` is three operands and legal.
+    const variadic = [_]OpKind{ .add, .multiply, .all_of, .any_of, .if_null, .switch_ };
+    for (variadic) |kind| {
+        errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
+        try testing.expect(op_arity(kind) == null);
+    }
 }
 
 test "the storage rules for dollar-prefixed names, which differ by path" {

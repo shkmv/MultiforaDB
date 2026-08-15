@@ -1646,6 +1646,42 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   pinned corpus, and the corpora that now cover them are the ones this
   repository writes itself.
 
+- **An `aggregate` any client could send killed the server**, and finding it was
+  an accident of counting. `{$project: {r: {$eq: "x"}}}` -- a string where an
+  array of two operands belongs -- compiled to *one* argument, and the evaluator
+  reads `args[1]` for all six comparisons unconditionally. In ReleaseFast that is
+  not a panic, it is the process. `$ifNull` had the same shape by a different
+  route: it reads `args[args.len - 1]`, which underflows on an empty list.
+
+  `op_arity` existed and the six were simply not in it. The rule it encodes is
+  now a test rather than a comment: **an operator whose evaluation indexes `args`
+  at a fixed position owes an entry**, and the ones that iterate must not have
+  one. Mutation-checked -- remove the comparisons again and the test names `eq`.
+
+  `$ifNull` is variadic with a floor and carries its own code and sentence,
+  `Location1257300` "needs at least two arguments, had: N" -- measured, because
+  the obvious guess is that it shares 16020 with the fixed-arity operators and it
+  does not. Nine arity shapes compared against mongod 8.3.7 and identical on all
+  nine.
+
+- **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
+  the first task; probing every name against both servers with an operand that
+  cannot evaluate (so nothing runs, and nothing can block):
+
+  | | mongod 8.3.7 | here |
+  |---|---|---|
+  | pipeline stages | 39 of 39 probed | **19** |
+  | expression operators | 151 of 154 probed | **19** |
+
+  The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,
+  `$fill`, `$geoNear`, `$graphLookup`, `$indexStats`, `$listSessions`,
+  `$listLocalSessions`, `$redact`, `$sample`, `$search`, `$setWindowFields`,
+  `$sortByCount`, `$unionWith`, `$vectorSearch`, `$listSearchIndexes`,
+  `$queryStats`, `$shardedDataDistribution` -- of which the last five are Atlas
+  or sharding surface that a single node has no meaning for. Every missing name
+  is *refused* with 168 `Unrecognized expression` or the stage equivalent, which
+  is the one thing the count does not put at risk.
+
 - **What the pinned scorecard's remaining failures actually are, measured
   against the reference rather than counted.** The same corpus, the same runner,
   against mongod 8.3.7 in a container: **mongod scores 309 pass / 11 fail where
