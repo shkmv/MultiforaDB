@@ -1646,6 +1646,26 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   pinned corpus, and the corpora that now cover them are the ones this
   repository writes itself.
 
+- **`let` was accepted and thrown away by `aggregate`**, and unrecognised by the
+  four commands beside it. A client parameterising a pipeline got one evaluated
+  without the parameters -- documents it never asked for, with `ok: 1` over them.
+  The other four refused nothing because nothing looked.
+
+  Refused now on `find`, `aggregate`, `update`, `delete` and `findAndModify`,
+  **with four different sentences for one option**, because mongod's IDL names
+  the field differently per command and the crud corpus asserts the text:
+  `Unrecognized field 'let'` for `find`, `unrecognized field 'let'` for
+  `aggregate` (the capital is mongod's, not a typo here), `BSON field
+  'update.let' is an unknown field.` and the `delete` twin, and a bare `BSON
+  field 'let' is an unknown field.` for `findAndModify`. Recorded rather than
+  measured: mongod 8.3.7 *supports* `let`, so these are the answers a pre-5.0
+  server gives -- which is the version this server reports and therefore the
+  answer it owes. The code is `IDLUnknownField` (40415) and the corpus does not
+  assert it.
+
+  **The pinned scorecard moved 243 -> 259 pass, 56 -> 40 fail**, the first time
+  it has moved in this stretch and by sixteen cases.
+
 - **`$expr` is implemented**, on the conjunctive spine of a filter: the top
   level and any `$and` under it, at any depth. Both are conjunctions, so a
   clause lifted out of one still has to hold. `$or` and `$nor` are **not** on

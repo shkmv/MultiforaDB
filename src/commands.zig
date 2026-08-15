@@ -4511,6 +4511,7 @@ fn source_keepable(source: cursor.Source) bool {
 }
 
 fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (try refuse_let(msg, reply, "Unrecognized field 'let'")) return;
     const db_name = msg.db_name() orelse return invalid_arg(reply, "find requires $db");
     const coll_name = str_arg(msg.body.get("find")) orelse return bad_value(reply, "find requires a collection name");
     // A missing `filter` is `{}` -- measured, and recorded in PLAN §6 as a
@@ -6142,7 +6143,28 @@ fn project_doc(
     return .{ .doc = try bson.copy_pairs(reply.arena_alloc(), doc.pairs) };
 }
 
+/// Refuse a `let`, which this server does not implement and which the version it
+/// reports does not have.
+///
+/// **`aggregate` used to accept it and throw it away**, which is the shape
+/// amendment A6 exists about: a client that parameterises a pipeline with `let`
+/// got a pipeline evaluated without the parameters, answering documents that
+/// were never asked for. The other three refused nothing because nothing looked.
+///
+/// Four sentences for one option, and they are mongod's own: its IDL names the
+/// field differently per command, and the crud corpus asserts the text. Recorded
+/// rather than measured -- mongod 8.3.7 *supports* `let`, so these are the
+/// answers a pre-5.0 server gives, which is the version this server reports and
+/// therefore the answer it owes. The code is `IDLUnknownField` (40415), which
+/// the corpus does not assert and no probe here can produce.
+fn refuse_let(msg: *wire.Message, reply: *wire.Reply, sentence: []const u8) !bool {
+    if (msg.body.get("let") == null) return false;
+    try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", sentence);
+    return true;
+}
+
 fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (try refuse_let(msg, reply, "BSON field 'update.let' is an unknown field.")) return;
     const db_name = msg.db_name() orelse return invalid_arg(reply, "update requires $db");
     const coll_name = str_arg(msg.body.get("update")) orelse return bad_value(reply, "update requires a collection name");
 
@@ -6427,6 +6449,7 @@ fn upserted_id_bytes(reply: *wire.Reply, doc: *const bson.Document) ![]const u8 
 }
 
 fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (try refuse_let(msg, reply, "BSON field 'delete.let' is an unknown field.")) return;
     const db_name = msg.db_name() orelse return invalid_arg(reply, "delete requires $db");
     const coll_name = str_arg(msg.body.get("delete")) orelse return bad_value(reply, "delete requires a collection name");
 
@@ -6536,6 +6559,7 @@ fn retry_refusal(reply: *wire.Reply, at: usize, what: []const u8) !bson.Value {
 }
 
 fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (try refuse_let(msg, reply, "BSON field 'let' is an unknown field.")) return;
     const db_name = msg.db_name() orelse return invalid_arg(reply, "findAndModify requires $db");
     const coll_name = str_arg(msg.body.get("findAndModify")) orelse return bad_value(reply, "findAndModify requires a collection name");
 
@@ -6938,6 +6962,7 @@ fn distinct_wrong_type(
 }
 
 fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (try refuse_let(msg, reply, "unrecognized field 'let'")) return;
     const db_name = msg.db_name() orelse return invalid_arg(reply, "aggregate requires $db");
     // May be absent: `db.aggregate([...])` sends `{aggregate: 1}`. Dispatch let
     // it through without a collection lock (`Command.db_level`), so nothing
