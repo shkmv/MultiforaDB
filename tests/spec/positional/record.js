@@ -62,7 +62,7 @@ async function main() {
         console.error(`missing ${SRC_DIR}`);
         process.exit(2);
     }
-    const client = new MongoClient(`mongodb://127.0.0.1:${PORT}`, { serverSelectionTimeoutMS: 3000 });
+    const client = new MongoClient(`mongodb://127.0.0.1:${PORT}/?directConnection=true`, { serverSelectionTimeoutMS: 3000 });
     try {
         await client.connect();
     } catch (e) {
