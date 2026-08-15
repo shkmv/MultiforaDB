@@ -1905,15 +1905,23 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   Mutation-checked one guard at a time. 400,000 levels is now an error and the
   server stays up.
 
-  Two things left recorded rather than fixed. **200 rather than mongod's
-  documented 100**: refusing a document mongod accepts would be a new wrong
-  answer, so the laxer side is the safe one, and the band 101..200 is a
-  divergence pending a measurement. And **the refusal closes the connection
-  rather than answering**, because the parse happens in `wire.Message.parse`
-  before dispatch and §3 already records that this server answers a message it
-  cannot parse by closing the socket. A dropped connection is a far better
-  failure than a dead process and a worse one than a reply; turning it into a
-  reply is the server loop's change, not the parser's.
+  ~~Two things left recorded rather than fixed. **200 rather than mongod's
+  documented 100** ... And **the refusal closes the connection rather than
+  answering**~~ — **both measured and closed.** mongod 8.3.7 in a container,
+  binary-searched with the same probe against both servers: it accepts **178**
+  levels under `{_id, v: ...}` and refuses 179 with **Overflow (15)**, "BSONObj
+  exceeds maximum nested object depth in element with field name '<path>'" — and
+  the connection survives. The documented 100 is not the limit it enforces.
+  `max_nesting_depth` is now 181, which is the constant that puts this server's
+  boundary on 178 exactly, verified by re-running the search rather than by
+  arithmetic. The refusal is answered rather than dropped: the header parsed, so
+  there is a `requestID` to respond to, and a client can now tell "your document
+  is too deep" from "the server died". A message too short to hold a header is
+  still closed, because there is nothing to answer with.
+
+  What is left is the field path in the sentence. mongod names the chain that got
+  there; this parser knows the depth it stopped at and not the path, and a
+  sentence naming the wrong field is worse than one naming none.
 
 - **Refusal messages that name the offending value.** mongod renders BSON as
   shell text inside several sentences this server now matches in every other
@@ -2077,9 +2085,16 @@ was written — §3's gate column and the corpus READMEs are the current ones.
     command table. Worth correcting as its own commit, with the codes measured
     per command — three `db.aggregate()` cases in the corpus fail on the same
     message for an unrelated reason (they name no collection at all, M4).
-  - **`distinct` is unbounded in memory**, holding every value at the key
-    before deduping. Joins `$group` and `$sort` in that list; mongod caps the
-    reply at 16 MB, which is a different and cheaper answer than spilling.
+  - ~~**`distinct` is unbounded in memory**, holding every value at the key
+    before deduping. mongod caps the reply at 16 MB.~~ **The cap is measured and
+    implemented**: 20 MB of distinct values answers **17217**, codeName
+    `Location17217`, "Executor error during distinct command on namespace: <ns>
+    :: caused by :: distinct too big, 16mb cap" — byte-identical here now. The
+    check is on the **deduped** set, which is the part worth getting right: 20 MB
+    of one repeated value is one value, and refusing it would be a wrong answer
+    where mongod returns a one-element array. Both are asserted. The *collection*
+    is still proportional to the documents matched, as `$group` and `$sort` are;
+    the cap is on the answer, which is what mongod bounds too.
 
   Left deliberately: `distinct-comment.json`'s "pre 4.4, server error" case
   wants a *document*-valued `comment` refused, because this server reports

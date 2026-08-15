@@ -358,6 +358,9 @@ pub const Retry = struct {
 
 pub const ErrorCode = enum(i32) {
     command_not_found = 59,
+    /// `distinct`'s answer past 16 MB. A Location code, so its name is its
+    /// number; measured against mongod 8.3.7 with 20 MB of distinct values.
+    distinct_too_big = 17217,
     /// A retryable write this server can see happened and cannot reproduce the
     /// answer to.
     ///
@@ -6835,9 +6838,42 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         values.items[n] = v;
         n += 1;
     }
+    // **The 16 MB cap, which is the answer mongod gives instead of spilling.**
+    // Measured against 8.3.7: 20 MB of distinct values answers code 17217,
+    // codeName `Location17217`, "Executor error during distinct command on
+    // namespace: <ns> :: caused by :: distinct too big, 16mb cap". The check is
+    // on the *deduped* set and not on what the scan met, which is the part worth
+    // getting right: 20 MB of one repeated value is one value, and refusing it
+    // would be a wrong answer where mongod returns a one-element array.
+    {
+        var total: usize = 0;
+        for (values.items[0..n]) |v| {
+            var sink: std.ArrayListUnmanaged(u8) = .empty;
+            defer sink.deinit(ctx.gpa);
+            try bson.write_value(v, ctx.gpa, &sink);
+            total += sink.items.len;
+            if (total > max_distinct_bytes) {
+                return reply.put_error(
+                    @intFromEnum(ErrorCode.distinct_too_big),
+                    "Location17217",
+                    try std.fmt.allocPrint(
+                        arena,
+                        "Executor error during distinct command on namespace: {s}.{s} " ++
+                            ":: caused by :: distinct too big, 16mb cap",
+                        .{ db_name, coll_name },
+                    ),
+                );
+            }
+        }
+    }
     try reply.put("values", .{ .array = values.items[0..n] });
     try reply.put_ok();
 }
+
+/// What `distinct` may answer with, before mongod stops it. Its own constant
+/// rather than `max_bson_object_size`: this is the size of a *reply field*, and
+/// the two only happen to be the same number.
+const max_distinct_bytes: usize = 16 * 1024 * 1024;
 
 fn value_less(_: void, a: bson.Value, b: bson.Value) bool {
     return bson.compare(a, b) == .lt;

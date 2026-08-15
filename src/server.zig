@@ -215,8 +215,33 @@ fn handle_connection_inner(io: std.Io, stream: std.Io.net.Stream, server: *Serve
         };
 
         var msg = wire.Message.parse(server.gpa, request) catch |err| {
-            // Unparseable request: close the connection.
             const op: i32 = if (request.len >= 16) std.mem.readInt(i32, request[12..16], .little) else 0;
+            // **A body this server will not parse is answered rather than
+            // dropped, when there is enough of a message to answer.** The header
+            // is sixteen bytes and it parsed -- that is where `requestID` and
+            // the opcode came from -- so a reply can name what it is responding
+            // to. Closing the socket used to be the only answer, and a client
+            // then cannot tell "your document was too deeply nested" from "the
+            // server died".
+            //
+            // The one case still closed is a message too short to hold a header,
+            // where there is no `requestID` to respond to and nothing to say it
+            // with.
+            if (request.len >= 16 and op == wire.op_code_msg) {
+                const request_id: u32 = std.mem.readInt(u32, request[4..8], .little);
+                out_buf.clearRetainingCapacity();
+                const body = [_]bson.Pair{
+                    .{ .key = "ok", .value = .{ .double = 0 } },
+                    .{ .key = "errmsg", .value = .{ .string = wire.parse_error_text(err) } },
+                    .{ .key = "code", .value = .{ .int32 = wire.parse_error_code(err) } },
+                    .{ .key = "codeName", .value = .{ .string = wire.parse_error_name(err) } },
+                };
+                wire.write_message(server.gpa, reply_request_id, request_id, 0, &body, &out_buf) catch return;
+                reply_request_id +%= 1;
+                writer.interface.writeAll(out_buf.items) catch return;
+                writer.interface.flush() catch return;
+                continue;
+            }
             std.debug.print("multiforadb: bad message on conn {d}: {s} (opCode {d})\n", .{
                 connection_id,
                 @errorName(err),

@@ -220,9 +220,15 @@ const Parser = struct {
 /// divergence rather than one. PLAN §6 carries it, along with the fact that the
 /// refusal is this server's `InvalidBson` rather than mongod's own code for the
 /// same input, which nobody has read off the wire yet.
-pub const max_nesting_depth: u32 = 200;
+pub const max_nesting_depth: u32 = 181;
 
-const ParseError = error{ InvalidBson, OutOfMemory };
+/// `BsonTooDeep` is its own member rather than another `InvalidBson`: the bytes
+/// are a perfectly good document, they are simply nested past what this parser
+/// will walk, and mongod answers the two differently -- Overflow (15) for the
+/// depth, InvalidBSON (22) for bytes it cannot read. A client that cannot tell
+/// them apart cannot tell "restructure your document" from "your driver is
+/// broken".
+const ParseError = error{ InvalidBson, BsonTooDeep, OutOfMemory };
 
 fn parse_doc_into(
     allocator: std.mem.Allocator,
@@ -254,7 +260,7 @@ fn parse_doc_inner(p: Parser, idx: *usize) ParseError![]const Pair {
     // Checked on entry rather than at each descent: an array descends through
     // `parse_array` and a document through `parse_value`, and a check at one
     // call site is a check the other can be added without.
-    if (p.depth > max_nesting_depth) return error.InvalidBson;
+    if (p.depth > max_nesting_depth) return error.BsonTooDeep;
     const start = idx.*;
     const end = try doc_extent(p, start);
 
@@ -409,7 +415,7 @@ fn parse_array(p: Parser, idx: *usize) ParseError![]const Value {
     // The same check as `parse_doc_inner`, and not redundant with it: an array
     // of arrays never passes through a document, so a chain of `[[[...]]]`
     // recurses here alone.
-    if (p.depth > max_nesting_depth) return error.InvalidBson;
+    if (p.depth > max_nesting_depth) return error.BsonTooDeep;
     const start = idx.*;
     const end = try doc_extent(p, start);
 
@@ -449,7 +455,15 @@ pub fn spine(
     bytes: []const u8,
 ) error{ InvalidBson, OutOfMemory }![]const Pair {
     var idx: usize = 0;
-    return parse_doc_into(allocator, bytes, &idx, true);
+    // The depth refusal is folded back into `InvalidBson` at this boundary and
+    // at `read_value`'s. Both are used deep inside the query and index paths,
+    // whose error sets are the narrow two, and a document *already stored* is
+    // one this parser accepted -- so the distinction only has to survive as far
+    // as the wire, which `Document.parse` is what serves.
+    return parse_doc_into(allocator, bytes, &idx, true) catch |err| switch (err) {
+        error.BsonTooDeep => error.InvalidBson,
+        else => |e| e,
+    };
 }
 
 /// The first element's key, or null when the remaining bytes are not an
@@ -511,6 +525,18 @@ pub fn read_value(
     idx: *usize,
     tag: u8,
 ) error{ InvalidBson, OutOfMemory }!Value {
+    return read_value_inner(allocator, bytes, idx, tag) catch |err| switch (err) {
+        error.BsonTooDeep => error.InvalidBson,
+        else => |e| e,
+    };
+}
+
+fn read_value_inner(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    idx: *usize,
+    tag: u8,
+) ParseError!Value {
     switch (tag) {
         0x01 => {
             try ensure_available(bytes, idx.*, 8);
@@ -1213,7 +1239,7 @@ test "nesting is bounded, because the parser is recursive over client input" {
     {
         const deep = try nest(gpa, max_nesting_depth + 2, 0x03, "a");
         defer gpa.free(deep);
-        try testing.expectError(error.InvalidBson, Document.parse(gpa, deep));
+        try testing.expectError(error.BsonTooDeep, Document.parse(gpa, deep));
     }
 
     // Arrays, separately: a chain of `[[[...]]]` never passes through a
@@ -1222,7 +1248,7 @@ test "nesting is bounded, because the parser is recursive over client input" {
     {
         const deep = try nest(gpa, max_nesting_depth + 2, 0x04, "0");
         defer gpa.free(deep);
-        try testing.expectError(error.InvalidBson, Document.parse(gpa, deep));
+        try testing.expectError(error.BsonTooDeep, Document.parse(gpa, deep));
     }
 
     // And the depth that actually killed the server, which must now be an
@@ -1230,7 +1256,7 @@ test "nesting is bounded, because the parser is recursive over client input" {
     {
         const absurd = try nest(gpa, 30_000, 0x03, "a");
         defer gpa.free(absurd);
-        try testing.expectError(error.InvalidBson, Document.parse(gpa, absurd));
+        try testing.expectError(error.BsonTooDeep, Document.parse(gpa, absurd));
     }
 }
 

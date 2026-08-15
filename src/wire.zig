@@ -553,6 +553,31 @@ fn end_message(out: *std.ArrayListUnmanaged(u8), len_pos: usize) !void {
 }
 
 /// Serialize an OP_MSG reply: header + flags + single body section.
+/// What a client is told about a request whose body would not parse.
+///
+/// Measured against mongod 8.3.7: a document nested past its limit answers
+/// `Overflow` (15), "BSONObj exceeds maximum nested object depth in element with
+/// field name '<path>'". The path is left out here -- this parser knows the
+/// depth it stopped at and not the field chain that got there, and a sentence
+/// that names the wrong field is worse than one that names none.
+///
+/// Everything else a body can fail on is `InvalidBSON` (22), which is mongod's
+/// code for bytes it cannot read as a document.
+pub fn parse_error_code(err: anyerror) i32 {
+    return if (err == error.BsonTooDeep) 15 else 22;
+}
+
+pub fn parse_error_name(err: anyerror) []const u8 {
+    return if (err == error.BsonTooDeep) "Overflow" else "InvalidBSON";
+}
+
+pub fn parse_error_text(err: anyerror) []const u8 {
+    return if (err == error.BsonTooDeep)
+        "BSONObj exceeds maximum nested object depth"
+    else
+        "the request body is not a readable BSON document";
+}
+
 pub fn write_message(
     gpa: std.mem.Allocator,
     request_id: u32,
