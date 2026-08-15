@@ -9688,10 +9688,23 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 .{ update.max_written_paths, diag.path },
             ),
         ),
+        // mongod renders the offending *element* here rather than naming its
+        // type, and it wraps the sentence: "Plan executor error during update ::
+        // caused by :: Cannot create field 'b' in element {a: 7}". Measured on
+        // 8.3.7 across nine value shapes; `bson.render_element` is the half that
+        // could not be derived. When the element is unknown -- a refusal from a
+        // path walk that never held one -- the older sentence naming the type is
+        // still the honest answer.
         error.PathNotViable => return reply.put_error(
             @intFromEnum(ErrorCode.path_not_viable),
             "PathNotViable",
-            try std.fmt.allocPrint(
+            if (diag.element) |elem| blk: {
+                var text: std.ArrayListUnmanaged(u8) = .empty;
+                try text.appendSlice(arena, "Plan executor error during update :: caused by :: ");
+                try text.print(arena, "Cannot create field '{s}' in element ", .{diag.segment});
+                try bson.render_element(elem.key, elem.value, arena, &text);
+                break :blk text.items;
+            } else try std.fmt.allocPrint(
                 arena,
                 "Cannot create field '{s}' in {s} element, at path '{s}'",
                 .{ diag.segment, diag.other, diag.path },

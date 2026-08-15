@@ -1923,13 +1923,24 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   there; this parser knows the depth it stopped at and not the path, and a
   sentence naming the wrong field is worse than one naming none.
 
-- **Refusal messages that name the offending value.** mongod renders BSON as
-  shell text inside several sentences this server now matches in every other
-  respect: "Cannot create field 'b' in element {a: 7}", "Error in
-  specification { name: ..., key: ... } :: caused by :: ...". Nothing here
-  formats a BSON value as text, so those replies carry the type or the path
-  instead. Codes and codeNames agree, which is what the corpora assert; a
-  renderer is its own piece of work and would close several rows at once.
+- ~~**Refusal messages that name the offending value.**~~ **The renderer exists
+  and the first sentence is byte-identical.** `bson.render_element` prints a
+  value the way mongod prints one in an error, and every rule in it was read off
+  8.3.7 because none of them is derivable: a document is tight (`{a: 7}`) and an
+  array is loose (`[ 1, 2 ]`) *in the same sentence*; a whole double drops its
+  fraction; a string takes double quotes and an ObjectId single ones; a date is
+  `new Date(0)`. `PathNotViable` now answers "Plan executor error during update
+  :: caused by :: Cannot create field 'b' in element {a: 7}", compared against
+  mongod across six value shapes and identical on all of them.
+
+  **What is left is the second sentence and a second spacing rule.**
+  `createIndexes` answers "Error in specification { key: { x: "bogus" }, name:
+  "x_1" } :: caused by :: Unknown index plugin 'bogus'" — with spaces *inside*
+  the braces, where the update sentence has none. Two renderers, not one, and
+  the measurement is recorded here so the second is a mechanical follow-up: same
+  value rules, `{ ` and ` }` instead of `{` and `}`. The index-spec sentence also
+  quotes the spec the client sent rather than a value this server holds, so it
+  wants the command's own document rather than a diagnostic.
 
 - **What the index corpus caught that was not about indexes: `{a: null}` did
   not match a missing field.** `find({a: null})` has to match a document with

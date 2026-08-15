@@ -148,6 +148,12 @@ pub const Diagnostic = struct {
     segment: []const u8 = "",
     /// A second name, for the one message that mentions two.
     other: []const u8 = "",
+    /// The element a path could not be created inside, for the one sentence
+    /// mongod renders a *value* into: "Cannot create field 'b' in element
+    /// {a: 7}". Borrowed from the document being updated, which outlives the
+    /// reply this is rendered into -- the update fails, the handler returns, and
+    /// `update_refusal` runs before anything the tree owns is released.
+    element: ?bson.Pair = null,
 };
 
 fn note(diag: ?*Diagnostic, path: []const u8, segment: []const u8) void {
@@ -214,6 +220,17 @@ const Path = struct {
     text: []const u8,
     segs: [max_path_segments]Segment,
     n: usize,
+
+    /// The literal name of segment `i`, or "" when it is a positional form.
+    /// Only a refusal reads it, to name the element it could not descend into
+    /// the way mongod names it.
+    fn key_at(self: *const Path, i: usize) []const u8 {
+        if (i >= self.n) return "";
+        return switch (self.segs[i]) {
+            .literal => |lit| lit,
+            else => "",
+        };
+    }
 };
 
 fn is_positional_segment(seg: []const u8) bool {
@@ -758,7 +775,7 @@ const Walk = struct {
             .literal => |lit| switch (elem) {
                 .doc, .array => {},
                 else => {
-                    refuse_path(self.opts.diag, self.path.text, lit, elem);
+                    refuse_path(self.opts.diag, self.path.text, lit, self.path.key_at(i), elem);
                     return error.PathNotViable;
                 },
             },
@@ -1693,6 +1710,7 @@ fn set_path(
     pairs.items[idx].value = try set_in_value(
         arena,
         pairs.items[idx].value,
+        pairs.items[idx].key,
         segs[1..],
         value,
         path,
@@ -1743,6 +1761,10 @@ fn create_path(
 fn set_in_value(
     arena: std.mem.Allocator,
     current: bson.Value,
+    /// The key `current` sits under. Carried only so a refusal can name the
+    /// element mongod names: "Cannot create field 'b' in element {a: 7}" is
+    /// about `a`, which is one level above the segment being created.
+    current_key: []const u8,
     segs: []const []const u8,
     value: bson.Value,
     path: []const u8,
@@ -1769,7 +1791,7 @@ fn set_in_value(
                 // `reject_positional`. What reaches here is the rest of the
                 // class: a plain field name, and a `$`-prefixed one that is
                 // not positional.
-                refuse_path(diag, path, segs[0], current);
+                refuse_path(diag, path, segs[0], current_key, current);
                 return error.PathNotViable;
             };
             var items = try copy_to_list(bson.Value, arena, arr);
@@ -1779,13 +1801,13 @@ fn set_in_value(
             items.items[index] = if (segs.len == 1)
                 value
             else if (existed)
-                try set_in_value(arena, items.items[index], segs[1..], value, path, diag)
+                try set_in_value(arena, items.items[index], segs[0], segs[1..], value, path, diag)
             else
                 try create_path(arena, segs[1..], value);
             return .{ .array = try items.toOwnedSlice(arena) };
         },
         else => {
-            refuse_path(diag, path, segs[0], current);
+            refuse_path(diag, path, segs[0], current_key, current);
             return error.PathNotViable;
         },
     }
@@ -1795,8 +1817,19 @@ fn set_in_value(
 /// renders the offending element itself ("Cannot create field 'b' in element
 /// {a: 7}"); nothing here formats a BSON value as text, so the type is what
 /// the sentence carries instead.
-fn refuse_path(diag: ?*Diagnostic, path: []const u8, segment: []const u8, blocker: bson.Value) void {
-    if (diag) |d| d.* = .{ .path = path, .segment = segment, .other = blocker.type_name() };
+fn refuse_path(
+    diag: ?*Diagnostic,
+    path: []const u8,
+    segment: []const u8,
+    blocker_key: []const u8,
+    blocker: bson.Value,
+) void {
+    if (diag) |d| d.* = .{
+        .path = path,
+        .segment = segment,
+        .other = blocker.type_name(),
+        .element = .{ .key = blocker_key, .value = blocker },
+    };
 }
 
 fn unset_path(

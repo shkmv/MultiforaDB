@@ -692,6 +692,96 @@ pub const SerializeError = error{
     OutOfMemory,
 };
 
+/// A value as mongod prints it inside an error message: shell text, not BSON.
+///
+/// Every rule here was read off mongod 8.3.7 rather than guessed, because there
+/// is no rule to derive -- the same server prints `{a: 7}` in one sentence and
+/// `{ key: { x: "bogus" } }` in another, and only measuring says which is which.
+/// What this renders is the first: a single element, no spaces inside the
+/// braces. Measured shapes:
+///
+///     int 7            -> {a: 7}
+///     double 1.5       -> {a: 1.5}
+///     string "s"       -> {a: "s"}
+///     bool             -> {a: true}
+///     null             -> {a: null}
+///     array [1, 2]     -> {a: [ 1, 2 ]}      (spaces *inside* the brackets)
+///     int64            -> {a: 9007199254740993}
+///     date epoch       -> {a: new Date(0)}
+///     ObjectId         -> {a: ObjectId('0123456789abcdef01234567')}
+///
+/// The array spacing is not a typo and not this file's choice: mongod prints a
+/// document tight and an array loose, and a client matching on the text is
+/// matching on that.
+pub fn render_element(
+    key: []const u8,
+    value: Value,
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+) SerializeError!void {
+    try out.append(gpa, '{');
+    try out.appendSlice(gpa, key);
+    try out.appendSlice(gpa, ": ");
+    try render_value(value, gpa, out);
+    try out.append(gpa, '}');
+}
+
+pub fn render_value(
+    value: Value,
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+) SerializeError!void {
+    switch (value) {
+        .double => |d| {
+            // Whole doubles print without a fraction -- `1.0` is `1` -- which is
+            // what `{:d}` does and what mongod does.
+            try out.print(gpa, "{d}", .{d});
+        },
+        .string => |str| {
+            try out.append(gpa, '"');
+            try out.appendSlice(gpa, str);
+            try out.append(gpa, '"');
+        },
+        .doc => |pairs| {
+            try out.append(gpa, '{');
+            for (pairs, 0..) |p, i| {
+                if (i > 0) try out.appendSlice(gpa, ",");
+                try out.appendSlice(gpa, if (i > 0) " " else "");
+                try out.appendSlice(gpa, p.key);
+                try out.appendSlice(gpa, ": ");
+                try render_value(p.value, gpa, out);
+            }
+            try out.append(gpa, '}');
+        },
+        .array => |items| {
+            if (items.len == 0) {
+                try out.appendSlice(gpa, "[]");
+                return;
+            }
+            try out.appendSlice(gpa, "[ ");
+            for (items, 0..) |v, i| {
+                if (i > 0) try out.appendSlice(gpa, ", ");
+                try render_value(v, gpa, out);
+            }
+            try out.appendSlice(gpa, " ]");
+        },
+        .bool => |b| try out.appendSlice(gpa, if (b) "true" else "false"),
+        .null => try out.appendSlice(gpa, "null"),
+        .int32 => |i| try out.print(gpa, "{d}", .{i}),
+        .int64 => |i| try out.print(gpa, "{d}", .{i}),
+        .datetime => |ms| try out.print(gpa, "new Date({d})", .{ms}),
+        .object_id => |oid| {
+            try out.appendSlice(gpa, "ObjectId('");
+            for (oid) |b| try out.print(gpa, "{x:0>2}", .{b});
+            try out.appendSlice(gpa, "')");
+        },
+        // Everything else is named rather than rendered: no sentence measured so
+        // far reaches one, and printing a shape nobody has compared against
+        // mongod is how a message becomes wrong in a way no test can see.
+        else => try out.appendSlice(gpa, value.type_name()),
+    }
+}
+
 pub fn write_value(
     v: Value,
     gpa: std.mem.Allocator,
@@ -1194,6 +1284,36 @@ fn compare_binary(a: Binary, b: Binary) std.math.Order {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "an element renders as mongod prints it in an error" {
+    // Every expectation here was read off mongod 8.3.7's own sentence --
+    // "Cannot create field 'b' in element {a: ...}" -- with the value on the
+    // left substituted. Nothing in it is derivable; the array spacing in
+    // particular is mongod's and not this file's taste.
+    const gpa = testing.allocator;
+    const oid_bytes = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67 };
+    const Case = struct { value: Value, want: []const u8 };
+    const cases = [_]Case{
+        .{ .value = .{ .int32 = 7 }, .want = "{a: 7}" },
+        .{ .value = .{ .double = 1.5 }, .want = "{a: 1.5}" },
+        .{ .value = .{ .double = 1.0 }, .want = "{a: 1}" },
+        .{ .value = .{ .string = "s" }, .want = "{a: \"s\"}" },
+        .{ .value = .{ .bool = true }, .want = "{a: true}" },
+        .{ .value = .null, .want = "{a: null}" },
+        .{ .value = .{ .int64 = 9007199254740993 }, .want = "{a: 9007199254740993}" },
+        .{ .value = .{ .datetime = 0 }, .want = "{a: new Date(0)}" },
+        .{ .value = .{ .object_id = oid_bytes }, .want = "{a: ObjectId('0123456789abcdef01234567')}" },
+        .{ .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } }, .want = "{a: [ 1, 2 ]}" },
+        .{ .value = .{ .array = &.{} }, .want = "{a: []}" },
+        .{ .value = .{ .doc = &.{.{ .key = "x", .value = .{ .int32 = 1 } }} }, .want = "{a: {x: 1}}" },
+    };
+    for (cases) |c| {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(gpa);
+        try render_element("a", c.value, gpa, &out);
+        try testing.expectEqualStrings(c.want, out.items);
+    }
+}
 
 test "nesting is bounded, because the parser is recursive over client input" {
     // Measured before the bound existed: an `insert` whose document nested
