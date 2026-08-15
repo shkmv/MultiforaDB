@@ -737,6 +737,36 @@ pub fn render_pair(
     try render_value(value, gpa, out);
 }
 
+/// The *other* rendering, and the reason there are two.
+///
+/// mongod prints a document tight inside an update's refusal (`{a: 7}`) and
+/// loose inside `createIndexes`' (`{ key: { x: "bogus" }, name: "x_1" }`) --
+/// same server, same release, one measurement apart. The spacing goes all the
+/// way down: the nested `{ x: "bogus" }` is spaced too, where the tight
+/// renderer's nested document is not. Neither is derivable from the other, so
+/// they are two functions over one value renderer rather than a flag.
+pub fn render_doc_spaced(
+    pairs: []const Pair,
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+) SerializeError!void {
+    if (pairs.len == 0) {
+        try out.appendSlice(gpa, "{}");
+        return;
+    }
+    try out.appendSlice(gpa, "{ ");
+    for (pairs, 0..) |p, i| {
+        if (i > 0) try out.appendSlice(gpa, ", ");
+        try out.appendSlice(gpa, p.key);
+        try out.appendSlice(gpa, ": ");
+        switch (p.value) {
+            .doc => |sub| try render_doc_spaced(sub, gpa, out),
+            else => try render_value(p.value, gpa, out),
+        }
+    }
+    try out.appendSlice(gpa, " }");
+}
+
 pub fn render_value(
     value: Value,
     gpa: std.mem.Allocator,
@@ -1318,6 +1348,17 @@ test "an element renders as mongod prints it in an error" {
         .{ .value = .{ .array = &.{} }, .want = "{a: []}" },
         .{ .value = .{ .doc = &.{.{ .key = "x", .value = .{ .int32 = 1 } }} }, .want = "{a: {x: 1}}" },
     };
+    // And the spaced one, which the same server uses in `createIndexes`.
+    {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(gpa);
+        const spec: []const Pair = &.{
+            .{ .key = "key", .value = .{ .doc = &.{.{ .key = "x", .value = .{ .string = "bogus" } }} } },
+            .{ .key = "name", .value = .{ .string = "x_1" } },
+        };
+        try render_doc_spaced(spec, gpa, &out);
+        try testing.expectEqualStrings("{ key: { x: \"bogus\" }, name: \"x_1\" }", out.items);
+    }
     for (cases) |c| {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(gpa);

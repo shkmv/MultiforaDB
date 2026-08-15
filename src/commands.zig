@@ -3961,6 +3961,33 @@ fn cmd_drop_database(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
 /// The type name mongod's refusal carries: the first key-pattern value that is
 /// neither a number nor a string. Re-derived here rather than threaded out of
 /// `key_component`, which answers about one value and has no room to say which.
+/// mongod wraps every `createIndexes` refusal in the spec the client sent:
+/// "Error in specification { key: { x: "bogus" }, name: "x_1" } :: caused by ::
+/// Unknown index plugin 'bogus'". Measured on 8.3.7, and the spacing is the
+/// *other* one -- `render_doc_spaced`, not the tight form an update's refusal
+/// uses. Same server, two rules, one measurement apart.
+fn index_spec_refusal(reply: *wire.Reply, spec: []const bson.Pair, because: []const u8) !void {
+    const arena = reply.arena_alloc();
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    try text.appendSlice(arena, "Error in specification ");
+    try bson.render_doc_spaced(spec, arena, &text);
+    try text.appendSlice(arena, " :: caused by :: ");
+    try text.appendSlice(arena, because);
+    return reply.put_error(
+        @intFromEnum(ErrorCode.cannot_create_index),
+        "CannotCreateIndex",
+        text.items,
+    );
+}
+
+/// The string a key pattern named as its index type, for the sentence that
+/// quotes it back. Empty when the offending value is not a string, which the
+/// caller's error already established it is.
+fn unknown_plugin_name(key_pairs: []const bson.Pair) []const u8 {
+    for (key_pairs) |p| if (p.value == .string) return p.value.string;
+    return "";
+}
+
 fn bad_key_type(key_pairs: []const bson.Pair) []const u8 {
     for (key_pairs) |p| switch (p.value) {
         .int32, .int64, .double, .string => {},
@@ -4061,30 +4088,24 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
             error.InvalidIndexSpec => return bad_value(reply, "invalid index spec"),
             // The three ways a key-pattern *value* can be wrong, all
             // CannotCreateIndex (67) where this server used to answer 2.
-            // mongod prefixes each with the whole spec rendered back
-            // ("Error in specification { name: ..., key: ... } :: caused by
-            // :: ..."); nothing here formats a BSON document as shell text,
-            // so the sentence is the half that says what was wrong.
-            error.ZeroKeyDirection => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
-                "CannotCreateIndex",
+            // mongod prefixes each with the whole spec rendered back, and that
+            // prefix is now sent too -- see `index_spec_refusal`.
+            error.ZeroKeyDirection => return index_spec_refusal(
+                reply,
+                spec,
                 "Values in the index key pattern cannot be 0.",
             ),
-            error.NaNKeyDirection => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
-                "CannotCreateIndex",
+            error.NaNKeyDirection => return index_spec_refusal(
+                reply,
+                spec,
                 "Values in the index key pattern cannot be NaN.",
             ),
-            error.KeyTypeNotAllowed => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
-                "CannotCreateIndex",
-                try std.fmt.allocPrint(
-                    reply.arena_alloc(),
-                    "Values in v:2 index key pattern cannot be of type {s}. " ++
-                        "Only numbers > 0, numbers < 0, and strings are allowed.",
-                    .{bad_key_type(key_pairs)},
-                ),
-            ),
+            error.KeyTypeNotAllowed => return index_spec_refusal(reply, spec, try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Values in v:2 index key pattern cannot be of type {s}. " ++
+                    "Only numbers > 0, numbers < 0, and strings are allowed.",
+                .{bad_key_type(key_pairs)},
+            )),
             // A filter mongod would not accept either. It restricts the
             // operators because every one of them narrows a set in a way
             // another predicate can be checked against -- which is what a
@@ -4094,11 +4115,11 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                 "CannotCreateIndex",
                 "unsupported expression in partialFilterExpression",
             ),
-            error.UnknownIndexPlugin => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
-                "CannotCreateIndex",
-                "Unknown index plugin",
-            ),
+            error.UnknownIndexPlugin => return index_spec_refusal(reply, spec, try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Unknown index plugin '{s}'",
+                .{unknown_plugin_name(key_pairs)},
+            )),
             error.TwoHashedComponents => return reply.put_error(
                 @intFromEnum(ErrorCode.hashed_two_components),
                 "Location31303",

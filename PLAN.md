@@ -1933,14 +1933,19 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   :: caused by :: Cannot create field 'b' in element {a: 7}", compared against
   mongod across six value shapes and identical on all of them.
 
-  **What is left is the second sentence and a second spacing rule.**
-  `createIndexes` answers "Error in specification { key: { x: "bogus" }, name:
-  "x_1" } :: caused by :: Unknown index plugin 'bogus'" — with spaces *inside*
-  the braces, where the update sentence has none. Two renderers, not one, and
-  the measurement is recorded here so the second is a mechanical follow-up: same
-  value rules, `{ ` and ` }` instead of `{` and `}`. The index-spec sentence also
-  quotes the spec the client sent rather than a value this server holds, so it
-  wants the command's own document rather than a diagnostic.
+  ~~**What is left is the second sentence and a second spacing rule.**~~
+  **Both landed.** `createIndexes` answers "Error in specification { key: { x:
+  "bogus" }, name: "x_1" } :: caused by :: Unknown index plugin 'bogus'" —
+  byte-identical to the measurement. It needed `render_doc_spaced`, a *second*
+  renderer rather than a flag on the first: the spacing goes all the way down, so
+  the nested `{ x: "bogus" }` is spaced where the update sentence's nested
+  document is tight. Same server, same release, two rules. It also quotes the
+  spec the *client* sent, which the handler has in hand, so no diagnostic had to
+  carry it.
+
+  The row is closed. What no sentence here reproduces is a rendered value in a
+  message nobody has measured — and the rule that produced this row twice is
+  that there is no third renderer to be inferred from the first two.
 
 - **What the index corpus caught that was not about indexes: `{a: null}` did
   not match a missing field.** `find({a: null})` has to match a document with
