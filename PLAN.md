@@ -599,6 +599,46 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M9 | **OP_COMPRESSED** | zlib, negotiated in `hello`/`isMaster` and applied by the transport rather than the dispatch, so no handler knows compression exists (**done**); snappy and zstd are **refused symmetrically** — not offered in the handshake, and an error rather than a guess if a client sends one anyway — **the row is closed** | the official driver on `compressors=zlib` inserts, counts, reads by `_id` and round-trips a 2 KB field over OP_COMPRESSED both ways; `offered zlib+snappy -> ["zlib"]`, `offered snappy+zstd -> []` |
 | — | **C API** (after M9 or when demanded) | stable C surface over the engine, the seam preserved since D1: ten functions, a BSON command document in and a BSON reply document out (**done**); the handle single-threaded and the reply borrowed (**done**); the TTL and cursor sweeps handed to the host, because they are `server.zig`'s fibers and not engine state (**done**); `renameCollection`-style typed helpers and a cursor iterator **refused** — a cursor here is a `getMore`, and a second command layer would drift from the first. Reviewed in `docs/C_API_DESIGN_REVIEW.md` before any code — **the row is closed** | the row said "C smoke tests" and that is the smaller half: `tests/capi/smoke.c` is **38 checks** on what a diff cannot see (handles, the borrowed reply, the two error channels, TTL, cursor reaping), and `tests/capi/diff.c` sends **24 commands** through the library and through a real `zig-out/bin/multiforadb` over TCP and compares the reply *bodies* byte for byte, masking only `cursor.id` while asserting it differed. Both mutation-checked |
 
+### Phase two — what the compatibility work did not build
+
+Every row above is closed and the pinned corpora are green, which measures one
+thing: *does this server answer what mongod answers*. It measures nothing about
+whether the result is a database anyone may run. Three subsystems are missing
+rather than incomplete, each the size of several closed rows, and two of them
+block a network deployment on their own.
+
+**The first decision is not which to build. It is whether the advertisement
+stands.** This server calls itself a replica set (`--repl-set`, default
+`multifora`), and that claim is load-bearing: it is what makes every driver turn
+on retryable writes and offer transactions. Behind it there is one node, no
+oplog, no secondary, and no election. A client is therefore told "your write will
+survive a failover" by a server that cannot have one. Two honest answers exist —
+build the set, or stop claiming it and lose retryable writes and transactions
+with the claim — and picking neither is the only wrong one. **P0 exists to be
+answered before P1..P4 are scheduled**, because the answer changes what they are.
+
+| # | Milestone | Scope | Gate |
+|---|---|---|---|
+| P0 | **The advertisement, decided** | Not code. Either `--repl-set` becomes a promise this server keeps (P4), or it stops being made by default and the features that ride on it are refused as a standalone refuses them — which is what M4 already implemented and M4.5 replaced. A third option worth pricing: keep the advertisement, and say in `hello` and in the README exactly what it does *not* imply | a decision recorded here with its reasoning, in the shape D1–D9 use |
+| P1 | **TLS** | The smallest of the three and a precondition for the other two being worth anything: today every credential, every document and every query crosses the wire in clear. `src/auth.zig` already records the consequence — SCRAM's channel binding (`p=`) cannot be offered without it, so the strongest SCRAM mode is unreachable. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, the same e2e matrix over TLS, and `saslSupportedMechs` offering the channel-binding mode |
+| P2 | **Authorization** | M7 built authentication and refused roles rather than storing ones it would not enforce, which was right and leaves the hole: any authenticated client can do anything. Needs a role model (built-in roles first: `read`, `readWrite`, `dbAdmin`, `userAdmin`, `root`), storage beside the user record, and a check in the dispatch — the one place that already sees every command and its namespace | a corpus recorded from mongod: each built-in role against each command, asserting the *code* a refused one answers (13 `Unauthorized`) and that a permitted one is unchanged |
+| P3 | **`$expr` and the aggregation tail** | The largest remaining *compatibility* gap and the only one of the four that is pure feature work. `$expr` is the blocker behind the correlated `$lookup` (§6 measured its shape), and the aggregation surface has a long tail nobody has counted: mongod has ~40 stages and ~150 expression operators, this server a fraction. Counting is the first task | the count itself, then a corpus per stage family recorded from mongod, on the M2.5 pattern |
+| P4 | **Replication** | The largest row this plan has ever carried, and it is not a feature but an architecture: an oplog (which this engine does not have — its log is a WAL, and §6's change-stream review already established that a feed cannot be rebuilt from it), secondaries, initial sync, elections, read preference routing, and a write concern that can actually wait for `w: 2`. Everything M4.5 built — the cluster clock, retryable writes, transactions — was shaped for this and currently runs against a set of one | the upstream suites that need `configureFailPoint` and a real topology: 31 of the 35 retryable-write files, the transaction files that step down a primary, and a `--topology replicaset` runner |
+
+**Sequencing, and the argument for it.** P1 before P2, because authorization
+over a clear channel protects nothing an attacker on the path cannot take
+anyway. P2 before P4, because a replica set multiplies whatever the security
+model is across more machines. P3 is independent of all three and is the row to
+take when the answer to P0 is "not yet" — it is the only one that improves the
+product without deciding what the product is. P4 last, and only after P0 says it
+is wanted: it is the row that would make the advertisement true, and it is
+larger than M0 through M9 together.
+
+**What this phase is not.** Sharding, `$text`/geo indexes, wildcard indexes, an
+ICU collation, and a query profiler are all real gaps and none of them is here.
+They are features of a database that is already safe to run, and this phase is
+about the "safe to run" part. §6 keeps them.
+
 Cross-cutting in every milestone: **error-code parity** with MongoDB for
 the commands touched (the spec tests assert codes), scorecard + benchmark
 results committed.
@@ -2574,6 +2614,37 @@ refuses and which the correlated form is written in, so this row sits behind the
   open their own engine.
 - **C API**: exact surface (open/close, command exec, cursor iteration,
   error reporting) — after the compat milestones, on the D1 seam.
+
+- **Phase two's designs, none of them written yet.** D8 says a deferred design is
+  grilled before it is relied on, and these are the questions each row owes
+  before it has code. They are listed now so the grilling has an agenda rather
+  than to pre-empt it.
+
+  - **P0, the advertisement.** What does `hello` say if the answer is "keep the
+    claim and qualify it"? There is no field for "I am a set of one that cannot
+    fail over", so the qualification can only live in documentation a driver
+    never reads — which may be the argument for one of the other two answers.
+  - **P1, TLS.** Zig 0.16's std has no TLS *server*. So: link one (which
+    dependency, and what that does to `build.zig.zon`'s single-file story), or
+    terminate outside the process and document that. The second is a smaller
+    change and a worse product; it should be priced rather than assumed away.
+  - **P2, authorization.** Where the check goes is settled by shape — the
+    dispatch already resolves every namespace and sees every command, which is
+    exactly what `drop`'s lock bug taught. What is open: whether roles are stored
+    in the user's log record (M7's shape, and a format change) or in a catalog
+    section, and what `usersInfo` shows of them.
+  - **P3, `$expr`.** It is an expression evaluated *per document* inside a
+    filter, and this server has an expression evaluator already — M2.5's. The
+    question is whether the two paths share it or the filter grows its own, and
+    the answer decides whether the query planner can ever use an index for an
+    `$expr` predicate (mongod can, for a narrow class).
+  - **P4, replication.** The first question is the one that decides the rest:
+    the log is a **WAL and not an oplog** — records are physical (`upsert` carries
+    the resulting document, §6's change-stream review measured that an update and
+    a replace are indistinguishable in it) where an oplog is logical and ordered
+    by a term. Either the log grows a second, logical stream, or the feed becomes
+    it and gains durability. Both are format changes and one of them is most of
+    the milestone.
   *Reviewed, see `docs/C_API_DESIGN_REVIEW.md`; written before any code and
   awaiting its grilling.* Two decisions were taken going in: the surface takes a
   **BSON command document** rather than a wire frame (`wasm.zig` takes a frame

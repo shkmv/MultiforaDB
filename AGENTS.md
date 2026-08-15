@@ -32,6 +32,7 @@ summary a new session needs before it can read anything else usefully):
 | M7 auth | done — `src/scram.zig`, `src/auth.zig`, `tests/e2e/auth.js` 23/23. Authentication only: roles are refused rather than stored unenforced |
 | M8 collation | done — refused in the dispatch, top level and per statement. `{locale: "simple"}` is accepted because it is the byte comparison this server already does; every other locale and every other field is refused. Before this it was accepted and silently ignored |
 | M9 compression | done — `src/wire.zig` OP_COMPRESSED + zlib, negotiated in `hello`, applied in `src/server.zig` so no command handler knows about it. snappy/zstd refused |
+| **Phase two (P0-P4)** | **not started.** P0 (does the replica-set advertisement stand?) is a decision owed before P1..P4 are scheduled. P1 TLS, P2 authorization, P3 `$expr` + the aggregation tail, P4 replication. PLAN §3 has the rows and §6 the design questions each owes |
 | C API (the last row) | done — `src/capi.zig`, `include/multiforadb.h`, reviewed in `docs/C_API_DESIGN_REVIEW.md` first. Ten functions: a BSON command document in, a BSON reply document out, a single-threaded handle, a borrowed reply, and the two sweeps handed to the host. No cursor type: a cursor is a `getMore` |
 
 A construct this server does not implement is **refused**, never answered
@@ -311,9 +312,13 @@ src/main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --ttl-sweep-secs
 ## Working on a milestone
 
 1. Re-read PLAN.md (and this file). Confirm which milestone is current: as of
-   2026-08-14 **every row in PLAN §3 is closed**, the C API included. New work
-   is therefore either a divergence recorded in §6 or something the human
-   brings; do not invent a milestone.
+   2026-08-15 **every M-row in PLAN §3 is closed**, the C API included, and §3
+   now carries a **phase two** — P0..P4: the advertisement decision, TLS,
+   authorization, `$expr` and the aggregation tail, replication. **P0 is a
+   decision and not code, and it is unanswered**; P1..P4 are not scheduled until
+   it is, because the answer changes what they are. Work outside that list is
+   either a divergence recorded in §6 or something the human brings; do not
+   invent a milestone.
 2. Per-milestone gates are in PLAN.md's §3 gate column, and they are the
    authority over any number quoted in prose here or in §6.
 3. Commit scorecard and benchmark results with each milestone (PLAN D9) so
