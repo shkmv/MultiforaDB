@@ -71,7 +71,51 @@ pub const record_type_rename: u8 = 8;
 /// than authentication needs (`docs/M7_AUTH_DESIGN_REVIEW.md` §3).
 pub const record_type_user: u8 = 9;
 
-pub const header_len: usize = 24; // per-record: len + hash + seq + type + reserved
+pub const header_len: usize = 24; // per-record: len + hash + seq + type + flags + reserved
+
+/// Header byte 21, which was reserved and zero in every record ever written.
+///
+/// Bit 0 says the record carries a statement key after its document. The rest
+/// stay zero; an old log reads as "no flags", which is what it means.
+pub const record_flag_stmt_key: u8 = 1 << 0;
+
+/// A retryable write's identity, carried by the write record itself.
+///
+/// **Why it is on the record and not only in the session record.** The session
+/// record is appended after the writes it describes, so a command whose records
+/// span more than one 256 KiB block can be torn: the block holding the writes is
+/// durable, the block holding the record is not, and a retry re-executes a write
+/// that already happened. Writing the record first only trades that for a retry
+/// answering success for a write that is not there, which is silent data loss
+/// instead of a duplicate. The key on each write record is what makes the two
+/// inseparable -- it is what mongod's oplog carries for the same reason.
+///
+/// Fixed width and appended *after* the document, which is what makes this a
+/// compatible change in both directions: `bson.Document.parse` reads its length
+/// prefix and ignores trailing bytes, so a reader that does not know about the
+/// trailer parses the same record it always did, and a log written before this
+/// existed has the flag clear and no trailer.
+pub const StmtKey = extern struct {
+    lsid: [16]u8,
+    txn: i64,
+    stmt_id: i32,
+
+    pub const encoded_len: usize = 28;
+
+    fn write(self: StmtKey, out: []u8) void {
+        @memcpy(out[0..16], &self.lsid);
+        std.mem.writeInt(i64, out[16..24], self.txn, .little);
+        std.mem.writeInt(i32, out[24..28], self.stmt_id, .little);
+    }
+
+    fn read(bytes: []const u8) StmtKey {
+        var key: StmtKey = undefined;
+        @memcpy(&key.lsid, bytes[0..16]);
+        key.txn = std.mem.readInt(i64, bytes[16..24], .little);
+        key.stmt_id = std.mem.readInt(i32, bytes[24..28], .little);
+        return key;
+    }
+};
 pub const block_header_len: usize = 16; // block: total + hash + codec + reserved
 pub const file_header_len: usize = 16; // magic + version + codec + block_target
 
@@ -104,6 +148,10 @@ pub const Record = struct {
     type: u8,
     db: []const u8, // transient: valid only during replay callback
     coll: []const u8,
+    /// Set when the record was written for a retryable write. Replay uses it to
+    /// know that a statement ran even when the session record that described it
+    /// was lost to a torn commit.
+    stmt_key: ?StmtKey = null,
 };
 
 pub const Error = error{
@@ -344,10 +392,18 @@ pub const Log = struct {
         // before the BSON parse, which is the expensive part.
         if (seq <= from_seq) return total;
         const rtype = payload[16];
+        const flags = payload[17];
         const db = read_cstring(payload, &idx) orelse return error.InvalidLog;
         const coll = read_cstring(payload, &idx) orelse return error.InvalidLog;
         if (idx > payload_len) return error.InvalidLog;
-        const doc_bytes = payload[idx..payload_len];
+        var doc_end = payload_len;
+        var stmt_key: ?StmtKey = null;
+        if (flags & record_flag_stmt_key != 0) {
+            if (doc_end < idx + StmtKey.encoded_len) return error.InvalidLog;
+            doc_end -= StmtKey.encoded_len;
+            stmt_key = StmtKey.read(payload[doc_end..payload_len]);
+        }
+        const doc_bytes = payload[idx..doc_end];
 
         const doc = try self.gpa.create(bson.Document);
         doc.* = bson.Document.parse(self.gpa, doc_bytes) catch {
@@ -356,6 +412,7 @@ pub const Log = struct {
             return error.InvalidLog;
         };
         try callback(ctx, .{
+            .stmt_key = stmt_key,
             .seq = seq,
             .type = rtype,
             .db = db,
@@ -370,8 +427,9 @@ pub const Log = struct {
         coll: []const u8,
         doc: []const u8,
         seq: u64,
+        stmt_key: ?StmtKey,
     ) !void {
-        try self.append(record_type_upsert, db, coll, doc, seq);
+        try self.append_keyed(record_type_upsert, db, coll, doc, seq, stmt_key);
     }
 
     pub fn append_delete(
@@ -380,8 +438,9 @@ pub const Log = struct {
         coll: []const u8,
         doc: []const u8,
         seq: u64,
+        stmt_key: ?StmtKey,
     ) !void {
-        try self.append(record_type_delete, db, coll, doc, seq);
+        try self.append_keyed(record_type_delete, db, coll, doc, seq, stmt_key);
     }
 
     /// The payload is the canonical index spec document ({v, key, name,
@@ -463,6 +522,18 @@ pub const Log = struct {
         doc: []const u8,
         seq: u64,
     ) !void {
+        return self.append_keyed(rtype, db, coll, doc, seq, null);
+    }
+
+    fn append_keyed(
+        self: *Log,
+        rtype: u8,
+        db: []const u8,
+        coll: []const u8,
+        doc: []const u8,
+        seq: u64,
+        stmt_key: ?StmtKey,
+    ) !void {
         if (std.mem.indexOfScalar(u8, db, 0) != null or std.mem.indexOfScalar(u8, coll, 0) != null) {
             return error.NulInName;
         }
@@ -471,11 +542,19 @@ pub const Log = struct {
         try buf.appendNTimes(self.gpa, 0, header_len);
         std.mem.writeInt(u64, buf.items[12..20], seq, .little);
         buf.items[20] = rtype;
+        if (stmt_key != null) buf.items[21] = record_flag_stmt_key;
         try buf.appendSlice(self.gpa, db);
         try buf.append(self.gpa, 0);
         try buf.appendSlice(self.gpa, coll);
         try buf.append(self.gpa, 0);
         try buf.appendSlice(self.gpa, doc);
+        // After the document, so a reader that does not know about it parses
+        // the document exactly as before and stops at its length prefix.
+        if (stmt_key) |key| {
+            const at = buf.items.len;
+            try buf.appendNTimes(self.gpa, 0, StmtKey.encoded_len);
+            key.write(buf.items[at..]);
+        }
         if (buf.items.len > std.math.maxInt(u32)) return error.LogTooLarge;
         const total: u32 = @intCast(buf.items.len);
         std.mem.writeInt(u32, buf.items[0..4], total, .little);
@@ -821,8 +900,8 @@ test "append, replay, torn tail" {
         0x10, '_', 'i', 'd', 0, 0x2A, 0x00, 0x00, 0x00, // _id: 42
         0x00,
     };
-    try log.append_upsert("db1", "coll1", &doc_bytes, 1);
-    try log.append_delete("db1", "coll1", &doc_bytes, 2);
+    try log.append_upsert("db1", "coll1", &doc_bytes, 1, null);
+    try log.append_delete("db1", "coll1", &doc_bytes, 2, null);
     try log.sync();
 
     var seen: std.ArrayListUnmanaged(u8) = .empty;
@@ -867,7 +946,7 @@ test "record larger than the read chunk replays" {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(gpa);
     try bson.write_doc(&pairs, gpa, &out);
-    try log.append_upsert("db", "big", out.items, 1);
+    try log.append_upsert("db", "big", out.items, 1, null);
     try log.sync();
 
     var count: usize = 0;
@@ -899,8 +978,8 @@ test "reject corrupt interior block" {
 
     var log = try Log.open(gpa, io, path);
     const doc_bytes = [_]u8{ 0x0E, 0, 0, 0, 0x10, '_', 'i', 'd', 0, 42, 0, 0, 0, 0 };
-    try log.append_upsert("db", "c", &doc_bytes, 1);
-    try log.append_upsert("db", "c", &doc_bytes, 2); // a second block
+    try log.append_upsert("db", "c", &doc_bytes, 1, null);
+    try log.append_upsert("db", "c", &doc_bytes, 2, null); // a second block
     try log.sync();
     log.close();
 
@@ -949,9 +1028,9 @@ test "torn tail truncates cleanly and appends overwrite it" {
     const doc_bytes = [_]u8{ 0x0E, 0, 0, 0, 0x10, '_', 'i', 'd', 0, 42, 0, 0, 0, 0 };
     // One sync per record gives two blocks: the first is complete, the
     // second is the one torn by the truncation.
-    try log.append_upsert("db", "c", &doc_bytes, 1);
+    try log.append_upsert("db", "c", &doc_bytes, 1, null);
     try log.sync();
-    try log.append_upsert("db", "c", &doc_bytes, 2);
+    try log.append_upsert("db", "c", &doc_bytes, 2, null);
     try log.sync();
     log.close();
 
@@ -982,7 +1061,7 @@ test "torn tail truncates cleanly and appends overwrite it" {
     try testing.expectEqualSlices(u8, &[_]u8{1}, seen.items);
 
     // A new append overwrites from the replay end and replays cleanly.
-    try log2.append_upsert("db", "c", &doc_bytes, 3);
+    try log2.append_upsert("db", "c", &doc_bytes, 3, null);
     try log2.sync();
     seen.clearRetainingCapacity();
     var log3 = try Log.open(gpa, io, path);
@@ -1012,9 +1091,9 @@ test "Log.create discards a leftover file; Log.open keeps it" {
     {
         var old = try Log.open(gpa, io, path);
         defer old.close();
-        try old.append_upsert("db", "c", &doc_bytes, 1);
-        try old.append_upsert("db", "c", &doc_bytes, 2);
-        try old.append_upsert("db", "c", &doc_bytes, 3);
+        try old.append_upsert("db", "c", &doc_bytes, 1, null);
+        try old.append_upsert("db", "c", &doc_bytes, 2, null);
+        try old.append_upsert("db", "c", &doc_bytes, 3, null);
         try old.sync();
         try testing.expect(try old.file.length(io) > file_header_len);
     }
@@ -1052,7 +1131,7 @@ test "Log.create discards a leftover file; Log.open keeps it" {
 
         // One short record where three used to be: replay must see only it,
         // proving the old tail is gone rather than merely skipped.
-        try fresh.append_upsert("db", "c", &doc_bytes, 9);
+        try fresh.append_upsert("db", "c", &doc_bytes, 9, null);
         try fresh.sync();
         try testing.expectEqual(try fresh.file.length(io), fresh.end_pos);
     }

@@ -306,8 +306,30 @@ pub const Retry = struct {
     /// transaction number. Records the replay for the reply as it goes.
     fn replay(self: *Retry, i: usize) !?session.Outcome {
         const seen = self.session.recorded(self.id_of(i)) orelse return null;
+        // The statement ran and nothing knows what it answered: a torn commit
+        // took the session record and left the write, and the key on the write
+        // record is what says so. Neither of the two available lies is on offer
+        // -- running it again duplicates a write the client was never told
+        // about, and inventing an `n` reports a number nobody measured -- so the
+        // client is told the history is incomplete, which is what it is.
+        if (seen.incomplete) return error.IncompleteTransactionHistory;
         try self.replayed.append(self.arena, self.id_of(i));
         return seen;
+    }
+
+    /// Publish the statement the next write belongs to, so its log record
+    /// carries the key that makes the two inseparable.
+    ///
+    /// Called at the top of each statement rather than beside each `log_append`:
+    /// one statement can produce several write records (a `multi` update writes
+    /// one per document it changes) and they all belong to it, which is exactly
+    /// what makes replay's rule "the first key for a statement wins" right.
+    fn claim_stmt(self: *Retry, ctx: *Context, i: usize) void {
+        ctx.engine.stmt_key = .{
+            .lsid = self.session.id,
+            .txn = self.session.txn_number,
+            .stmt_id = self.id_of(i),
+        };
     }
 
     fn record(self: *Retry, i: usize, outcome: session.Outcome) void {
@@ -336,6 +358,12 @@ pub const Retry = struct {
 
 pub const ErrorCode = enum(i32) {
     command_not_found = 59,
+    /// mongod's code for a retryable write it can see happened and cannot
+    /// reproduce the answer to -- it raises the same one when an oplog entry
+    /// survives and the pre-image it needs does not. **Not measured here**: no
+    /// probe in this repository has made a real mongod produce it, so the number
+    /// is taken from its source rather than off the wire, and PLAN §6 says so.
+    incomplete_transaction_history = 89,
     bad_value = 2,
     /// 72 is MongoDB's `InvalidOptions`. There is no `InvalidArgument` in its
     /// table at all, so that is the name this used to send.
@@ -1022,6 +1050,11 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     }
 
     const result = cmd.handler(ctx, msg, reply);
+    // The statement key belongs to the handler's writes and to nothing after
+    // them. The `$out`/`$merge` epilogue below writes with no statement of its
+    // own, and a stale key there would file its records under the last
+    // statement of an unrelated batch.
+    ctx.engine.stmt_key = null;
 
     // **An error inside a transaction aborts it**, which is measured and is not
     // a courtesy: mongod answers the *next* operation NoSuchTransaction with a
@@ -1209,6 +1242,17 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
                     ctx.engine.sessions.txn_clear(ctx.io, claim.session);
                 }
             }
+        } else if (err == error.IncompleteTransactionHistory) {
+            // Not transient and deliberately not labelled: a driver must not
+            // retry this, because retrying is the thing that cannot be done
+            // safely. The write happened; only its reply is gone.
+            reply.put_error(
+                @intFromEnum(ErrorCode.incomplete_transaction_history),
+                "IncompleteTransactionHistory",
+                "this retryable write was applied and what it answered was not recorded: " ++
+                    "its session record was lost to a torn commit, so the statement cannot " ++
+                    "be replayed and must not be run again",
+            ) catch {};
         } else {
             failed = err;
             reply.put_error(
@@ -4246,6 +4290,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 inserted += seen.n;
                 continue;
             }
+            r.claim_stmt(ctx, i);
         }
         // Inside a transaction the document is buffered rather than inserted:
         // it becomes visible when `commitTransaction` applies the whole buffer,
@@ -6085,6 +6130,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 try write_errors.append(reply.arena_alloc(), try retry_refusal(reply, si, "multi=true"));
                 continue;
             }
+            r.claim_stmt(ctx, si);
         }
         const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
         // A malformed statement is *this statement's* error: the ones around
@@ -6353,6 +6399,7 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 n_deleted += seen.n;
                 continue;
             }
+            r.claim_stmt(ctx, si);
             // A delete of everything is not idempotent, so it may not be
             // retried, and mongod refuses it *per statement* beside `ok: 1`
             // rather than failing the command -- the rest of the batch lands.
@@ -6451,6 +6498,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     if (ctx.retry) |*r| {
         if (try r.begin(ctx, reply, msg, "findAndModify", 1, 0)) return;
         if (try r.replay(0)) |seen| return replay_find_and_modify(reply, r, seen);
+        r.claim_stmt(ctx, 0);
     }
 
     var diag: update.Diagnostic = .{};

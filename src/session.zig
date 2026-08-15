@@ -93,6 +93,17 @@ pub const Outcome = struct {
     /// Canonical BSON bytes, owned by the table and valid only while the
     /// session is checked out.
     doc: []const u8 = &.{},
+    /// The statement ran, and what it answered is not known.
+    ///
+    /// Only replay produces this, and only from a write record's statement key:
+    /// the key says a statement happened, the session record that carried its
+    /// reply was lost to a torn commit, and no amount of reading the write back
+    /// reconstructs `n` for a multi-document update or the pre-image a
+    /// `findAndModify` returned. A retry must not re-execute -- that is the
+    /// duplicate the key exists to prevent -- and must not invent an answer
+    /// either, so it is told the history is incomplete. mongod answers the same
+    /// way when a retryable write's oplog entry is there and its image is not.
+    incomplete: bool = false,
 };
 
 /// A recorded statement. Offsets into the session's `docs` rather than a slice,
@@ -103,6 +114,11 @@ const Statement = struct {
     n_modified: u32,
     doc_off: u32,
     doc_len: u32,
+    /// See `Outcome.incomplete`. A byte per statement, and it has to live here
+    /// rather than be inferred from `n == 0`: a delete that matched nothing is
+    /// a real, complete outcome with `n: 0`, and answering it as incomplete
+    /// would turn a correct retry into an error.
+    incomplete: bool = false,
 };
 
 pub const Session = struct {
@@ -368,6 +384,7 @@ pub const Session = struct {
             .n = st.n,
             .n_modified = st.n_modified,
             .doc = self.docs.items[st.doc_off..][0..st.doc_len],
+            .incomplete = st.incomplete,
         };
     }
 
@@ -751,6 +768,36 @@ pub const Table = struct {
         self.write(s, stmt_id, outcome);
     }
 
+    /// Note that a statement ran, without knowing what it answered.
+    ///
+    /// Replay's own entry point, and it is the reason `write` cannot simply be
+    /// reused: the write records carrying a statement key come *before* the
+    /// session record that describes the same statements, so replay meets the
+    /// same statement twice and the second time is the authoritative one. An
+    /// entry that is already there wins, complete or not -- a key repeats once
+    /// per write record and a multi-document update emits several.
+    pub fn note_ran(self: *Table, s: *Session, stmt_id: i32) void {
+        if (s.seek(stmt_id).found) return;
+        if (s.statements.items.len >= s.statements.capacity) return;
+        self.write(s, stmt_id, .{ .incomplete = true });
+    }
+
+    /// Replace a provisional entry with the outcome the session record carried.
+    /// Called only by `restore`, and only for a statement `note_ran` left
+    /// behind: the record is the truth and the key was a placeholder for it.
+    pub fn supersede(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
+        const hit = s.seek(stmt_id);
+        if (hit.found) {
+            // Already complete: the first writer wins, as it always has.
+            if (!s.statements.items[hit.at].incomplete) return;
+            // A provisional entry holds a slot and no document bytes, so
+            // removing it gives the slot straight back to the write below and
+            // the room accounting does not move.
+            _ = s.statements.orderedRemove(hit.at);
+        }
+        self.write(s, stmt_id, outcome);
+    }
+
     /// The body of `record`, without the check-out assertion, so `restore` can
     /// use it during an open when nothing is checked out at all.
     fn write(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
@@ -772,6 +819,7 @@ pub const Table = struct {
             .n_modified = outcome.n_modified,
             .doc_off = off,
             .doc_len = @intCast(outcome.doc.len),
+            .incomplete = outcome.incomplete,
         });
         // Capacity cannot have moved -- both appends were assume-capacity -- so
         // the budget the table thinks this session holds is still the truth.
@@ -837,9 +885,35 @@ pub const Table = struct {
             // A log record may repeat what the catalog section already held --
             // the checkpoint and the record it overlaps are both truthful. The
             // first writer wins, which is the same statement either way.
-            if (s.seek(st.stmt_id).found) continue;
-            self.write(s, st.stmt_id, st.outcome);
+            //
+            // With one exception, and it is what the statement keys are for: a
+            // provisional entry left by `note_ran` says only that the statement
+            // ran, so a record that says what it *answered* replaces it. The two
+            // do not disagree, one of them simply knows more.
+            self.supersede(s, st.stmt_id, st.outcome);
         }
+    }
+
+    /// `note_ran` for replay, which has no session checked out and only the raw
+    /// key off a write record. Takes the lock and the room itself, so
+    /// `apply_record` stays a one-liner.
+    ///
+    /// A key below the session's known transaction number is dropped rather than
+    /// noted, which is `restore`'s rule and for the same reason: history that a
+    /// newer transaction already superseded is history, not a statement anybody
+    /// can retry.
+    pub fn note_ran_replay(self: *Table, io: std.Io, id: Id, txn: i64, stmt_id: i32) CheckoutError!void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const s = try self.entry(id, txn, 0);
+        assert_msg(!s.busy, "a statement key was noted while a command held the session");
+        if (txn < s.txn_number) return;
+        if (txn > s.txn_number) {
+            s.forget();
+            s.txn_number = txn;
+        }
+        try self.take_room(s, 1, 0);
+        self.note_ran(s, stmt_id);
     }
 
     /// Every live session, for a checkpoint to write out. Caller holds the

@@ -784,6 +784,22 @@ pub const Engine = struct {
     /// Written only under the lock it describes, so a stale `true` cannot be
     /// observed: the store to `false` happens before the unlock.
     catalog_exclusive: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The retryable statement the write in flight belongs to, or null.
+    ///
+    /// Ambient rather than a parameter, and the reason is where the two facts
+    /// live: the statement id belongs to the *command* layer, which loops over
+    /// a batch, and `log_append` is four calls deep inside the engine's write
+    /// path. Threading it through `upsert`, `remove`, `replace`,
+    /// `update_in_place` and their callers would put a parameter nothing else
+    /// reads on a dozen signatures.
+    ///
+    /// Safe as ambient state for the same reason `last_write_seq` is: a write
+    /// command holds its collection lock exclusively for its whole duration, so
+    /// there is exactly one write in flight per collection and the key is set
+    /// immediately before the write it describes. `Command.claim_stmt` is the
+    /// only setter and it clears on the way out, so a write outside a retryable
+    /// statement cannot inherit the last one's key.
+    stmt_key: ?storage.StmtKey = null,
     /// This engine has exactly one fiber and no server in front of it, so the
     /// maps cannot be read while they are being mutated and the assertions
     /// above are satisfied without a lock.
@@ -1645,8 +1661,8 @@ pub const Engine = struct {
         // backwards on the retry.
         _ = self.clock.tick(self.io, wall_secs(self.io));
         switch (kind) {
-            .upsert => try self.log.append_upsert(db, coll, doc, self.seq),
-            .delete => try self.log.append_delete(db, coll, doc, self.seq),
+            .upsert => try self.log.append_upsert(db, coll, doc, self.seq, self.stmt_key),
+            .delete => try self.log.append_delete(db, coll, doc, self.seq, self.stmt_key),
             .index_create => try self.log.append_index_create(db, coll, doc, self.seq),
             .index_drop => try self.log.append_index_drop(db, coll, doc, self.seq),
             .session => try self.log.append_session(doc, self.seq),
@@ -4053,6 +4069,27 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         self.gpa.destroy(doc);
     }
 
+    // **The statement key, before anything else this record does.** It says a
+    // retryable statement ran, and it is on the write record itself precisely so
+    // that it cannot be separated from the write by a torn commit: the session
+    // record describing the same statement is appended after the writes and can
+    // be in a block that never reached disk. What is noted here is only that the
+    // statement happened -- the record, when it survived, arrives later in the
+    // replay and replaces this with what the statement answered.
+    //
+    // Never a reason to refuse the open: a key that cannot be noted means a
+    // retry of that statement runs a second time, which is exactly the state
+    // this whole mechanism improves on and not a worse one.
+    if (record.stmt_key) |key| {
+        self.sessions.note_ran_replay(self.io, key.lsid, key.txn, key.stmt_id) catch |err| {
+            std.debug.print(
+                "multiforadb: WARNING: a retryable write's statement key could not be " ++
+                    "noted ({s}); a retry of it will run a second time\n",
+                .{@errorName(err)},
+            );
+        };
+    }
+
     // A session record names no collection -- a session spans them -- so it is
     // answered before the namespace is resolved, or replay would create a
     // collection named "" for every retryable write ever made.
@@ -4395,6 +4432,81 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
 
 fn now_ms_for_test(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+test "a torn commit leaves the statement known, because the key is on the write" {
+    // PLAN §6's torn-commit row. The session record is appended *after* the
+    // writes it describes, so a command whose records span more than one block
+    // can lose the record and keep the writes -- and a retry then re-executes a
+    // write the client was never told about. The key on the write record is what
+    // makes the two inseparable.
+    //
+    // Staged at the log rather than by crashing a server: the tear is "the
+    // session record never reached disk", and truncating the log after the write
+    // and before the record *is* that state, exactly and every time.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/torn.log", .{tmp.sub_path});
+    defer gpa.free(path);
+
+    const lsid: session.Id = @splat(7);
+    var torn_at: u64 = 0;
+
+    {
+        var engine = try Engine.open_single_fiber(gpa, io, path);
+        defer engine.deinit();
+        var gen = bson.ObjectIdGen.init(io);
+        engine.stmt_key = .{ .lsid = lsid, .txn = 1, .stmt_id = 0 };
+        const doc = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "v", .value = .{ .int32 = 42 } },
+        } };
+        try engine.insert("t", "c", &doc, &gen);
+        engine.stmt_key = null;
+        try engine.commit();
+        // Everything up to here is durable. The session record is what the
+        // tear takes.
+        torn_at = engine.log.end_pos;
+        try engine.log_session(lsid, 1, 0, &.{.{ .stmt_id = 0, .outcome = .{ .n = 1 } }});
+        try engine.commit();
+    }
+
+    // The whole record, present: the retry replays the answer it recorded.
+    {
+        var engine = try Engine.open_single_fiber(gpa, io, path);
+        defer engine.deinit();
+        const s = try engine.sessions.checkout(io, lsid, 1, 0);
+        defer engine.sessions.checkin(io, s, 0);
+        const seen = s.recorded(0) orelse return error.TestExpectedRecord;
+        try std.testing.expect(!seen.incomplete);
+        try std.testing.expectEqual(@as(u32, 1), seen.n);
+    }
+
+    // Now tear it: the writes are durable, the session record is not.
+    {
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setLength(io, torn_at);
+    }
+
+    {
+        var engine = try Engine.open_single_fiber(gpa, io, path);
+        defer engine.deinit();
+        // The write survived, which is the half that makes a re-execution a
+        // duplicate rather than a repair.
+        const coll = engine.get_collection("t", "c") orelse return error.TestExpectedCollection;
+        try std.testing.expectEqual(@as(u64, 1), coll.doc_count);
+        const s = try engine.sessions.checkout(io, lsid, 1, 0);
+        defer engine.sessions.checkin(io, s, 0);
+        // And the statement is known to have run. Without the key on the write
+        // record there is nothing here at all, and the retry runs again.
+        const seen = s.recorded(0) orelse return error.TestExpectedRecord;
+        try std.testing.expect(seen.incomplete);
+    }
 }
 
 test "a user survives a reopen, and a drop survives it too" {

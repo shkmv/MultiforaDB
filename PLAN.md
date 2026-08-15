@@ -1116,7 +1116,47 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   refusal above said is still true of `atClusterTime`, which is a snapshot at an
   instant the client names and stays refused. Anything in this file still
   reading "the four deliberate reds" predates that and is wrong.
-- **A torn commit can leave a retryable write applied but not recorded.** The
+- ~~**A torn commit can leave a retryable write applied but not recorded.**~~
+  **Closed.** The statement key is on the write record now, which is what the
+  row asked for and what mongod's oplog carries for the same reason. What the
+  design settled that the row did not say:
+
+  - **The trailer goes after the document, and that is what makes it a
+    compatible change in both directions.** `bson.Document.parse` reads its
+    length prefix and ignores trailing bytes, so a reader that knows nothing
+    about the key parses exactly the record it always did -- no file version
+    bump, no refusing an older log, nothing to migrate. A header bit that was
+    reserved and zero in every record ever written says whether the trailer is
+    there. 28 bytes: lsid, `txnNumber`, `stmtId`.
+  - **The key is the identity and not the outcome, and that decides what a retry
+    is told.** A statement can produce several write records -- a `multi` update
+    writes one per document it changed -- so summing per-record outcomes gives
+    `nModified` and cannot give `n`, which counts documents that matched and did
+    not change. And a `findAndModify`'s pre-image fits in no trailer. So replay
+    notes only that the statement *ran*, and a retry of it answers
+    **IncompleteTransactionHistory** rather than re-executing (a duplicate the
+    client never asked for) or inventing an `n` (a number nobody measured).
+    mongod answers the same way when an oplog entry survives and its image does
+    not. **The code, 89, is taken from mongod's source rather than off the
+    wire** -- no probe here has made a real mongod produce it -- which is the
+    one thing in this row still owed a measurement.
+  - **The session record still wins.** It is appended after the writes, so
+    replay meets the key first and the record second; `supersede` replaces the
+    provisional entry with the outcome. The two never disagree, one of them
+    simply knows more.
+  - **The key is ambient on the engine rather than a parameter.** The statement
+    id belongs to the command layer, which loops over a batch; `log_append` is
+    four calls deep in the write path. `Engine.stmt_key` is set per statement and
+    cleared where the handler returns, which is also what stops the `$out`
+    epilogue -- a write with no statement of its own -- inheriting the last one.
+
+  Staged in a test rather than by crashing a server: the tear *is* "the session
+  record never reached disk", and truncating the log after the write and before
+  the record is that state exactly and every time. Mutation-checked twice --
+  drop the key from the write record, and drop `supersede` -- and each reds on
+  its own. The original text of this row:
+
+  **A torn commit can leave a retryable write applied but not recorded.** The
   session record is appended after the writes it describes and lands in the same
   fsync, so the only exposure is a command whose records span more than one
   256 KiB log block *and* a crash inside its own commit: the earlier block is
