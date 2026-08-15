@@ -1646,9 +1646,44 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   pinned corpus, and the corpora that now cover them are the ones this
   repository writes itself.
 
+- **`$expr` is implemented**, on the conjunctive spine of a filter: the top
+  level and any `$and` under it, at any depth. Both are conjunctions, so a
+  clause lifted out of one still has to hold. `$or` and `$nor` are **not** on
+  the spine and a `$expr` inside one is still refused -- lifting a clause out of
+  a disjunction turns "either" into "both", which is a wrong answer where a
+  refusal is not. mongod accepts it there; the divergence is deliberate and
+  visible.
+
+  Seventeen shapes compared against mongod 8.3.7 and identical on every one:
+  the comparison operators, truthiness (`{$expr: ""}` matches everything and
+  `{$expr: 0}` nothing), `$and`/`$not`, `$$ROOT` and `$$ROOT.path`, `$expr`
+  beside an ordinary field, a `$expr` nested two `$and`s deep, and a missing
+  field against null. The eighteenth is the `$or` refusal above.
+
+  Three things the implementation had to settle:
+  - **Where it is compiled.** `refuse_filter` is the one gate every command that
+    takes a filter already passes through, so the compile happens there and no
+    handler has to remember. The `$expr` is *removed* from the filter it was
+    compiled out of rather than left for the matcher to ignore -- ignoring is a
+    line cheaper and answers "matched everything" the day a reader forgets.
+  - **`$$ROOT`** compiles to the empty path, which `stream_path` reads as the
+    document itself. Any other `$$NAME` is `Location17276` "Use of undefined
+    variable", where it used to become a field literally named `$NAME`.
+  - **An expression that fails fails the command**, and does not quietly exclude
+    the document. Measured: mongod errors on `{$expr: {$eq: [{$add: ["$a",
+    "$b"]}, 10]}}` over a collection holding a string, rather than answering the
+    documents that happened to evaluate.
+
+- **The arithmetic refusals do not match, and that is its own row.** Measured
+  beside `$expr`: `{$add: ["$a", "$b"]}` over strings answers `14` and "Executor
+  error during aggregate command on namespace: <ns> :: caused by :: $add only
+  supports numeric or date types, not string" on mongod, and `7157723` with this
+  server's own sentence here. It predates `$expr` and reaches every arithmetic
+  operator; the sentences want measuring one by one.
+
 - **What is still refused rather than answered in a filter**, and therefore
   what a client sees as an error where mongod returns documents: the `$bits*`
-  family, `$expr`, `$where`, `$text`, `$jsonSchema`, the geo family,
+  family, `$where`, `$text`, `$jsonSchema`, the geo family,
   `$alwaysTrue`/`$alwaysFalse`, `$rand`, `$sampleRate`. `$type` and `$mod` used
   to head this list — they were the two a real client actually sends — and the
   entry above is where they landed; the rest are features. The list is

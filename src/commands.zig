@@ -100,6 +100,19 @@ pub const Context = struct {
     /// written, and on a replica set that is false.
     ///
     /// Cleared at the top of every dispatch, like `pending_write` and `retry`.
+    /// The `$expr` clauses of the filter this command is running, compiled once
+    /// and applied to every candidate document.
+    ///
+    /// On the context for the reason `pending_write` is: the filter is validated
+    /// in one place (`refuse_filter`, which every command that takes one calls)
+    /// and applied in six, and a command that had to remember to carry them
+    /// between the two would eventually not. Cleared at the top of dispatch.
+    ///
+    /// A `$expr` is *removed* from the filter it was compiled out of rather than
+    /// left for the matcher to ignore. Ignoring is one line cheaper and it is the
+    /// shape that answers "matched everything" when a later reader forgets --
+    /// which is the class of wrong answer amendment A6 is about.
+    exprs: []const Expr = &.{},
     write_concern_error: ?WriteConcernError = null,
     /// The replica set this server calls itself a member of, or null to keep
     /// calling itself a standalone.
@@ -358,6 +371,9 @@ pub const Retry = struct {
 
 pub const ErrorCode = enum(i32) {
     command_not_found = 59,
+    /// An expression naming a variable nothing bound. A Location code, so its
+    /// name is its number.
+    location_17276 = 17276,
     /// `distinct`'s answer past 16 MB. A Location code, so its name is its
     /// number; measured against mongod 8.3.7 with 20 MB of distinct values.
     distinct_too_big = 17217,
@@ -980,6 +996,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // Nothing carries over: a handler that errors before it sets one must not
     // leave the previous command's write to be applied below.
     ctx.pending_write = null;
+    ctx.exprs = &.{};
 
     // A retryable write claims its session here, before any lock: the descent
     // is session -> catalog -> collection -> log. The claim is also what makes
@@ -3043,7 +3060,10 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     };
     // Judged by the same rules a `find` filter is, so `{$nosuch: 1}` in it is
     // refused with the same sentence rather than quietly matching nothing.
-    if (filter) |f| if (try refuse_filter(reply, f)) return;
+    if (filter) |f| {
+        var pairs = f;
+        if (try refuse_filter_ctx(ctx, reply, &pairs)) return;
+    }
 
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer names.deinit(ctx.gpa);
@@ -4497,14 +4517,14 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // divergence since M4: this answered BadValue where mongod defaults it. It
     // surfaced through the transaction suite, which sends `find` without one.
     // A `filter` that is present and not a document is still an error.
-    const filter = if (msg.body.get("filter")) |f| doc_arg(f) orelse {
+    var filter = if (msg.body.get("filter")) |f| doc_arg(f) orelse {
         // TypeMismatch, not BadValue, and the field path is the IDL request
         // type's -- `find` names `FindCommandRequest` where every other command
         // names itself, which this file already reproduces for `readConcern`.
         // The other half of the same PLAN §6 row.
         return wrong_type_dynamic(reply, "FindCommandRequest.filter", f, "object");
     } else &.{};
-    if (try refuse_filter(reply, filter)) return;
+    if (try refuse_filter_ctx(ctx, reply, &filter)) return;
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const proj_pairs = doc_arg(msg.body.get("projection"));
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
@@ -5127,7 +5147,7 @@ fn transaction_view(
     // transaction changed out of the filter is not in its own view of it.
     var w: usize = 0;
     for (out.items) |d| {
-        if (!try query.matches_bytes(ctx.gpa, filter, d.bytes)) continue;
+        if (!try doc_matches(ctx, filter, d.bytes)) continue;
         out.items[w] = d;
         w += 1;
     }
@@ -5300,7 +5320,7 @@ fn scan_planned(
     }
 
     while (cands.next()) |off| {
-        if (!try query.matches_bytes(ctx.gpa, filter, coll.doc_bytes(off))) continue;
+        if (!try doc_matches(ctx, filter, coll.doc_bytes(off))) continue;
         if (out) |list| try list.append(ctx.gpa, off);
         n += 1;
         if (lim != 0 and n >= lim) break;
@@ -5425,7 +5445,7 @@ fn peek_bytes(
                         }
                     }
                 }
-                if (try query.matches_bytes(ctx.gpa, filter, bytes)) return bytes;
+                if (try doc_matches(ctx, filter, bytes)) return bytes;
                 o.next += 1;
             }
             return null;
@@ -5436,7 +5456,7 @@ fn peek_bytes(
             if (sc.pending) |p| return c.doc_bytes(p.off);
             while (sc.next()) |p| {
                 const bytes = c.doc_bytes(p.off);
-                if (!try query.matches_bytes(ctx.gpa, filter, bytes)) {
+                if (!try doc_matches(ctx, filter, bytes)) {
                     // A candidate the filter rejects is still progress: the
                     // anchor must move past it, or a resume would walk it again.
                     feed.source.stream.advance(p.key, p.off, p.leaf, p.slot);
@@ -5934,8 +5954,8 @@ fn run_change_stream(
         }
         const name = stage[0].key;
         if (std.mem.eql(u8, name, "$match")) {
-            const f = doc_arg(stage[0].value) orelse return bad_value(reply, "$match requires a document");
-            if (try refuse_filter(reply, f)) return;
+            var f = doc_arg(stage[0].value) orelse return bad_value(reply, "$match requires a document");
+            if (try refuse_filter_ctx(ctx, reply, &f)) return;
             post_filter = f;
         } else if (std.mem.eql(u8, name, "$project")) {
             post_proj = doc_arg(stage[0].value) orelse
@@ -6171,13 +6191,13 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
             r.claim_stmt(ctx, si);
         }
-        const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
+        var q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
         // A malformed statement is *this statement's* error: the ones around
         // it still run, and under `ordered: false` so do the ones after it.
         // Answering a command error instead lost the good statements too.
         {
             const mark = reply.pairs.items.len;
-            if (try refuse_filter(reply, q)) {
+            if (try refuse_filter_ctx(ctx, reply, &q)) {
                 try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
                 if (ordered) break;
                 continue;
@@ -6422,10 +6442,10 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // Group commit for multi-document deletes: one fsync per command, issued
     // by the dispatch epilogue once the collection lock is released.
     for (specs, 0..) |*spec, si| {
-        const q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
+        var q = doc_arg(spec.get("q")) orelse return bad_value(reply, "delete spec requires q");
         {
             const mark = reply.pairs.items.len;
-            if (try refuse_filter(reply, q)) {
+            if (try refuse_filter_ctx(ctx, reply, &q)) {
                 try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
                 if (ordered) break;
                 continue;
@@ -6519,8 +6539,8 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     const db_name = msg.db_name() orelse return invalid_arg(reply, "findAndModify requires $db");
     const coll_name = str_arg(msg.body.get("findAndModify")) orelse return bad_value(reply, "findAndModify requires a collection name");
 
-    const q = doc_arg(msg.body.get("query")) orelse &.{};
-    if (try refuse_filter(reply, q)) return;
+    var q = doc_arg(msg.body.get("query")) orelse &.{};
+    if (try refuse_filter_ctx(ctx, reply, &q)) return;
     const sort_keys = try parse_sort_keys(reply, msg.body.get("sort"));
     const remove = bool_arg(msg.body.get("remove")) orelse false;
     const do_update = msg.body.get("update") != null;
@@ -6737,8 +6757,8 @@ fn replay_find_and_modify(reply: *wire.Reply, r: *Retry, seen: session.Outcome) 
 fn cmd_count(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "count requires $db");
     const coll_name = str_arg(msg.body.get("count")) orelse return bad_value(reply, "count requires a collection name");
-    const q = doc_arg(msg.body.get("query")) orelse &.{};
-    if (try refuse_filter(reply, q)) return;
+    var q = doc_arg(msg.body.get("query")) orelse &.{};
+    if (try refuse_filter_ctx(ctx, reply, &q)) return;
     // `count` takes skip and limit like `find` does, and ignoring them was a
     // silent wrong answer for `countDocuments(f, {limit})`.
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
@@ -6798,12 +6818,12 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // not a document is a TypeMismatch, which is stricter than `count` is
     // about its own `query`, because mongod parses this one through its IDL.
     const query_value: bson.Value = msg.body.get("query") orelse .null;
-    const filter: []const bson.Pair = switch (query_value) {
+    var filter: []const bson.Pair = switch (query_value) {
         .doc => |pairs| pairs,
         .null => &.{},
         else => return distinct_wrong_type(reply, "query", query_value, "object"),
     };
-    if (try refuse_filter(reply, filter)) return;
+    if (try refuse_filter_ctx(ctx, reply, &filter)) return;
 
     // An absent collection -- or database -- is an empty set, not an error.
     // Measured, and the same answer `aggregate` gives.
@@ -6991,8 +7011,9 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // below that judges one, so it judges its own -- countDocuments() is
         // how a driver spells `count`, and a `$bogus` in it must not be the
         // one shape that still answers zero.
-        if (try refuse_filter(reply, shape.filter)) return;
-        const n = try scan_matching(ctx, db_name, coll_name, shape.filter, 0, null);
+        var shape_filter = shape.filter;
+        if (try refuse_filter_ctx(ctx, reply, &shape_filter)) return;
+        const n = try scan_matching(ctx, db_name, coll_name, shape_filter, 0, null);
         // No documents means no groups at all, not a group holding zero —
         // same as the general path, which builds groups per document.
         var docs: []const *const bson.Document = &.{};
@@ -7112,8 +7133,8 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // collection and would replace the stage's document with the documents
         // it was reporting on.
     } else if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len > 0 and std.mem.eql(u8, stages[0].doc[0].key, "$match")) {
-        const filter = doc_arg(stages[0].doc[0].value) orelse return bad_value(reply, "$match requires a document");
-        if (try refuse_filter(reply, filter)) return;
+        var filter = doc_arg(stages[0].doc[0].value) orelse return bad_value(reply, "$match requires a document");
+        if (try refuse_filter_ctx(ctx, reply, &filter)) return;
         _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
         // Kept for the transaction path below: the stage is gone from the
         // pipeline, so a buffered document would never be filtered by it, and
@@ -7156,13 +7177,13 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (stage.len == 0) continue;
         const stage_name = stage[0].key;
         if (std.mem.eql(u8, stage_name, "$match")) {
-            const filter = doc_arg(stage[0].value) orelse return bad_value(reply, "$match requires a document");
-            if (try refuse_filter(reply, filter)) return;
+            var filter = doc_arg(stage[0].value) orelse return bad_value(reply, "$match requires a document");
+            if (try refuse_filter_ctx(ctx, reply, &filter)) return;
             if (!in_trees) {
                 var kept: std.ArrayListUnmanaged(u64) = .empty;
                 defer kept.deinit(ctx.gpa);
                 for (offs.items[start..end]) |off| {
-                    if (try query.matches_bytes(ctx.gpa, filter, coll.doc_bytes(off))) {
+                    if (try doc_matches(ctx, filter, coll.doc_bytes(off))) {
                         try kept.append(ctx.gpa, off);
                     }
                 }
@@ -7694,11 +7715,17 @@ fn apply_pending_write(ctx: *Context, pending: PendingWrite) !void {
 const Stream = union(enum) {
     offsets: []const u64,
     docs: []const *const bson.Document,
+    /// Raw documents the caller already holds. Added for `$expr`, which
+    /// evaluates an aggregation expression against the document a *filter* is
+    /// being matched against -- there is no slab offset there and no
+    /// materialized tree, only bytes.
+    bytes: []const []const u8,
 
     fn len(self: Stream) usize {
         return switch (self) {
             .offsets => |o| o.len,
             .docs => |d| d.len,
+            .bytes => |b| b.len,
         };
     }
 };
@@ -7731,9 +7758,18 @@ fn stream_path(
     i: usize,
     path: []const u8,
 ) !?bson.Value {
+    // The empty path is the document itself, which is what `$$ROOT` compiles to.
+    if (path.len == 0) {
+        return switch (src) {
+            .offsets => |o| bson.Value{ .doc = try bson.spine(gpa, coll.?.doc_bytes(o[i])) },
+            .docs => |d| bson.Value{ .doc = d[i].pairs },
+            .bytes => |b| bson.Value{ .doc = try bson.spine(gpa, b[i]) },
+        };
+    }
     return switch (src) {
         .offsets => |o| try query_path_value_bytes(gpa, coll.?.doc_bytes(o[i]), path),
         .docs => |d| path_in_pairs(d[i].pairs, path),
+        .bytes => |b| try query_path_value_bytes(gpa, b[i], path),
     };
 }
 
@@ -7842,6 +7878,30 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
         .string => |str| {
             // "$x" is a path; "x" is the string itself. The one place that
             // distinction is made, where it used to be open-coded per use.
+            //
+            // `$$NAME` is a *variable*, and the only one this server binds is
+            // `$$ROOT` -- the document itself, which is what `$expr` and a
+            // `$lookup`'s `let` reach for. `$$ROOT` alone is the whole document
+            // and `$$ROOT.a.b` is a path into it, which for a top-level document
+            // is the same thing as `$a.b`; the compiler rewrites it to that
+            // rather than teaching the evaluator a second addressing mode.
+            // Anything else `$$`-prefixed is refused rather than read as a
+            // field named `$NAME`, which is what it used to become.
+            if (str.len > 1 and str[0] == '$' and str[1] == '$') {
+                const name = str[2..];
+                if (std.mem.eql(u8, name, "ROOT")) return Expr{ .path = "" };
+                if (std.mem.startsWith(u8, name, "ROOT.")) return Expr{ .path = name["ROOT.".len..] };
+                try reply.put_error(
+                    @intFromEnum(ErrorCode.location_17276),
+                    "Location17276",
+                    try std.fmt.allocPrint(
+                        reply.arena_alloc(),
+                        "Use of undefined variable: {s}",
+                        .{name},
+                    ),
+                );
+                return null;
+            }
             if (str.len > 0 and str[0] == '$') return Expr{ .path = str[1..] };
             return Expr{ .constant = v };
         },
@@ -8497,9 +8557,30 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     }
 }
 
+/// `doc_matches` for a materialized document, which is what a pipeline stage
+/// past the first one holds. Same two halves in the same order.
+fn doc_matches_tree(ctx: *Context, filter: []const bson.Pair, doc: *const bson.Document) !bool {
+    if (!try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = filter }, doc)) return false;
+    if (ctx.exprs.len == 0) return true;
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const one = [_]*const bson.Document{doc};
+    const ec = EvalCtx{ .arena = arena.allocator(), .coll = null, .src = .{ .docs = &one }, .i = 0 };
+    for (ctx.exprs) |e| {
+        if (!expr_truthy(try eval_expr(ec, e))) return false;
+    }
+    return true;
+}
+
 /// MongoDB's truthiness: false, null, absent and any numeric zero are false,
 /// and everything else -- including a negative number and an empty string --
 /// is true.
+///
+/// Re-measured on 8.3.7 through `$expr` with a literal filter, which is the one
+/// place a client can see this rule directly: `{$expr: false}`, `{$expr: 0}` and
+/// `{$expr: null}` match nothing; `{$expr: true}`, `{$expr: 1}` and
+/// `{$expr: ""}` match everything. The empty string is the one a reader guesses
+/// wrong.
 fn expr_truthy(v: ?bson.Value) bool {
     return switch (v orelse return false) {
         .bool => |b| b,
@@ -8792,14 +8873,14 @@ fn run_facet_pipeline(
         if (stage.len == 0) continue;
         const name = stage[0].key;
         if (std.mem.eql(u8, name, "$match")) {
-            const filter = doc_arg(stage[0].value) orelse {
+            var filter = doc_arg(stage[0].value) orelse {
                 try bad_value(reply, "$match requires a document");
                 return null;
             };
-            if (try refuse_filter(reply, filter)) return null;
+            if (try refuse_filter_ctx(ctx, reply, &filter)) return null;
             var kept: std.ArrayListUnmanaged(*const bson.Document) = .empty;
             for (docs.items) |d| {
-                if (try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = filter }, d)) {
+                if (try doc_matches_tree(ctx, filter, d)) {
                     try kept.append(arena, d);
                 }
             }
@@ -10208,6 +10289,93 @@ fn refuse_filter(reply: *wire.Reply, filter: []const bson.Pair) !bool {
         },
     };
     return false;
+}
+
+/// `refuse_filter`, plus taking `$expr` out of the filter and compiling it.
+///
+/// **Every command that takes a filter calls this**, which is what makes `$expr`
+/// work everywhere rather than in the handlers somebody remembered. The filter
+/// is rewritten in place with its `$expr` clauses removed, and the compiled
+/// expressions go on the context for `doc_matches` to apply.
+///
+/// Only the **top level** is supported. mongod accepts a `$expr` inside `$or`
+/// and `$nor` too; this refuses it there, because those are disjunctions and a
+/// clause pulled out of one changes what the filter means. That is a divergence
+/// and it is a refusal rather than a wrong answer -- PLAN §6 carries it.
+fn refuse_filter_ctx(ctx: *Context, reply: *wire.Reply, filter: *[]const bson.Pair) !bool {
+    var exprs: std.ArrayListUnmanaged(Expr) = .empty;
+    const arena = reply.arena_alloc();
+    const kept = (try extract_exprs(reply, arena, filter.*, &exprs)) orelse return true;
+    if (exprs.items.len > 0) {
+        ctx.exprs = exprs.items;
+        filter.* = kept;
+    }
+    // Anything left is judged as before -- and `query.validate_filter` still
+    // refuses a `$expr` it meets anywhere else, which is now exactly the nested
+    // case this function does not handle.
+    return refuse_filter(reply, filter.*);
+}
+
+/// Take every `$expr` out of a filter's conjunctive spine, compiling as it goes,
+/// and answer what is left. Null means the compile refused and the reply says so.
+///
+/// **The spine is the top level and any `$and` under it, at any depth.** Both
+/// are conjunctions, so a clause lifted out of one still has to hold and the
+/// filter means the same thing without it. `$or` and `$nor` are not on the
+/// spine and are left alone -- a clause pulled out of a disjunction would turn
+/// "either of these" into "both", which is why `$expr` inside one is still
+/// refused by `query.validate_filter` rather than quietly hoisted.
+///
+/// A `$and` that gives up all its clauses disappears; one that gives up some
+/// keeps the rest. An emptied `$and` left behind would be an empty conjunction,
+/// which is true -- harmless here and confusing to read in a debugger.
+fn extract_exprs(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    filter: []const bson.Pair,
+    out: *std.ArrayListUnmanaged(Expr),
+) !?[]const bson.Pair {
+    var kept: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    for (filter) |p| {
+        if (std.mem.eql(u8, p.key, "$expr")) {
+            const compiled = (try compile_expr(reply, arena, p.value, "$expr")) orelse return null;
+            try out.append(arena, compiled);
+            continue;
+        }
+        if (std.mem.eql(u8, p.key, "$and") and p.value == .array) {
+            var clauses: std.ArrayListUnmanaged(bson.Value) = .empty;
+            for (p.value.array) |clause| {
+                if (clause != .doc) {
+                    try clauses.append(arena, clause);
+                    continue;
+                }
+                const rest = (try extract_exprs(reply, arena, clause.doc, out)) orelse return null;
+                if (rest.len > 0) try clauses.append(arena, .{ .doc = rest });
+            }
+            if (clauses.items.len > 0) {
+                try kept.append(arena, .{ .key = p.key, .value = .{ .array = clauses.items } });
+            }
+            continue;
+        }
+        try kept.append(arena, p);
+    }
+    return kept.items;
+}
+
+/// A document matched: the filter's own clauses, then every `$expr` the command
+/// carries. Both, always -- which is the whole reason this is a function and not
+/// a `query.matches_bytes` call at six sites.
+fn doc_matches(ctx: *Context, filter: []const bson.Pair, bytes: []const u8) !bool {
+    if (!try query.matches_bytes(ctx.gpa, filter, bytes)) return false;
+    if (ctx.exprs.len == 0) return true;
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const one = [_][]const u8{bytes};
+    const ec = EvalCtx{ .arena = arena.allocator(), .coll = null, .src = .{ .bytes = &one }, .i = 0 };
+    for (ctx.exprs) |e| {
+        if (!expr_truthy(try eval_expr(ec, e))) return false;
+    }
+    return true;
 }
 
 /// One statement's refusal, moved out of the reply and into a `writeErrors`

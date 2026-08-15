@@ -89,6 +89,11 @@ const max_filter_depth = 32;
 /// Operators mongod implements at the top level of a filter and this server
 /// does not. Named rather than lumped in with the unknowns because the
 /// difference is real: a client using one of these wrote valid MongoDB.
+/// `$expr` is *not* here any more: it is compiled out of the filter by
+/// `commands.refuse_filter_ctx` before this validation runs, so one that reaches
+/// this list is one that was nested where the extraction could not reach --
+/// inside `$or` or `$nor`, where a clause pulled out would change what the
+/// filter means. That refusal is real and narrower than the old blanket one.
 const unsupported_top_level = [_][]const u8{
     "$expr", "$where", "$text", "$jsonSchema", "$sampleRate", "$alwaysTrue", "$alwaysFalse",
 };
