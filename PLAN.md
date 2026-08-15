@@ -1986,13 +1986,19 @@ was written — §3's gate column and the corpus READMEs are the current ones.
     segment addresses one element rather than distributing and past the end is
     missing. Mutation-checked in both walkers separately.
 
-    **And the fix's own measurement found a narrower gap, which is now this
-    row.** `{"a.b": null}` against `{a: [{b: 1}, {}]}` matches on mongod — the
-    second element is missing `b` — and does not here, because the first
-    element yields a value and `path_absent` is never consulted. Closing it
-    means substituting per element rather than per path, which is the collector
-    change this row originally proposed; it was not a regression and is not
-    worth that walk on its own.
+    ~~**And the fix's own measurement found a narrower gap.** `{"a.b": null}`
+    against `{a: [{b: 1}, {}]}` matches on mongod and does not here, because the
+    first element yields a value and `path_absent` is never consulted.~~
+    **Measured and closed.** The inference was right -- mongod 8.3.7 answers
+    `[1, 3, 5, 7]` where this answered `[1, 3, 7]` -- and the fix is not the
+    per-element collector the row feared. The missing null is **added** to what
+    the path yielded instead of substituted for nothing, by running the operator
+    twice (once over the values, once over a lone null) and combining: `.any` for
+    `$eq`/`$in`/the inequalities, `.all` for `$ne`/`$nin`, because the negations
+    have to hold for every candidate. No allocation, and the second walk is asked
+    only for a **dotted** path -- a single segment cannot distribute, so the
+    common case pays nothing. Six queries over eight documents, identical on both
+    servers.
   - **A key-pattern direction may be any non-zero, non-NaN number.** mongod
     accepts `{a: 2}` and `{a: -0.5}`, takes the sign as the direction and
     echoes the value back verbatim from `listIndexes`; `{a: 0}` and `{a: NaN}`

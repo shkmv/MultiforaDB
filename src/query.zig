@@ -438,9 +438,13 @@ fn field_matches(
     defer candidates.deinit(alloc);
     try collect_values(alloc, doc.pairs, path, &candidates, 0);
     try expand_arrays(alloc, &candidates);
-    // Only asked when nothing was collected, which is the only case it can
-    // change: a path that yielded values is present by construction.
-    const absent = candidates.items.len == 0 and path_absent(doc.pairs, path, 0);
+    // A dotted path is asked either way: it can distribute over an array where
+    // one element answers and another is missing, and then "nothing was
+    // collected" is false and the null is still owed. A single-segment path
+    // cannot distribute, so for it the empty case is still the only one that can
+    // change -- which is what keeps the second walk off the common path.
+    const absent = (candidates.items.len == 0 or dotted(path)) and
+        path_absent(doc.pairs, path, 0);
     return apply_expected(gpa, expected, candidates.items, absent);
 }
 
@@ -463,7 +467,8 @@ fn field_matches_bytes(
     var candidates: std.ArrayListUnmanaged(bson.Value) = .empty;
     try collect_values_bytes(alloc, bytes, path, &candidates, 0);
     try expand_arrays(alloc, &candidates);
-    const absent = candidates.items.len == 0 and path_absent_bytes(bytes, path, 0);
+    const absent = (candidates.items.len == 0 or dotted(path)) and
+        path_absent_bytes(bytes, path, 0);
     return apply_expected(gpa, expected, candidates.items, absent);
 }
 
@@ -513,10 +518,12 @@ fn apply_expected(
         }
         return false;
     }
-    // Bare equality — matches if any candidate equals the expected value.
-    for (equality_candidates(candidates, absent)) |actual| {
+    // Bare equality — matches if any candidate equals the expected value, and a
+    // path that is *missing* carries a null besides whatever it did yield.
+    for (candidates) |actual| {
         if (bson.compare(actual, expected) == .eq) return true;
     }
+    if (absent and bson.compare(.null, expected) == .eq) return true;
     return false;
 }
 
@@ -536,8 +543,29 @@ fn apply_expected(
 /// guard was defending a behaviour that did not exist.
 const missing_as_null = [_]bson.Value{.null};
 
-fn equality_candidates(candidates: []const bson.Value, absent: bool) []const bson.Value {
-    return if (candidates.len == 0 and absent) &missing_as_null else candidates;
+/// The missing null is *added* to what the path yielded rather than substituted
+/// for nothing, and the difference is one measured document.
+///
+/// `{a: [{b: 1}, {}]}` under `{"a.b": null}` matches on mongod: the path
+/// distributes, the first element answers 1 and the second is missing `b`, and a
+/// missing value inside an array element is a null like any other. Substituting
+/// only when *nothing* was collected answered the empty and the scalar cases and
+/// missed this one, because the first element had already produced a candidate.
+///
+/// Applied by running the operator twice -- once over the values, once over a
+/// lone null -- and combining. The combination is not the same for every member
+/// of the family: `$eq`, `$in` and the four inequalities are satisfied by *any*
+/// candidate, while `$ne` and `$nin` are the negations and have to hold for
+/// *every* one, so a null that must be excluded excludes.
+fn absent_null_combines(op: Op) enum { any, all } {
+    return switch (op) {
+        .ne, .nin => .all,
+        else => .any,
+    };
+}
+
+fn dotted(path: []const u8) bool {
+    return std.mem.indexOfScalar(u8, path, '.') != null;
 }
 
 /// Whether a path that yielded no values is *missing* rather than *present and
@@ -980,7 +1008,16 @@ fn match_operator(
     regex_options: []const u8,
     absent: bool,
 ) QueryError!bool {
-    const actuals = if (equality_family(op)) equality_candidates(actuals_at_path, absent) else actuals_at_path;
+    if (absent and equality_family(op)) {
+        // Re-entered with `absent` cleared, so this cannot recur past one level.
+        const on_values = try match_operator(gpa, op, value, actuals_at_path, regex_options, false);
+        const on_null = try match_operator(gpa, op, value, &missing_as_null, regex_options, false);
+        return switch (absent_null_combines(op)) {
+            .any => on_values or on_null,
+            .all => on_values and on_null,
+        };
+    }
+    const actuals = actuals_at_path;
     if (op == .eq) {
         for (actuals) |a| if (bson.compare(a, value) == .eq) return true;
         return false;
@@ -2157,6 +2194,23 @@ test "a path that distributes over an array with nothing to descend into is not 
         } },
         .{ .what = "{a: [1, 2]}", .want = false, .doc = &.{
             .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
+        } },
+        // **One element answers and another is missing it.** Measured against
+        // mongod 8.3.7: this matches. It is the case a rule that substitutes
+        // only when *nothing* was collected gets wrong, because the first
+        // element already produced a candidate.
+        .{ .what = "{a: [{b: 1}, {}]}", .want = true, .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} },
+                .{ .doc = &.{} },
+            } } },
+        } },
+        // And with no element missing it, there is no null to add.
+        .{ .what = "{a: [{b: 1}, {b: 2}]}", .want = false, .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} },
+                .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 2 } }} },
+            } } },
         } },
         // Present, so nothing is substituted either way.
         .{ .what = "{a: {b: null}}", .want = true, .doc = &.{
