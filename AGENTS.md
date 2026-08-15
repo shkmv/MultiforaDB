@@ -26,7 +26,7 @@ summary a new session needs before it can read anything else usefully):
 | M2 / M2.5 the aggregate surface and engine | done — `tests/spec/aggregate/` |
 | M3 update operators + index types | done, including the leftovers §6 recorded |
 | M4 the honest standalone | done — `tests/spec/concerns/` 57/57. It carried four deliberate reds, `readConcern: "snapshot"`, until M4.5's MVCC row landed |
-| M4.5 replica-set advertisement + transactions | done — retryable writes, the cluster clock, the advertisement, transactions and MVCC: optimistic, writes buffered until commit, a snapshot taken when the transaction opens, a write-write conflict answered at the write and the read set validated at the commit. Upstream gate **70 pass / 3 fail** from 8/75, and two of the three fail against mongod too. What remains is recorded in PLAN §6: the read-write half is judged at the commit and is stricter than mongod, on purpose. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` and `docs/M4_5_MVCC_DESIGN_REVIEW.md` are the designs it was built from |
+| M4.5 replica-set advertisement + transactions | done — retryable writes, the cluster clock, the advertisement, transactions and MVCC: optimistic, writes buffered until commit, a snapshot taken when the transaction opens, a write-write conflict answered at the write and the read set validated at the commit. Upstream gate **71 pass / 2 fail**, which is mongod 8.3.7's own score on the same suite with the same two failures -- measured side by side. What remains is recorded in PLAN §6: the read-write half is judged at the commit and is stricter than mongod, on purpose. `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` and `docs/M4_5_MVCC_DESIGN_REVIEW.md` are the designs it was built from |
 | M5 change streams | done — `src/feed.zig`, `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`; the upstream suite at 22 pass / 0 fail, the last two closing when `renameCollection` landed |
 | M6 admin/ops commands | done — `tests/spec/admin/`, `tests/e2e/mongosh-smoke.js` |
 | M7 auth | done — `src/scram.zig`, `src/auth.zig`, `tests/e2e/auth.js` 23/23. Authentication only: roles are refused rather than stored unenforced |
@@ -41,8 +41,9 @@ PLAN §6 keeps the list of what is refused and why.
 
 ## Read first, in order
 
-1. **PLAN.md** — the plan: decisions, milestones M0-M9, gates, work
-   breakdown, deferred designs. The next session always starts here.
+1. **PLAN.md** — the plan: decisions, milestones M0-M9 and the C API, phase
+   two (P0-P4), gates, work breakdown, deferred designs. The next session
+   always starts here.
 2. **README.md** — current state, features, benchmark table, known gaps,
    working-with-large-collections notes.
 3. **ROADMAP.md** — design write-ups of the completed performance work
