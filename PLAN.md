@@ -2465,6 +2465,15 @@ which needs a sub-pipeline per input document -- ignoring it would join on
 everything and answer a longer array than was asked for. `$facet` refuses
 `$facet`, `$out` and `$merge` inside itself with mongod's own Location40600.
 
+*The `$lookup` shape was measured on 2026-08-15, so it is on record even though
+the feature is not built.* Correlated: `{$lookup: {from, let: {kk: "$k"},
+pipeline: [{$match: {$expr: {$eq: ["$k", "$$kk"]}}}], as}}` runs the pipeline
+once per input document with `$$kk` bound to that document's value. Uncorrelated:
+the same without `let` names no outer field and every input document gets the
+*same* array. The blocker is not the loop — it is `$expr`, which this server
+refuses and which the correlated form is written in, so this row sits behind the
+`$expr` row rather than beside it.
+
 - **M5 change streams** — *reviewed, see
   `docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md`.* The review retired this row's own
   guess: **the feed cannot be log-seq based**, and not for a performance reason.
