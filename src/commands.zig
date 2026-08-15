@@ -4300,6 +4300,88 @@ fn e11000_message(
     );
 }
 
+/// Field names a document may not carry, for the version this server reports.
+///
+/// **MongoDB relaxed this in 5.0 and this server reports 4.4.0**, so the rule it
+/// owes is the older, stricter one -- and it was not enforced at all: a document
+/// with a top-level `$a` was stored, and a client could then never address it,
+/// because `{$a: 1}` in a filter is an operator position and not a field. A
+/// document nothing can query again is the kind of wrong answer that only shows
+/// up much later.
+///
+/// The two rules differ by path, which is mongod's own asymmetry and not a
+/// simplification here:
+///
+///   - **an insert** refuses a `$`-prefixed name at the *top level*, and any
+///     `$`-prefixed name inside `_id`. An embedded document may hold one --
+///     `{a: {$b: 1}}` is accepted, and so is the DBRef-shaped `{a: {$db: "x"}}`.
+///   - **a replacement** refuses a `$`-prefixed name at *any depth* except the
+///     DBRef trio, because pre-5.0 the replacement travelled through the update
+///     machinery, which could not tell a field named `$b` from an operator.
+///
+/// Dots are legal everywhere in both, which is the half a reader expects to be
+/// symmetric with dollars and is not.
+///
+/// The sentence is mongod's shape and the code is `BadValue`; the corpus asserts
+/// only that the error is the server's, and mongod 8.3.7 accepts every one of
+/// these, so neither could be read off the wire. PLAN §6 records that.
+const dbref_keys = [_][]const u8{ "$ref", "$id", "$db" };
+
+fn is_dbref_key(name: []const u8) bool {
+    for (dbref_keys) |k| if (std.mem.eql(u8, name, k)) return true;
+    return false;
+}
+
+fn dollar_prefixed(name: []const u8) bool {
+    return name.len > 0 and name[0] == '$';
+}
+
+/// The first `$`-prefixed name at any depth, skipping the DBRef trio.
+fn nested_dollar_key(pairs: []const bson.Pair, depth: usize) ?[]const u8 {
+    if (depth > 16) return null;
+    for (pairs) |p| {
+        if (dollar_prefixed(p.key) and !is_dbref_key(p.key)) return p.key;
+        switch (p.value) {
+            .doc => |sub| if (nested_dollar_key(sub, depth + 1)) |bad| return bad,
+            .array => |items| for (items) |item| {
+                if (item == .doc) {
+                    if (nested_dollar_key(item.doc, depth + 1)) |bad| return bad;
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// The offending name in a document about to be inserted, or null.
+fn insert_storage_violation(pairs: []const bson.Pair) ?[]const u8 {
+    for (pairs) |p| {
+        if (dollar_prefixed(p.key)) return p.key;
+        // `_id` is the one field whose *interior* is judged: it is the key the
+        // whole database addresses a document by, and a `$`-prefixed name in it
+        // is one no filter can spell.
+        if (std.mem.eql(u8, p.key, "_id") and p.value == .doc) {
+            for (p.value.doc) |sub| if (dollar_prefixed(sub.key)) return sub.key;
+        }
+    }
+    return null;
+}
+
+/// The offending name in a replacement document, or null.
+fn replacement_storage_violation(pairs: []const bson.Pair) ?[]const u8 {
+    return nested_dollar_key(pairs, 0);
+}
+
+/// mongod's sentence for both, with the name it refused.
+fn storage_refusal(reply: *wire.Reply, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "The dollar ($) prefixed field '{s}' in '{s}' is not valid for storage.",
+        .{ name, name },
+    );
+}
+
 /// Render the key pattern with placeholder values for a createIndexes
 /// duplicate-key error (no specific document is involved).
 fn render_spec_key(reply: *wire.Reply, key_pairs: []const bson.Pair) ![]const u8 {
@@ -4340,6 +4422,16 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // failed doc (writeErrors) or a hard error still syncs what was appended,
     // and does it after the collection lock is released.
     for (docs, 0..) |*doc, i| {
+        // Judged before anything else this statement does: a name this server
+        // will not store is a per-statement failure, so the rest of the batch
+        // still runs and `ordered` still decides where it stops.
+        if (insert_storage_violation(doc.pairs)) |bad| {
+            const mark = reply.pairs.items.len;
+            try bad_value(reply, try storage_refusal(reply, bad));
+            try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, i));
+            if (ordered) break;
+            continue;
+        }
         // A statement this session has already run under this transaction
         // number answers from the record without touching the engine -- which
         // is what keeps a retried insert from minting a second `_id` for a
@@ -6254,6 +6346,20 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (u_pipeline == null and multi and update.is_replacement(u_doc)) {
             return failed_to_parse(reply, "multi update is not supported for replacement-style update");
         }
+        // A replacement is judged by the stricter of the two storage rules --
+        // `$` at any depth rather than only at the top -- because pre-5.0 a
+        // replacement travelled through the update machinery, which cannot tell
+        // a field named `$b` from an operator. Per statement, like every other
+        // way a statement can be malformed here.
+        if (u_pipeline == null and update.is_replacement(u_doc)) {
+            if (replacement_storage_violation(u_doc)) |bad| {
+                const mark = reply.pairs.items.len;
+                try bad_value(reply, try storage_refusal(reply, bad));
+                try write_errors.append(reply.arena_alloc(), try take_write_error(reply, mark, si));
+                if (ordered) break;
+                continue;
+            }
+        }
 
         var diag: update.Diagnostic = .{};
         var fdiag: query.FilterDiagnostic = .{};
@@ -6603,6 +6709,14 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         else => null,
     };
     const u_doc: []const bson.Pair = if (u_pipeline != null) &.{} else doc_arg(msg.body.get("update")) orelse &.{};
+    // The replacement rule, as `update` applies it. `findAndModify` carries one
+    // statement, so its failure is the command's rather than an entry beside
+    // `ok: 1`.
+    if (u_pipeline == null and update.is_replacement(u_doc)) {
+        if (replacement_storage_violation(u_doc)) |bad| {
+            return bad_value(reply, try storage_refusal(reply, bad));
+        }
+    }
     if (u_pipeline == null) {
         if (do_update and doc_arg(msg.body.get("update")) == null) {
             return bad_value(reply, "update must be a document");
@@ -10877,6 +10991,64 @@ fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_i
         .engine = engine,
         .server_start = std.Io.Timestamp.now(io, .real),
     };
+}
+
+test "the storage rules for dollar-prefixed names, which differ by path" {
+    // The two rules are mongod's own asymmetry for the version this server
+    // reports, and the corpus gates every case on it. Kept here because the
+    // corpus asserts only *that* an error came back, not which document shape
+    // produced it -- so the shapes are what a regression would move.
+    const insert_cases = [_]struct { what: []const u8, doc: []const bson.Pair, bad: bool }{
+        .{ .what = "top-level $a", .bad = true, .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "$a", .value = .{ .int32 = 1 } },
+        } },
+        .{ .what = "$ inside _id", .bad = true, .doc = &.{
+            .{ .key = "_id", .value = .{ .doc = &.{.{ .key = "$a", .value = .{ .int32 = 1 } }} } },
+        } },
+        .{ .what = "dotted top level", .bad = false, .doc = &.{
+            .{ .key = "a.b", .value = .{ .int32 = 1 } },
+        } },
+        .{ .what = "$ in an embedded doc", .bad = false, .doc = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$b", .value = .{ .int32 = 1 } }} } },
+        } },
+        .{ .what = "dotted inside _id", .bad = false, .doc = &.{
+            .{ .key = "_id", .value = .{ .doc = &.{.{ .key = "a.b", .value = .{ .int32 = 1 } }} } },
+        } },
+        .{ .what = "a DBRef-shaped embedded doc", .bad = false, .doc = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$db", .value = .{ .string = "foo" } }} } },
+        } },
+    };
+    for (insert_cases) |c| {
+        errdefer std.debug.print("insert case: {s}\n", .{c.what});
+        try testing.expectEqual(c.bad, insert_storage_violation(c.doc) != null);
+    }
+
+    // A replacement is stricter: `$` at any depth, DBRef excepted.
+    const replace_cases = [_]struct { what: []const u8, doc: []const bson.Pair, bad: bool }{
+        .{ .what = "$ in an embedded doc", .bad = true, .doc = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$b", .value = .{ .int32 = 1 } }} } },
+        } },
+        .{ .what = "$ inside an array element", .bad = true, .doc = &.{
+            .{ .key = "a", .value = .{ .array = &.{
+                .{ .doc = &.{.{ .key = "$b", .value = .{ .int32 = 1 } }} },
+            } } },
+        } },
+        .{ .what = "dotted anywhere", .bad = false, .doc = &.{
+            .{ .key = "a", .value = .{ .doc = &.{.{ .key = "b.c", .value = .{ .int32 = 1 } }} } },
+        } },
+        .{ .what = "DBRef keys", .bad = false, .doc = &.{
+            .{ .key = "a", .value = .{ .doc = &.{
+                .{ .key = "$ref", .value = .{ .string = "c" } },
+                .{ .key = "$id", .value = .{ .int32 = 1 } },
+                .{ .key = "$db", .value = .{ .string = "d" } },
+            } } },
+        } },
+    };
+    for (replace_cases) |c| {
+        errdefer std.debug.print("replace case: {s}\n", .{c.what});
+        try testing.expectEqual(c.bad, replacement_storage_violation(c.doc) != null);
+    }
 }
 
 test "an absent field is not a null, and it ranks below one" {

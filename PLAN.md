@@ -1646,6 +1646,35 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   pinned corpus, and the corpora that now cover them are the ones this
   repository writes itself.
 
+- **Dollar-prefixed field names were stored, and the version this server reports
+  may not store them.** `{_id: 1, $a: 1}` went in and could then never be
+  addressed: `{$a: 1}` in a filter is an operator position, not a field. A
+  document nothing can query again is a wrong answer that only surfaces much
+  later, which is why it survived to be found by counting a corpus rather than by
+  anybody hitting it.
+
+  MongoDB relaxed this in 5.0; this server reports 4.4.0 and now owes the older,
+  stricter rule. **The two halves of it differ by path, and that asymmetry is
+  mongod's rather than a simplification here:**
+  - **an insert** refuses a `$`-prefixed name at the *top level*, and any inside
+    `_id`. An embedded document may hold one -- `{a: {$b: 1}}` is accepted, and so
+    is the DBRef-shaped `{a: {$db: "x"}}`.
+  - **a replacement** refuses one at *any depth*, DBRef trio excepted, because
+    pre-5.0 a replacement travelled through the update machinery, which cannot
+    tell a field named `$b` from an operator.
+  - dots are legal everywhere in both, which is the half a reader expects to
+    mirror dollars and does not.
+
+  Unacknowledged writes are refused too, silently -- the corpus asserts the
+  collection ends up *empty*, so the rule is about what is stored and not about
+  what is answered. Neither the code nor the sentence could be measured: mongod
+  8.3.7 accepts every one of these, so both are its documented shape (`BadValue`,
+  "The dollar ($) prefixed field ... is not valid for storage."), and the corpus
+  asserts only that the error came from the server.
+
+  **Seven cases, and the pinned scorecard reaches 266 pass / 33 fail** — from
+  243/56 before `let`.
+
 - **`let` was accepted and thrown away by `aggregate`**, and unrecognised by the
   four commands beside it. A client parameterising a pipeline got one evaluated
   without the parameters -- documents it never asked for, with `ok: 1` over them.
