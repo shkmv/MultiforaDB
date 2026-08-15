@@ -1240,6 +1240,288 @@
           ]
         }
       ]
+    },
+    {
+      "description": "$limit refuses a negative count",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$limit": -1
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 5107201
+          }
+        }
+      ]
+    },
+    {
+      "description": "$limit refuses zero, where $skip accepts it",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$limit": 0
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 15958
+          }
+        }
+      ]
+    },
+    {
+      "description": "$limit refuses a fractional count",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$limit": 1.5
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 5107201
+          }
+        }
+      ]
+    },
+    {
+      "description": "$limit refuses a string",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$limit": "x"
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 5107201
+          }
+        }
+      ]
+    },
+    {
+      "description": "$limit refuses null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$limit": null
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 5107201
+          }
+        }
+      ]
+    },
+    {
+      "description": "$limit takes a positive count",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$limit": 1
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": [
+                1,
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$skip refuses a negative count",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$skip": -1
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 5107200
+          }
+        }
+      ]
+    },
+    {
+      "description": "$skip accepts zero",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$skip": 0
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "a": 1,
+              "n": {
+                "x": 10,
+                "y": 20
+              },
+              "t": [
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30
+              },
+              "t": []
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$skip refuses a fractional count",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$skip": 1.5
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 5107200
+          }
+        }
+      ]
+    },
+    {
+      "description": "$skip refuses a string",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$skip": "x"
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 5107200
+          }
+        }
+      ]
+    },
+    {
+      "description": "$skip takes a count",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$skip": 1
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 2,
+              "a": 2,
+              "n": {
+                "x": 30
+              },
+              "t": []
+            },
+            {
+              "_id": 3,
+              "a": 3,
+              "t": "not an array"
+            },
+            {
+              "_id": 4,
+              "a": 4,
+              "n": {
+                "x": 40,
+                "y": 50
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

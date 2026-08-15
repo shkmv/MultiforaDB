@@ -7277,31 +7277,41 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     else
         null;
 
-    const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
-        if (stats_sections) |sections| {
-            const arena = reply.arena_alloc();
-            const doc = try coll_stats_stage_doc(ctx, reply, arena, db_name, coll_name, null, sections) orelse
-                return;
-            // A bare `{$collStats: {}}` over a namespace that does not exist is
-            // the one shape that gets here, and this server cannot carry it
-            // through the stages that may follow: the walk below reads documents
-            // through a collection it does not have. Refused rather than
-            // answered without them -- ignoring a stage is how a pipeline
-            // silently means something else. PLAN §6 records it.
-            if (stages.len > 1) {
-                return bad_value(
-                    reply,
-                    "a $collStats pipeline over a namespace that does not exist supports no " ++
-                        "further stages in this server; the stages are refused rather than skipped",
-                );
+    const coll: ?*Collection = coll_blk: {
+        break :coll_blk ctx.engine.get_collection(db_name, coll_name) orelse {
+            if (stats_sections) |sections| {
+                const arena = reply.arena_alloc();
+                const doc = try coll_stats_stage_doc(ctx, reply, arena, db_name, coll_name, null, sections) orelse
+                    return;
+                // A bare `{$collStats: {}}` over a namespace that does not exist is
+                // the one shape that gets here, and this server cannot carry it
+                // through the stages that may follow: the walk below reads documents
+                // through a collection it does not have. Refused rather than
+                // answered without them -- ignoring a stage is how a pipeline
+                // silently means something else. PLAN §6 records it.
+                if (stages.len > 1) {
+                    return bad_value(
+                        reply,
+                        "a $collStats pipeline over a namespace that does not exist supports no " ++
+                            "further stages in this server; the stages are refused rather than skipped",
+                    );
+                }
+                const one = try arena.alloc(*const bson.Document, 1);
+                one[0] = doc;
+                try emit_first_batch(ctx, reply, db_name, coll_name, null, one, batch_size);
+                return reply.put_ok();
             }
-            const one = try arena.alloc(*const bson.Document, 1);
-            one[0] = doc;
-            try emit_first_batch(ctx, reply, db_name, coll_name, null, one, batch_size);
-            return reply.put_ok();
-        }
-        try emit_first_batch(ctx, reply, db_name, coll_name, null, &.{}, batch_size);
-        return reply.put_ok();
+            // **Not an early reply.** A pipeline over a collection that does not
+            // exist answers an empty cursor, but it is still *judged* first: an
+            // unbound `$$q`, an unknown operator, `{$eq: "x"}` -- mongod refuses
+            // every one of them here, and returning early spelled all six as `[]`.
+            // That is A6's silent zero, and it hid because every corpus creates its
+            // collection before aggregating over it.
+            //
+            // So the walk runs, over an empty stream. Every stage still parses and
+            // still refuses; no stage reads a document, because there are none.
+            break :coll_blk null;
+        };
     };
     // The stage's document, seeded into the stream. `in_trees` is the switch the
     // pipeline already had for stages that must materialize; this arrives at it
@@ -7340,8 +7350,13 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // list -- but it comes from the _id_ index rather than the docs map,
         // which is ordered and does not depend on a structure that is going
         // away. Streaming the whole pipeline is M1's cursor work.
-        var it = coll.id_index.iter();
-        while (it.next()) |e| try offs.append(ctx.gpa, e.off);
+        // Null only when the collection does not exist, and then there is
+        // nothing to walk -- the stream stays empty and every stage below still
+        // parses, which is the whole point of not returning early.
+        if (coll) |c| {
+            var it = c.id_index.iter();
+            while (it.next()) |e| try offs.append(ctx.gpa, e.off);
+        }
     }
 
     // Inside a transaction the pipeline's input is the merged view, so it
@@ -7375,7 +7390,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 var kept: std.ArrayListUnmanaged(u64) = .empty;
                 defer kept.deinit(ctx.gpa);
                 for (offs.items[start..end]) |off| {
-                    if (try doc_matches(ctx, filter, coll.doc_bytes(off))) {
+                    if (try doc_matches(ctx, filter, coll.?.doc_bytes(off))) {
                         try kept.append(ctx.gpa, off);
                     }
                 }
@@ -7419,7 +7434,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     // to match its deinit.
                     var all: std.ArrayListUnmanaged(*const bson.Document) = .empty;
                     errdefer all.deinit(ctx.gpa);
-                    for (offs.items) |off| try all.append(ctx.gpa, try doc_tree(arena, coll, off));
+                    for (offs.items) |off| try all.append(ctx.gpa, try doc_tree(arena, coll.?, off));
                     trees.deinit(ctx.gpa);
                     trees = all;
                     all = .empty;
@@ -7448,7 +7463,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 try materialized.appendSlice(arena, trees.items[start..end]);
             } else {
                 for (offs.items[start..end]) |off| {
-                    try materialized.append(arena, try doc_tree(arena, coll, off));
+                    try materialized.append(arena, try doc_tree(arena, coll.?, off));
                 }
             }
             const joined = try run_lookup(ctx, reply, db_name, spec, materialized.items) orelse return;
@@ -7487,7 +7502,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 try materialized.appendSlice(arena, trees.items[start..end]);
             } else {
                 for (offs.items[start..end]) |off| {
-                    try materialized.append(arena, try doc_tree(arena, coll, off));
+                    try materialized.append(arena, try doc_tree(arena, coll.?, off));
                 }
             }
             const out_pairs = try arena.alloc(bson.Pair, spec.len);
@@ -7555,7 +7570,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             const rewrite = try compile_rewrite(ctx, reply, arena, stage_name, stage[0].value) orelse return;
             var w: usize = start;
             while (w < end) : (w += 1) {
-                const doc = if (in_trees) trees.items[w] else try doc_tree(arena, coll, offs.items[w]);
+                const doc = if (in_trees) trees.items[w] else try doc_tree(arena, coll.?, offs.items[w]);
                 const ec: EvalCtx = .{
                     .arena = arena,
                     .coll = coll,
@@ -7605,7 +7620,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (in_trees) {
                 for (trees.items[start..end]) |d| try out_docs.append(arena, d);
             } else {
-                for (offs.items[start..end]) |off| try out_docs.append(arena, try doc_tree(arena, coll, off));
+                for (offs.items[start..end]) |off| try out_docs.append(arena, try doc_tree(arena, coll.?, off));
             }
             // Handed to the epilogue rather than written here: see
             // `Context.pending_write`. The documents live in the reply's arena,
@@ -7660,7 +7675,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             try emit_first_batch(ctx, reply, db_name, coll_name, null, window, batch_size);
         } else {
             var page: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-            for (offs.items[start..end]) |off| try page.append(arena, try doc_tree(arena, coll, off));
+            for (offs.items[start..end]) |off| try page.append(arena, try doc_tree(arena, coll.?, off));
             const window = page.items;
             try emit_first_batch(ctx, reply, db_name, coll_name, null, window, batch_size);
         }
@@ -10308,7 +10323,7 @@ fn run_lookup(
 fn run_facet_pipeline(
     ctx: *Context,
     reply: *wire.Reply,
-    coll: *const Collection,
+    coll: ?*Collection,
     stages: []const bson.Value,
     input: []const *const bson.Document,
 ) !?[]const *const bson.Document {
@@ -10425,7 +10440,7 @@ fn run_facet_pipeline(
 fn run_group(
     ctx: *Context,
     reply: *wire.Reply,
-    coll: *const Collection,
+    coll: ?*Collection,
     group_pairs: []const bson.Pair,
     src: Stream,
 ) !?std.ArrayListUnmanaged(*const bson.Document) {
@@ -12006,13 +12021,54 @@ fn int_value(v: ?bson.Value) ?i64 {
 
 /// A `$skip`/`$limit` stage operand: a non-negative document count. Writes
 /// the error reply and returns null when the operand is not a number.
+/// `$skip` and `$limit`'s operand.
+///
+/// **This used to clamp a negative to zero**, so `{$limit: -1}` answered an
+/// empty result where mongod refuses -- a nonsense request spelled as a
+/// legitimate "nothing matched", which is the answer A6 exists to forbid. Every
+/// code and sentence below is measured: the two stages have *different* codes
+/// for the same mistake, and `{$limit: 0}` has a third code and a sentence that
+/// mentions neither the stage nor the value, while `{$skip: 0}` is simply legal.
 fn stage_count(reply: *wire.Reply, v: bson.Value, stage: []const u8) !?usize {
+    const limit = std.mem.eql(u8, stage, "$limit");
+    const code: i32 = if (limit) 5107201 else 5107200;
+    const refuse = struct {
+        fn f(r: *wire.Reply, c: i32, st: []const u8, why: []const u8, val: bson.Value) !void {
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            try bson.render_pair(st, val, r.arena_alloc(), &buf);
+            try r.put_error(
+                c,
+                try std.fmt.allocPrint(r.arena_alloc(), "Location{d}", .{c}),
+                try std.fmt.allocPrint(r.arena_alloc(), "invalid argument to {s} stage: {s}: {s}", .{ st, why, buf.items }),
+            );
+        }
+    }.f;
+    switch (v) {
+        .int32, .int64 => {},
+        .double => |d| if (d != @trunc(d)) {
+            try refuse(reply, code, stage, "Expected an integer", v);
+            return null;
+        },
+        else => {
+            try refuse(reply, code, stage, "Expected a number in", v);
+            return null;
+        },
+    }
     const n = int_value(v) orelse {
-        const text = try std.fmt.allocPrint(reply.arena_alloc(), "{s} requires a number", .{stage});
-        try bad_value(reply, text);
+        try refuse(reply, code, stage, "Expected a number in", v);
         return null;
     };
-    return @intCast(@max(0, n));
+    if (n < 0) {
+        try refuse(reply, code, stage, "Expected a non-negative number in", v);
+        return null;
+    }
+    if (limit and n == 0) {
+        // 15958, and a sentence that names neither the stage nor the value --
+        // measured. `{$skip: 0}` is legal, so this is the one asymmetry.
+        try reply.put_error(15958, "Location15958", "the limit must be positive");
+        return null;
+    }
+    return @intCast(n);
 }
 
 /// Fetch a batch argument, writing the standard error reply and returning
@@ -12464,8 +12520,6 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
 
     // The one that needs an *empty* collection: a pipeline naming a variable
     // nobody bound is refused even though no document would ever evaluate it.
-    // (An *absent* collection is a separate matter -- it short-circuits before
-    // the pipeline is compiled at all, which is its own bug and its own fix.)
     {
         var msg = try parse_fake_msg("create", .{ .string = "empty" }, &.{});
         defer msg.deinit();
@@ -12480,6 +12534,31 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
         } } }} });
         defer reply.deinit();
         try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
+    }
+
+    // ...and again over a collection that does not exist at all, which used to
+    // be answered `[]` because the aggregate returned before the pipeline was
+    // ever compiled. Same refusal, and it must stay the same: a namespace that
+    // is not there is a reason to have no documents, never a reason to stop
+    // judging what was asked.
+    {
+        var reply = try Agg.run(&ctx, "nosuch", .{ .doc = &.{.{ .key = "$filter", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$a" } },
+            .{ .key = "cond", .value = .{ .string = "$$q" } },
+        } } }} });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
+    }
+
+    // And a well-formed pipeline over that same absent namespace is still an
+    // empty cursor rather than an error -- the fix must not turn "no documents"
+    // into "no such thing".
+    {
+        var reply = try Agg.run(&ctx, "nosuch", .{ .string = "$a" });
+        defer reply.deinit();
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+        try testing.expectEqual(@as(usize, 0), bson.get_pair(cur, "firstBatch").?.array.len);
+        try testing.expectEqual(@as(f64, 1), bson.get_pair(reply.pairs.items, "ok").?.double);
     }
 }
 

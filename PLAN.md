@@ -1745,6 +1745,39 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   is enforced by the shape rather than by remembering to pop; an inner `$map`
   shadows an outer `$$this` by being found first when scanned backwards.
 
+- **An absent collection stopped the pipeline being judged at all.** Found by
+  the test written for the array family's variable scope, which is the only
+  reason it was found: `aggregate` over a namespace that does not exist returned
+  an empty cursor *before compiling the pipeline*, so every refusal in this
+  section became `[]` there. Measured against mongod 8.3.7, six shapes, all six
+  refused by mongod and all six answered `[]` here:
+
+  | | mongod | here, before |
+  |---|---|---|
+  | `{$project: {r: "$$q"}}` | 17276 | `[]` |
+  | `{$project: {r: {$eq: "x"}}}` | 16020 | `[]` |
+  | `{$nosuchStage: {}}` | 40324 | `[]` |
+  | `{$project: {r: {$nosuchOp: 1}}}` | 31325 | `[]` |
+  | `{$project: {r: {$add: [1], $size: [1]}}}` | 16410 | `[]` |
+  | `{$limit: -1}` | 5107201 | `[]` |
+
+  It hid because every corpus creates its collection before aggregating over it,
+  and because "no such collection is an empty result" is *true* -- it is the
+  answer, but only after the question has been read. The fix makes the
+  collection optional through the stage walk rather than returning early: the
+  stream is empty, every stage still parses, no stage reads a document because
+  there are none. Four of the six now match mongod exactly; the codes for an
+  unknown operator and for two operator fields in one expression differ here for
+  reasons that predate this and diverge over an existing collection identically,
+  so they are unchanged rather than quietly patched at one call site.
+
+  `{$limit: -1}` was the sixth and a second bug: `stage_count` **clamped a
+  negative to zero**, so a nonsense count answered an empty result over any
+  collection. `$skip` and `$limit` have different codes for the same mistake
+  (5107200, 5107201), `{$limit: 0}` has a third (15958) and a sentence naming
+  neither stage nor value, and `{$skip: 0}` is simply legal. Eleven shapes
+  compared and identical on all eleven; they are in the corpus.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
