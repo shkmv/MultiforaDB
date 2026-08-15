@@ -358,12 +358,27 @@ pub const Retry = struct {
 
 pub const ErrorCode = enum(i32) {
     command_not_found = 59,
-    /// mongod's code for a retryable write it can see happened and cannot
-    /// reproduce the answer to -- it raises the same one when an oplog entry
-    /// survives and the pre-image it needs does not. **Not measured here**: no
-    /// probe in this repository has made a real mongod produce it, so the number
-    /// is taken from its source rather than off the wire, and PLAN §6 says so.
-    incomplete_transaction_history = 89,
+    /// A retryable write this server can see happened and cannot reproduce the
+    /// answer to.
+    ///
+    /// **This was 89 for a day, and 89 is `NetworkTimeout`.** The number was
+    /// taken from memory as `IncompleteTransactionHistory`; measured against
+    /// mongod 8.3.7 and against the Node driver's own table, 89 is NetworkTimeout
+    /// and it is in `MONGODB_ERROR_CODES`' retryable set -- so answering it would
+    /// have told every driver to *retry the write again*, which is precisely the
+    /// duplicate the statement key exists to prevent. A guessed code did not
+    /// merely fail to match mongod, it inverted the fix.
+    ///
+    /// 5637601 is mongod's own answer for the nearest thing it can suffer: a
+    /// retryable `findAndModify` whose stored pre-image is gone answers
+    /// `Location5637601`, "image collection no longer contains the complete write
+    /// history of this transaction". Measured by deleting
+    /// `config.image_collection` under a recorded write and retrying it. A
+    /// Location code is a site marker rather than a name, which is what makes
+    /// borrowing one defensible: it is the same class of loss, it is not in any
+    /// driver's retry list, and the sentence this server sends says what *it*
+    /// lost rather than repeating mongod's.
+    incomplete_retry_history = 5637601,
     bad_value = 2,
     /// 72 is MongoDB's `InvalidOptions`. There is no `InvalidArgument` in its
     /// table at all, so that is the name this used to send.
@@ -1247,8 +1262,8 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
             // retry this, because retrying is the thing that cannot be done
             // safely. The write happened; only its reply is gone.
             reply.put_error(
-                @intFromEnum(ErrorCode.incomplete_transaction_history),
-                "IncompleteTransactionHistory",
+                @intFromEnum(ErrorCode.incomplete_retry_history),
+                "Location5637601",
                 "this retryable write was applied and what it answered was not recorded: " ++
                     "its session record was lost to a torn commit, so the statement cannot " ++
                     "be replayed and must not be run again",

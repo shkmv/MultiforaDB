@@ -1137,9 +1137,21 @@ was written — §3's gate column and the corpus READMEs are the current ones.
     **IncompleteTransactionHistory** rather than re-executing (a duplicate the
     client never asked for) or inventing an `n` (a number nobody measured).
     mongod answers the same way when an oplog entry survives and its image does
-    not. **The code, 89, is taken from mongod's source rather than off the
-    wire** -- no probe here has made a real mongod produce it -- which is the
-    one thing in this row still owed a measurement.
+    not. ~~**The code, 89, is taken from mongod's source rather than off the
+    wire**~~ — **and it was wrong in the direction that mattered.** Measured
+    against mongod 8.3.7 in a container and against the Node driver's own
+    `MONGODB_ERROR_CODES`: **89 is `NetworkTimeout`, and it is in the retryable
+    set**. Answering it would have told every driver to retry the write *again*,
+    which is the exact duplicate the statement key exists to prevent — a guessed
+    code did not merely fail to match mongod, it inverted the fix. The code is
+    now **5637601**, which is what mongod answers for the nearest loss it can
+    suffer (a retryable `findAndModify` whose stored pre-image is gone:
+    `Location5637601`, "image collection no longer contains the complete write
+    history of this transaction"), measured by deleting `config.image_collection`
+    under a recorded write and retrying it. A Location code is a site marker
+    rather than a name, which is what makes borrowing one defensible: same class
+    of loss, not in any driver's retry list, and the sentence this server sends
+    says what *it* lost.
   - **The session record still wins.** It is appended after the writes, so
     replay meets the key first and the record second; `supersede` replaces the
     provisional entry with the outcome. The two never disagree, one of them
