@@ -1697,6 +1697,54 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   before the reply is built, so an allocated message dangles exactly when it is
   needed.
 
+- **The array family, twenty-three operators, and the first variables this
+  server binds.** `$size`, `$isArray`, `$arrayElemAt`, `$first`, `$last`, `$in`,
+  `$indexOfArray`, `$slice`, `$concatArrays`, `$reverseArray`, `$range`,
+  `$objectToArray`, `$arrayToObject`, `$allElementsTrue`, `$anyElementTrue`,
+  `$setUnion`, `$setIntersection`, `$setDifference`, `$setEquals`,
+  `$setIsSubset`, `$filter`, `$map`, `$reduce`. **194 shapes compared against
+  mongod 8.3.7 and identical on all 194**, and the shapes are committed as
+  `tests/spec/aggregate/array-expressions.json` rather than left in a scratch
+  file — 87 of them refusals, recorded from mongod by `record.js`.
+
+  **The family disagrees with itself about a null input, the same way the string
+  family did, and the split does not follow from what the operators do:**
+
+  | | null / missing input |
+  |---|---|
+  | `$slice`, `$concatArrays`, `$reverseArray`, `$objectToArray`, `$arrayToObject`, `$indexOfArray`, `$filter`, `$map`, `$reduce` | answer `null` |
+  | `$setUnion`, `$setIntersection`, `$setDifference` | answer `null` |
+  | `$setEquals`, `$setIsSubset` | **raise**, 17044 and 17042 |
+  | `$size`, `$in` | **raise**, 17124 and 40081 |
+  | `$allElementsTrue`, `$anyElementTrue` | **raise**, 17040 and 17041 |
+  | `$arrayElemAt`, `$first`, `$last` | `null`, but a non-array *value* raises 28689 |
+
+  Five of the `$set*` operators, three policies between them. And the refusals
+  distinguish **missing from null in the sentence** — `$size` of an absent field
+  says "of type: missing" where `$size` of a null says "of type: null" — so a
+  `?bson.Value` collapsed to null before formatting prints the wrong one.
+
+  Three more that no description gives. `$reduce` names the offending *value*
+  where the rest of the family names its type ("found: 42", not "found: int").
+  `$reduce` accepts an `as` and **it binds**, renaming `$$this` while `$$value`
+  keeps its name — undocumented, and found only because the shape was in the
+  comparison rather than reasoned about. And two mongod sentences are missing a
+  space (`$range`'s step, `$indexOfArray`'s start index); both are reproduced,
+  because a client matching on the text would otherwise see two servers.
+
+  **What this needed structurally: a compile-time scope.** `$filter`, `$map` and
+  `$reduce` bind a variable for the length of their body, and the choice is
+  where the binding is resolved. A runtime lookup is simpler and wrong in a way
+  that matters here: a pipeline naming a variable nobody bound would answer an
+  *empty result* over an empty collection, because nothing would ever evaluate
+  the name — which is A6's silent zero exactly. So `compile_expr` carries the
+  list of bound names and refuses `$$q` before a document is read, and
+  `$reduce`'s `initialValue` is compiled outside that list because the
+  accumulator does not exist until the fold starts (mongod agrees: 17276).
+  At evaluation the bindings are a slice on a context copied per call, so scope
+  is enforced by the shape rather than by remembering to pop; an inner `$map`
+  shadows an outer `$$this` by being found first when scanned backwards.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
@@ -1704,7 +1752,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   | | mongod 8.3.7 | here |
   |---|---|---|
   | pipeline stages | 39 of 39 probed | **19** |
-  | expression operators | 151 of 154 probed | **19**, and **36** since the string family |
+  | expression operators | 151 of 154 probed | **19**, and **59** since the string and array families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,
   `$fill`, `$geoNear`, `$graphLookup`, `$indexStats`, `$listSessions`,

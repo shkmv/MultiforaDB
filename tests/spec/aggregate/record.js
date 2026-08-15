@@ -50,7 +50,10 @@ async function main() {
         console.error(`missing ${SRC_DIR}`);
         process.exit(2);
     }
-    const client = new MongoClient(`mongodb://127.0.0.1:${PORT}`, { serverSelectionTimeoutMS: 3000 });
+    // `directConnection` because the reference mongod is a single-node replica
+    // set: without it the driver reads the set's advertised host and port and
+    // dials 27017, which is not where this one is listening.
+    const client = new MongoClient(`mongodb://127.0.0.1:${PORT}/?directConnection=true`, { serverSelectionTimeoutMS: 3000 });
     try {
         await client.connect();
     } catch (e) {

@@ -65,6 +65,7 @@ accumulators in:
 group-accumulators.json   19 pass    0 fail   0 skip
 expressions.json          27 pass    0 fail   0 skip
 document-stages.json      24 pass    0 fail   0 skip
+array-expressions.json   194 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -74,7 +75,13 @@ anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
 1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at 0 pass / 24 fail and is green. The whole
-corpus is: 70 cases, every answer byte-identical to mongod 8.3.7.
+corpus is: 264 cases, every answer byte-identical to mongod 8.3.7.
+
+`array-expressions.json` is the largest single file here and the newest: the
+twenty-three array operators, **87 of its 194 cases refusals**. It is that
+lopsided on purpose — the family's values are mostly obvious and its *failures*
+are not, disagreeing about whether a null input is an answer or a mistake
+across five `$set*` operators alone. See PLAN §6 for the table.
 
 What recording *that* settled:
 

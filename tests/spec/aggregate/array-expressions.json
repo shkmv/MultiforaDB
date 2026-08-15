@@ -1,0 +1,5885 @@
+{
+  "description": "array-expressions",
+  "schemaVersion": "1.4",
+  "createEntities": [
+    {
+      "client": {
+        "id": "client0"
+      }
+    },
+    {
+      "database": {
+        "id": "database0",
+        "client": "client0",
+        "databaseName": "aggregate-corpus"
+      }
+    },
+    {
+      "collection": {
+        "id": "collection0",
+        "database": "database0",
+        "collectionName": "coll"
+      }
+    }
+  ],
+  "initialData": [
+    {
+      "collectionName": "coll",
+      "databaseName": "aggregate-corpus",
+      "documents": [
+        {
+          "_id": 1,
+          "a": [
+            1,
+            2,
+            3
+          ],
+          "e": [],
+          "n": null,
+          "num": 42,
+          "s": "str",
+          "doc": {
+            "x": 1,
+            "y": 2
+          },
+          "objs": [
+            {
+              "v": 1
+            },
+            {
+              "v": 2
+            }
+          ],
+          "mixed": [
+            1,
+            "a",
+            null
+          ]
+        }
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "description": "$size",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$size": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$size empty",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$size": "$e"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$size null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$size": "$n"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17124
+          }
+        }
+      ]
+    },
+    {
+      "description": "$size non-array",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$size": "$num"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17124
+          }
+        }
+      ]
+    },
+    {
+      "description": "$size missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$size": "$zz"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17124
+          }
+        }
+      ]
+    },
+    {
+      "description": "$size 2arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$size": [
+                      "$a",
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16020
+          }
+        }
+      ]
+    },
+    {
+      "description": "$isArray",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$isArray": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$isArray null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$isArray": "$n"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$isArray missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$isArray": "$zz"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$isArray 2arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$isArray": [
+                      "$a",
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16020
+          }
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt 1",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$a",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt -1",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$a",
+                      -1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt oob",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$a",
+                      9
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$n",
+                      0
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$num",
+                      0
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28689
+          }
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$zz",
+                      0
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt idxnull",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$a",
+                      "$n"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt idxstr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$a",
+                      "x"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28690
+          }
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt frac",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$a",
+                      1.5
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28691
+          }
+        }
+      ]
+    },
+    {
+      "description": "$arrayElemAt 1arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayElemAt": [
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16020
+          }
+        }
+      ]
+    },
+    {
+      "description": "$first",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$first": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$first empty",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$first": "$e"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$first non-array",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$first": "$num"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28689
+          }
+        }
+      ]
+    },
+    {
+      "description": "$first null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$first": "$n"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$first missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$first": "$zz"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$first 2arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$first": [
+                      "$a",
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16020
+          }
+        }
+      ]
+    },
+    {
+      "description": "$last",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$last": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$last empty",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$last": "$e"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$in yes",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$in": [
+                      2,
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$in no",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$in": [
+                      9,
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$in non-array",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$in": [
+                      1,
+                      "$num"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40081
+          }
+        }
+      ]
+    },
+    {
+      "description": "$in missing 2nd",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$in": [
+                      1,
+                      "$zz"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40081
+          }
+        }
+      ]
+    },
+    {
+      "description": "$in null 2nd",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$in": [
+                      1,
+                      "$n"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40081
+          }
+        }
+      ]
+    },
+    {
+      "description": "$in nested arr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$in": [
+                      [
+                        1
+                      ],
+                      [
+                        [
+                          1
+                        ],
+                        [
+                          2
+                        ]
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$in null needle",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$in": [
+                      "$n",
+                      "$mixed"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a",
+                      2
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray none",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a",
+                      9
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": -1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$n",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray 3arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a",
+                      3,
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray 4arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a",
+                      1,
+                      0,
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$num",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40090
+          }
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray miss",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$zz",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray 1arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28667
+          }
+        }
+      ]
+    },
+    {
+      "description": "$indexOfArray 5arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a",
+                      1,
+                      0,
+                      1,
+                      2
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28667
+          }
+        }
+      ]
+    },
+    {
+      "description": "$slice 2",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      2
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice -2",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      -2
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice 1,1",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      1,
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$n",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$zz",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$num",
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28724
+          }
+        }
+      ]
+    },
+    {
+      "description": "$slice n=0",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      0
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice big",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      99
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice skip neg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      -2,
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$slice neg count",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      1,
+                      -1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28729
+          }
+        }
+      ]
+    },
+    {
+      "description": "$slice 1arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28667
+          }
+        }
+      ]
+    },
+    {
+      "description": "$slice 4arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      1,
+                      1,
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28667
+          }
+        }
+      ]
+    },
+    {
+      "description": "$concatArrays",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$concatArrays": [
+                      [
+                        "$a"
+                      ],
+                      [
+                        [
+                          9
+                        ]
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                [
+                  1,
+                  2,
+                  3
+                ],
+                [
+                  9
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$concatArrays flat",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$concatArrays": [
+                      "$a",
+                      [
+                        9
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2,
+                3,
+                9
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$concatArrays null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$concatArrays": [
+                      "$a",
+                      "$n"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$concat nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$concatArrays": [
+                      "$a",
+                      "$num"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28664
+          }
+        }
+      ]
+    },
+    {
+      "description": "$concat missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$concatArrays": [
+                      "$a",
+                      "$zz"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$concat none",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$concatArrays": []
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reverseArray",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reverseArray": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                3,
+                2,
+                1
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reverseArray null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reverseArray": "$n"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reverse nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reverseArray": "$num"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34435
+          }
+        }
+      ]
+    },
+    {
+      "description": "$reverse missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reverseArray": "$zz"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$range",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      4
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                0,
+                1,
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$range step",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      10,
+                      3
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                0,
+                3,
+                6,
+                9
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$range neg step",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      10,
+                      0,
+                      -3
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                10,
+                7,
+                4,
+                1
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$range zero step",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      4,
+                      0
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34449
+          }
+        }
+      ]
+    },
+    {
+      "description": "$range frac",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      3.5
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34446
+          }
+        }
+      ]
+    },
+    {
+      "description": "$range str",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      "a",
+                      3
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34443
+          }
+        }
+      ]
+    },
+    {
+      "description": "$range null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      "$n",
+                      3
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34443
+          }
+        }
+      ]
+    },
+    {
+      "description": "$range empty",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      5,
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$range 1arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28667
+          }
+        }
+      ]
+    },
+    {
+      "description": "$range 4arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      1,
+                      1,
+                      1
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28667
+          }
+        }
+      ]
+    },
+    {
+      "description": "$objectToArray",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$objectToArray": "$doc"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                {
+                  "k": "x",
+                  "v": 1
+                },
+                {
+                  "k": "y",
+                  "v": 2
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$objectToArray null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$objectToArray": "$n"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$objToArr nonobj",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$objectToArray": "$num"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40390
+          }
+        }
+      ]
+    },
+    {
+      "description": "$objToArr missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$objectToArray": "$zz"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrayToObject",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        {
+                          "k": "a",
+                          "v": 1
+                        }
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": {
+                "a": 1
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrToObj kv-pairs",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        [
+                          "a",
+                          1
+                        ],
+                        [
+                          "b",
+                          2
+                        ]
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": {
+                "a": 1,
+                "b": 2
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrToObj null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": "$n"
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrToObj bad",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        1,
+                        2
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40398
+          }
+        }
+      ]
+    },
+    {
+      "description": "$arrToObj dup",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        {
+                          "k": "a",
+                          "v": 1
+                        },
+                        {
+                          "k": "a",
+                          "v": 2
+                        }
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": {
+                "a": 2
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$arrToObj nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": "$num"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40386
+          }
+        }
+      ]
+    },
+    {
+      "description": "$allElementsTrue",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$allElementsTrue": [
+                      [
+                        "$a"
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$anyElementTrue",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$anyElementTrue": [
+                      [
+                        0,
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$allTrue null-el",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$allElementsTrue": [
+                      [
+                        1,
+                        null
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$allTrue nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$allElementsTrue": [
+                      "$num"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17040
+          }
+        }
+      ]
+    },
+    {
+      "description": "$allTrue null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$allElementsTrue": [
+                      "$n"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17040
+          }
+        }
+      ]
+    },
+    {
+      "description": "$anyTrue empty",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$anyElementTrue": [
+                      []
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$allTrue empty",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$allElementsTrue": [
+                      []
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$anyTrue null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$anyElementTrue": [
+                      "$zz"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17041
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setUnion",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        1,
+                        2
+                      ],
+                      [
+                        2,
+                        3
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setIntersection",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIntersection": [
+                      [
+                        1,
+                        2
+                      ],
+                      [
+                        2,
+                        3
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setDifference",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setDifference": [
+                      [
+                        1,
+                        2
+                      ],
+                      [
+                        2,
+                        3
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setEquals",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setEquals": [
+                      [
+                        1,
+                        2
+                      ],
+                      [
+                        2,
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setIsSubset",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIsSubset": [
+                      [
+                        1
+                      ],
+                      [
+                        1,
+                        2
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setUnion order",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        "b",
+                        "a"
+                      ],
+                      [
+                        "c"
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                "a",
+                "b",
+                "c"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setUnion null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        "$a"
+                      ],
+                      "$n"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setUnion nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        "$a"
+                      ],
+                      "$num"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17043
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setDiff 3arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setDifference": [
+                      [
+                        1,
+                        2
+                      ],
+                      [
+                        2
+                      ],
+                      [
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16020
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setEquals 1arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setEquals": [
+                      [
+                        1,
+                        2
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17045
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setIsSubset 3arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIsSubset": [
+                      [
+                        1
+                      ],
+                      [
+                        1,
+                        2
+                      ],
+                      [
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16020
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setUnion 1",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        1,
+                        2
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setUnion 0",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": []
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setInter 1",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIntersection": [
+                      [
+                        1,
+                        2
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setInter 0",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIntersection": []
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setUnion dedup-doc",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        {
+                          "a": 1
+                        },
+                        {
+                          "a": 1
+                        }
+                      ],
+                      []
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                {
+                  "a": 1
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setInter null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIntersection": [
+                      [
+                        1
+                      ],
+                      "$zz"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setEquals null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setEquals": [
+                      [
+                        1
+                      ],
+                      "$zz"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17044
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setIsSubset null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIsSubset": [
+                      [
+                        1
+                      ],
+                      "$zz"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17042
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setDiff null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setDifference": [
+                      [
+                        1
+                      ],
+                      "$zz"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setDiff nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setDifference": [
+                      [
+                        1
+                      ],
+                      "$num"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17049
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setInter nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIntersection": [
+                      [
+                        1
+                      ],
+                      "$num"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17047
+          }
+        }
+      ]
+    },
+    {
+      "description": "$setUnion mixed",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        3,
+                        "a",
+                        null,
+                        true
+                      ],
+                      []
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                null,
+                3,
+                "a",
+                true
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setEquals unequal",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setEquals": [
+                      [
+                        1,
+                        2
+                      ],
+                      [
+                        1,
+                        3
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$setIsSubset no",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIsSubset": [
+                      [
+                        9
+                      ],
+                      [
+                        1,
+                        2
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "as": "x",
+                      "cond": {
+                        "$gt": [
+                          "$$x",
+                          1
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter default as",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": {
+                        "$gt": [
+                          "$$this",
+                          1
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$n",
+                      "cond": true
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter non-array",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$num",
+                      "cond": true
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28651
+          }
+        }
+      ]
+    },
+    {
+      "description": "$filter limit",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": true,
+                      "limit": 2
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter var subpath",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$objs",
+                      "as": "o",
+                      "cond": {
+                        "$gt": [
+                          "$$o.v",
+                          1
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                {
+                  "v": 2
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter unbound",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": {
+                        "$gt": [
+                          "$$q",
+                          1
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17276
+          }
+        }
+      ]
+    },
+    {
+      "description": "$filter missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$zz",
+                      "cond": true
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter no cond",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28650
+          }
+        }
+      ]
+    },
+    {
+      "description": "$filter no input",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "cond": true
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28648
+          }
+        }
+      ]
+    },
+    {
+      "description": "$filter bad key",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": true,
+                      "zz": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28647
+          }
+        }
+      ]
+    },
+    {
+      "description": "$filter as bad",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "as": "1x",
+                      "cond": true
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9
+          }
+        }
+      ]
+    },
+    {
+      "description": "$filter limit 0",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": true,
+                      "limit": 0
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 327392
+          }
+        }
+      ]
+    },
+    {
+      "description": "$filter limit null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": true,
+                      "limit": null
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter cond-nonbool",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": "$$this"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$filter nonobj",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28646
+          }
+        }
+      ]
+    },
+    {
+      "description": "$map",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "as": "x",
+                      "in": {
+                        "$add": [
+                          "$$x",
+                          10
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                11,
+                12,
+                13
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$map default as",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "in": {
+                        "$add": [
+                          "$$this",
+                          10
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                11,
+                12,
+                13
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$map null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$n",
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$map nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$num",
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16883
+          }
+        }
+      ]
+    },
+    {
+      "description": "$map missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$zz",
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$map no in",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16882
+          }
+        }
+      ]
+    },
+    {
+      "description": "$map in-absent",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "in": "$zz"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                null,
+                null,
+                null
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$map outer this",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "in": {
+                        "$map": {
+                          "input": "$a",
+                          "in": "$$this"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                [
+                  1,
+                  2,
+                  3
+                ],
+                [
+                  1,
+                  2,
+                  3
+                ],
+                [
+                  1,
+                  2,
+                  3
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reduce",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "initialValue": 0,
+                      "in": {
+                        "$add": [
+                          "$$value",
+                          "$$this"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 6
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reduce null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$n",
+                      "initialValue": 0,
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reduce nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$num",
+                      "initialValue": 0,
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40080
+          }
+        }
+      ]
+    },
+    {
+      "description": "$reduce missing",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$zz",
+                      "initialValue": 0,
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reduce no init",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40078
+          }
+        }
+      ]
+    },
+    {
+      "description": "$reduce empty",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$e",
+                      "initialValue": 7,
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 7
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reduce nested this",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "initialValue": [],
+                      "in": {
+                        "$concatArrays": [
+                          "$$value",
+                          [
+                            "$$this"
+                          ]
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reduce this-in-init",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "initialValue": "$$this",
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17276
+          }
+        }
+      ]
+    },
+    {
+      "description": "$$ROOT in filter",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": {
+                        "$gt": [
+                          "$$this",
+                          "$$ROOT._id"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                2,
+                3
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$size of filter",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$size": {
+                      "$filter": {
+                        "input": "$a",
+                        "cond": {
+                          "$gt": [
+                            "$$this",
+                            1
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$map of objs",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$objs",
+                      "in": "$$this.v"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                1,
+                2
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$reduce str concat",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": [
+                        "a",
+                        "b"
+                      ],
+                      "initialValue": "",
+                      "in": {
+                        "$concat": [
+                          "$$value",
+                          "$$this"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": "ab"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "range start frac",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0.5,
+                      3
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34444
+          }
+        }
+      ]
+    },
+    {
+      "description": "range end nonnum",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      "x"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34445
+          }
+        }
+      ]
+    },
+    {
+      "description": "range step nonnum",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      3,
+                      "x"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34447
+          }
+        }
+      ]
+    },
+    {
+      "description": "range step frac",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      3,
+                      1.5
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34448
+          }
+        }
+      ]
+    },
+    {
+      "description": "range end null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      "$n"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34445
+          }
+        }
+      ]
+    },
+    {
+      "description": "range step null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$range": [
+                      0,
+                      3,
+                      "$n"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 34447
+          }
+        }
+      ]
+    },
+    {
+      "description": "map nonobj",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16878
+          }
+        }
+      ]
+    },
+    {
+      "description": "reduce nonobj",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": "$a"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40075
+          }
+        }
+      ]
+    },
+    {
+      "description": "setDiff 1st null",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setDifference": [
+                      "$zz",
+                      [
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "setDiff 1st nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setDifference": [
+                      "$num",
+                      [
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17048
+          }
+        }
+      ]
+    },
+    {
+      "description": "setInter 1st nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIntersection": [
+                      "$num",
+                      [
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17047
+          }
+        }
+      ]
+    },
+    {
+      "description": "setEquals 0arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setEquals": []
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 17045
+          }
+        }
+      ]
+    },
+    {
+      "description": "setIsSubset 1arg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setIsSubset": [
+                      [
+                        1
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16020
+          }
+        }
+      ]
+    },
+    {
+      "description": "setUnion null-el",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$setUnion": [
+                      [
+                        1,
+                        null
+                      ],
+                      []
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                null,
+                1
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "filter limit frac",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": true,
+                      "limit": 1.5
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 327391
+          }
+        }
+      ]
+    },
+    {
+      "description": "filter limit str",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": true,
+                      "limit": "x"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 327391
+          }
+        }
+      ]
+    },
+    {
+      "description": "idxOfArray start str",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a",
+                      1,
+                      "x"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9711600
+          }
+        }
+      ]
+    },
+    {
+      "description": "idxOfArray start neg",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$indexOfArray": [
+                      "$a",
+                      1,
+                      -5
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9711601
+          }
+        }
+      ]
+    },
+    {
+      "description": "slice arg2 str",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      "x"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28725
+          }
+        }
+      ]
+    },
+    {
+      "description": "slice arg2 frac",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      1.5
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28726
+          }
+        }
+      ]
+    },
+    {
+      "description": "map as bad",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "as": "1x",
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9
+          }
+        }
+      ]
+    },
+    {
+      "description": "map as nonstr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "as": 5,
+                      "in": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 9
+          }
+        }
+      ]
+    },
+    {
+      "description": "arrToObj nonarr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": "$num"
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40386
+          }
+        }
+      ]
+    },
+    {
+      "description": "arrToObj no k",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        {
+                          "q": 1,
+                          "v": 2
+                        }
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40393
+          }
+        }
+      ]
+    },
+    {
+      "description": "arrToObj k nonstr",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        {
+                          "k": 1,
+                          "v": 2
+                        }
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40394
+          }
+        }
+      ]
+    },
+    {
+      "description": "arrToObj arr3",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        [
+                          "a",
+                          1,
+                          2
+                        ]
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40397
+          }
+        }
+      ]
+    },
+    {
+      "description": "arrToObj arr-k-num",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$arrayToObject": [
+                      [
+                        [
+                          1,
+                          2
+                        ]
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40395
+          }
+        }
+      ]
+    },
+    {
+      "description": "slice arg3 str",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      0,
+                      "x"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28727
+          }
+        }
+      ]
+    },
+    {
+      "description": "reduce as-key",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "initialValue": 0,
+                      "in": 1,
+                      "as": "x"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "map limit-key",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "in": 1,
+                      "limit": 2
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16879
+          }
+        }
+      ]
+    },
+    {
+      "description": "filter nested",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$objs",
+                      "as": "o",
+                      "cond": {
+                        "$in": [
+                          "$$o.v",
+                          [
+                            2
+                          ]
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                {
+                  "v": 2
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "map over filter",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": {
+                        "$filter": {
+                          "input": "$a",
+                          "cond": {
+                            "$gt": [
+                              "$$this",
+                              1
+                            ]
+                          }
+                        }
+                      },
+                      "in": {
+                        "$multiply": [
+                          "$$this",
+                          2
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                4,
+                6
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "reduce doc acc",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "initialValue": {
+                        "s": 0
+                      },
+                      "in": {
+                        "s": {
+                          "$add": [
+                            "$$value.s",
+                            "$$this"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": {
+                "s": 6
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "$$ROOT sub in map",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "in": "$$ROOT.num"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": [
+                42,
+                42,
+                42
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "slice arg3 frac",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$slice": [
+                      "$a",
+                      0,
+                      1.5
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28728
+          }
+        }
+      ]
+    },
+    {
+      "description": "reduce zz key",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "initialValue": 0,
+                      "in": 1,
+                      "zz": 5
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 40076
+          }
+        }
+      ]
+    },
+    {
+      "description": "reduce as binds?",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$reduce": {
+                      "input": "$a",
+                      "initialValue": 0,
+                      "in": "$$x",
+                      "as": "x"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectResult": [
+            {
+              "_id": 1,
+              "r": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "filter zz key",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$filter": {
+                      "input": "$a",
+                      "cond": true,
+                      "qq": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 28647
+          }
+        }
+      ]
+    },
+    {
+      "description": "map zz key",
+      "operations": [
+        {
+          "object": "collection0",
+          "name": "aggregate",
+          "arguments": {
+            "pipeline": [
+              {
+                "$project": {
+                  "r": {
+                    "$map": {
+                      "input": "$a",
+                      "in": 1,
+                      "qq": 1
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expectError": {
+            "isError": true,
+            "errorCode": 16879
+          }
+        }
+      ]
+    }
+  ]
+}

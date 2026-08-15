@@ -1,0 +1,3164 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "The array expression family: $size, $isArray, $arrayElemAt, $first, $last,",
+  "$in, $indexOfArray, $slice, $concatArrays, $reverseArray, $range,",
+  "$objectToArray, $arrayToObject, $allElementsTrue, $anyElementTrue, the five",
+  "$set* operators, and the three that bind a variable -- $filter, $map, $reduce.",
+  "",
+  "Every case is here because it was measured rather than assumed. The family",
+  "does not agree with itself about a null input: $slice, $setUnion and $map",
+  "answer null, while $size, $in, $setEquals and $allElementsTrue each raise,",
+  "with four different codes. Half of these cases exist only to hold that down."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "a": [
+    1,
+    2,
+    3
+   ],
+   "e": [],
+   "n": null,
+   "num": 42,
+   "s": "str",
+   "doc": {
+    "x": 1,
+    "y": 2
+   },
+   "objs": [
+    {
+     "v": 1
+    },
+    {
+     "v": 2
+    }
+   ],
+   "mixed": [
+    1,
+    "a",
+    null
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "description": "$size",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$size": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$size empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$size": "$e"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$size null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$size": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$size non-array",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$size": "$num"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$size missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$size": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$size 2arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$size": [
+        "$a",
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isArray",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isArray": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isArray null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isArray": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isArray missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isArray": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isArray 2arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isArray": [
+        "$a",
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt 1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$a",
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt -1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$a",
+        -1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt oob",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$a",
+        9
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$n",
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$num",
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$zz",
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt idxnull",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$a",
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt idxstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$a",
+        "x"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$a",
+        1.5
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayElemAt 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayElemAt": [
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$first",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$first": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$first empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$first": "$e"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$first non-array",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$first": "$num"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$first null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$first": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$first missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$first": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$first 2arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$first": [
+        "$a",
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$last",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$last": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$last empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$last": "$e"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$in yes",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$in": [
+        2,
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$in no",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$in": [
+        9,
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$in non-array",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$in": [
+        1,
+        "$num"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$in missing 2nd",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$in": [
+        1,
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$in null 2nd",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$in": [
+        1,
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$in nested arr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$in": [
+        [
+         1
+        ],
+        [
+         [
+          1
+         ],
+         [
+          2
+         ]
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$in null needle",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$in": [
+        "$n",
+        "$mixed"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a",
+        2
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray none",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a",
+        9
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$n",
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray 3arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a",
+        3,
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray 4arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a",
+        1,
+        0,
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$num",
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray miss",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$zz",
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$indexOfArray 5arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a",
+        1,
+        0,
+        1,
+        2
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice 2",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        2
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice -2",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        -2
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice 1,1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        1,
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$n",
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$zz",
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$num",
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice n=0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice big",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        99
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice skip neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        -2,
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice neg count",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        1,
+        -1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$slice 4arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        1,
+        1,
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$concatArrays",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$concatArrays": [
+        [
+         "$a"
+        ],
+        [
+         [
+          9
+         ]
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$concatArrays flat",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$concatArrays": [
+        "$a",
+        [
+         9
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$concatArrays null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$concatArrays": [
+        "$a",
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$concat nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$concatArrays": [
+        "$a",
+        "$num"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$concat missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$concatArrays": [
+        "$a",
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$concat none",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$concatArrays": []
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reverseArray",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reverseArray": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reverseArray null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reverseArray": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reverse nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reverseArray": "$num"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reverse missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reverseArray": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        4
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range step",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        10,
+        3
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range neg step",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        10,
+        0,
+        -3
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range zero step",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        4,
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        3.5
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        "a",
+        3
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        "$n",
+        3
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        5,
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$range 4arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        1,
+        1,
+        1
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$objectToArray",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$objectToArray": "$doc"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$objectToArray null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$objectToArray": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$objToArr nonobj",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$objectToArray": "$num"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$objToArr missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$objectToArray": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrayToObject",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         {
+          "k": "a",
+          "v": 1
+         }
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrToObj kv-pairs",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         [
+          "a",
+          1
+         ],
+         [
+          "b",
+          2
+         ]
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrToObj null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrToObj bad",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         1,
+         2
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrToObj dup",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         {
+          "k": "a",
+          "v": 1
+         },
+         {
+          "k": "a",
+          "v": 2
+         }
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$arrToObj nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": "$num"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$allElementsTrue",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$allElementsTrue": [
+        [
+         "$a"
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$anyElementTrue",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$anyElementTrue": [
+        [
+         0,
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$allTrue null-el",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$allElementsTrue": [
+        [
+         1,
+         null
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$allTrue nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$allElementsTrue": [
+        "$num"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$allTrue null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$allElementsTrue": [
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$anyTrue empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$anyElementTrue": [
+        []
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$allTrue empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$allElementsTrue": [
+        []
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$anyTrue null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$anyElementTrue": [
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         3
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setIntersection",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIntersection": [
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         3
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setDifference",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setDifference": [
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         3
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setEquals",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setEquals": [
+        [
+         1,
+         2
+        ],
+        [
+         2,
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setIsSubset",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIsSubset": [
+        [
+         1
+        ],
+        [
+         1,
+         2
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion order",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         "b",
+         "a"
+        ],
+        [
+         "c"
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         "$a"
+        ],
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         "$a"
+        ],
+        "$num"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setDiff 3arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setDifference": [
+        [
+         1,
+         2
+        ],
+        [
+         2
+        ],
+        [
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setEquals 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setEquals": [
+        [
+         1,
+         2
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setIsSubset 3arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIsSubset": [
+        [
+         1
+        ],
+        [
+         1,
+         2
+        ],
+        [
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion 1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         1,
+         2
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion 0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": []
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setInter 1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIntersection": [
+        [
+         1,
+         2
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setInter 0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIntersection": []
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion dedup-doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         {
+          "a": 1
+         },
+         {
+          "a": 1
+         }
+        ],
+        []
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setInter null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIntersection": [
+        [
+         1
+        ],
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setEquals null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setEquals": [
+        [
+         1
+        ],
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setIsSubset null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIsSubset": [
+        [
+         1
+        ],
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setDiff null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setDifference": [
+        [
+         1
+        ],
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setDiff nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setDifference": [
+        [
+         1
+        ],
+        "$num"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setInter nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIntersection": [
+        [
+         1
+        ],
+        "$num"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setUnion mixed",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         3,
+         "a",
+         null,
+         true
+        ],
+        []
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setEquals unequal",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setEquals": [
+        [
+         1,
+         2
+        ],
+        [
+         1,
+         3
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$setIsSubset no",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIsSubset": [
+        [
+         9
+        ],
+        [
+         1,
+         2
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "as": "x",
+        "cond": {
+         "$gt": [
+          "$$x",
+          1
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter default as",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": {
+         "$gt": [
+          "$$this",
+          1
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$n",
+        "cond": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter non-array",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$num",
+        "cond": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter limit",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": true,
+        "limit": 2
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter var subpath",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$objs",
+        "as": "o",
+        "cond": {
+         "$gt": [
+          "$$o.v",
+          1
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter unbound",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": {
+         "$gt": [
+          "$$q",
+          1
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$zz",
+        "cond": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter no cond",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter no input",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "cond": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter bad key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": true,
+        "zz": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter as bad",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "as": "1x",
+        "cond": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter limit 0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": true,
+        "limit": 0
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter limit null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": true,
+        "limit": null
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter cond-nonbool",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": "$$this"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$filter nonobj",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "as": "x",
+        "in": {
+         "$add": [
+          "$$x",
+          10
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map default as",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "in": {
+         "$add": [
+          "$$this",
+          10
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$n",
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$num",
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$zz",
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map no in",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map in-absent",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "in": "$zz"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map outer this",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "in": {
+         "$map": {
+          "input": "$a",
+          "in": "$$this"
+         }
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "initialValue": 0,
+        "in": {
+         "$add": [
+          "$$value",
+          "$$this"
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$n",
+        "initialValue": 0,
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$num",
+        "initialValue": 0,
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$zz",
+        "initialValue": 0,
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce no init",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$e",
+        "initialValue": 7,
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce nested this",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "initialValue": [],
+        "in": {
+         "$concatArrays": [
+          "$$value",
+          [
+           "$$this"
+          ]
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce this-in-init",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "initialValue": "$$this",
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT in filter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": {
+         "$gt": [
+          "$$this",
+          "$$ROOT._id"
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$size of filter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$size": {
+        "$filter": {
+         "input": "$a",
+         "cond": {
+          "$gt": [
+           "$$this",
+           1
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$map of objs",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$objs",
+        "in": "$$this.v"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$reduce str concat",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": [
+         "a",
+         "b"
+        ],
+        "initialValue": "",
+        "in": {
+         "$concat": [
+          "$$value",
+          "$$this"
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "range start frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0.5,
+        3
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "range end nonnum",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        "x"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "range step nonnum",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        3,
+        "x"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "range step frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        3,
+        1.5
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "range end null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "range step null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$range": [
+        0,
+        3,
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "map nonobj",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "reduce nonobj",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "setDiff 1st null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setDifference": [
+        "$zz",
+        [
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "setDiff 1st nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setDifference": [
+        "$num",
+        [
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "setInter 1st nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIntersection": [
+        "$num",
+        [
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "setEquals 0arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setEquals": []
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "setIsSubset 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setIsSubset": [
+        [
+         1
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "setUnion null-el",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$setUnion": [
+        [
+         1,
+         null
+        ],
+        []
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "filter limit frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": true,
+        "limit": 1.5
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "filter limit str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": true,
+        "limit": "x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "idxOfArray start str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a",
+        1,
+        "x"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "idxOfArray start neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$indexOfArray": [
+        "$a",
+        1,
+        -5
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "slice arg2 str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        "x"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "slice arg2 frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        1.5
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "map as bad",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "as": "1x",
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "map as nonstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "as": 5,
+        "in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "arrToObj nonarr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": "$num"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "arrToObj no k",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         {
+          "q": 1,
+          "v": 2
+         }
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "arrToObj k nonstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         {
+          "k": 1,
+          "v": 2
+         }
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "arrToObj arr3",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         [
+          "a",
+          1,
+          2
+         ]
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "arrToObj arr-k-num",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$arrayToObject": [
+        [
+         [
+          1,
+          2
+         ]
+        ]
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "slice arg3 str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        0,
+        "x"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "reduce as-key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "initialValue": 0,
+        "in": 1,
+        "as": "x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "map limit-key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "in": 1,
+        "limit": 2
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "filter nested",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$objs",
+        "as": "o",
+        "cond": {
+         "$in": [
+          "$$o.v",
+          [
+           2
+          ]
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "map over filter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": {
+         "$filter": {
+          "input": "$a",
+          "cond": {
+           "$gt": [
+            "$$this",
+            1
+           ]
+          }
+         }
+        },
+        "in": {
+         "$multiply": [
+          "$$this",
+          2
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "reduce doc acc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "initialValue": {
+         "s": 0
+        },
+        "in": {
+         "s": {
+          "$add": [
+           "$$value.s",
+           "$$this"
+          ]
+         }
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT sub in map",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "in": "$$ROOT.num"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "slice arg3 frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$slice": [
+        "$a",
+        0,
+        1.5
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "reduce zz key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "initialValue": 0,
+        "in": 1,
+        "zz": 5
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "reduce as binds?",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$reduce": {
+        "input": "$a",
+        "initialValue": 0,
+        "in": "$$x",
+        "as": "x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "filter zz key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$filter": {
+        "input": "$a",
+        "cond": true,
+        "qq": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "map zz key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$map": {
+        "input": "$a",
+        "in": 1,
+        "qq": 1
+       }
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

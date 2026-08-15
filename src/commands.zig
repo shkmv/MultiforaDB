@@ -7982,9 +7982,20 @@ const Expr = union(enum) {
     fields: []const Field,
     array: []const Expr,
     op: Operator,
+    /// `$$name`, keeping any subpath: `$$o.v` inside a `$filter` binding `o`.
+    /// `$$ROOT` is *not* one of these -- it compiles to a plain path, because
+    /// over a top-level document `$$ROOT.a` and `$a` are the same read.
+    variable: Variable,
 
     const Field = struct { key: []const u8, value: Expr };
+    const Variable = struct { name: []const u8, path: []const u8 };
 };
+
+/// One variable an enclosing operator bound, for the length of its body.
+/// `value` is optional because a bound element can be *absent*: `$map` over
+/// `[1, null]` binds a null, but `$$this.missing` binds nothing at all, and
+/// the two are different to every comparison in the evaluator.
+const Binding = struct { name: []const u8, value: ?bson.Value };
 
 const OpKind = enum {
     literal,
@@ -8028,6 +8039,34 @@ const OpKind = enum {
     index_of_bytes,
     replace_one,
     replace_all,
+    // The array family. Measured the same way and just as irregular: a null
+    // input is the whole answer for `$slice`, `$setUnion` and `$map`, but it
+    // *raises* for `$size` (17124), `$in` (40081), `$setEquals` (17044) and
+    // `$allElementsTrue` (17040) -- four operators over arrays that disagree
+    // about whether a missing array is a question or a mistake.
+    size,
+    is_array,
+    array_elem_at,
+    first_elem,
+    last_elem,
+    in_array,
+    index_of_array,
+    slice_array,
+    concat_arrays,
+    reverse_array,
+    range,
+    object_to_array,
+    array_to_object,
+    all_elements_true,
+    any_element_true,
+    set_union,
+    set_intersection,
+    set_difference,
+    set_equals,
+    set_is_subset,
+    filter,
+    map,
+    reduce,
 };
 
 /// Whether this operator takes `{input: ..., ...}` rather than an array of
@@ -8035,6 +8074,7 @@ const OpKind = enum {
 fn op_takes_document(kind: OpKind) bool {
     return switch (kind) {
         .trim, .ltrim, .rtrim, .replace_one, .replace_all => true,
+        .filter, .map, .reduce => true,
         else => false,
     };
 }
@@ -8046,6 +8086,10 @@ const Operator = struct {
     /// because "no default" and "a default of null" are different answers --
     /// the first is an error, measured as 40069.
     fallback: ?*const Expr = null,
+    /// The variables this operator binds while evaluating its body: `$filter`
+    /// and `$map` bind one, `$reduce` binds `this` and `value` in that order.
+    /// Empty for every other operator.
+    binds: []const []const u8 = &.{},
 };
 
 fn op_kind(name: []const u8) ?OpKind {
@@ -8089,6 +8133,29 @@ fn op_kind(name: []const u8) ?OpKind {
         .{ "$indexOfBytes", OpKind.index_of_bytes },
         .{ "$replaceOne", OpKind.replace_one },
         .{ "$replaceAll", OpKind.replace_all },
+        .{ "$size", OpKind.size },
+        .{ "$isArray", OpKind.is_array },
+        .{ "$arrayElemAt", OpKind.array_elem_at },
+        .{ "$first", OpKind.first_elem },
+        .{ "$last", OpKind.last_elem },
+        .{ "$in", OpKind.in_array },
+        .{ "$indexOfArray", OpKind.index_of_array },
+        .{ "$slice", OpKind.slice_array },
+        .{ "$concatArrays", OpKind.concat_arrays },
+        .{ "$reverseArray", OpKind.reverse_array },
+        .{ "$range", OpKind.range },
+        .{ "$objectToArray", OpKind.object_to_array },
+        .{ "$arrayToObject", OpKind.array_to_object },
+        .{ "$allElementsTrue", OpKind.all_elements_true },
+        .{ "$anyElementTrue", OpKind.any_element_true },
+        .{ "$setUnion", OpKind.set_union },
+        .{ "$setIntersection", OpKind.set_intersection },
+        .{ "$setDifference", OpKind.set_difference },
+        .{ "$setEquals", OpKind.set_equals },
+        .{ "$setIsSubset", OpKind.set_is_subset },
+        .{ "$filter", OpKind.filter },
+        .{ "$map", OpKind.map },
+        .{ "$reduce", OpKind.reduce },
     };
     inline for (table) |e| {
         if (std.mem.eql(u8, name, e[0])) return e[1];
@@ -8122,6 +8189,21 @@ fn op_arity(kind: OpKind) ?usize {
         .split, .strcasecmp => 2,
         .substr_cp, .substr_bytes => 3,
         .cond => 3,
+        .size, .is_array, .first_elem, .last_elem, .reverse_array => 1,
+        .object_to_array, .array_to_object, .all_elements_true, .any_element_true => 1,
+        .array_elem_at, .in_array, .set_difference, .set_is_subset => 2,
+        else => null,
+    };
+}
+
+/// Operators taking a *span* of operands rather than one count. mongod gives
+/// these their own code, 28667, and a sentence that names both ends -- so this
+/// is a second table and not a pair of bounds folded into the first, which
+/// would have to answer 16020 and be wrong about it.
+fn op_arity_span(kind: OpKind) ?struct { min: usize, max: usize } {
+    return switch (kind) {
+        .slice_array, .range => .{ .min = 2, .max = 3 },
+        .index_of_array => .{ .min = 2, .max = 4 },
         else => null,
     };
 }
@@ -8135,7 +8217,12 @@ const CompileError = std.mem.Allocator.Error;
 ///
 /// `what` names the position, because a refusal that does not say what it
 /// refused is only half an improvement on a silent zero.
-fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, what: []const u8) CompileError!?Expr {
+/// `scope` is the variables an enclosing operator has bound -- `$filter`'s
+/// `as`, `$reduce`'s `$$value`. mongod refuses an unbound `$$name` at *parse*
+/// time, which is why this is a compile-time list rather than a lookup that
+/// fails while evaluating: a pipeline naming a variable nobody bound is an
+/// error over an empty collection too.
+fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, what: []const u8, scope: []const []const u8) CompileError!?Expr {
     switch (v) {
         .string => |str| {
             // "$x" is a path; "x" is the string itself. The one place that
@@ -8153,13 +8240,24 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
                 const name = str[2..];
                 if (std.mem.eql(u8, name, "ROOT")) return Expr{ .path = "" };
                 if (std.mem.startsWith(u8, name, "ROOT.")) return Expr{ .path = name["ROOT.".len..] };
+                // `$$o.v` names the variable `o` and a path within it. mongod
+                // reports the *head* in the refusal below, not the whole
+                // string -- measured, `$$q.a` says "undefined variable: q".
+                const head = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+                for (scope) |bound| {
+                    if (!std.mem.eql(u8, bound, head)) continue;
+                    return Expr{ .variable = .{
+                        .name = head,
+                        .path = if (head.len == name.len) "" else name[head.len + 1 ..],
+                    } };
+                }
                 try reply.put_error(
                     @intFromEnum(ErrorCode.location_17276),
                     "Location17276",
                     try std.fmt.allocPrint(
                         reply.arena_alloc(),
                         "Use of undefined variable: {s}",
-                        .{name},
+                        .{name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len]},
                     ),
                 );
                 return null;
@@ -8170,7 +8268,7 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
         .array => |items| {
             const out = try arena.alloc(Expr, items.len);
             for (items, 0..) |item, i| {
-                out[i] = (try compile_expr(reply, arena, item, what)) orelse return null;
+                out[i] = (try compile_expr(reply, arena, item, what, scope)) orelse return null;
             }
             return Expr{ .array = out };
         },
@@ -8180,7 +8278,7 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
                 // A compound expression: every value is itself an expression.
                 const out = try arena.alloc(Expr.Field, d.len);
                 for (d, 0..) |p, i| {
-                    const sub = (try compile_expr(reply, arena, p.value, what)) orelse return null;
+                    const sub = (try compile_expr(reply, arena, p.value, what, scope)) orelse return null;
                     out[i] = .{ .key = p.key, .value = sub };
                 }
                 return Expr{ .fields = out };
@@ -8206,7 +8304,7 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
                 try reply.put_error(@intFromEnum(ErrorCode.invalid_pipeline_operator), "InvalidPipelineOperator", detail);
                 return null;
             };
-            return compile_operator(reply, arena, kind, d[0].key, d[0].value, what);
+            return compile_operator(reply, arena, kind, d[0].key, d[0].value, what, scope);
         },
         else => return Expr{ .constant = v },
     }
@@ -8219,6 +8317,7 @@ fn compile_operator(
     name: []const u8,
     spec: bson.Value,
     what: []const u8,
+    scope: []const []const u8,
 ) CompileError!?Expr {
     // `$literal` is the one operator whose argument is *not* an expression --
     // that is the whole of what it does.
@@ -8227,7 +8326,7 @@ fn compile_operator(
         one[0] = .{ .constant = spec };
         return Expr{ .op = .{ .kind = kind, .args = one } };
     }
-    if (kind == .switch_) return compile_switch(reply, arena, spec, what);
+    if (kind == .switch_) return compile_switch(reply, arena, spec, what, scope);
     // `$cond` has a document form as well as its three-element array.
     if (kind == .cond and spec == .doc and spec.doc.len > 0 and spec.doc[0].key[0] != '$') {
         const args = try arena.alloc(Expr, 3);
@@ -8238,10 +8337,11 @@ fn compile_operator(
                 try reply.put_error(@intFromEnum(ErrorCode.location_wrong_operand_count), "Location16020", detail);
                 return null;
             };
-            args[i] = (try compile_expr(reply, arena, sub, what)) orelse return null;
+            args[i] = (try compile_expr(reply, arena, sub, what, scope)) orelse return null;
         }
         return Expr{ .op = .{ .kind = kind, .args = args } };
     }
+    if (kind == .filter or kind == .map or kind == .reduce) return compile_binder(reply, arena, kind, name, spec, what, scope);
     // `$trim`'s family and `$replace*` take a *document* of named fields, like
     // `$cond` above. The names are flattened into `args` in a fixed order so the
     // evaluator reads positions and not a second shape.
@@ -8279,7 +8379,7 @@ fn compile_operator(
                 try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
                 return null;
             };
-            out[i] = (try compile_expr(reply, arena, sub, what)) orelse return null;
+            out[i] = (try compile_expr(reply, arena, sub, what, scope)) orelse return null;
             n = i + 1;
         }
         return Expr{ .op = .{ .kind = kind, .args = out[0..n] } };
@@ -8290,12 +8390,12 @@ fn compile_operator(
     if (spec == .array) {
         const out = try arena.alloc(Expr, spec.array.len);
         for (spec.array, 0..) |item, i| {
-            out[i] = (try compile_expr(reply, arena, item, what)) orelse return null;
+            out[i] = (try compile_expr(reply, arena, item, what, scope)) orelse return null;
         }
         args = out;
     } else {
         const one = try arena.alloc(Expr, 1);
-        one[0] = (try compile_expr(reply, arena, spec, what)) orelse return null;
+        one[0] = (try compile_expr(reply, arena, spec, what, scope)) orelse return null;
         args = one;
     }
     // `$ifNull` is variadic with a floor rather than a fixed count, and it has
@@ -8303,6 +8403,18 @@ fn compile_operator(
     // it shares 16020 with the fixed-arity operators and it does not. The floor
     // is also what stops `o.args[o.args.len - 1]` underflowing on an empty
     // operand list, which is the same crash `$eq` had by a different route.
+    // `$setEquals` has a floor rather than a count, like `$ifNull`, and its own
+    // code again -- 17045, measured, where `$setIsSubset` next to it answers
+    // 16020 for the same shape of mistake.
+    if (kind == .set_equals and args.len < 2) {
+        const detail = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "$setEquals needs at least two arguments had: {d}",
+            .{args.len},
+        );
+        try reply.put_error(17045, "Location17045", detail);
+        return null;
+    }
     if (kind == .if_null and args.len < 2) {
         const detail = try std.fmt.allocPrint(
             reply.arena_alloc(),
@@ -8311,6 +8423,17 @@ fn compile_operator(
         );
         try reply.put_error(@intFromEnum(ErrorCode.location_1257300), "Location1257300", detail);
         return null;
+    }
+    if (op_arity_span(kind)) |span| {
+        if (args.len < span.min or args.len > span.max) {
+            const detail = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Expression {s} takes at least {d} arguments, and at most {d}, but {d} were passed in.",
+                .{ name, span.min, span.max, args.len },
+            );
+            try reply.put_error(28667, "Location28667", detail);
+            return null;
+        }
     }
     if (op_arity(kind)) |want| {
         if (args.len != want) {
@@ -8326,10 +8449,157 @@ fn compile_operator(
     return Expr{ .op = .{ .kind = kind, .args = args } };
 }
 
+/// `$filter`, `$map` and `$reduce`: the operators that *bind* a variable for
+/// the length of their body. Each takes a document, and each flattens into
+/// `args` in a fixed order so the evaluator reads positions:
+///
+///   `$filter` -> input, cond, limit?   binding `as` (default `this`)
+///   `$map`    -> input, in             binding `as` (default `this`)
+///   `$reduce` -> input, initialValue, in   binding `this` and `value`
+///
+/// The scope is extended only for the *body*. `$reduce`'s `initialValue` is
+/// compiled outside it, because measured, `{$reduce: {initialValue: "$$this"}}`
+/// is 17276 -- the accumulator does not exist until the fold starts.
+fn compile_binder(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    kind: OpKind,
+    name: []const u8,
+    spec: bson.Value,
+    what: []const u8,
+    scope: []const []const u8,
+) CompileError!?Expr {
+    const d = doc_arg(spec) orelse {
+        const code: i32 = switch (kind) {
+            .filter => 28646,
+            .map => 16878,
+            else => 40075,
+        };
+        const detail = if (kind == .reduce)
+            try std.fmt.allocPrint(reply.arena_alloc(), "$reduce requires an object as an argument, found: {s}", .{spec.type_name()})
+        else
+            try std.fmt.allocPrint(reply.arena_alloc(), "{s} only supports an object as its argument", .{name});
+        try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
+        return null;
+    };
+    // An unknown field is refused rather than ignored: measured, mongod answers
+    // 28647 for `{$filter: {input: ..., cond: ..., zz: 1}}`, and a silently
+    // dropped `limit` would be a wrong answer of exactly the kind A6 forbids.
+    const known: []const []const u8 = switch (kind) {
+        .filter => &.{ "input", "cond", "as", "limit" },
+        .map => &.{ "input", "in", "as" },
+        else => &.{ "input", "in", "initialValue", "as" },
+    };
+    for (d) |p| {
+        for (known) |k| {
+            if (std.mem.eql(u8, p.key, k)) break;
+        } else {
+            const code: i32 = switch (kind) {
+                .filter => 28647,
+                .map => 16879,
+                else => 40076,
+            };
+            const detail = if (kind == .reduce)
+                try std.fmt.allocPrint(reply.arena_alloc(), "$reduce found an unknown argument: {s}", .{p.key})
+            else
+                try std.fmt.allocPrint(reply.arena_alloc(), "Unrecognized parameter to {s}: {s}", .{ name, p.key });
+            try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
+            return null;
+        }
+    }
+    const input_v = bson.get_pair(d, "input") orelse {
+        const code: i32 = switch (kind) {
+            .filter => 28648,
+            .map => 16880,
+            else => 40077,
+        };
+        const detail = try std.fmt.allocPrint(reply.arena_alloc(), "Missing 'input' parameter to {s}", .{name});
+        try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
+        return null;
+    };
+    // `$reduce` binds two fixed names; the other two bind one, whose name the
+    // caller may choose. `as` is validated the way mongod does -- measured, a
+    // name starting with a digit is code 9, which is `FailedToParse` and not a
+    // Location code at all.
+    var bound: [2][]const u8 = .{ "this", "value" };
+    const bound_n: usize = if (kind == .reduce) 2 else 1;
+    {
+        // `$reduce` takes `as` too, and it *binds* -- undocumented, and found
+        // only because the shape was in the comparison: `{$reduce: {in: "$$x",
+        // as: "x"}}` answers where we refused. It renames `$$this`; `$$value`
+        // keeps its name whatever `as` says.
+        if (bson.get_pair(d, "as")) |as_v| {
+            switch (as_v) {
+                .string => |as| {
+                    if (as.len == 0 or !(std.ascii.isLower(as[0]) or as[0] == '_')) {
+                        const detail = try std.fmt.allocPrint(
+                            reply.arena_alloc(),
+                            "'{s}' starts with an invalid character for a user variable name",
+                            .{as},
+                        );
+                        try reply.put_error(9, "FailedToParse", detail);
+                        return null;
+                    }
+                    bound[0] = as;
+                },
+                // A null `as` is the default name, matching a null `limit`.
+                .null => {},
+                else => {
+                    // Measured: a non-string `as` is not a type error, it is an
+                    // *empty* variable name -- mongod coerces first and
+                    // complains second, with code 9 either way.
+                    try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(reply.arena_alloc(), "empty variable names are not allowed", .{}));
+                    return null;
+                },
+            }
+        }
+    }
+    const inner = try arena.alloc([]const u8, scope.len + bound_n);
+    @memcpy(inner[0..scope.len], scope);
+    @memcpy(inner[scope.len..], bound[0..bound_n]);
+
+    const args = try arena.alloc(Expr, 3);
+    var n: usize = 1;
+    args[0] = (try compile_expr(reply, arena, input_v, what, scope)) orelse return null;
+    if (kind == .reduce) {
+        const init_v = bson.get_pair(d, "initialValue") orelse {
+            try reply.put_error(40078, "Location40078", try std.fmt.allocPrint(reply.arena_alloc(), "$reduce requires 'initialValue' to be specified", .{}));
+            return null;
+        };
+        args[1] = (try compile_expr(reply, arena, init_v, what, scope)) orelse return null;
+        n = 2;
+    }
+    const body_key: []const u8 = if (kind == .filter) "cond" else "in";
+    const body_v = bson.get_pair(d, body_key) orelse {
+        const code: i32 = switch (kind) {
+            .filter => 28650,
+            .map => 16882,
+            else => 40079,
+        };
+        const detail = try std.fmt.allocPrint(reply.arena_alloc(), "Missing '{s}' parameter to {s}", .{ body_key, name });
+        try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
+        return null;
+    };
+    args[n] = (try compile_expr(reply, arena, body_v, what, inner)) orelse return null;
+    n += 1;
+    if (kind == .filter) {
+        // A null `limit` is *no* limit, not a limit of null -- measured; and a
+        // limit of zero is 327392 rather than an empty array, which is the
+        // difference between refusing a nonsense request and answering it.
+        if (bson.get_pair(d, "limit")) |lim| {
+            if (lim != .null) {
+                args[n] = (try compile_expr(reply, arena, lim, what, scope)) orelse return null;
+                n += 1;
+            }
+        }
+    }
+    return Expr{ .op = .{ .kind = kind, .args = args[0..n], .binds = try arena.dupe([]const u8, bound[0..bound_n]) } };
+}
+
 /// `{$switch: {branches: [{case, then}, ...], default: <expr>}}`. The branches
 /// flatten into `args` as case, then, case, then; the default stays apart, so
 /// that having none is distinguishable from having one that is null.
-fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value, what: []const u8) CompileError!?Expr {
+fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value, what: []const u8, scope: []const []const u8) CompileError!?Expr {
     const d = doc_arg(spec) orelse {
         try bad_value(reply, "$switch requires an object");
         return null;
@@ -8355,13 +8625,13 @@ fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value
             try bad_value(reply, "$switch branch requires a then");
             return null;
         };
-        args[i * 2] = (try compile_expr(reply, arena, case_v, what)) orelse return null;
-        args[i * 2 + 1] = (try compile_expr(reply, arena, then_v, what)) orelse return null;
+        args[i * 2] = (try compile_expr(reply, arena, case_v, what, scope)) orelse return null;
+        args[i * 2 + 1] = (try compile_expr(reply, arena, then_v, what, scope)) orelse return null;
     }
     var fallback: ?*const Expr = null;
     if (bson.get_pair(d, "default")) |dv| {
         const boxed = try arena.create(Expr);
-        boxed.* = (try compile_expr(reply, arena, dv, what)) orelse return null;
+        boxed.* = (try compile_expr(reply, arena, dv, what, scope)) orelse return null;
         fallback = boxed;
     }
     return Expr{ .op = .{ .kind = .switch_, .args = args, .fallback = fallback } };
@@ -8433,7 +8703,7 @@ fn flatten_project(
             .doc => |d| {
                 // `{a: {$op: ...}}` computes; `{a: {b: 1}}` narrows.
                 if (d.len > 0 and d[0].key.len > 0 and d[0].key[0] == '$') {
-                    const e = (try compile_expr(reply, arena, p.value, "a $project value")) orelse return true;
+                    const e = (try compile_expr(reply, arena, p.value, "a $project value", &.{})) orelse return true;
                     try computed.append(arena, .{ .key = key, .value = e });
                 } else if (try flatten_project(reply, arena, d, key, flags, computed)) {
                     return true;
@@ -8441,7 +8711,7 @@ fn flatten_project(
             },
             // A bare path is a rename, which is a computed field like any other.
             else => {
-                const e = (try compile_expr(reply, arena, p.value, "a $project value")) orelse return true;
+                const e = (try compile_expr(reply, arena, p.value, "a $project value", &.{})) orelse return true;
                 try computed.append(arena, .{ .key = key, .value = e });
             },
         }
@@ -8493,14 +8763,14 @@ fn compile_rewrite(
             try bad_value(reply, "$replaceRoot requires newRoot");
             return null;
         };
-        return Rewrite{ .replace_root = (try compile_expr(reply, arena, new_root, "$replaceRoot's newRoot")) orelse return null };
+        return Rewrite{ .replace_root = (try compile_expr(reply, arena, new_root, "$replaceRoot's newRoot", &.{})) orelse return null };
     }
     // `$replaceWith` is `$replaceRoot` with the expression in place of the
     // `{newRoot: ...}` wrapper -- one stage under two spellings, like
     // `$addFields` and `$set`. Reached from `aggregate` as well as from a
     // pipeline-style update, since the compiler is shared.
     if (std.mem.eql(u8, name, "$replaceWith")) {
-        return Rewrite{ .replace_root = (try compile_expr(reply, arena, spec, "$replaceWith's expression")) orelse return null };
+        return Rewrite{ .replace_root = (try compile_expr(reply, arena, spec, "$replaceWith's expression", &.{})) orelse return null };
     }
     const d = doc_arg(spec) orelse {
         try bad_value(reply, "$addFields requires a document");
@@ -8508,7 +8778,7 @@ fn compile_rewrite(
     };
     const fields = try arena.alloc(Expr.Field, d.len);
     for (d, 0..) |p, i| {
-        const sub = (try compile_expr(reply, arena, p.value, "an $addFields value")) orelse return null;
+        const sub = (try compile_expr(reply, arena, p.value, "an $addFields value", &.{})) orelse return null;
         fields[i] = .{ .key = p.key, .value = sub };
     }
     return Rewrite{ .add_fields = fields };
@@ -8905,6 +9175,23 @@ const EvalCtx = struct {
     /// Null in the paths that predate the string family; those operators only
     /// raise the fixed-sentence errors.
     diag: ?*ExprDiag = null,
+    /// Variables bound by enclosing operators, innermost last -- so a nested
+    /// `$map` shadows the outer `$$this` by being found first when scanned
+    /// backwards, which is what mongod does.
+    vars: []const Binding = &.{},
+
+    /// A copy of this context with `extra` bound on top. The evaluator passes
+    /// contexts by value, so a binding lasts exactly as long as the call that
+    /// made it -- which is the scoping rule, enforced by the shape rather than
+    /// by remembering to pop.
+    fn binding(ec: EvalCtx, extra: []const Binding) !EvalCtx {
+        const all = try ec.arena.alloc(Binding, ec.vars.len + extra.len);
+        @memcpy(all[0..ec.vars.len], ec.vars);
+        @memcpy(all[ec.vars.len..], extra);
+        var out = ec;
+        out.vars = all;
+        return out;
+    }
 };
 
 /// Evaluate `e` against one document. `null` is *absent*, which several
@@ -8932,6 +9219,22 @@ fn eval_expr(ec: EvalCtx, e: Expr) EvalError!?bson.Value {
             return bson.Value{ .array = out };
         },
         .op => |o| return eval_operator(ec, o),
+        .variable => |v| {
+            var i = ec.vars.len;
+            while (i > 0) {
+                i -= 1;
+                if (!std.mem.eql(u8, ec.vars[i].name, v.name)) continue;
+                const bound = ec.vars[i].value orelse return null;
+                if (v.path.len == 0) return bound;
+                return switch (bound) {
+                    .doc => |pairs| path_in_pairs(pairs, v.path),
+                    else => null,
+                };
+            }
+            // Unreachable on any input: the compiler refuses a name nothing
+            // bound, which is why this is absent rather than a refusal.
+            return null;
+        },
     }
 }
 
@@ -8952,8 +9255,518 @@ fn compare_absent(a: ?bson.Value, b: ?bson.Value) std.math.Order {
     return bson.compare(a.?, b.?);
 }
 
+/// The name mongod gives a value's type in a refusal, where an *absent* value
+/// is its own type. `{$size: "$nope"}` says "of type: missing" and
+/// `{$size: "$isNull"}` says "of type: null": one operator, two sentences, and
+/// a `?bson.Value` collapsed to null before formatting would print the second
+/// for both.
+fn operand_type(v: ?bson.Value) []const u8 {
+    return if (v) |x| x.type_name() else "missing";
+}
+
+/// Whether this operand is the "no answer" case that most of the array family
+/// passes straight through: `$slice` of a missing field is null, not an error.
+/// Which operators take that path and which raise instead is measured per
+/// operator, not derived -- `$size` and `$in` raise on exactly this input.
+fn absent_or_null(v: ?bson.Value) bool {
+    return v == null or v.? == .null;
+}
+
+fn array_operand(v: ?bson.Value) ?[]const bson.Value {
+    const x = v orelse return null;
+    return switch (x) {
+        .array => |a| a,
+        else => null,
+    };
+}
+
+/// An index operand, checked the way `$arrayElemAt` checks one: numeric, and
+/// exactly representable in 32 bits. `1.5` is refused rather than truncated.
+const IndexError = enum { not_numeric, not_integral };
+fn index_operand(v: bson.Value) union(enum) { ok: i64, err: IndexError } {
+    switch (v) {
+        .int32 => |i| return .{ .ok = i },
+        .int64 => |i| return if (i >= std.math.minInt(i32) and i <= std.math.maxInt(i32))
+            .{ .ok = i }
+        else
+            .{ .err = .not_integral },
+        .double => |d| {
+            if (d != @trunc(d) or d < std.math.minInt(i32) or d > std.math.maxInt(i32)) return .{ .err = .not_integral };
+            return .{ .ok = @intFromFloat(d) };
+        },
+        else => return .{ .err = .not_numeric },
+    }
+}
+
+/// Sort and deduplicate, which is what every `$set*` operator answers with --
+/// measured: `$setUnion` of `[3, "a", null, true]` comes back
+/// `[null, 3, "a", true]`, BSON canonical type order and not input order.
+fn set_of(arena: std.mem.Allocator, items: []const bson.Value) ![]bson.Value {
+    const out = try arena.dupe(bson.Value, items);
+    std.mem.sort(bson.Value, out, {}, struct {
+        fn lt(_: void, a: bson.Value, b: bson.Value) bool {
+            return bson.compare(a, b) == .lt;
+        }
+    }.lt);
+    var n: usize = 0;
+    for (out) |v| {
+        if (n > 0 and bson.compare(out[n - 1], v) == .eq) continue;
+        out[n] = v;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn set_contains(hay: []const bson.Value, needle: bson.Value) bool {
+    for (hay) |v| {
+        if (bson.compare(v, needle) == .eq) return true;
+    }
+    return false;
+}
+
+/// The array family. Every code and sentence below was compared against
+/// mongod 8.3.7 rather than derived; the family is irregular enough that the
+/// only reliable way to write it was to ask.
+fn eval_array_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
+    switch (o.kind) {
+        .size => {
+            const v = try eval_expr(ec, o.args[0]);
+            const a = array_operand(v) orelse return expr_refuse(ec, 17124, "The argument to $size must be an array, but was of type: {s}", .{operand_type(v)});
+            return bson.Value{ .int32 = @intCast(a.len) };
+        },
+        .is_array => {
+            const v = try eval_expr(ec, o.args[0]);
+            return bson.Value{ .bool = array_operand(v) != null };
+        },
+        .array_elem_at, .first_elem, .last_elem => {
+            const name: []const u8 = switch (o.kind) {
+                .first_elem => "$first",
+                .last_elem => "$last",
+                else => "$arrayElemAt",
+            };
+            const v = try eval_expr(ec, o.args[0]);
+            if (absent_or_null(v)) return bson.Value.null;
+            // One code, two sentences: `$arrayElemAt` says "first argument"
+            // and `$first` says just "argument", because it has only one.
+            const a = array_operand(v) orelse return expr_refuse(ec, 28689, "{s}'s {s}argument must be an array, but is {s}", .{
+                name,
+                if (o.kind == .array_elem_at) "first " else "",
+                operand_type(v),
+            });
+            var idx: i64 = switch (o.kind) {
+                .first_elem => 0,
+                .last_elem => -1,
+                else => 0,
+            };
+            if (o.kind == .array_elem_at) {
+                const iv = try eval_expr(ec, o.args[1]);
+                if (absent_or_null(iv)) return bson.Value.null;
+                switch (index_operand(iv.?)) {
+                    .ok => |n| idx = n,
+                    .err => |e| switch (e) {
+                        .not_numeric => return expr_refuse(ec, 28690, "$arrayElemAt's second argument must be a numeric value, but is {s}", .{operand_type(iv)}),
+                        .not_integral => {
+                            var buf: std.ArrayListUnmanaged(u8) = .empty;
+                            bson.render_value(iv.?, ec.arena, &buf) catch {};
+                            return expr_refuse(ec, 28691, "$arrayElemAt's second argument must be representable as a 32-bit integer: {s}", .{buf.items});
+                        },
+                    },
+                }
+            }
+            const at: i64 = if (idx < 0) @as(i64, @intCast(a.len)) + idx else idx;
+            if (at < 0 or at >= a.len) return null;
+            return a[@intCast(at)];
+        },
+        .in_array => {
+            const needle = try eval_expr(ec, o.args[0]);
+            const hay = try eval_expr(ec, o.args[1]);
+            // The one operator in the family for which a missing array is an
+            // error rather than an answer -- measured, and the reason
+            // `absent_or_null` is consulted per operator and not up front.
+            const a = array_operand(hay) orelse return expr_refuse(ec, 40081, "$in requires an array as a second argument, found: {s}", .{operand_type(hay)});
+            const n = needle orelse bson.Value.null;
+            return bson.Value{ .bool = set_contains(a, n) };
+        },
+        .index_of_array => {
+            const v = try eval_expr(ec, o.args[0]);
+            if (absent_or_null(v)) return bson.Value.null;
+            const a = array_operand(v) orelse return expr_refuse(ec, 40090, "$indexOfArray requires an array as a first argument, found: {s}", .{operand_type(v)});
+            const needle = (try eval_expr(ec, o.args[1])) orelse bson.Value.null;
+            var start: usize = 0;
+            var end: usize = a.len;
+            if (o.args.len > 2) start = @min(a.len, try bound_operand(ec, o.args[2], "$indexOfArray"));
+            if (o.args.len > 3) end = @min(a.len, try bound_operand(ec, o.args[3], "$indexOfArray"));
+            if (start > end) return bson.Value{ .int32 = -1 };
+            for (a[start..end], start..) |item, i| {
+                if (bson.compare(item, needle) == .eq) return bson.Value{ .int32 = @intCast(i) };
+            }
+            return bson.Value{ .int32 = -1 };
+        },
+        .slice_array => {
+            const v = try eval_expr(ec, o.args[0]);
+            if (absent_or_null(v)) return bson.Value.null;
+            const a = array_operand(v) orelse return expr_refuse(ec, 28724, "First argument to $slice must be an array, but is of type: {s}", .{operand_type(v)});
+            const first = try int_operand(ec, o.args[1]);
+            var from: usize = 0;
+            var take: usize = 0;
+            if (o.args.len == 2) {
+                // Two operands: a count, negative meaning "from the end".
+                if (first < 0) {
+                    const want: usize = @intCast(-first);
+                    from = a.len -| want;
+                    take = a.len - from;
+                } else {
+                    take = @min(a.len, @as(usize, @intCast(first)));
+                }
+            } else {
+                const count = try slice_count(ec, o.args[2]);
+                if (count <= 0) return expr_refuse(ec, 28729, "Third argument to $slice must be positive: {d}", .{count});
+                from = if (first < 0) a.len -| @as(usize, @intCast(-first)) else @min(a.len, @as(usize, @intCast(first)));
+                take = @min(a.len - from, @as(usize, @intCast(count)));
+            }
+            return bson.Value{ .array = a[from .. from + take] };
+        },
+        .concat_arrays => {
+            var total: usize = 0;
+            const parts = try ec.arena.alloc([]const bson.Value, o.args.len);
+            for (o.args, 0..) |arg, i| {
+                const v = try eval_expr(ec, arg);
+                if (absent_or_null(v)) return bson.Value.null;
+                parts[i] = array_operand(v) orelse return expr_refuse(ec, 28664, "$concatArrays only supports arrays, not {s}", .{operand_type(v)});
+                total += parts[i].len;
+            }
+            const out = try ec.arena.alloc(bson.Value, total);
+            var n: usize = 0;
+            for (parts) |part| {
+                @memcpy(out[n .. n + part.len], part);
+                n += part.len;
+            }
+            return bson.Value{ .array = out };
+        },
+        .reverse_array => {
+            const v = try eval_expr(ec, o.args[0]);
+            if (absent_or_null(v)) return bson.Value.null;
+            const a = array_operand(v) orelse return expr_refuse(ec, 34435, "The argument to $reverseArray must be an array, but was of type: {s}", .{operand_type(v)});
+            const out = try ec.arena.alloc(bson.Value, a.len);
+            for (a, 0..) |item, i| out[a.len - 1 - i] = item;
+            return bson.Value{ .array = out };
+        },
+        .range => {
+            const names = [_][]const u8{ "starting", "ending", "step" };
+            var nums: [3]i64 = .{ 0, 0, 1 };
+            for (o.args, 0..) |arg, i| {
+                const v = try eval_expr(ec, arg);
+                const x = v orelse bson.Value.null;
+                switch (index_operand(x)) {
+                    .ok => |n| nums[i] = n,
+                    .err => |e| switch (e) {
+                        // 34443/34445/34447 by position, and the step's
+                        // sentence really does lack the space after "type:".
+                        .not_numeric => return expr_refuse(ec, 34443 + 2 * @as(i32, @intCast(i)), "$range requires a numeric {s} value, found value of type:{s}{s}", .{ names[i], if (i == 2) "" else " ", operand_type(v) }),
+                        .not_integral => {
+                            var buf: std.ArrayListUnmanaged(u8) = .empty;
+                            bson.render_value(x, ec.arena, &buf) catch {};
+                            return expr_refuse(ec, 34444 + 2 * @as(i32, @intCast(i)), "$range requires {s} {s} value that can be represented as a 32-bit integer, found value: {s}", .{ if (i == 1) "an" else "a", names[i], buf.items });
+                        },
+                    },
+                }
+            }
+            if (nums[2] == 0) return expr_refuse(ec, 34449, "$range requires a non-zero step value", .{});
+            var out: std.ArrayListUnmanaged(bson.Value) = .empty;
+            var at = nums[0];
+            while (if (nums[2] > 0) at < nums[1] else at > nums[1]) : (at += nums[2]) {
+                try out.append(ec.arena, .{ .int32 = @intCast(at) });
+            }
+            return bson.Value{ .array = out.items };
+        },
+        .object_to_array => {
+            const v = try eval_expr(ec, o.args[0]);
+            if (absent_or_null(v)) return bson.Value.null;
+            const d = switch (v.?) {
+                .doc => |d| d,
+                else => return expr_refuse(ec, 40390, "$objectToArray requires a document input, found: {s}", .{operand_type(v)}),
+            };
+            const out = try ec.arena.alloc(bson.Value, d.len);
+            for (d, 0..) |pair, i| {
+                const kv = try ec.arena.alloc(bson.Pair, 2);
+                kv[0] = .{ .key = "k", .value = .{ .string = pair.key } };
+                kv[1] = .{ .key = "v", .value = pair.value };
+                out[i] = .{ .doc = kv };
+            }
+            return bson.Value{ .array = out };
+        },
+        .array_to_object => {
+            const v = try eval_expr(ec, o.args[0]);
+            if (absent_or_null(v)) return bson.Value.null;
+            const a = array_operand(v) orelse return expr_refuse(ec, 40386, "$arrayToObject requires an array input, found: {s}", .{operand_type(v)});
+            var out: std.ArrayListUnmanaged(bson.Pair) = .empty;
+            for (a) |item| {
+                // Both spellings are accepted -- `{k: ..., v: ...}` and the
+                // two-element `[k, v]` -- and a repeated key keeps the *last*
+                // value, measured rather than assumed.
+                const pair: bson.Pair = switch (item) {
+                    .doc => |d| blk: {
+                        const k = bson.get_pair(d, "k") orelse return missing_kv(ec, item);
+                        const val = bson.get_pair(d, "v") orelse return missing_kv(ec, item);
+                        if (k != .string) return expr_refuse(ec, 40394, "$arrayToObject requires an object with keys 'k' and 'v', where the value of 'k' must be of type string. Found type: {s}", .{k.type_name()});
+                        break :blk .{ .key = k.string, .value = val };
+                    },
+                    .array => |kv| blk: {
+                        if (kv.len != 2) return expr_refuse(ec, 40397, "$arrayToObject requires an array of size 2 arrays,found array of size: {d}", .{kv.len});
+                        if (kv[0] != .string) return expr_refuse(ec, 40395, "$arrayToObject requires an array of key-value pairs, where the key must be of type string. Found key type: {s}", .{kv[0].type_name()});
+                        break :blk .{ .key = kv[0].string, .value = kv[1] };
+                    },
+                    else => return expr_refuse(ec, 40398, "Unrecognised input type format for $arrayToObject: {s}", .{item.type_name()}),
+                };
+                for (out.items) |*existing| {
+                    if (std.mem.eql(u8, existing.key, pair.key)) {
+                        existing.value = pair.value;
+                        break;
+                    }
+                } else try out.append(ec.arena, pair);
+            }
+            return bson.Value{ .doc = out.items };
+        },
+        .all_elements_true, .any_element_true => {
+            const all = o.kind == .all_elements_true;
+            const v = try eval_expr(ec, o.args[0]);
+            const a = array_operand(v) orelse return expr_refuse(
+                ec,
+                if (all) 17040 else 17041,
+                "{s}'s argument must be an array, but is {s}",
+                .{ if (all) "$allElementsTrue" else "$anyElementTrue", operand_type(v) },
+            );
+            for (a) |item| {
+                if (expr_truthy(item) != all) return bson.Value{ .bool = !all };
+            }
+            return bson.Value{ .bool = all };
+        },
+        .set_union, .set_intersection, .set_difference, .set_equals, .set_is_subset => return eval_set_op(ec, o),
+        .filter, .map, .reduce => return eval_binder(ec, o),
+        else => unreachable,
+    }
+}
+
+/// `$slice`'s third operand: the same check as the second, with a third and
+/// fourth code and a differently-worded sentence -- "must be numeric" rather
+/// than "must be a numeric value".
+fn slice_count(ec: EvalCtx, e: Expr) EvalError!i64 {
+    const v = try eval_expr(ec, e);
+    const x = v orelse bson.Value.null;
+    return switch (index_operand(x)) {
+        .ok => |n| n,
+        .err => |err| switch (err) {
+            .not_numeric => expr_refuse(ec, 28727, "Third argument to $slice must be numeric, but is of type: {s}", .{operand_type(v)}),
+            .not_integral => blk: {
+                var buf: std.ArrayListUnmanaged(u8) = .empty;
+                bson.render_value(x, ec.arena, &buf) catch {};
+                break :blk expr_refuse(ec, 28728, "Third argument to $slice can't be represented as a 32-bit integer: {s}", .{buf.items});
+            },
+        },
+    };
+}
+
+/// `$arrayToObject`'s refusal quotes the offending document back, which is why
+/// it renders rather than naming a type.
+fn missing_kv(ec: EvalCtx, item: bson.Value) EvalError {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    bson.render_value(item, ec.arena, &buf) catch {};
+    return expr_refuse(ec, 40393, "$arrayToObject requires an object with keys 'k' and 'v'. Missing either or both keys from: {s}", .{buf.items});
+}
+
+/// An operand that is an index into an array and may be absent, which is the
+/// shape `$indexOfArray`'s optional start and end take.
+fn bound_operand(ec: EvalCtx, e: Expr, name: []const u8) EvalError!usize {
+    const v = try eval_expr(ec, e);
+    const x = v orelse return 0;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    bson.render_value(x, ec.arena, &buf) catch {};
+    return switch (index_operand(x)) {
+        // A negative index is refused rather than clamped, and the sentence
+        // below is missing a space between the name and "requires" in mongod
+        // 8.3.7 -- reproduced, because a client matching on the text would
+        // otherwise see two different servers.
+        .ok => |n| if (n < 0)
+            expr_refuse(ec, 9711601, "{s} requires a nonnegative starting index, found: {d}", .{ name, n })
+        else
+            @intCast(n),
+        .err => expr_refuse(ec, 9711600, "{s}requires an integral starting index, found a value of type: {s}, with value: {s}", .{ name, operand_type(v), buf.items }),
+    };
+}
+
+/// `$slice`'s count operands, which have their own pair of codes: one for a
+/// string where a number belongs, another for a number that will not fit.
+fn int_operand(ec: EvalCtx, e: Expr) EvalError!i64 {
+    const v = try eval_expr(ec, e);
+    const x = v orelse bson.Value.null;
+    return switch (index_operand(x)) {
+        .ok => |n| n,
+        .err => |err| switch (err) {
+            .not_numeric => expr_refuse(ec, 28725, "Second argument to $slice must be a numeric value, but is of type: {s}", .{operand_type(v)}),
+            .not_integral => blk: {
+                var buf: std.ArrayListUnmanaged(u8) = .empty;
+                bson.render_value(x, ec.arena, &buf) catch {};
+                break :blk expr_refuse(ec, 28726, "Second argument to $slice can't be represented as a 32-bit integer: {s}", .{buf.items});
+            },
+        },
+    };
+}
+
+/// `$setUnion` and friends. They split two ways at once: union and
+/// intersection answer *null* for a null operand while equals, difference and
+/// isSubset *raise*, and each raiser has its own code and its own sentence.
+fn eval_set_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
+    // Three of the five answer null for a null operand; `$setEquals` and
+    // `$setIsSubset` raise instead. Measured, not derived.
+    const soft = o.kind != .set_equals and o.kind != .set_is_subset;
+    const sets = try ec.arena.alloc([]const bson.Value, o.args.len);
+    for (o.args, 0..) |arg, i| {
+        const v = try eval_expr(ec, arg);
+        if (soft and absent_or_null(v)) return bson.Value.null;
+        sets[i] = array_operand(v) orelse switch (o.kind) {
+            .set_union => return expr_refuse(ec, 17043, "All operands of $setUnion must be arrays. One argument is of type: {s}", .{operand_type(v)}),
+            .set_intersection => return expr_refuse(ec, 17047, "All operands of $setIntersection must be arrays. One argument is of type: {s}", .{operand_type(v)}),
+            .set_equals => return expr_refuse(ec, 17044, "All operands of $setEquals must be arrays. {d}-th argument is of type: {s}", .{ i + 1, operand_type(v) }),
+            .set_difference => return expr_refuse(ec, if (i == 0) 17048 else 17049, "both operands of $setDifference must be arrays. {s} argument is of type: {s}", .{ if (i == 0) "First" else "Second", operand_type(v) }),
+            else => return expr_refuse(ec, 17042, "both operands of $setIsSubset must be arrays. {s} argument is of type: {s}", .{ if (i == 0) "First" else "Second", operand_type(v) }),
+        };
+    }
+    switch (o.kind) {
+        .set_union => {
+            var all: std.ArrayListUnmanaged(bson.Value) = .empty;
+            for (sets) |set| try all.appendSlice(ec.arena, set);
+            return bson.Value{ .array = try set_of(ec.arena, all.items) };
+        },
+        .set_intersection => {
+            if (sets.len == 0) return bson.Value{ .array = &.{} };
+            var keep: std.ArrayListUnmanaged(bson.Value) = .empty;
+            for (sets[0]) |item| {
+                for (sets[1..]) |other| {
+                    if (!set_contains(other, item)) break;
+                } else try keep.append(ec.arena, item);
+            }
+            return bson.Value{ .array = try set_of(ec.arena, keep.items) };
+        },
+        .set_difference => {
+            var keep: std.ArrayListUnmanaged(bson.Value) = .empty;
+            for (sets[0]) |item| {
+                if (!set_contains(sets[1], item)) try keep.append(ec.arena, item);
+            }
+            return bson.Value{ .array = try set_of(ec.arena, keep.items) };
+        },
+        .set_equals => {
+            const first = try set_of(ec.arena, sets[0]);
+            for (sets[1..]) |other| {
+                const b = try set_of(ec.arena, other);
+                if (b.len != first.len) return bson.Value{ .bool = false };
+                for (first, b) |x, y| {
+                    if (bson.compare(x, y) != .eq) return bson.Value{ .bool = false };
+                }
+            }
+            return bson.Value{ .bool = true };
+        },
+        else => {
+            for (sets[0]) |item| {
+                if (!set_contains(sets[1], item)) return bson.Value{ .bool = false };
+            }
+            return bson.Value{ .bool = true };
+        },
+    }
+}
+
+/// `$filter`, `$map` and `$reduce`: bind, evaluate the body once per element,
+/// unbind. The binding lives in a context copied for the call, so an inner
+/// `$map` shadows an outer `$$this` and the outer one is intact afterwards.
+fn eval_binder(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
+    const v = try eval_expr(ec, o.args[0]);
+    if (absent_or_null(v)) return bson.Value.null;
+    const a = array_operand(v) orelse switch (o.kind) {
+        .filter => return expr_refuse(ec, 28651, "input to $filter must be an array not {s}", .{operand_type(v)}),
+        .map => return expr_refuse(ec, 16883, "input to $map must be an array not {s}", .{operand_type(v)}),
+        else => {
+            // `$reduce` names the offending *value*, where the rest of the
+            // family names its type. Measured: "found: 42", not "found: int".
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            bson.render_value(v.?, ec.arena, &buf) catch {};
+            return expr_refuse(ec, 40080, "$reduce requires that 'input' be an array, found: {s}", .{buf.items});
+        },
+    };
+    switch (o.kind) {
+        .filter => {
+            var limit: usize = a.len;
+            if (o.args.len > 2) {
+                const n = try eval_expr(ec, o.args[2]);
+                switch (index_operand(n orelse bson.Value.null)) {
+                    .ok => |x| {
+                        if (x <= 0) return expr_refuse(ec, 327392, "$filter: limit must be greater than 0: {d}", .{x});
+                        limit = @intCast(x);
+                    },
+                    .err => {
+                        var buf: std.ArrayListUnmanaged(u8) = .empty;
+                        bson.render_value(n orelse bson.Value.null, ec.arena, &buf) catch {};
+                        return expr_refuse(ec, 327391, "$filter: limit must be represented as a 32-bit integral value: {s}", .{buf.items});
+                    },
+                }
+            }
+            var keep: std.ArrayListUnmanaged(bson.Value) = .empty;
+            for (a) |item| {
+                if (keep.items.len >= limit) break;
+                const inner = try ec.binding(&.{.{ .name = o.binds[0], .value = item }});
+                if (expr_truthy(try eval_expr(inner, o.args[1]))) try keep.append(ec.arena, item);
+            }
+            return bson.Value{ .array = keep.items };
+        },
+        .map => {
+            const out = try ec.arena.alloc(bson.Value, a.len);
+            for (a, 0..) |item, i| {
+                const inner = try ec.binding(&.{.{ .name = o.binds[0], .value = item }});
+                // A body that resolves to nothing becomes a null *element*:
+                // an array cannot have a hole, and measured, `{$map: {in:
+                // "$nope"}}` over three elements gives three nulls.
+                out[i] = (try eval_expr(inner, o.args[1])) orelse .null;
+            }
+            return bson.Value{ .array = out };
+        },
+        else => {
+            var acc = try eval_expr(ec, o.args[1]);
+            for (a) |item| {
+                const inner = try ec.binding(&.{
+                    .{ .name = o.binds[0], .value = item },
+                    .{ .name = o.binds[1], .value = acc },
+                });
+                acc = try eval_expr(inner, o.args[2]);
+            }
+            return acc orelse bson.Value.null;
+        },
+    }
+}
+
 fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     switch (o.kind) {
+        .size,
+        .is_array,
+        .array_elem_at,
+        .first_elem,
+        .last_elem,
+        .in_array,
+        .index_of_array,
+        .slice_array,
+        .concat_arrays,
+        .reverse_array,
+        .range,
+        .object_to_array,
+        .array_to_object,
+        .all_elements_true,
+        .any_element_true,
+        .set_union,
+        .set_intersection,
+        .set_difference,
+        .set_equals,
+        .set_is_subset,
+        .filter,
+        .map,
+        .reduce,
+        => return eval_array_op(ec, o),
         .literal => return o.args[0].constant,
         .add, .multiply, .subtract, .divide, .mod => return eval_arithmetic(ec, o),
         .eq, .ne, .lt, .lte, .gt, .gte, .cmp => {
@@ -9625,7 +10438,7 @@ fn run_group(
         );
         return null;
     };
-    const id_class = (try compile_expr(reply, arena, id_expr, "the _id of a $group")) orelse return null;
+    const id_class = (try compile_expr(reply, arena, id_expr, "the _id of a $group", &.{})) orelse return null;
 
     // Every accumulator is validated before a single document is read, so a
     // pipeline that cannot be answered is refused rather than half-answered.
@@ -9673,7 +10486,7 @@ fn run_group(
             .{ .constant = .null }
         else blk: {
             const what = try std.fmt.allocPrint(arena, "the argument of '{s}'", .{p.key});
-            break :blk (try compile_expr(reply, arena, spec[0].value, what)) orelse return null;
+            break :blk (try compile_expr(reply, arena, spec[0].value, what, &.{})) orelse return null;
         };
         try accs.append(arena, .{ .key = p.key, .kind = kind, .arg = arg });
     }
@@ -10979,7 +11792,7 @@ fn extract_exprs(
     var kept: std.ArrayListUnmanaged(bson.Pair) = .empty;
     for (filter) |p| {
         if (std.mem.eql(u8, p.key, "$expr")) {
-            const compiled = (try compile_expr(reply, arena, p.value, "$expr")) orelse return null;
+            const compiled = (try compile_expr(reply, arena, p.value, "$expr", &.{})) orelse return null;
             try out.append(arena, compiled);
             continue;
         }
@@ -11504,20 +12317,169 @@ test "every operator that indexes a fixed argument declares its arity" {
     // it is the process: an ordinary `aggregate` from any client killed the
     // server.
     const fixed = [_]OpKind{
-        .literal, .not, .subtract, .divide, .mod,
-        .cmp,     .eq,  .ne,       .lt,     .lte,
-        .gt,      .gte, .cond,
+        .literal,           .not,              .subtract,        .divide,
+        .mod,               .cmp,              .eq,              .ne,
+        .lt,                .lte,              .gt,              .gte,
+        .cond,              .size,             .is_array,        .first_elem,
+        .last_elem,         .reverse_array,    .object_to_array, .array_to_object,
+        .all_elements_true, .any_element_true, .array_elem_at,   .in_array,
+        .set_difference,    .set_is_subset,
     };
     for (fixed) |kind| {
         errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
         try testing.expect(op_arity(kind) != null);
     }
+    // `$slice`, `$range` and `$indexOfArray` read `args[1]` unconditionally and
+    // `args[2]`/`args[3]` when present, so a *floor* discharges the same debt --
+    // and it must be a floor of at least two, which is the part worth pinning:
+    // a span with `min = 1` would put `$slice` back where `$eq` was.
+    const spanned = [_]OpKind{ .slice_array, .range, .index_of_array };
+    for (spanned) |kind| {
+        errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
+        const span = op_arity_span(kind) orelse return error.TestUnexpectedResult;
+        try testing.expect(span.min >= 2);
+        try testing.expect(op_arity(kind) == null);
+    }
     // And the ones that iterate are legitimately variadic, so they must *not*
     // be pinned to a count -- `{$add: [1, 2, 3]}` is three operands and legal.
-    const variadic = [_]OpKind{ .add, .multiply, .all_of, .any_of, .if_null, .switch_ };
+    const variadic = [_]OpKind{
+        .add,        .multiply,      .all_of,    .any_of,
+        .if_null,    .switch_,       .set_union, .set_intersection,
+        .set_equals, .concat_arrays,
+    };
     for (variadic) |kind| {
         errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
         try testing.expect(op_arity(kind) == null);
+    }
+}
+
+test "a bound variable lives for its body and no longer, and an unbound one never runs" {
+    // The invariant the array family added: `$filter`, `$map` and `$reduce`
+    // bind a variable *for their body*, and the binding is a compile-time
+    // scope rather than a runtime lookup.
+    //
+    // Why that distinction is the whole test: a runtime lookup would answer a
+    // pipeline naming an unbound `$$q` with an empty result over an empty
+    // collection, because nothing would ever evaluate it. mongod refuses such
+    // a pipeline before reading a document, and so does this -- which is the
+    // difference between "no matches" and "you wrote that wrong", and A6 says
+    // the second must never be spelled as the first.
+    //
+    // Mutation check: pass `scope` instead of `inner` when compiling a
+    // binder's body and the first case below refuses `$$this`; keep the scope
+    // but resolve names at evaluation time and the *empty*-collection case
+    // stops refusing, which is the failure no corpus over a populated
+    // collection can see.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 }, .{ .int32 = 3 } } } },
+        } },
+    });
+
+    const Agg = struct {
+        fn run(c: *Context, coll: []const u8, project: bson.Value) !wire.Reply {
+            const pipeline = [_]bson.Value{.{ .doc = &.{.{ .key = "$project", .value = .{ .doc = &.{
+                .{ .key = "r", .value = project },
+            } } }} }};
+            var msg = try parse_fake_msg("aggregate", .{ .string = coll }, &.{
+                .{ .key = "pipeline", .value = .{ .array = &pipeline } },
+                .{ .key = "cursor", .value = .{ .doc = &.{} } },
+            });
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+        fn first(reply: *const wire.Reply) bson.Value {
+            const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+            return bson.get_pair(bson.get_pair(cur, "firstBatch").?.array[0].doc, "r").?;
+        }
+        fn code(reply: *const wire.Reply) i32 {
+            return bson.get_pair(reply.pairs.items, "code").?.int32;
+        }
+    };
+
+    // The body sees the binding.
+    {
+        var reply = try Agg.run(&ctx, "c", .{ .doc = &.{.{ .key = "$map", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$a" } },
+            .{ .key = "in", .value = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .string = "$$this" }, .{ .int32 = 10 } } } }} } },
+        } } }} });
+        defer reply.deinit();
+        const out = Agg.first(&reply).array;
+        try testing.expectEqual(@as(usize, 3), out.len);
+        try testing.expectEqual(@as(i32, 11), out[0].int32);
+        try testing.expectEqual(@as(i32, 13), out[2].int32);
+    }
+
+    // ...and nothing outside it does. `$$this` one stage later is not bound by
+    // the `$map` that has finished, so the whole pipeline is refused.
+    {
+        var reply = try Agg.run(&ctx, "c", .{ .string = "$$this" });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
+    }
+
+    // `$reduce`'s `initialValue` is compiled *outside* the scope its body gets:
+    // the accumulator does not exist until the fold starts, and mongod agrees.
+    {
+        var reply = try Agg.run(&ctx, "c", .{ .doc = &.{.{ .key = "$reduce", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$a" } },
+            .{ .key = "initialValue", .value = .{ .string = "$$this" } },
+            .{ .key = "in", .value = .{ .int32 = 1 } },
+        } } }} });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
+    }
+
+    // An inner binder shadows an outer one and gives it back afterwards. The
+    // outer `$$o` is a document, the inner `$$this` an element of `a`, and the
+    // sum below is only right if neither read the other's binding.
+    {
+        var reply = try Agg.run(&ctx, "c", .{ .doc = &.{.{ .key = "$map", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$a" } },
+            .{ .key = "as", .value = .{ .string = "o" } },
+            .{ .key = "in", .value = .{ .doc = &.{.{ .key = "$reduce", .value = .{ .doc = &.{
+                .{ .key = "input", .value = .{ .string = "$a" } },
+                .{ .key = "initialValue", .value = .{ .string = "$$o" } },
+                .{ .key = "in", .value = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .string = "$$value" }, .{ .string = "$$this" } } } }} } },
+            } } }} } },
+        } } }} });
+        defer reply.deinit();
+        const out = Agg.first(&reply).array;
+        // Each element of `a` seeds a fold over 1+2+3, so 1+6, 2+6, 3+6.
+        try testing.expectEqual(@as(i32, 7), out[0].int32);
+        try testing.expectEqual(@as(i32, 8), out[1].int32);
+        try testing.expectEqual(@as(i32, 9), out[2].int32);
+    }
+
+    // The one that needs an *empty* collection: a pipeline naming a variable
+    // nobody bound is refused even though no document would ever evaluate it.
+    // (An *absent* collection is a separate matter -- it short-circuits before
+    // the pipeline is compiled at all, which is its own bug and its own fix.)
+    {
+        var msg = try parse_fake_msg("create", .{ .string = "empty" }, &.{});
+        defer msg.deinit();
+        var made = wire.Reply.init(testing.allocator);
+        defer made.deinit();
+        try dispatch(&ctx, &msg, &made);
+    }
+    {
+        var reply = try Agg.run(&ctx, "empty", .{ .doc = &.{.{ .key = "$filter", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$a" } },
+            .{ .key = "cond", .value = .{ .string = "$$q" } },
+        } } }} });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
     }
 }
 
