@@ -624,5 +624,8 @@ note "The database is one file plus a sidecar, not a directory: --db data.log"
 note "creates data.log AND data.log.data beside it. The default path is relative"
 note "to the current directory, so pass --db explicitly to choose where it lands."
 printf '\n' >&2
-note "start it with:"
+note "The directory must already exist -- the server does not create it, so the"
+note "mkdir below is part of the command rather than an optional tidy-up:"
+printf '\n' >&2
+note "  mkdir -p \$HOME/multifora"
 note "  multiforadb --port 27017 --db \$HOME/multifora/data.log"

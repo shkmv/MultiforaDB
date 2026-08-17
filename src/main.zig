@@ -53,6 +53,29 @@ const usage =
 /// appended before it -- no build date, no target triple.
 const version_line = "multiforadb " ++ mongo.commands.multifora_version ++ "\n";
 
+/// `Engine.open`'s failures reached the user as a bare error name, and the one
+/// they actually hit said nothing usable: `--db ~/multifora/data.log` with no
+/// `~/multifora` answered `error: FileNotFound` -- naming neither the path nor
+/// the missing directory, on the very command install.sh prints.
+///
+/// The server does not create the parent directory, and that is deliberate:
+/// mongod does not create its `dbpath` either, and silently creating a tree for
+/// a mistyped path is how a database ends up somewhere nobody meant. So the
+/// answer has to carry the remedy instead.
+fn open_failed(err: anyerror, db_path: []const u8) noreturn {
+    std.debug.print("multiforadb: cannot open database '{s}': {s}\n", .{
+        db_path,
+        @errorName(err),
+    });
+    if (err == error.FileNotFound) {
+        if (std.fs.path.dirname(db_path)) |dir| {
+            std.debug.print("  the directory '{s}' does not exist, and the server does" ++
+                " not create it:\n    mkdir -p {s}\n", .{ dir, dir });
+        }
+    }
+    std.process.exit(1);
+}
+
 /// Parse a size with k/m/g suffix ("16m", "1g", "512k"), or null.
 fn parse_size_suffix(v: []const u8) ?u64 {
     const s = std.mem.trim(u8, v, " \t");
@@ -118,7 +141,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
-    var engine = try mongo.db.Engine.open(init.gpa, init.io, opts.db_path);
+    var engine = mongo.db.Engine.open(init.gpa, init.io, opts.db_path) catch |err| {
+        open_failed(err, opts.db_path);
+    };
     defer engine.deinit();
     engine.compact_threshold = opts.compact_threshold;
     // The engine builds its registry with the defaults so an embedded caller
