@@ -1,0 +1,1677 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "$type, the eight $to* shorthands and $convert. A $to* *is* a $convert with a",
+  "fixed target: mongod says so in its refusals, which name $convert whichever",
+  "spelling the client used, and this corpus keeps both spellings for that reason.",
+  "",
+  "Most of the file is refusals, because the conversion matrix is asymmetric in",
+  "places nothing would predict: a date reaches a long and a double but not an",
+  "int, an int does not reach a date but a long does, the empty string is true as",
+  "a bool, and string-to-number is strict enough that a leading space or a",
+  "fractional part both fail.",
+  "",
+  "Four targets are deliberately absent: decimal, array, object and binData.",
+  "This server refuses them -- it cannot produce a decimal128 and does not carry",
+  "a JSON reader -- where mongod converts. PLAN section 6 records the divergence;",
+  "a corpus case would only pin our own gap as though it were the answer."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "i": {
+    "$numberInt": "7"
+   },
+   "l": {
+    "$numberLong": "7"
+   },
+   "f": {
+    "$numberDouble": "2.5"
+   },
+   "s": "42",
+   "ss": "x",
+   "b": true,
+   "n": null,
+   "dt": {
+    "$date": "2020-01-02T03:04:05.678Z"
+   },
+   "oid": {
+    "$oid": "5f5f5f5f5f5f5f5f5f5f5f5f"
+   },
+   "a": [
+    {
+     "$numberInt": "1"
+    }
+   ],
+   "doc": {
+    "x": {
+     "$numberInt": "1"
+    }
+   },
+   "re": {
+    "$regularExpression": {
+     "pattern": "ab",
+     "options": "i"
+    }
+   },
+   "bin": {
+    "$binary": {
+     "base64": "AQID",
+     "subType": "00"
+    }
+   },
+   "ts": {
+    "$timestamp": {
+     "t": 1,
+     "i": 2
+    }
+   }
+  }
+ ],
+ "cases": [
+  {
+   "description": "$type i",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type l",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$l"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type f",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type s",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type b",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$b"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type n",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type dt",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type oid",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$oid"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type a",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$doc"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type re",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$re"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type bin",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$bin"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type ts",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$ts"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type zz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type minkey",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": {
+        "$minKey": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type maxkey",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": {
+        "$maxKey": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type expr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": {
+        "$add": [
+         {
+          "$numberInt": "1"
+         },
+         {
+          "$numberInt": "2"
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type 2arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": [
+        "$i",
+        "$i"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$type literal str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$type": {
+        "$literal": "x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString long",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$l"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString bool",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$b"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString oid",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$oid"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString miss",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString re",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$re"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString ts",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": "$ts"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString whole dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": {
+        "$numberDouble": "7.0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toString neg dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toString": {
+        "$numberDouble": "-2.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt badstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$ss"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt bool",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$b"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt big long",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": {
+        "$numberLong": "99999999999"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt oid",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$oid"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt str decimals",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "2.5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt str spaces",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": " 42"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt str empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": ""
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt str plus",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "+42"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt str hex",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "0x10"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt nan",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": {
+        "$numberDouble": "NaN"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt inf",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": {
+        "$numberDouble": "Infinity"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt big dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": {
+        "$numberDouble": "100000000000000000000.0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toInt str neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toInt": "-42"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toLong str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toLong": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toLong dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toLong": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toLong date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toLong": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toLong bool",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toLong": "$b"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toLong nan",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toLong": {
+        "$numberDouble": "NaN"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toLong big dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toLong": {
+        "$numberDouble": "1e+30"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toLong str decimals",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toLong": "2.5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDouble str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDouble": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDouble int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDouble": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDouble date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDouble": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDouble badstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDouble": "$ss"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDouble str exp",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDouble": "1e5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDouble bool",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDouble": "$b"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool zero",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": "$ss"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": ""
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool arr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": "$a"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool oid",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": "$oid"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toBool zero dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toBool": {
+        "$numberDouble": "0.0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate long",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": {
+        "$numberLong": "1577934245678"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "2020-01-02T03:04:05.678Z"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate badstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "$ss"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": {
+        "$numberDouble": "1577934245678.0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate oid",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "$oid"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": {
+        "$numberLong": "-1000"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate dateonly",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "2020-01-02"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate nozone",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "2020-01-02T03:04:05"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate offset",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": "2020-01-02T03:04:05+02:00"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toDate ts",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toDate": {
+        "$timestamp": {
+         "t": 1577934245,
+         "i": 1
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toObjectId str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toObjectId": "5f5f5f5f5f5f5f5f5f5f5f5f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toObjectId bad",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toObjectId": "$ss"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toObjectId oid",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toObjectId": "$oid"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toObjectId upper",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toObjectId": "5F5F5F5F5F5F5F5F5F5F5F5F"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$toObjectId nonhex",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$toObjectId": "zzzzzzzzzzzzzzzzzzzzzzzz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": "int"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to 16",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": {
+         "$numberInt": "16"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to bad",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": "nosuch"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to 99",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": {
+         "$numberInt": "99"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert onError",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$ss",
+        "to": "int",
+        "onError": "nope"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert onNull",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$n",
+        "to": "int",
+        "onNull": {
+         "$numberInt": "-1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert onNull miss",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$zz",
+        "to": "int",
+        "onNull": {
+         "$numberInt": "-1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert no onNull",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$n",
+        "to": "int"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert no input",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "to": "int"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert no to",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert bad key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": "int",
+        "zz": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert nonobj",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": null
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to expr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": {
+         "$concat": [
+          "i",
+          "nt"
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert onError expr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$ss",
+        "to": "int",
+        "onError": {
+         "$add": [
+          {
+           "$numberInt": "1"
+          },
+          {
+           "$numberInt": "2"
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert onError null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$ss",
+        "to": "int",
+        "onError": null
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to double",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$dt",
+        "to": "double"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to date onErr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$i",
+        "to": "date",
+        "onError": "bad"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to bool",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$a",
+        "to": "bool"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to regex",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "aa",
+        "to": "regex"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to nullT",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "aa",
+        "to": "null"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to maxKey",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "aa",
+        "to": "maxKey"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to -1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "aa",
+        "to": {
+         "$numberInt": "-1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to double 1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "1",
+        "to": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert int to int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": {
+         "$numberInt": "5"
+        },
+        "to": "int"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to nonstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "1",
+        "to": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to string",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$i",
+        "to": "string"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert to timestamp",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": {
+         "$numberLong": "1"
+        },
+        "to": "timestamp"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert onNull and onError",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$zz",
+        "to": "int",
+        "onError": "e",
+        "onNull": "n"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$convert onError unused",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$convert": {
+        "input": "$s",
+        "to": "int",
+        "onError": "e"
+       }
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

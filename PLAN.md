@@ -1875,6 +1875,63 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   return-type table above is therefore pinned by a unit test against the BSON
   tag, which is the only place it can be.
 
+- **Type inspection and conversion: `$type`, eight `$to*` shorthands and
+  `$convert`.** **119 shapes compared against mongod 8.3.7 and identical on all
+  119**, recorded as `tests/spec/aggregate/conversions.json` -- 32 of them
+  refusals. A `$to*` *is* a `$convert` with a fixed target and no fallbacks, and
+  mongod says so: every conversion failure names `$convert` whichever spelling
+  the client used, so both spellings run through one engine here too.
+
+  **The matrix is asymmetric in places nothing would predict**, which is why all
+  of it was measured:
+
+  | | |
+  |---|---|
+  | date → long, date → double | fine |
+  | date → **int** | refused, 241 |
+  | **int** → date | refused, 241 -- but long, double, string, objectId and timestamp all reach a date |
+  | `""` → bool | **true**. Only a numeric zero is false |
+  | `" 42"` → int, `"2.5"` → int | refused: "Did not consume whole string." |
+  | `"+42"` → int | 42 |
+  | `"0x10"` → int | its own sentence, "Illegal hexadecimal input" |
+  | `""` → int | "No digits", a third tail |
+  | `"Infinity"`, `"NaN"` → double | accepted |
+
+  **The nine shared words sit in the middle of the sentence**, not at the end:
+  `<reason> in $convert with no onError value: <detail>`. Getting that wrong put
+  the phrase at the end of all fifteen conversion refusals at once, and **no
+  corpus case would have caught it** -- the unified format asserts `errorCode`
+  and lets the message be whatever the server says. One unit assertion now pins
+  the sentence, added because the mutation that moved the phrase back survived
+  every other gate.
+
+  The overflow refusal names the offending value **as a double, in C++'s `%g` at
+  six significant digits**: `$toInt` of the long `99999999999` says "1e+11", and
+  `1234567890123` says "1.23457e+12" -- so `format_g6` reproduces `operator<<`
+  rather than printing the integer it was handed.
+
+  `onError` and `onNull` are recorded **by presence, not by value**, because
+  `{onError: null}` turns a failed conversion into null while no `onError` at all
+  lets it refuse -- the same distinction `$switch`'s missing default needed.
+
+  **Four targets are refused rather than converted**, and this is a deliberate
+  divergence: `decimal` needs decimal128 arithmetic where this server keeps a
+  decimal as sixteen opaque bytes; `array` and `object` are parsed out of JSON by
+  mongod 8.3.7, which would need a JSON reader nothing else here wants; `binData`
+  needs a `format` argument that is its own small design. Each refuses with 241
+  and a sentence saying *this server* has not implemented it, rather than with
+  mongod's words -- answering in mongod's words would claim we had. A `$convert`
+  carrying `onError` still works over them, so a pipeline with a fallback is
+  unaffected.
+
+  **What this brought that the date family will need: a civil calendar.** There
+  was no ISO-8601 parser and no formatter in the tree. `days_from_civil` /
+  `civil_from_days` are Hinnant's, and `Broken.of` divides with `@divFloor`
+  throughout -- truncating division gives a *negative* time of day before 1970,
+  so `-1000` renders as 1970-01-01 with a negative clock instead of
+  1969-12-31T23:59:59Z. A test round-trips every day from 1900 through 2099 and
+  pins that anchor; the mutation to `@divTrunc` fails it.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
@@ -1882,7 +1939,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   | | mongod 8.3.7 | here |
   |---|---|---|
   | pipeline stages | 39 of 39 probed | **19** |
-  | expression operators | 151 of 154 probed | **19**, and **86** since the string, array and arithmetic families |
+  | expression operators | 151 of 154 probed | **19**, and **96** since the string, array, arithmetic and conversion families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,
   `$fill`, `$geoNear`, `$graphLookup`, `$indexStats`, `$listSessions`,

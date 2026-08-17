@@ -67,6 +67,7 @@ expressions.json          27 pass    0 fail   0 skip
 document-stages.json      24 pass    0 fail   0 skip
 array-expressions.json   194 pass    0 fail   0 skip
 arithmetic.json          142 pass    0 fail   0 skip
+conversions.json         119 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -76,7 +77,14 @@ anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
 1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at 0 pass / 24 fail and is green. The whole
-corpus is: 417 cases, every answer byte-identical to mongod 8.3.7.
+corpus is: 536 cases, every answer byte-identical to mongod 8.3.7.
+
+`conversions.json` covers `$type`, the `$to*` shorthands and `$convert`, and a
+quarter of it is refusals because the conversion matrix is asymmetric — a date
+reaches a long but not an int, an int does not reach a date but a long does. Four
+targets are deliberately absent (`decimal`, `array`, `object`, `binData`): this
+server refuses them where mongod converts, and a case would only pin our own gap
+as though it were the answer. PLAN §6 records why.
 
 `arithmetic.json` covers the arithmetic and trigonometry family, and about half
 its cases exist for the *return type* rather than the value -- int + int is an

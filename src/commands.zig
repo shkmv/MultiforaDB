@@ -8115,7 +8115,36 @@ const OpKind = enum {
     atanh,
     degrees_to_radians,
     radians_to_degrees,
+    // Type inspection and conversion. The nine `$to*` shorthands and `$convert`
+    // are one operation: `$toInt` *is* `{$convert: {to: "int"}}`, and mongod says
+    // so in its refusals -- every conversion failure names `$convert` whichever
+    // spelling was used.
+    type_of,
+    convert,
+    to_string,
+    to_int,
+    to_long,
+    to_double,
+    to_bool,
+    to_date,
+    to_object_id,
+    to_decimal,
 };
+
+/// The fixed target behind each `$to*` shorthand, or null for anything else.
+fn shorthand_target(kind: OpKind) ?ConvertTo {
+    return switch (kind) {
+        .to_string => .string,
+        .to_int => .int,
+        .to_long => .long,
+        .to_double => .double,
+        .to_bool => .bool,
+        .to_date => .date,
+        .to_object_id => .object_id,
+        .to_decimal => .decimal,
+        else => null,
+    };
+}
 
 /// Whether this operator takes `{input: ..., ...}` rather than an array of
 /// operands. `$trim`'s family and `$replace*` do; everything else does not.
@@ -8134,6 +8163,14 @@ const Operator = struct {
     /// because "no default" and "a default of null" are different answers --
     /// the first is an error, measured as 40069.
     fallback: ?*const Expr = null,
+    /// `$convert` only: whether `onError` and `onNull` were given at all.
+    ///
+    /// Two flags rather than optional slots, because **absent and present-but-
+    /// null are different answers**: `{onError: null}` turns a failed conversion
+    /// into null, while no `onError` at all lets it refuse. The same distinction
+    /// `$switch`'s `fallback` needed, for the same reason.
+    has_on_error: bool = false,
+    has_on_null: bool = false,
     /// The variables this operator binds while evaluating its body: `$filter`
     /// and `$map` bind one, `$reduce` binds `this` and `value` in that order.
     /// Empty for every other operator.
@@ -8231,6 +8268,16 @@ fn op_kind(name: []const u8) ?OpKind {
         .{ "$atanh", OpKind.atanh },
         .{ "$degreesToRadians", OpKind.degrees_to_radians },
         .{ "$radiansToDegrees", OpKind.radians_to_degrees },
+        .{ "$type", OpKind.type_of },
+        .{ "$convert", OpKind.convert },
+        .{ "$toString", OpKind.to_string },
+        .{ "$toInt", OpKind.to_int },
+        .{ "$toLong", OpKind.to_long },
+        .{ "$toDouble", OpKind.to_double },
+        .{ "$toBool", OpKind.to_bool },
+        .{ "$toDate", OpKind.to_date },
+        .{ "$toObjectId", OpKind.to_object_id },
+        .{ "$toDecimal", OpKind.to_decimal },
     };
     inline for (table) |e| {
         if (std.mem.eql(u8, name, e[0])) return e[1];
@@ -8271,6 +8318,8 @@ fn op_arity(kind: OpKind) ?usize {
         .sin, .cos, .tan, .asin, .acos, .atan, .sinh, .cosh, .tanh => 1,
         .asinh, .acosh, .atanh, .degrees_to_radians, .radians_to_degrees => 1,
         .pow, .log, .atan2 => 2,
+        .type_of, .to_string, .to_int, .to_long, .to_double => 1,
+        .to_bool, .to_date, .to_object_id, .to_decimal => 1,
         else => null,
     };
 }
@@ -8423,6 +8472,7 @@ fn compile_operator(
         }
         return Expr{ .op = .{ .kind = kind, .args = args } };
     }
+    if (kind == .convert) return compile_convert(reply, arena, spec, what, scope);
     if (kind == .filter or kind == .map or kind == .reduce) return compile_binder(reply, arena, kind, name, spec, what, scope);
     // `$trim`'s family and `$replace*` take a *document* of named fields, like
     // `$cond` above. The names are flattened into `args` in a fixed order so the
@@ -8529,6 +8579,71 @@ fn compile_operator(
         }
     }
     return Expr{ .op = .{ .kind = kind, .args = args } };
+}
+
+/// `{$convert: {input, to, onError?, onNull?}}`. The four flatten into `args` in
+/// that order, with the two optional ones recorded by flag so that giving them
+/// null is distinguishable from not giving them.
+fn compile_convert(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    spec: bson.Value,
+    what: []const u8,
+    scope: []const []const u8,
+) CompileError!?Expr {
+    const d = doc_arg(spec) orelse {
+        try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "$convert expects an object of named arguments but found: {s}",
+            .{spec.type_name()},
+        ));
+        return null;
+    };
+    const known = [_][]const u8{ "input", "to", "onError", "onNull" };
+    for (d) |p| {
+        for (known) |k| {
+            if (std.mem.eql(u8, p.key, k)) break;
+        } else {
+            try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "$convert found an unknown argument: {s}",
+                .{p.key},
+            ));
+            return null;
+        }
+    }
+    const args = try arena.alloc(Expr, 4);
+    var n: usize = 0;
+    for (known[0..2]) |k| {
+        const v = bson.get_pair(d, k) orelse {
+            try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Missing '{s}' parameter to $convert",
+                .{k},
+            ));
+            return null;
+        };
+        args[n] = (try compile_expr(reply, arena, v, what, scope)) orelse return null;
+        n += 1;
+    }
+    var has_on_error = false;
+    var has_on_null = false;
+    if (bson.get_pair(d, "onError")) |v| {
+        args[n] = (try compile_expr(reply, arena, v, what, scope)) orelse return null;
+        n += 1;
+        has_on_error = true;
+    }
+    if (bson.get_pair(d, "onNull")) |v| {
+        args[n] = (try compile_expr(reply, arena, v, what, scope)) orelse return null;
+        n += 1;
+        has_on_null = true;
+    }
+    return Expr{ .op = .{
+        .kind = .convert,
+        .args = args[0..n],
+        .has_on_error = has_on_error,
+        .has_on_null = has_on_null,
+    } };
 }
 
 /// `$filter`, `$map` and `$reduce`: the operators that *bind* a variable for
@@ -9903,6 +10018,61 @@ fn type_refuse(ec: EvalCtx, kind: OpKind, classic_code: i32, comptime fmt: []con
     return expr_refuse(ec, classic_code, fmt, args);
 }
 
+/// `$type`, the nine `$to*` shorthands and `$convert`.
+fn eval_convert_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
+    if (o.kind == .type_of) {
+        // The only operator in the family that answers for an *absent* value
+        // rather than passing it through: `$type` of a missing field is the
+        // string "missing", which is a name no BSON value carries.
+        const v = try eval_expr(ec, o.args[0]);
+        return bson.Value{ .string = if (v) |x| x.type_name() else "missing" };
+    }
+    const input = try eval_expr(ec, o.args[0]);
+    if (o.kind != .convert) {
+        // A shorthand answers null for a null or missing input and has no way
+        // to say otherwise -- that is what `$convert`'s `onNull` is for.
+        if (absent_or_null(input)) return bson.Value.null;
+        return try convert_value(ec, input.?, shorthand_target(o.kind).?);
+    }
+
+    // `args` is input, to, then whichever of onError and onNull were given.
+    var next: usize = 2;
+    const on_error: ?Expr = if (o.has_on_error) blk: {
+        const e = o.args[next];
+        next += 1;
+        break :blk e;
+    } else null;
+    const on_null: ?Expr = if (o.has_on_null) o.args[next] else null;
+
+    const to_v = try eval_expr(ec, o.args[1]);
+    // A null `to` makes the whole conversion null, and it does so *before*
+    // `onNull` is consulted -- measured: `{input: "42", to: null}` is null even
+    // though the input was not.
+    if (absent_or_null(to_v)) return bson.Value.null;
+    const to: ConvertTo = switch (to_v.?) {
+        .string => |name| ConvertTo.from_name(name) orelse
+            return expr_refuse(ec, 2, "Unknown type name: {s}", .{name}),
+        .int32, .int64, .double => blk: {
+            const n = Num.from(to_v.?).?;
+            break :blk ConvertTo.from_number(@intFromFloat(n.f())) orelse
+                return expr_refuse(ec, 9, "In $convert, numeric value for 'to' does not correspond to a BSON type: {d}", .{@as(i64, @intFromFloat(n.f()))});
+        },
+        else => return expr_refuse(ec, 9, "$convert's 'to' argument must be a string or number, but is {s}", .{to_v.?.type_name()}),
+    };
+
+    if (absent_or_null(input)) {
+        if (on_null) |e| return eval_expr(ec, e);
+        return bson.Value.null;
+    }
+    return convert_value(ec, input.?, to) catch |err| {
+        if (err != error.ExprRefused) return err;
+        // `onError` replaces the refusal, whatever it was -- including with
+        // null, which is why its presence is a flag and not a null check.
+        if (on_error) |e| return eval_expr(ec, e);
+        return err;
+    };
+}
+
 /// The rest of arithmetic, and trigonometry.
 ///
 /// Almost every operator here shares one refusal -- 28765, "$X only supports
@@ -10124,6 +10294,17 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
         .map,
         .reduce,
         => return eval_array_op(ec, o),
+        .type_of,
+        .convert,
+        .to_string,
+        .to_int,
+        .to_long,
+        .to_double,
+        .to_bool,
+        .to_date,
+        .to_object_id,
+        .to_decimal,
+        => return eval_convert_op(ec, o),
         .abs,
         .ceil,
         .floor,
@@ -10429,6 +10610,471 @@ fn expr_truthy(v: ?bson.Value) bool {
         .double => |n| n != 0,
         else => true,
     };
+}
+
+/// Days since 1970-01-01 for a proleptic-Gregorian date, and back again.
+///
+/// Howard Hinnant's `days_from_civil` / `civil_from_days`, which are the two
+/// everybody uses because they are branch-free and correct across the whole
+/// range rather than only near the epoch. Written out rather than pulled from
+/// `std`, which has no civil-calendar conversion.
+fn days_from_civil(y_in: i64, m: i64, d: i64) i64 {
+    const y = y_in - @as(i64, if (m <= 2) 1 else 0);
+    const era = @divFloor(if (y >= 0) y else y - 399, 400);
+    const yoe = y - era * 400;
+    const doy = @divTrunc(153 * (m + (if (m > 2) @as(i64, -3) else 9)) + 2, 5) + d - 1;
+    const doe = yoe * 365 + @divTrunc(yoe, 4) - @divTrunc(yoe, 100) + doy;
+    return era * 146097 + doe - 719468;
+}
+
+const Civil = struct { y: i64, m: u8, d: u8 };
+
+fn civil_from_days(z_in: i64) Civil {
+    const z = z_in + 719468;
+    const era = @divFloor(if (z >= 0) z else z - 146096, 146097);
+    const doe = z - era * 146097;
+    const yoe = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36524) - @divTrunc(doe, 146096), 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divTrunc(yoe, 4) - @divTrunc(yoe, 100));
+    const mp = @divTrunc(5 * doy + 2, 153);
+    const d = doy - @divTrunc(153 * mp + 2, 5) + 1;
+    const m = mp + (if (mp < 10) @as(i64, 3) else -9);
+    return .{ .y = y + @as(i64, if (m <= 2) 1 else 0), .m = @intCast(m), .d = @intCast(d) };
+}
+
+/// Milliseconds since the epoch, broken out. Floor division throughout, so a
+/// date before 1970 gives a positive time of day rather than a negative one --
+/// which is the bug every hand-rolled version of this has.
+const Broken = struct {
+    y: i64,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    millis: u16,
+
+    fn of(ms: i64) Broken {
+        const days = @divFloor(ms, 86_400_000);
+        const rem = ms - days * 86_400_000;
+        const civil = civil_from_days(days);
+        return .{
+            .y = civil.y,
+            .month = civil.m,
+            .day = civil.d,
+            .hour = @intCast(@divTrunc(rem, 3_600_000)),
+            .minute = @intCast(@divTrunc(@rem(rem, 3_600_000), 60_000)),
+            .second = @intCast(@divTrunc(@rem(rem, 60_000), 1_000)),
+            .millis = @intCast(@rem(rem, 1_000)),
+        };
+    }
+};
+
+/// A date as `$toString` writes it: `2020-01-02T03:04:05.678Z`, always with
+/// milliseconds and always in UTC -- measured, mongod prints the three digits
+/// even when they are zero.
+fn format_iso8601(ms: i64, buf: *[64]u8) []const u8 {
+    const b = Broken.of(ms);
+    // The year is printed unsigned: `{d:0>4}` over a signed integer writes a
+    // leading `+`, which put a plus in front of every date this ever formatted.
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+        @as(u64, @intCast(@max(0, b.y))), b.month, b.day, b.hour, b.minute, b.second, b.millis,
+    }) catch buf[0..0];
+}
+
+/// The date strings `$toDate` accepts, measured against mongod 8.3.7:
+///
+///   2020-01-02                    midnight UTC
+///   2020-01-02T03:04:05           no zone means UTC
+///   2020-01-02T03:04:05.678Z
+///   2020-01-02T03:04:05+02:00     an offset is *subtracted* to reach UTC
+///
+/// Returns null for anything else, which the caller turns into 241.
+fn parse_iso8601(str: []const u8) ?i64 {
+    const num = struct {
+        fn at(s: []const u8, off: usize, len: usize) ?i64 {
+            if (off + len > s.len) return null;
+            var acc: i64 = 0;
+            for (s[off .. off + len]) |ch| {
+                if (ch < '0' or ch > '9') return null;
+                acc = acc * 10 + (ch - '0');
+            }
+            return acc;
+        }
+    }.at;
+    if (str.len < 10 or str[4] != '-' or str[7] != '-') return null;
+    const y = num(str, 0, 4) orelse return null;
+    const mo = num(str, 5, 2) orelse return null;
+    const d = num(str, 8, 2) orelse return null;
+    if (mo < 1 or mo > 12 or d < 1 or d > 31) return null;
+    var ms: i64 = days_from_civil(y, mo, d) * 86_400_000;
+    if (str.len == 10) return ms;
+    if (str[10] != 'T' and str[10] != ' ') return null;
+    if (str.len < 19 or str[13] != ':' or str[16] != ':') return null;
+    const h = num(str, 11, 2) orelse return null;
+    const mi = num(str, 14, 2) orelse return null;
+    const sec = num(str, 17, 2) orelse return null;
+    if (h > 23 or mi > 59 or sec > 60) return null;
+    ms += h * 3_600_000 + mi * 60_000 + sec * 1_000;
+    var i: usize = 19;
+    if (i < str.len and str[i] == '.') {
+        i += 1;
+        var digits: usize = 0;
+        var frac: i64 = 0;
+        while (i < str.len and str[i] >= '0' and str[i] <= '9') : (i += 1) {
+            // Only the first three digits land in a BSON date; the rest are
+            // read and dropped rather than making the string invalid.
+            if (digits < 3) frac = frac * 10 + (str[i] - '0');
+            digits += 1;
+        }
+        if (digits == 0) return null;
+        while (digits < 3) : (digits += 1) frac *= 10;
+        ms += frac;
+    }
+    if (i == str.len) return ms;
+    if (str[i] == 'Z' or str[i] == 'z') return if (i + 1 == str.len) ms else null;
+    if (str[i] != '+' and str[i] != '-') return null;
+    const sign: i64 = if (str[i] == '-') 1 else -1;
+    i += 1;
+    const oh = num(str, i, 2) orelse return null;
+    var om: i64 = 0;
+    if (i + 2 < str.len) {
+        const rest = str[i + 2 ..];
+        if (rest.len == 3 and rest[0] == ':') {
+            om = num(str, i + 3, 2) orelse return null;
+        } else if (rest.len == 2) {
+            om = num(str, i + 2, 2) orelse return null;
+        } else return null;
+    }
+    return ms + sign * (oh * 3_600_000 + om * 60_000);
+}
+
+/// A `$convert` target. The name and the BSON type number both reach it,
+/// because `to` accepts either -- measured, `{to: "int"}` and `{to: 16}` are the
+/// same request.
+///
+/// Four targets are **refused rather than converted**, each for the same reason:
+/// this server cannot produce the value. `decimal` needs decimal128 arithmetic
+/// and a decimal is sixteen opaque bytes here; `array` and `object` are parsed
+/// out of JSON by mongod 8.3.7, which needs a JSON reader this has no use for
+/// elsewhere; `binData` needs a `format` argument that is its own small design.
+/// A refusal is the honest answer -- see PLAN amendment A6 -- and PLAN §6 lists
+/// them so the gap is written down rather than discovered.
+const ConvertTo = enum {
+    double,
+    string,
+    object,
+    array,
+    bin_data,
+    object_id,
+    bool,
+    date,
+    null,
+    regex,
+    int,
+    timestamp,
+    long,
+    decimal,
+    min_key,
+    max_key,
+
+    fn from_name(name: []const u8) ?ConvertTo {
+        const table = .{
+            .{ "double", ConvertTo.double },    .{ "string", ConvertTo.string },
+            .{ "object", ConvertTo.object },    .{ "array", ConvertTo.array },
+            .{ "binData", ConvertTo.bin_data }, .{ "objectId", ConvertTo.object_id },
+            .{ "bool", ConvertTo.bool },        .{ "date", ConvertTo.date },
+            .{ "null", ConvertTo.null },        .{ "regex", ConvertTo.regex },
+            .{ "int", ConvertTo.int },          .{ "timestamp", ConvertTo.timestamp },
+            .{ "long", ConvertTo.long },        .{ "decimal", ConvertTo.decimal },
+            .{ "minKey", ConvertTo.min_key },   .{ "maxKey", ConvertTo.max_key },
+        };
+        inline for (table) |e| {
+            if (std.mem.eql(u8, name, e[0])) return e[1];
+        }
+        return null;
+    }
+
+    fn from_number(n: i64) ?ConvertTo {
+        return switch (n) {
+            1 => .double,
+            2 => .string,
+            3 => .object,
+            4 => .array,
+            5 => .bin_data,
+            7 => .object_id,
+            8 => .bool,
+            9 => .date,
+            10 => .null,
+            11 => .regex,
+            16 => .int,
+            17 => .timestamp,
+            18 => .long,
+            19 => .decimal,
+            -1 => .min_key,
+            127 => .max_key,
+            else => null,
+        };
+    }
+
+    fn text(to: ConvertTo) []const u8 {
+        return switch (to) {
+            .double => "double",
+            .string => "string",
+            .object => "object",
+            .array => "array",
+            .bin_data => "binData",
+            .object_id => "objectId",
+            .bool => "bool",
+            .date => "date",
+            .null => "null",
+            .regex => "regex",
+            .int => "int",
+            .timestamp => "timestamp",
+            .long => "long",
+            .decimal => "decimal",
+            .min_key => "minKey",
+            .max_key => "maxKey",
+        };
+    }
+};
+
+/// Every conversion failure carries code 241 and the same nine words, and they
+/// sit **in the middle**: "<reason> in $convert with no onError value: <detail>".
+/// Getting that wrong put the phrase at the end of all fifteen sentences at
+/// once, which is why it is built in one place from two parts.
+fn convert_failed(ec: EvalCtx, reason: []const u8, detail: ?[]const u8) EvalError {
+    if (detail) |d| {
+        return expr_refuse(ec, 241, "{s} in $convert with no onError value: {s}", .{ reason, d });
+    }
+    return expr_refuse(ec, 241, "{s} in $convert with no onError value", .{reason});
+}
+
+/// A double as C++'s `operator<<` writes it: `%g` at the default precision of
+/// six significant digits. Measured from the overflow message -- `1e11` is
+/// "1e+11", `1234567890123` is "1.23457e+12" and `3e9` is "3e+09", so the
+/// exponent is signed and at least two digits.
+fn format_g6(gpa: std.mem.Allocator, x: f64) ![]const u8 {
+    if (x == 0) return gpa.dupe(u8, "0");
+    const exp: i32 = @intFromFloat(@floor(@log10(@abs(x))));
+    if (exp >= -4 and exp < 6) {
+        // The plain branch, where %g keeps six significant digits and drops a
+        // trailing zero run.
+        const digits: usize = @intCast(@max(0, 5 - exp));
+        var buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{d:.[1]}", .{ x, digits });
+        return gpa.dupe(u8, trim_trailing_zeros(text));
+    }
+    var buf: [64]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{e:.5}", .{x});
+    const at = std.mem.indexOfScalar(u8, text, 'e').?;
+    const mantissa = trim_trailing_zeros(text[0..at]);
+    const e = std.fmt.parseInt(i32, text[at + 1 ..], 10) catch 0;
+    return std.fmt.allocPrint(gpa, "{s}e{c}{d:0>2}", .{ mantissa, @as(u8, if (e < 0) '-' else '+'), @abs(e) });
+}
+
+fn trim_trailing_zeros(text: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, text, '.') == null) return text;
+    var end = text.len;
+    while (end > 0 and text[end - 1] == '0') end -= 1;
+    if (end > 0 and text[end - 1] == '.') end -= 1;
+    return text[0..end];
+}
+
+fn unsupported_conversion(ec: EvalCtx, from: bson.Value, to: ConvertTo) EvalError {
+    return convert_failed(ec, try std.fmt.allocPrint(
+        ec.arena,
+        "Unsupported conversion from {s} to {s}",
+        .{ from.type_name(), to.text() },
+    ), null);
+}
+
+/// Parse a number out of a string the way `$convert` does: **strictly**.
+/// Measured -- `" 42"` and `"2.5"` to an int are both "Did not consume whole
+/// string.", `""` is "No digits", a `0x` prefix has a sentence of its own, and
+/// `"+42"` is fine.
+fn convert_parse_int(ec: EvalCtx, str: []const u8, to: ConvertTo) EvalError!i64 {
+    // The empty string has its own tail -- "No digits" rather than "Did not
+    // consume whole string." -- so it cannot go through the parser below.
+    if (str.len == 0) return convert_failed(ec, "Failed to parse number ''", "No digits");
+    if (std.mem.startsWith(u8, str, "0x") or std.mem.startsWith(u8, str, "0X") or
+        std.mem.startsWith(u8, str, "-0x") or std.mem.startsWith(u8, str, "+0x"))
+    {
+        return convert_failed(ec, "Illegal hexadecimal input", str);
+    }
+    const parsed = std.fmt.parseInt(i64, str, 10) catch |err| switch (err) {
+        error.Overflow => return overflow_refusal(ec, std.fmt.parseFloat(f64, str) catch 0),
+        error.InvalidCharacter => return convert_failed(
+            ec,
+            try std.fmt.allocPrint(ec.arena, "Failed to parse number '{s}'", .{str}),
+            "Did not consume whole string.",
+        ),
+    };
+    if (to == .int and (parsed > std.math.maxInt(i32) or parsed < std.math.minInt(i32))) {
+        return overflow_refusal(ec, @floatFromInt(parsed));
+    }
+    return parsed;
+}
+
+/// The overflow refusal names the offending value **as a double**, whichever
+/// type it arrived as: `$toInt` of the long 99999999999 says "1e+11".
+fn overflow_refusal(ec: EvalCtx, x: f64) EvalError {
+    return convert_failed(ec, "Conversion would overflow target type", format_g6(ec.arena, x) catch "");
+}
+
+/// An integral target reached from a double: NaN, infinity and out-of-range each
+/// have their own sentence, and only the double one renders the value.
+fn convert_double_to_int(ec: EvalCtx, x: f64, to: ConvertTo) EvalError!i64 {
+    if (std.math.isNan(x)) return convert_failed(ec, "Attempt to convert NaN value to integer type", null);
+    if (std.math.isInf(x)) return convert_failed(ec, "Attempt to convert infinity value to integer type", null);
+    const limit: f64 = if (to == .int) 2147483648.0 else 9223372036854775808.0;
+    if (@trunc(x) >= limit or @trunc(x) < -limit) return overflow_refusal(ec, x);
+    return @intFromFloat(@trunc(x));
+}
+
+/// The whole conversion matrix, in one place, because `$convert` and the nine
+/// `$to*` shorthands are the same operation with a different way of naming the
+/// target.
+fn convert_value(ec: EvalCtx, v: bson.Value, to: ConvertTo) EvalError!bson.Value {
+    switch (to) {
+        // The four this server does not produce. Refused with a sentence that
+        // says so rather than with mongod's, because mongod *can* do these and
+        // answering in its words would claim we had.
+        .decimal, .array, .object, .bin_data => return expr_refuse(
+            ec,
+            241,
+            "converting to {s} is not implemented by this server; the conversion is refused rather than approximated",
+            .{to.text()},
+        ),
+        .regex, .null, .min_key, .max_key, .timestamp => return unsupported_conversion(ec, v, to),
+        .bool => {
+            // Every value except a numeric zero is true -- including the empty
+            // string, which is the one most likely to be assumed otherwise.
+            return bson.Value{ .bool = switch (v) {
+                .double => |x| x != 0,
+                .int32 => |x| x != 0,
+                .int64 => |x| x != 0,
+                .bool => |x| x,
+                else => true,
+            } };
+        },
+        .string => {
+            var buf: [64]u8 = undefined;
+            const text: []const u8 = switch (v) {
+                .string => |x| return bson.Value{ .string = x },
+                .int32 => |x| try std.fmt.allocPrint(ec.arena, "{d}", .{x}),
+                .int64 => |x| try std.fmt.allocPrint(ec.arena, "{d}", .{x}),
+                .double => |x| try format_double(ec.arena, x),
+                .bool => |x| if (x) "true" else "false",
+                .datetime => |ms| try ec.arena.dupe(u8, format_iso8601(ms, &buf)),
+                .object_id => |oid| try std.fmt.allocPrint(ec.arena, "{x}", .{oid}),
+                // Two more that reach a string, and each writes itself the way
+                // the shell does rather than the way BSON stores it.
+                .regex => |re| try std.fmt.allocPrint(ec.arena, "/{s}/{s}", .{ re.pattern, re.options }),
+                .timestamp => |ts| try std.fmt.allocPrint(ec.arena, "Timestamp({d}, {d})", .{ ts >> 32, @as(u32, @truncate(ts)) }),
+                else => return unsupported_conversion(ec, v, to),
+            };
+            return bson.Value{ .string = text };
+        },
+        .int, .long => {
+            const n: i64 = switch (v) {
+                .int32 => |x| x,
+                .int64 => |x| x,
+                .double => |x| try convert_double_to_int(ec, x, to),
+                .bool => |x| @intFromBool(x),
+                .string => |str| try convert_parse_int(ec, str, to),
+                // A date reaches a long and a double but *not* an int --
+                // measured, and the asymmetry is mongod's, not an oversight.
+                .datetime => |ms| if (to == .long) ms else return unsupported_conversion(ec, v, to),
+                else => return unsupported_conversion(ec, v, to),
+            };
+            if (to == .int) {
+                if (n > std.math.maxInt(i32) or n < std.math.minInt(i32)) {
+                    return overflow_refusal(ec, @floatFromInt(n));
+                }
+                return bson.Value{ .int32 = @intCast(n) };
+            }
+            return bson.Value{ .int64 = n };
+        },
+        .double => {
+            return bson.Value{ .double = switch (v) {
+                .double => |x| x,
+                .int32 => |x| @floatFromInt(x),
+                .int64 => |x| @floatFromInt(x),
+                .bool => |x| @floatFromInt(@intFromBool(x)),
+                .datetime => |ms| @floatFromInt(ms),
+                .string => |str| std.fmt.parseFloat(f64, str) catch
+                    return convert_failed(ec, try std.fmt.allocPrint(ec.arena, "Failed to parse number '{s}'", .{str}), "Invalid number"),
+                else => return unsupported_conversion(ec, v, to),
+            } };
+        },
+        .date => {
+            switch (v) {
+                .datetime => return v,
+                .int64 => |ms| return bson.Value{ .datetime = ms },
+                .double => |x| return bson.Value{ .datetime = @intFromFloat(@trunc(x)) },
+                // An ObjectId's first four bytes are its timestamp in seconds.
+                .object_id => |oid| {
+                    const secs = std.mem.readInt(u32, oid[0..4], .big);
+                    return bson.Value{ .datetime = @as(i64, secs) * 1000 };
+                },
+                .timestamp => |ts| return bson.Value{ .datetime = @as(i64, @intCast(ts >> 32)) * 1000 },
+                .string => |str| return bson.Value{ .datetime = parse_iso8601(str) orelse
+                    return expr_refuse(ec, 241, "an incomplete date/time string has been found, with elements missing: \"{s}\"", .{str}) },
+                // An int32 is *not* accepted where an int64 is, which is the
+                // second place this matrix is asymmetric on width.
+                else => return unsupported_conversion(ec, v, to),
+            }
+        },
+        .object_id => {
+            const str = switch (v) {
+                .object_id => return v,
+                .string => |x| x,
+                else => return unsupported_conversion(ec, v, to),
+            };
+            if (str.len != 24) {
+                return convert_failed(
+                    ec,
+                    try std.fmt.allocPrint(ec.arena, "Failed to parse objectId '{s}'", .{str}),
+                    try std.fmt.allocPrint(ec.arena, "Invalid string length for parsing to OID, expected 24 but found {d}", .{str.len}),
+                );
+            }
+            var oid: [12]u8 = undefined;
+            for (0..12) |i| {
+                const hi = hex_nibble(str[i * 2]) orelse return bad_oid_char(ec, str, str[i * 2]);
+                const lo = hex_nibble(str[i * 2 + 1]) orelse return bad_oid_char(ec, str, str[i * 2 + 1]);
+                oid[i] = hi * 16 + lo;
+            }
+            return bson.Value{ .object_id = oid };
+        },
+    }
+}
+
+fn bad_oid_char(ec: EvalCtx, str: []const u8, c: u8) EvalError {
+    return convert_failed(
+        ec,
+        try std.fmt.allocPrint(ec.arena, "Failed to parse objectId '{s}'", .{str}),
+        try std.fmt.allocPrint(ec.arena, "Invalid character found in hex string: {c}", .{c}),
+    );
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+/// A double as `$toString` writes it: the shortest text that reads back to the
+/// same value, and an integral double without a `.0` -- measured, `2.5` is
+/// "2.5" and a whole `7` is "7".
+fn format_double(gpa: std.mem.Allocator, x: f64) ![]const u8 {
+    if (x == @trunc(x) and @abs(x) < 1e15) {
+        return std.fmt.allocPrint(gpa, "{d}", .{@as(i64, @intFromFloat(x))});
+    }
+    return std.fmt.allocPrint(gpa, "{d}", .{x});
 }
 
 /// A number as the arithmetic operators carry it.
@@ -13268,6 +13914,197 @@ test "arithmetic returns the type its operands justify, and $group refuses in ot
         var b = try Agg.grouped(&ctx, bad_sqrt);
         defer b.deinit();
         try testing.expectEqual(@as(i32, 28714), Agg.code(&b));
+    }
+}
+
+test "the civil calendar round-trips, and a date before 1970 keeps a positive time of day" {
+    // The calendar arithmetic `$toString` and `$toDate` are built on, checked
+    // where a corpus cannot reach it: over every day of two centuries, and at
+    // the anchors that catch the two mistakes this code invites.
+    //
+    // **Floor division, not truncating division.** A negative millisecond count
+    // divided the C way gives a negative remainder, so 1969-12-31T23:59:59Z
+    // comes out as a *negative* time of day and the date lands a day late. Every
+    // hand-rolled version of this has that bug; the assertion below is the one
+    // that catches it.
+    //
+    // Mutation check: change either `@divFloor` in `Broken.of` to `@divTrunc` and
+    // the pre-epoch cases fail; drop the `- 1` from the leap-year adjustment in
+    // `days_from_civil` and the 2000-02-29 anchor fails while the round-trip
+    // still passes, which is why both are here.
+
+    // Every day from 1900 through 2099, there and back.
+    {
+        var day = days_from_civil(1900, 1, 1);
+        const last = days_from_civil(2099, 12, 31);
+        var expect_y: i64 = 1900;
+        var expect_m: u8 = 1;
+        var expect_d: u8 = 1;
+        while (day <= last) : (day += 1) {
+            const civil = civil_from_days(day);
+            try testing.expectEqual(expect_y, civil.y);
+            try testing.expectEqual(expect_m, civil.m);
+            try testing.expectEqual(expect_d, civil.d);
+            // The expected date is advanced independently, so a shared error in
+            // both directions cannot hide.
+            const leap = (@rem(expect_y, 4) == 0 and @rem(expect_y, 100) != 0) or @rem(expect_y, 400) == 0;
+            const in_month: u8 = switch (expect_m) {
+                1, 3, 5, 7, 8, 10, 12 => 31,
+                4, 6, 9, 11 => 30,
+                else => if (leap) 29 else 28,
+            };
+            expect_d += 1;
+            if (expect_d > in_month) {
+                expect_d = 1;
+                expect_m += 1;
+                if (expect_m > 12) {
+                    expect_m = 1;
+                    expect_y += 1;
+                }
+            }
+        }
+    }
+
+    // The anchors. 2000 is a leap year and 1900 is not, which is the rule a
+    // simple `% 4` gets wrong in exactly one of the two.
+    try testing.expectEqual(@as(i64, 0), days_from_civil(1970, 1, 1));
+    try testing.expectEqual(@as(i64, 11016), days_from_civil(2000, 2, 29));
+    try testing.expectEqual(@as(i64, -25508), days_from_civil(1900, 3, 1));
+    try testing.expectEqual(@as(u8, 29), civil_from_days(11016).d);
+
+    var buf: [64]u8 = undefined;
+    // The measured shape, milliseconds always present.
+    try testing.expectEqualStrings("2020-01-02T03:04:05.678Z", format_iso8601(1577934245678, &buf));
+    try testing.expectEqualStrings("1970-01-01T00:00:00.000Z", format_iso8601(0, &buf));
+    // One second before the epoch: the date must be the last day of 1969 and the
+    // time must be 23:59:59, not 1970-01-01 with a negative clock.
+    try testing.expectEqualStrings("1969-12-31T23:59:59.000Z", format_iso8601(-1000, &buf));
+    try testing.expectEqualStrings("1969-12-31T23:59:59.999Z", format_iso8601(-1, &buf));
+    try testing.expectEqualStrings("1900-01-01T00:00:00.000Z", format_iso8601(-2208988800000, &buf));
+
+    // The four string forms `$toDate` accepts, and the offset's direction: an
+    // offset ahead of UTC is *subtracted* to get there.
+    try testing.expectEqual(@as(?i64, 1577934245678), parse_iso8601("2020-01-02T03:04:05.678Z"));
+    try testing.expectEqual(@as(?i64, 1577923200000), parse_iso8601("2020-01-02"));
+    try testing.expectEqual(@as(?i64, 1577934245000), parse_iso8601("2020-01-02T03:04:05"));
+    try testing.expectEqual(@as(?i64, 1577927045000), parse_iso8601("2020-01-02T03:04:05+02:00"));
+    try testing.expectEqual(@as(?i64, 1577941445000), parse_iso8601("2020-01-02T03:04:05-02:00"));
+    try testing.expectEqual(@as(?i64, null), parse_iso8601("x"));
+    try testing.expectEqual(@as(?i64, null), parse_iso8601("2020-13-01"));
+    try testing.expectEqual(@as(?i64, null), parse_iso8601("2020-01-02T03:04"));
+
+    // And a round-trip through both, at a spread of instants including two
+    // before the epoch.
+    for ([_]i64{ 0, -1, -1000, 1577934245678, -2208988800000, 253402300799999 }) |ms| {
+        const text = format_iso8601(ms, &buf);
+        errdefer std.debug.print("ms {d} formatted as {s}\n", .{ ms, text });
+        try testing.expectEqual(@as(?i64, ms), parse_iso8601(text));
+    }
+}
+
+test "a conversion answers the target's own type, and onError tells absent from null" {
+    // What the corpus cannot hold, again: the runner compares numbers by value,
+    // so a `$convert` to long that answered an int32 would pass every case in
+    // `conversions.json`. The tags are asserted here instead.
+    //
+    // The second half is the `$convert` distinction that a null check cannot
+    // express: **absent and present-but-null are different**. `{onError: null}`
+    // turns a failed conversion into null; no `onError` at all lets it refuse.
+    //
+    // Mutation check: make `$convert` read `onError` by testing the evaluated
+    // value for null instead of by its presence flag, and the third case below
+    // starts refusing where it should answer null.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "s", .value = .{ .string = "42" } },
+            .{ .key = "bad", .value = .{ .string = "x" } },
+        } },
+    });
+
+    const Agg = struct {
+        fn project(c: *Context, expr: bson.Value) !wire.Reply {
+            const pipeline = [_]bson.Value{.{ .doc = &.{.{ .key = "$project", .value = .{ .doc = &.{
+                .{ .key = "r", .value = expr },
+            } } }} }};
+            var msg = try parse_fake_msg("aggregate", .{ .string = "c" }, &.{
+                .{ .key = "pipeline", .value = .{ .array = &pipeline } },
+                .{ .key = "cursor", .value = .{ .doc = &.{} } },
+            });
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+        fn value(reply: *const wire.Reply) ?bson.Value {
+            const cur = bson.get_pair(reply.pairs.items, "cursor") orelse return null;
+            const batch = bson.get_pair(cur.doc, "firstBatch").?.array;
+            return bson.get_pair(batch[0].doc, "r");
+        }
+        fn code(reply: *const wire.Reply) ?i32 {
+            const c = bson.get_pair(reply.pairs.items, "code") orelse return null;
+            return c.int32;
+        }
+    };
+
+    const cases = [_]struct { name: []const u8, expr: bson.Value, want: std.meta.Tag(bson.Value) }{
+        .{ .name = "to int", .expr = .{ .doc = &.{.{ .key = "$toInt", .value = .{ .string = "$s" } }} }, .want = .int32 },
+        .{ .name = "to long", .expr = .{ .doc = &.{.{ .key = "$toLong", .value = .{ .string = "$s" } }} }, .want = .int64 },
+        .{ .name = "to double", .expr = .{ .doc = &.{.{ .key = "$toDouble", .value = .{ .string = "$s" } }} }, .want = .double },
+        .{ .name = "to bool", .expr = .{ .doc = &.{.{ .key = "$toBool", .value = .{ .string = "$s" } }} }, .want = .bool },
+        .{ .name = "to string", .expr = .{ .doc = &.{.{ .key = "$toString", .value = .{ .int32 = 7 } }} }, .want = .string },
+        .{ .name = "to date", .expr = .{ .doc = &.{.{ .key = "$toDate", .value = .{ .int64 = 0 } }} }, .want = .datetime },
+        .{ .name = "type is a string", .expr = .{ .doc = &.{.{ .key = "$type", .value = .{ .string = "$s" } }} }, .want = .string },
+        // `to` given as a BSON type number rather than a name.
+        .{ .name = "convert to 18", .expr = .{ .doc = &.{.{ .key = "$convert", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$s" } },
+            .{ .key = "to", .value = .{ .int32 = 18 } },
+        } } }} }, .want = .int64 },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var reply = try Agg.project(&ctx, c.expr);
+        defer reply.deinit();
+        try testing.expectEqual(c.want, std.meta.activeTag(Agg.value(&reply).?));
+    }
+
+    // No `onError`: the conversion refuses.
+    {
+        var reply = try Agg.project(&ctx, .{ .doc = &.{.{ .key = "$convert", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$bad" } },
+            .{ .key = "to", .value = .{ .string = "int" } },
+        } } }} });
+        defer reply.deinit();
+        try testing.expectEqual(@as(?i32, 241), Agg.code(&reply));
+        // The sentence, not only the code. The nine shared words sit **in the
+        // middle**, before the detail -- and putting them at the end instead was
+        // wrong in all fifteen conversion refusals at once, which no corpus case
+        // would have caught: the unified format asserts `errorCode` and lets the
+        // message be whatever the server says.
+        try testing.expectEqualStrings(
+            "Failed to parse number 'x' in $convert with no onError value: Did not consume whole string.",
+            bson.get_pair(reply.pairs.items, "errmsg").?.string,
+        );
+    }
+    // `onError: null`: the same conversion answers null. A null *check* on the
+    // evaluated fallback cannot tell this from the case above.
+    {
+        var reply = try Agg.project(&ctx, .{ .doc = &.{.{ .key = "$convert", .value = .{ .doc = &.{
+            .{ .key = "input", .value = .{ .string = "$bad" } },
+            .{ .key = "to", .value = .{ .string = "int" } },
+            .{ .key = "onError", .value = .null },
+        } } }} });
+        defer reply.deinit();
+        try testing.expectEqual(@as(?i32, null), Agg.code(&reply));
+        try testing.expectEqual(bson.Value.null, Agg.value(&reply).?);
     }
 }
 
