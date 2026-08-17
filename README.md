@@ -278,6 +278,34 @@ matched nothing, and that is the one class of wrong answer a client cannot
 detect. Several of these refusals exist because the silent version was found
 and removed.
 
+- **A replica set of one, and what that does and does not mean.** This server
+  calls itself a replica set by default (`--repl-set`, default `multifora`), and
+  that is not a pretence: a single-node set is a supported MongoDB deployment,
+  it is how mongod itself is run to get transactions and change streams on one
+  machine, and it **cannot fail over there either**. So the advertisement buys
+  what it says it buys — sessions with transaction numbers, retryable writes,
+  transactions, change streams, causal consistency — and all five are
+  implemented and measured against mongod 8.3.7.
+
+  What it does *not* buy is anything that needs a second node or an oplog, and
+  each of those is a refusal rather than an empty answer:
+
+  | | |
+  |---|---|
+  | `w: 2` | refused, 100 — which is what mongod answers on the same one-node set |
+  | `local.oplog.rs` | **refused**, not read as empty: an empty oplog and no oplog are different answers to every question worth asking of one. This engine keeps a write-ahead log, which is not an oplog |
+  | a change stream resumed across a restart | refused: the feed is in memory |
+  | `replSetStepDown` and the reconfiguration surface | absent |
+
+  `replSetGetStatus` and `replSetGetConfig` *are* implemented, because a set of
+  one can answer them truthfully — one member, primary, state 1 — and they leave
+  out every field that would need an oplog rather than reporting a zero a
+  monitoring tool would read as "no replication lag".
+
+  Starting with `--repl-set ""` turns the claim off, and turns off what rides on
+  it: a transaction number is then refused with 20, `$changeStream` with 40573
+  and `afterClusterTime` with 20, exactly as a standalone mongod refuses them.
+
 - **Three bounds a client can meet, all of them refusals rather than
   approximations.** A document may nest **200 levels** (mongod documents 100, so
   nothing it accepts is refused here); one update may name **512 distinct

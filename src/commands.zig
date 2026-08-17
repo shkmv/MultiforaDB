@@ -706,6 +706,8 @@ const command_table = [_]Command{
     // The three a driver must be able to send *before* it can authenticate, and
     // the only three. Measured: `buildInfo` looks like one and is not.
     .{ .name = "ping", .kind = .none, .no_auth = true, .handler = cmd_ping },
+    .{ .name = "replSetGetStatus", .kind = .none, .handler = cmd_repl_set_status },
+    .{ .name = "replSetGetConfig", .kind = .none, .handler = cmd_repl_set_config },
     .{ .name = "saslStart", .kind = .none, .no_auth = true, .handler = cmd_sasl_start },
     .{ .name = "saslContinue", .kind = .none, .no_auth = true, .handler = cmd_sasl_continue },
     .{ .name = "logout", .kind = .none, .handler = cmd_logout },
@@ -1060,6 +1062,39 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         }
     }
 
+    // **The oplog, which this server advertises and does not have.**
+    //
+    // Before this, `local.oplog.rs` behaved like any namespace nobody created: a
+    // read answered *zero documents* and a write was accepted. Both are wrong in
+    // the way P0's decision is about. A monitoring tool measuring replication lag
+    // from the last oplog entry reads an empty collection as "no lag"; a client
+    // tailing it waits forever for operations that will never appear; and a write
+    // lands in a namespace whose name means something specific.
+    //
+    // mongod cannot be in this state -- a set always has an oplog and a
+    // standalone does not advertise a set -- so there is no answer to copy for
+    // the read. Amendment A6 decides it: refuse, and say which kind of gap it is.
+    // The *write* refusal is mongod's exactly, code 73 and its sentence,
+    // measured against the single-node reference.
+    if (ns) |n| {
+        if (ctx.repl_set != null and std.mem.eql(u8, n.db, "local") and std.mem.eql(u8, n.coll, "oplog.rs")) {
+            if (cmd.kind == .write) {
+                return reply.put_error(
+                    @intFromEnum(ErrorCode.invalid_namespace),
+                    "InvalidNamespace",
+                    "cannot write to local.oplog.rs",
+                );
+            }
+            return reply.put_error(
+                @intFromEnum(ErrorCode.illegal_operation),
+                "IllegalOperation",
+                "local.oplog.rs does not exist on this server: it advertises a replica set but keeps a " ++
+                    "write-ahead log rather than an oplog. The namespace is refused rather than read as empty, " ++
+                    "because an empty oplog and no oplog are different answers to every question worth asking of one.",
+            );
+        }
+    }
+
     switch (cmd.locks.catalog) {
         .none => {},
         .shared => try ctx.engine.lock_catalog(false),
@@ -1335,6 +1370,17 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         else => return false,
     };
     const id = (try msg.lsid()) orelse return false;
+    // **A server that does not call itself a set refuses the whole transaction
+    // surface**, which is what a standalone mongod does -- measured, code 20 for
+    // a retryable write and for `startTransaction` alike. This sentence has been
+    // in the file since M4 and unused since M4.5 removed the gate with it: the
+    // flag changed `hello` and nothing else, so a client could use set-only
+    // features against a server that had just told it there was no set. P0's
+    // decision is that the advertisement means something in both directions.
+    if (ctx.repl_set == null) {
+        try reply.put_error(@intFromEnum(ErrorCode.illegal_operation), "IllegalOperation", not_a_replica_set_txn);
+        return true;
+    }
     const claimed = ctx.engine.sessions.checkout(ctx.io, id, txn, now_ms(ctx)) catch |err| switch (err) {
         error.TransactionTooOld => {
             var uuid: [36]u8 = undefined;
@@ -1961,6 +2007,69 @@ fn cmd_is_master(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("ismaster", .{ .bool = true });
     try reply.put("helloOk", .{ .bool = true });
     try reply.put_ok();
+}
+
+/// `replSetGetStatus` and `replSetGetConfig`.
+///
+/// **These answer truthfully for a set of one**, which is P0's decision made
+/// concrete: everything the advertisement implies and this server *can* deliver
+/// is delivered rather than qualified in a README a driver never reads. A
+/// single-node set has one member, that member is the primary, and its state is
+/// 1 -- there is nothing approximate about any of it, and mongod on the same
+/// configuration answers the same three facts.
+///
+/// What is deliberately *not* here is anything that would need an oplog:
+/// `optimes`, `lastHeartbeat`, `syncSourceHost`, `electionCandidateMetrics`. A
+/// monitoring tool reading a zero from a fabricated `optime` would report no
+/// replication lag, which is the silent wrong answer A6 forbids -- so the fields
+/// are absent and a client that needs them sees they are missing.
+fn cmd_repl_set_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    const name = ctx.repl_set orelse return not_running_with_repl_set(reply);
+    const arena = reply.arena_alloc();
+    try reply.put("set", .{ .string = name });
+    const now = std.Io.Timestamp.now(ctx.io, .real);
+    try reply.put("date", .{ .datetime = now.toMilliseconds() });
+    // 1 is PRIMARY. The one member of a one-member set is always it.
+    try reply.put("myState", .{ .int32 = 1 });
+    try reply.put("term", .{ .int64 = 1 });
+    const member = try arena.alloc(bson.Pair, 6);
+    member[0] = .{ .key = "_id", .value = .{ .int32 = 0 } };
+    member[1] = .{ .key = "name", .value = .{ .string = ctx.me } };
+    member[2] = .{ .key = "health", .value = .{ .double = 1 } };
+    member[3] = .{ .key = "state", .value = .{ .int32 = 1 } };
+    member[4] = .{ .key = "stateStr", .value = .{ .string = "PRIMARY" } };
+    member[5] = .{ .key = "self", .value = .{ .bool = true } };
+    const members = try arena.alloc(bson.Value, 1);
+    members[0] = .{ .doc = member };
+    try reply.put("members", .{ .array = members });
+    try reply.put_ok();
+}
+
+fn cmd_repl_set_config(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    const name = ctx.repl_set orelse return not_running_with_repl_set(reply);
+    try reply.put("config", .{ .doc = try repl_set_config(reply.arena_alloc(), name, ctx.me) });
+    try reply.put_ok();
+}
+
+/// The configuration document, which is also what `local.system.replset` holds.
+/// One place, because a client may read it either way and the two disagreeing
+/// would be worse than either being wrong.
+fn repl_set_config(arena: std.mem.Allocator, name: []const u8, me: []const u8) ![]const bson.Pair {
+    const member = try arena.alloc(bson.Pair, 2);
+    member[0] = .{ .key = "_id", .value = .{ .int32 = 0 } };
+    member[1] = .{ .key = "host", .value = .{ .string = me } };
+    const members = try arena.alloc(bson.Value, 1);
+    members[0] = .{ .doc = member };
+    const config = try arena.alloc(bson.Pair, 3);
+    config[0] = .{ .key = "_id", .value = .{ .string = name } };
+    config[1] = .{ .key = "version", .value = .{ .int32 = 1 } };
+    config[2] = .{ .key = "members", .value = .{ .array = members } };
+    return config;
+}
+
+/// Measured from a standalone mongod: code 76, and the sentence names the flag.
+fn not_running_with_repl_set(reply: *wire.Reply) !void {
+    try reply.put_error(76, "NotYetInitialized", "not running with --replSet");
 }
 
 fn cmd_ping(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
@@ -7187,6 +7296,15 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
                 "OperationNotSupportedInTransaction",
                 "Stage not supported inside of a multi-document transaction: $changeStream",
+            );
+        }
+        if (ctx.repl_set == null) {
+            // Measured against a standalone mongod: 40573, and the sentence
+            // names mongos as the other place it works.
+            return reply.put_error(
+                40573,
+                "Location40573",
+                "The $changeStream stage is only supported on replica sets or mongos",
             );
         }
         return run_change_stream(ctx, reply, db_name, maybe_coll, stages, batch_size);
@@ -14567,6 +14685,14 @@ fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_i
         .client_desc = "127.0.0.1:0",
         .engine = engine,
         .server_start = std.Io.Timestamp.now(io, .real),
+        // **The shipped default.** This was null, which modelled a standalone --
+        // and P0's gate exposed what that meant: eight tests were exercising
+        // transactions and retryable writes, which only a replica set member
+        // offers, against a context that said it was not one. They passed
+        // because nothing enforced the claim in that direction. A test context
+        // that does not match what the binary starts as is testing a
+        // configuration nobody runs.
+        .repl_set = "multifora",
     };
 }
 
@@ -15305,6 +15431,113 @@ test "the three date rules that are the opposite of the obvious one" {
     }
 }
 
+test "the advertisement means the same thing in both directions" {
+    // P0's decision, as behaviour. The server calls itself a replica set by
+    // default, and that claim is load-bearing in *two* directions:
+    //
+    //   with `--repl-set`:  the set-only surface works, and everything the claim
+    //                       implies that a set of one can deliver is delivered --
+    //                       `replSetGetStatus`, `replSetGetConfig`.
+    //   with `--repl-set ""`: the set-only surface is refused, with the codes a
+    //                       standalone mongod answers. Before this the flag
+    //                       changed `hello` and nothing else, so a client could
+    //                       use transactions against a server that had just told
+    //                       it there was no set.
+    //
+    // And the one thing the claim implies that this server *cannot* deliver --
+    // the oplog -- is refused rather than read as empty. That is the finding
+    // behind the decision: `local.oplog.rs` answered **zero documents**, so a
+    // tool measuring replication lag from the newest entry read no lag, and a
+    // client tailing it waited forever for operations that never come.
+    //
+    // Mutation check: drop the `repl_set == null` guard in `begin_retry` and the
+    // standalone accepts a transaction; drop the oplog branch in `dispatch` and
+    // the read answers an empty batch again.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const lsid_pair = bson.Pair{ .key = "lsid", .value = .{ .doc = &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &(.{7} ** 16) } } },
+    } } };
+
+    // --- as a replica set, which is what the binary starts as ---
+    {
+        const code = try run_for_code(&ctx, "replSetGetStatus", .{ .int32 = 1 }, &.{});
+        try testing.expectEqual(@as(?i32, null), code);
+    }
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("replSetGetStatus", .{ .int32 = 1 }, &.{});
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        try testing.expectEqualStrings("multifora", bson.get_pair(reply.pairs.items, "set").?.string);
+        // 1 is PRIMARY, and the one member of a one-member set is always it.
+        try testing.expectEqual(@as(i32, 1), bson.get_pair(reply.pairs.items, "myState").?.int32);
+        const members = bson.get_pair(reply.pairs.items, "members").?.array;
+        try testing.expectEqual(@as(usize, 1), members.len);
+        try testing.expectEqualStrings("PRIMARY", bson.get_pair(members[0].doc, "stateStr").?.string);
+        // Nothing that would need an oplog: a fabricated `optime` reading zero
+        // would be reported as no replication lag.
+        try testing.expect(bson.get_pair(reply.pairs.items, "optimes") == null);
+    }
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg("replSetGetConfig", .{ .int32 = 1 }, &.{});
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const config = bson.get_pair(reply.pairs.items, "config").?.doc;
+        try testing.expectEqualStrings("multifora", bson.get_pair(config, "_id").?.string);
+        try testing.expectEqual(@as(usize, 1), bson.get_pair(config, "members").?.array.len);
+    }
+    // A transaction number is honoured.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "c" }, &.{
+        .{ .key = "documents", .value = .{ .array = &.{.{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} }} } },
+        lsid_pair,
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+    }));
+    // The oplog is refused in both directions, and the write refusal is
+    // mongod's own: 73, with its sentence.
+    try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, "find", .{ .string = "oplog.rs" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+    }, "local")).?);
+    try testing.expectEqual(@as(i32, 73), (try run_for_code_db(&ctx, "insert", .{ .string = "oplog.rs" }, &.{
+        .{ .key = "documents", .value = .{ .array = &.{.{ .doc = &.{.{ .key = "ts", .value = .{ .int32 = 1 } }} }} } },
+    }, "local")).?);
+    // Another `local` collection is ordinary: the refusal is about the one
+    // namespace the advertisement defines, not about the database.
+    try testing.expectEqual(@as(?i32, null), try run_for_code_db(&ctx, "find", .{ .string = "other" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+    }, "local"));
+
+    // --- as a standalone ---
+    ctx.repl_set = null;
+    try testing.expectEqual(@as(i32, 76), (try run_for_code(&ctx, "replSetGetStatus", .{ .int32 = 1 }, &.{})).?);
+    try testing.expectEqual(@as(i32, 76), (try run_for_code(&ctx, "replSetGetConfig", .{ .int32 = 1 }, &.{})).?);
+    // 20, the code a standalone mongod answers for the whole transaction surface.
+    try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "insert", .{ .string = "c" }, &.{
+        .{ .key = "documents", .value = .{ .array = &.{.{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} }} } },
+        lsid_pair,
+        .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
+    })).?);
+    // 40573 for a change stream, measured from a standalone mongod.
+    try testing.expectEqual(@as(i32, 40573), (try run_for_code(&ctx, "aggregate", .{ .string = "c" }, &.{
+        .{ .key = "pipeline", .value = .{ .array = &.{.{ .doc = &.{.{ .key = "$changeStream", .value = .{ .doc = &.{} } }} }} } },
+        .{ .key = "cursor", .value = .{ .doc = &.{} } },
+    })).?);
+    // ...and with no set advertised, `local.oplog.rs` is an ordinary namespace
+    // that does not exist -- which is what a standalone mongod says too, so the
+    // empty read is honest here and only here.
+    try testing.expectEqual(@as(?i32, null), try run_for_code_db(&ctx, "find", .{ .string = "oplog.rs" }, &.{
+        .{ .key = "filter", .value = .{ .doc = &.{} } },
+    }, "local"));
+}
+
 test "the storage rules for dollar-prefixed names, which differ by path" {
     // The two rules are mongod's own asymmetry for the version this server
     // reports, and the corpus gates every case on it. Kept here because the
@@ -15842,6 +16075,10 @@ test "afterClusterTime is compared, never waited for" {
     var rc = [_]bson.Pair{.{ .key = "afterClusterTime", .value = .{ .timestamp = now } }};
     const at_now = bson.Value{ .doc = &rc };
 
+    // A standalone, said explicitly: the test context now defaults to the
+    // replica set the binary starts as, so the configuration under test has to
+    // be named rather than inherited.
+    ctx.repl_set = null;
     // No clock of its own: a standalone refuses this outright. Measured, and
     // the same deployment still accepts gossip -- the two halves are separate.
     try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "find", .{ .string = "ct" }, &.{
@@ -15933,7 +16170,9 @@ test "the replica-set advertisement says what it must and nothing it cannot keep
     var ctx = tdb.ctx(io);
 
     // Off by default, which is what keeps every other test in this file
-    // describing a standalone.
+    // describing a standalone -- named explicitly, because the context default
+    // is now the advertisement itself.
+    ctx.repl_set = null;
     {
         var reply = wire.Reply.init(testing.allocator);
         defer reply.deinit();
@@ -16586,13 +16825,18 @@ test "a read concern is judged by shape, then by the command, then by the deploy
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "ping", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{} } },
     }));
-    // The causal-consistency fields, each refused as itself.
+    // The causal-consistency fields, each refused as itself -- on a standalone,
+    // which is the deployment this half of the test is about and now has to be
+    // named: the context defaults to the replica set the binary starts as.
+    const advertised = ctx.repl_set;
+    ctx.repl_set = null;
     try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
         empty_filter,
         .{ .key = "readConcern", .value = .{ .doc = &.{
             .{ .key = "afterClusterTime", .value = .{ .timestamp = 1 } },
         } } },
     })).?);
+    ctx.repl_set = advertised;
     try testing.expectEqual(@as(i32, 72), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
         empty_filter,
         .{ .key = "readConcern", .value = .{ .doc = &.{

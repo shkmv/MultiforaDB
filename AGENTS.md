@@ -76,6 +76,15 @@ server's replies against another process's must pass `--repl-set ""` to both
 sides, or every reply differs by the 125 bytes of `$clusterTime` and
 `operationTime`. It has cost two harnesses a first run.
 
+**And `--repl-set ""` now changes behaviour, not only `hello`.** Since PLAN
+amendment A9 a server with no set advertised refuses the set-only surface the way
+a standalone mongod does: a `txnNumber` is 20, `$changeStream` is 40573,
+`afterClusterTime` is 20, and `replSetGetStatus` is 76. A harness that passes
+`--repl-set ""` to compare bytes will therefore also lose transactions, retryable
+writes and change streams — which is the point, but it will surprise a suite that
+used to get them either way. `test_ctx` defaults to the advertised set for the
+same reason.
+
 **Critical traps:**
 
 - **`zig build test` does NOT refresh the server binary.** After any change

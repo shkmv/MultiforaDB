@@ -599,6 +599,89 @@ deliberately shaped so that row can reuse it — a handle, bytes in, bytes out.
 | M9 | **OP_COMPRESSED** | zlib, negotiated in `hello`/`isMaster` and applied by the transport rather than the dispatch, so no handler knows compression exists (**done**); snappy and zstd are **refused symmetrically** — not offered in the handshake, and an error rather than a guess if a client sends one anyway — **the row is closed** | the official driver on `compressors=zlib` inserts, counts, reads by `_id` and round-trips a 2 KB field over OP_COMPRESSED both ways; `offered zlib+snappy -> ["zlib"]`, `offered snappy+zstd -> []` |
 | — | **C API** (after M9 or when demanded) | stable C surface over the engine, the seam preserved since D1: ten functions, a BSON command document in and a BSON reply document out (**done**); the handle single-threaded and the reply borrowed (**done**); the TTL and cursor sweeps handed to the host, because they are `server.zig`'s fibers and not engine state (**done**); `renameCollection`-style typed helpers and a cursor iterator **refused** — a cursor here is a `getMore`, and a second command layer would drift from the first. Reviewed in `docs/C_API_DESIGN_REVIEW.md` before any code — **the row is closed** | the row said "C smoke tests" and that is the smaller half: `tests/capi/smoke.c` is **38 checks** on what a diff cannot see (handles, the borrowed reply, the two error channels, TTL, cursor reaping), and `tests/capi/diff.c` sends **24 commands** through the library and through a real `zig-out/bin/multiforadb` over TCP and compares the reply *bodies* byte for byte, masking only `cursor.id` while asserting it differed. Both mutation-checked |
 
+### Amendment A9 — the advertisement stands, and is made true rather than qualified (answers P0)
+
+P0 asked whether `--repl-set` should keep being advertised by default. The
+question was framed around a claim this plan made and did not check: that a
+client is told "your write will survive a failover" by a server that cannot have
+one. **Measured against mongod 8.3.7, that framing is wrong.** A single-node
+replica set — which is exactly what the reference container in this repository
+runs, and the standard way to get transactions and change streams on one machine
+— cannot fail over either. `setName` does not promise redundancy. What it
+promises, in driver-visible terms, is five things:
+
+| what the advertisement implies | here |
+|---|---|
+| sessions carrying a `txnNumber`, and retryable writes deduplicated by it | implemented, and durable since the statement key landed on the log record |
+| transactions | implemented (M4.5) |
+| change streams | implemented (M5), over an in-memory feed |
+| causal consistency: a cluster clock and `afterClusterTime` | implemented (M4.5) |
+| the introspection surface: `replSetGetStatus`, `replSetGetConfig`, `local.oplog.rs`, `local.system.replset` | **was missing entirely** |
+
+**Why not option B — drop the claim.** It would remove features that *work*.
+Measured against a standalone mongod started for this purpose: a `txnNumber` is
+refused with **20** ("Transaction numbers are only allowed on a replica set
+member or mongos"), `$changeStream` with **40573**, and `afterClusterTime` with
+**20**. Four of the five rows above would go dark to buy nothing: the claim is
+not false about any of them.
+
+**Why not option A — build the set.** That is P4, larger than M0 through M9
+together. P0's job is to say whether it is wanted, not to do it. It is wanted,
+it is not next, and the advertisement does not depend on it.
+
+**Why option C, and how its objection is answered.** This plan's objection to
+"keep the claim and qualify it" was: *there is no field for "I am a set of one
+that cannot fail over", so the qualification can only live in documentation a
+driver never reads.* The measurement answers it. **The gap is not a property, it
+is a list of namespaces and commands** — and each one either answers truthfully
+or refuses. The qualification lives in behaviour, where a client meets it,
+instead of in prose nothing parses.
+
+**What the answer made obligatory, and what measuring found on the way:**
+
+- **`local.oplog.rs` answered zero documents.** A namespace nobody created reads
+  empty, and this one is *defined* by the advertisement. A monitoring tool
+  measuring replication lag from the newest oplog entry read an empty collection
+  as no lag; a client tailing it waited forever for operations that never come;
+  and an insert into it was **accepted**. mongod cannot be in this state — a set
+  always has an oplog and a standalone does not advertise one — so there is no
+  answer to copy for the read, and A6 decides it: refused, with a sentence saying
+  which kind of gap it is. The *write* refusal is mongod's exactly, **73** and its
+  sentence. Under `--repl-set ""` the namespace goes back to being ordinary and
+  reading it empty is honest, which is what a standalone mongod does too.
+- **`replSetGetStatus` and `replSetGetConfig` answered 59, CommandNotFound.**
+  Both are answerable truthfully for a set of one: one member, that member the
+  primary, state 1. Implemented. What is deliberately absent is anything needing
+  an oplog — `optimes`, `lastHeartbeat`, `syncSourceHost` — because a fabricated
+  `optime` reading zero is a monitoring tool's "no replication lag", the same
+  silent wrong answer as the empty oplog. Under `--repl-set ""` they answer
+  **76**, "not running with --replSet", measured from a standalone.
+- **`--repl-set ""` gated nothing.** The flag changed `hello` and stopped there,
+  so a client could open a transaction against a server that had just told it
+  there was no set. The constant `not_a_replica_set_txn` had been in
+  `commands.zig` since M4 and **unused since M4.5 removed the gate with it**. It
+  is used again: 20 for the transaction surface, 40573 for `$changeStream`, and
+  `afterClusterTime`'s 20 was already there and already right.
+- **Eight unit tests were exercising set-only features against a context that
+  said it was not a set.** `test_ctx` left `repl_set` null, so the tests modelled
+  a standalone while testing transactions and retryable writes; they passed
+  because nothing enforced the claim in that direction. The context now defaults
+  to what the binary starts as, and the three tests that mean to test a
+  standalone say so explicitly.
+
+**What is still not true about the advertisement, stated rather than implied.**
+There is no oplog, so a change stream cannot resume across a restart and
+`startAtOperationTime` before the feed's window is refused (§6 has the
+change-stream review that established a feed cannot be rebuilt from a WAL). There
+is no secondary, so `w: 2` is refused — with **100**, "Not enough data-bearing
+nodes", which is what mongod answers on the same configuration. There is no
+election, and `replSetStepDown` and the rest of the reconfiguration surface are
+absent. Named time zones aside, this is the shortest the list has been, and every
+item on it is a refusal rather than an empty answer.
+
+**Sequencing, unchanged by this.** P1 → P2 → P3, with P4 last. The answer to P0
+does not schedule P4; it removes the reason to schedule it *first*.
+
 ### Phase two — what the compatibility work did not build
 
 Every row above is closed and the pinned corpora are green, which measures one
@@ -611,15 +694,17 @@ block a network deployment on their own.
 stands.** This server calls itself a replica set (`--repl-set`, default
 `multifora`), and that claim is load-bearing: it is what makes every driver turn
 on retryable writes and offer transactions. Behind it there is one node, no
-oplog, no secondary, and no election. A client is therefore told "your write will
-survive a failover" by a server that cannot have one. Two honest answers exist —
-build the set, or stop claiming it and lose retryable writes and transactions
-with the claim — and picking neither is the only wrong one. **P0 exists to be
-answered before P1..P4 are scheduled**, because the answer changes what they are.
+oplog, no secondary, and no election.
+
+*This paragraph used to continue: "A client is therefore told 'your write will
+survive a failover' by a server that cannot have one." **That was wrong on a
+point of fact**, and amendment A9 records the measurement that corrects it: a
+single-node replica set cannot fail over in mongod either. P0 is answered
+there — the advertisement stands.*
 
 | # | Milestone | Scope | Gate |
 |---|---|---|---|
-| P0 | **The advertisement, decided** | Not code. Either `--repl-set` becomes a promise this server keeps (P4), or it stops being made by default and the features that ride on it are refused as a standalone refuses them — which is what M4 already implemented and M4.5 replaced. A third option worth pricing: keep the advertisement, and say in `hello` and in the README exactly what it does *not* imply | a decision recorded here with its reasoning, in the shape D1–D9 use |
+| P0 | **The advertisement, decided** | **Answered: the advertisement stands, and everything it implies that a set of one can deliver is delivered rather than qualified.** See amendment A9 for the reasoning and for what the answer made obligatory — `replSetGetStatus`/`replSetGetConfig` implemented, `local.oplog.rs` refused instead of read as empty, and `--repl-set ""` gating the set-only surface the way a standalone mongod gates it. **The row is closed** | the decision, recorded as amendment A9 with the measurements behind it; the enforcement carried by a mutation-checked test |
 | P1 | **TLS** | The smallest of the three and a precondition for the other two being worth anything: today every credential, every document and every query crosses the wire in clear. `src/auth.zig` already records the consequence — SCRAM's channel binding (`p=`) cannot be offered without it, so the strongest SCRAM mode is unreachable. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, the same e2e matrix over TLS, and `saslSupportedMechs` offering the channel-binding mode |
 | P2 | **Authorization** | M7 built authentication and refused roles rather than storing ones it would not enforce, which was right and leaves the hole: any authenticated client can do anything. Needs a role model (built-in roles first: `read`, `readWrite`, `dbAdmin`, `userAdmin`, `root`), storage beside the user record, and a check in the dispatch — the one place that already sees every command and its namespace | a corpus recorded from mongod: each built-in role against each command, asserting the *code* a refused one answers (13 `Unauthorized`) and that a permitted one is unchanged |
 | P3 | **`$expr` and the aggregation tail** | The largest remaining *compatibility* gap and the only one of the four that is pure feature work. `$expr` is the blocker behind the correlated `$lookup` (§6 measured its shape), and the aggregation surface has a long tail nobody has counted: mongod has ~40 stages and ~150 expression operators, this server a fraction. Counting is the first task | the count itself, then a corpus per stage family recorded from mongod, on the M2.5 pattern |
@@ -3088,10 +3173,10 @@ refuses and which the correlated form is written in, so this row sits behind the
   before it has code. They are listed now so the grilling has an agenda rather
   than to pre-empt it.
 
-  - **P0, the advertisement.** What does `hello` say if the answer is "keep the
-    claim and qualify it"? There is no field for "I am a set of one that cannot
-    fail over", so the qualification can only live in documentation a driver
-    never reads — which may be the argument for one of the other two answers.
+  - **P0, the advertisement.** *Answered — amendment A9.* `hello` says what it
+    already said; the qualification turned out not to need a field, because the
+    gap is a list of namespaces and commands rather than a property. Each one now
+    answers truthfully or refuses.
   - **P1, TLS.** Zig 0.16's std has no TLS *server*. So: link one (which
     dependency, and what that does to `build.zig.zon`'s single-file story), or
     terminate outside the process and document that. The second is a smaller
