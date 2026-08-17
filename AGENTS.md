@@ -69,6 +69,8 @@ zig build capi                     # libmultiforadb.a + include/multiforadb.h
 zig build capi-smoke               # the C lifecycle gate (in `test` too)
 zig build capi-diff                # the C library's replies vs a real TCP server's
 zig build wasm                     # the browser module
+zig build tutorial                 # build the module, serve web/, open a browser
+node web/tools/lessons-test.js     # every tutorial lesson, against the real engine
 
 zig-out/bin/multiforadb --version  # "multiforadb 0.0.1", one line, opens nothing
 ```

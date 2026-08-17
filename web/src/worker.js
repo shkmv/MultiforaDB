@@ -19,6 +19,7 @@ import { MemoryFS } from './fs-memory.js';
 import { OpfsFS } from './fs-opfs.js';
 import { Shell } from './shell.js';
 import * as wire from './wire.js';
+import { execute, format, scope } from './sandbox.js';
 import { LESSONS } from '../lessons/index.js';
 
 const WASM_URL = new URL('../public/multiforadb.wasm', import.meta.url);
@@ -28,6 +29,10 @@ const WASM_URL = new URL('../public/multiforadb.wasm', import.meta.url);
 /// because the OPFS backend has to hold a handle for each before the module runs.
 const DB_PATHS = [DB_PATH, `${DB_PATH}.data`];
 
+/// The set name the playground advertises. Matches `--repl-set`'s default in
+/// src/main.zig; `tools/lessons-test.js` imports it so the gate and the tab agree.
+export const REPL_SET = 'multifora';
+
 let module = null;
 let fs = null;
 let engine = null;
@@ -36,59 +41,6 @@ let shell = null;
 let storage = { kind: 'none', durable: false, note: '' };
 /// What the last `run` produced, so `check` can judge it without re-running.
 let last_run = null;
-
-/// What a snippet can see.
-///
-/// The engine is passed as a narrow view rather than directly. Partly so a snippet
-/// cannot call `kill` behind the UI's back -- the Crash button owns that -- and
-/// partly to count raw `dispatch` calls: the wire lesson deliberately bypasses
-/// `shell`, so `shell.log` cannot tell whether the learner ever sent a frame, and a
-/// check that cannot observe the thing it is checking would just be decoration.
-function scope(out) {
-    const print = (...args) => out.push(args.map(format).join(' '));
-    const counters = { dispatches: 0 };
-    const engine_view = {
-        dispatch: (frame) => {
-            counters.dispatches++;
-            return engine.dispatch(frame);
-        },
-        stats: () => engine.stats(),
-        checkpoint: () => engine.checkpoint(),
-        files: () => engine.files(),
-    };
-    const env = {
-        db: shell.db,
-        shell,
-        engine: engine_view,
-        BSON,
-        wire,
-        print,
-        console: { log: print, warn: print, error: print, info: print },
-    };
-    return { env, counters };
-}
-
-function format(value) {
-    if (typeof value === 'string') return value;
-    if (value === undefined) return 'undefined';
-    try {
-        return JSON.stringify(value, bson_friendly, 2) ?? String(value);
-    } catch {
-        return String(value);
-    }
-}
-
-/// BSON Longs and Binary would otherwise stringify as their internals.
-function bson_friendly(_key, value) {
-    if (value === null || typeof value !== 'object') return value;
-    if (typeof value.toString === 'function' && value._bsontype === 'Long') {
-        return value.toString();
-    }
-    if (value._bsontype === 'ObjectId') return value.toString();
-    if (value._bsontype === 'Binary') return `Binary(${value.length()} bytes)`;
-    if (value._bsontype === 'Timestamp') return `Timestamp(${value.toString()})`;
-    return value;
-}
 
 /// `mfdb_stats` reports int64s, which BSON hands back as `Long` instances. A Long
 /// does not survive `postMessage`: structured clone keeps the fields and drops the
@@ -148,7 +100,13 @@ async function boot({ reset = false } = {}) {
     fs ??= await open_fs();
     if (reset) fs.wipe();
     engine = await Engine.instantiate(module, { fs });
-    engine.open(DB_PATH);
+    // Advertised as a replica set, which is the server's own default (`--repl-set`
+    // defaults to "multifora", not to empty) and therefore what a reader should be
+    // shown. It is not cosmetic: PLAN amendment A9 makes the set-only surface refuse
+    // on a standalone, so opening with "" costs the playground transactions,
+    // retryable writes and change streams -- three shipped milestones that the
+    // tutorial used to describe as unimplemented because it could not reach them.
+    engine.open(DB_PATH, REPL_SET);
     shell = new Shell(engine, BSON);
     last_run = null;
     return snapshot();
@@ -177,32 +135,15 @@ async function run(source) {
     engine.sweep();
     shell.log.length = 0;
     const out = [];
-    const { env, counters } = scope(out);
-    const names = Object.keys(env);
+    const { env, counters } = scope({ engine, shell, bson: BSON, wire, out });
     let error = null;
     try {
-        // Yes, this compiles a string the user supplied. That is the product: a
-        // playground runs the code you type, the same way the Go playground does.
-        // Worth stating the boundary explicitly so it is never mistaken for an
-        // oversight:
-        //
-        //   * The author of the snippet and the only party affected by it are the
-        //     same person. There is no server, no other tenant, and no credential
-        //     anywhere in this page to steal.
-        //   * It runs in a worker whose entire reachable world is one wasm module
-        //     and a file system living in a Uint8Array. The page is self-contained;
-        //     nothing here holds a token or talks to an origin that would trust it.
-        //   * A `Function` rather than `eval` because it does not close over this
-        //     module's scope: a snippet cannot reach `module`, `fs`, or the raw
-        //     wasm exports except through the names deliberately passed in below.
-        //
-        // What would break that: loading lesson text from somewhere a third party
-        // can write, or giving this page cross-origin authority. Both are out of
-        // scope by construction -- lessons are files in this repo -- and either
-        // would need this comment revisited rather than merely worked around.
-        const body = `"use strict";\n${source}`;
-        const fn = new Function(...names, body);
-        const result = fn(...names.map((n) => env[n]));
+        // The snippet is compiled and run by src/sandbox.js, which carries the
+        // argument about why running a string the learner typed is the product here
+        // rather than an oversight. It lives there because tools/lessons-test.js runs
+        // the curriculum through the same sandbox, and a gate that ran a different
+        // one would be checking something other than what ships.
+        const result = execute(source, env);
         if (result !== undefined) out.push(format(result));
     } catch (err) {
         error = {

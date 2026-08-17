@@ -97,6 +97,107 @@ export class Shell {
     collection(name) {
         return new Collection(this, name);
     }
+
+    /// A logical session: an `lsid`, a transaction number, and the rules about
+    /// which commands carry which.
+    ///
+    /// A driver owns these fields, which is why they are modelled here rather than
+    /// left to each lesson: getting `startTransaction` on the first statement only,
+    /// `autocommit: false` on all of them, and one `txnNumber` across the whole
+    /// transaction right by hand is three mistakes waiting to happen, and none of
+    /// them teaches anything about MongoDB.
+    session() {
+        return new Session(this);
+    }
+}
+
+class Session {
+    constructor(shell) {
+        this.shell = shell;
+        this.bson = shell.bson;
+        this.db_name = shell.db_name;
+        /// A session id is a document holding a UUID, and the engine only ever
+        /// compares it, so any UUID will do as long as it is stable for the session.
+        this.lsid = { id: new shell.bson.UUID().toBinary() };
+        this.txn_number = 0;
+        this.in_txn = false;
+        /// Set between `startTransaction()` and the first statement, because
+        /// `startTransaction: true` belongs on that statement and no other.
+        this.pending_start = false;
+        /// The last command document sent, so `repeat()` can send the *same*
+        /// txnNumber again -- which is the only way to show a retry being absorbed.
+        this.last = null;
+        this.db = make_db(this);
+    }
+
+    /// Every command from a session carries the lsid. Whether it also carries a
+    /// transaction number depends on what kind of statement it is.
+    run(command, options) {
+        const doc = { ...command };
+        doc.lsid = this.lsid;
+        if (this.in_txn) {
+            doc.txnNumber = new this.bson.Long(this.txn_number);
+            doc.autocommit = false;
+            if (this.pending_start) {
+                doc.startTransaction = true;
+                this.pending_start = false;
+            }
+        } else {
+            // Outside a transaction a new number per statement is what makes the
+            // write retryable: the engine remembers the reply for that pair.
+            doc.txnNumber = new this.bson.Long(++this.txn_number);
+        }
+        this.last = doc;
+        return this.shell.run(doc, options);
+    }
+
+    collection(name) {
+        return new Collection(this, name);
+    }
+
+    /// Send the previous command again, byte for byte, including its txnNumber.
+    ///
+    /// This is what a driver does after a network error it cannot attribute: it
+    /// cannot know whether the write landed, so it repeats the statement and relies
+    /// on the engine to recognise the pair. Sending it with a *new* number would be
+    /// a second write, which is the failure this mechanism exists to prevent.
+    repeat(options) {
+        if (this.last === null) throw new Error('this session has sent nothing to repeat');
+        return this.shell.run(this.last, options);
+    }
+
+    startTransaction() {
+        if (this.in_txn) throw new Error('this session is already in a transaction');
+        this.txn_number++;
+        this.in_txn = true;
+        this.pending_start = true;
+        return this;
+    }
+
+    /// `commitTransaction` and `abortTransaction` are admin-database commands and
+    /// carry the transaction's number without `startTransaction`.
+    #finish(name, options) {
+        if (!this.in_txn) throw new Error(`no transaction to ${name === 'commitTransaction' ? 'commit' : 'abort'}`);
+        this.in_txn = false;
+        this.pending_start = false;
+        const doc = {
+            [name]: 1,
+            lsid: this.lsid,
+            txnNumber: new this.bson.Long(this.txn_number),
+            autocommit: false,
+            $db: 'admin',
+        };
+        this.last = doc;
+        return this.shell.run(doc, options);
+    }
+
+    commit(options) {
+        return this.#finish('commitTransaction', options);
+    }
+
+    abort(options) {
+        return this.#finish('abortTransaction', options);
+    }
 }
 
 /// `db.users` and `db.collection('users')` both work, so a lesson can be written
@@ -122,7 +223,7 @@ function make_db(shell) {
 }
 
 class Cursor {
-    constructor(shell, collection, first_reply) {
+    constructor(shell, collection, first_reply, { tailable = false } = {}) {
         this.shell = shell;
         this.collection = collection;
         this.batch = first_reply.cursor.firstBatch;
@@ -130,6 +231,11 @@ class Cursor {
         this.ns = first_reply.cursor.ns;
         /// How many round trips it took, which is the point of the cursor lesson.
         this.batches = 1;
+        /// A change stream never closes itself, so it is never "exhausted" and
+        /// draining it is not a finite operation. Recorded so `toArray` can refuse
+        /// rather than spin: without this the loop below never breaks, and the first
+        /// lesson to call `.toArray()` on a stream hangs the worker with no error.
+        this.tailable = tailable;
     }
 
     #exhausted() {
@@ -140,9 +246,17 @@ class Cursor {
     }
 
     /// One more batch, or null when the server closed the cursor.
-    next_batch() {
+    ///
+    /// `batchSize` is worth passing and worth knowing about: the one given to `find`
+    /// bounds the *first* batch only, and a `getMore` that names no size is answered
+    /// with everything left. So draining a cursor in fixed-size pages means saying
+    /// the size every time, not once -- which the cursor lesson now shows rather
+    /// than quietly rounding off.
+    next_batch(batchSize = null) {
         if (this.#exhausted()) return null;
-        const reply = this.shell.run({ getMore: this.id, collection: this.collection });
+        const request = { getMore: this.id, collection: this.collection };
+        if (batchSize !== null) request.batchSize = batchSize;
+        const reply = this.shell.run(request);
         this.id = reply.cursor.id;
         this.batch = reply.cursor.nextBatch;
         this.batches++;
@@ -151,6 +265,12 @@ class Cursor {
 
     /// Every remaining document, one real getMore at a time.
     toArray() {
+        if (this.tailable) {
+            throw new Error(
+                'a change stream has no end, so toArray() would never return -- ' +
+                'call next_batch() once per look instead',
+            );
+        }
         const out = [...this.batch];
         for (;;) {
             const more = this.next_batch();
@@ -263,6 +383,21 @@ class Collection {
             cursor: options.batchSize ? { batchSize: options.batchSize } : {},
         });
         return new Cursor(this.shell, this.name, reply);
+    }
+
+    /// A change stream: `aggregate` with `$changeStream` as its first stage.
+    ///
+    /// The cursor it returns is the ordinary one, which is the point -- a change
+    /// stream is not a separate protocol, it is a cursor that stays open and answers
+    /// `getMore` with whatever has happened since. `next_batch()` on it returns the
+    /// events, or an empty array when nothing has changed yet.
+    watch(pipeline = [], options = {}) {
+        const reply = this.shell.run({
+            aggregate: this.name,
+            pipeline: [{ $changeStream: options }, ...pipeline],
+            cursor: {},
+        });
+        return new Cursor(this.shell, this.name, reply, { tailable: true });
     }
 
     // -- indexes and admin ----------------------------------------------------

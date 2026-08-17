@@ -1,7 +1,7 @@
 # The browser playground
 
 MultiforaDB compiled to `wasm32-wasi` and driven from a tab: a tutorial where every
-lesson runs the real engine.
+lesson runs the real engine, and every lesson asks you to write something.
 
 It exists because the engine's most interesting properties are the least visible
 ones. Reading that recovery is *image + replay(seq > watermark)* is not the same as
@@ -51,6 +51,12 @@ browser tab                                  the engine
                                              multiforadb.wasm
 ```
 
+The tutorial advertises a replica set (`--repl-set`'s own default, `multifora`) and
+that is not cosmetic. Under PLAN amendment A9 a node advertising no set refuses the
+set-only surface: `txnNumber` is 20, `$changeStream` is 40573. Opening with `""` cost
+the playground transactions, retryable writes and change streams — three shipped
+milestones the old curriculum described as missing because it could not reach them.
+
 The learner's code runs **in the worker**, next to the engine, not on the main
 thread. Putting only the engine in the worker would make every call cross a
 `postMessage` boundary and turn `db.users.insertOne(doc)` into
@@ -67,7 +73,8 @@ that have nothing to do with MongoDB.
 | `src/engine.js` | The `mfdb_*` surface with the byte marshalling folded away. |
 | `src/worker.js` | Owns the engine and runs snippets. |
 | `src/wire.js` | OP_MSG framing and hexdump. |
-| `src/shell.js` | A mongosh-shaped façade. Thin on purpose: `db.users.insertOne(doc)` is `{insert: "users", documents: [doc]}` and nothing else. |
+| `src/shell.js` | A mongosh-shaped façade. Thin on purpose: `db.users.insertOne(doc)` is `{insert: "users", documents: [doc]}` and nothing else. Also `shell.session()` — an `lsid`, a transaction number, and the rules about which statement carries which — and `collection.watch()`. |
+| `src/sandbox.js` | What a snippet can see, and how it is compiled. Shared by the worker and the curriculum gate, so the gate grades the sandbox that ships. |
 | `src/ui.js`, `src/app.css` | The page. |
 | `lessons/index.js` | The curriculum, as data. |
 | `vendor/bson.mjs` | The official `bson` package, 7.3.1 — the same codec the pinned `mongodb@7.5.0` driver in `tests/e2e/` uses. The gates import it from here rather than from `tests/e2e/node_modules`, so they run without an `npm install`. |
@@ -82,7 +89,24 @@ Run from the repository root, with `zig build && zig build wasm` first.
 node web/tools/smoke.js       # the module, under Node's own WASI
 node web/tools/shim-test.js   # the module, under the shim that actually ships
 node web/tools/wire-diff.js   # the reply bytes, against a real TCP server
+node web/tools/lessons-test.js         # every lesson, start to finish
+node web/tools/lessons-test.js crash   # one lesson, by id
 ```
+
+**`lessons-test.js` is the one that keeps the tutorial honest.** For each lesson it
+runs the starter, runs the solution, and asserts four things: the starter does not
+error, the solution does not error, the check passes the solution, and — the one that
+matters most — the check *rejects* the starter. A check already satisfied by the code
+the reader was handed makes the task decoration.
+
+It found seven real problems on its first run, including a lesson whose premise was
+wrong: `batchSize` on `find` bounds the first batch only, so draining nine documents
+"in pages of two" took two round trips rather than five, and the lesson claimed
+otherwise. It also caught a lesson asserting that `resumeAfter` replays through
+`getMore`; the replay arrives in the reply that *opens* the stream.
+
+The tutorial that shipped before this gate told readers that transactions, change
+streams, authentication and collation were unimplemented. All four had shipped.
 
 **`wire-diff.js` is the one that matters.** It sends the same 24 command documents to
 the wasm engine and to `zig-out/bin/multiforadb` over a socket, and compares the
@@ -106,6 +130,32 @@ WASI implementation nobody here wrote, so a failure that appears only under
 argument is about the WASI layer, so that is the only layer it replaces — both go
 through the same `Engine` in `src/engine.js`, which takes the WASI implementation
 as an option.
+
+## Progress, and the reload
+
+Progress lives in `localStorage`, and that is a correctness requirement rather than a
+convenience: the crash lesson tells the reader to reload the page, and a tutorial that
+forgets where you were when you follow its own instruction is worse than one with no
+progress at all. Each lesson is one of three states — not passed, passed with the
+solution revealed, passed unaided — and the bar counts only the last. Revealing a
+solution does not become a pass by running it afterwards, because it was not one.
+
+A lesson is also addressable: `#crash` opens that lesson, so a link into the tutorial
+lands where it says it does.
+
+## One thing the shim owed
+
+A change stream's `getMore` with nothing new to report is the only place the engine
+waits, and waiting is `poll_oneoff` — which `src/wasi.js` stubbed. The cost was a
+hundred `unsupported` warnings per idle poll and a busy-spin against an errno, and
+`shim-test.js` missed it because it never polled an idle stream: its claim that no
+unsupported import is ever called was true only of the paths it walked.
+
+`poll_oneoff` now answers the clock subscription as already elapsed, which is the
+honest answer in a tab — a single-threaded page cannot produce an event while the
+module holds the thread, so there is nothing to wait *for*, and sleeping would freeze
+the page and still find nothing. `shim-test.js` walks that path now, and the
+assertion was mutation-checked: restore the stub and it fails.
 
 ## Persistence
 

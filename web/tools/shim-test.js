@@ -159,6 +159,33 @@ check('reopen after kill: 5 docs', db.users.countDocuments(), 5);
 check('reopen kept the update', db.users.findOne({ name: 'ada' }).note, 'Note G');
 check('reopen kept the index', db.users.listIndexes().map((i) => i.name).sort(), ['_id_', 'born_1']);
 check('reopen kept the last write', db.users.findOne({ _id: 5 }).name, 'katherine');
+
+// -- the path that made the claim below a half-truth -------------------------
+//
+// A change stream's getMore with nothing new to report is the one thing in the
+// engine that waits, and waiting is `poll_oneoff`. Nothing here exercised it, so
+// `unsupported_calls` stayed empty while the browser filled its console with a
+// hundred warnings per idle poll -- found by the curriculum gate, not by this file.
+// Walked here now so the assertion at the bottom covers it.
+//
+// Needs the advertised set: on a standalone `$changeStream` is refused outright
+// (PLAN amendment A9), so this would test the refusal rather than the wait.
+{
+    const watcher = await Engine.instantiate(module, { fs: memory_fs() });
+    watcher.open(DB_PATH, 'multifora');
+    const watch_shell = new Shell(watcher, BSON);
+    const stream = watch_shell.db.feed.watch();
+
+    check('an idle change stream answers empty', stream.next_batch(), []);
+
+    watch_shell.db.feed.insertOne({ _id: 1 });
+    check('and reports an event once there is one',
+          stream.next_batch().map((e) => e.operationType), ['insert']);
+    check('polling an idle stream calls nothing unsupported',
+          [...new Set(watcher.wasi.unsupported_calls)], []);
+    watcher.close();
+}
+
 engine.close();
 
 // -- the claim this file exists to check -------------------------------------

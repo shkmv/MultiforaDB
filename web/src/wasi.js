@@ -379,8 +379,46 @@ export class WASI {
             path_remove_directory() {
                 return self.unsupported('path_remove_directory');
             },
-            poll_oneoff() {
-                return self.unsupported('poll_oneoff');
+            /// The engine waits here, and it is reached by exactly one thing: a
+            /// change stream's `getMore` with nothing new to report. `maxAwaitTimeMS`
+            /// says wait rather than answer empty, so the engine sleeps and looks
+            /// again, up to a hundred times.
+            ///
+            /// This used to be a stub, which cost 100 `unsupported` warnings per
+            /// idle poll and turned a wait into a busy-spin against an errno. It
+            /// also went unnoticed because `shim-test.js` never polled an idle
+            /// stream -- its claim that no unsupported import is ever called was
+            /// true only of the paths it walked.
+            ///
+            /// The honest answer for a browser is "the timer already fired". A
+            /// single-threaded tab cannot produce an event while the module holds
+            /// the thread, so there is nothing to wait *for*: sleeping would freeze
+            /// the page for the whole await and still find nothing. Reporting the
+            /// clock as elapsed lets the engine finish its look and answer an empty
+            /// batch, which is the truth.
+            ///
+            /// A subscription is 48 bytes (userdata, then a tagged union) and an
+            /// event is 32 (userdata, error, type, then fd_readwrite). Only the
+            /// clock arm is answered; anything else is reported as unsupported so a
+            /// new caller is not silently told its fd is ready.
+            poll_oneoff(in_ptr, out_ptr, nsubscriptions, nevents_ptr) {
+                const view = self.#view();
+                let produced = 0;
+                for (let i = 0; i < nsubscriptions; i++) {
+                    const sub = in_ptr + i * 48;
+                    const userdata = view.getBigUint64(sub, true);
+                    const tag = view.getUint8(sub + 8);
+                    if (tag !== 0) return self.unsupported('poll_oneoff (fd subscription)');
+
+                    const event = out_ptr + produced * 32;
+                    self.#u8().fill(0, event, event + 32);
+                    view.setBigUint64(event, userdata, true);
+                    view.setUint16(event + 8, E.SUCCESS, true);
+                    view.setUint8(event + 10, 0); // eventtype: clock
+                    produced++;
+                }
+                view.setUint32(nevents_ptr, produced, true);
+                return E.SUCCESS;
             },
         };
         return { wasi_snapshot_preview1: wasi };
