@@ -111,10 +111,24 @@ async function record(client, name, src) {
     const db = client.db(DB_NAME);
     const coll = db.collection('coll');
     const tests = [];
+    // A source may name **other collections** beside `coll`, which `$unionWith`
+    // and `$lookup` need: `"collections": {"o": [ ... ]}`. They are seeded before
+    // every case and declared in `initialData`, so a replay sees them too.
+    const others = Object.entries(src.collections || {});
 
     for (const c of src.cases) {
         await coll.drop().catch(() => {});
+        // A case may bring its own documents *for the recording*, but the file it
+        // writes carries only the file-level `initialData` the unified format
+        // defines -- so a case that needs different documents must reach them
+        // through its pipeline (a leading `$match` over a discriminator), not
+        // through this. Kept because it makes a one-off measurement easy; not
+        // used by any committed source for that reason.
         await coll.insertMany(typed(c.documents || src.documents));
+        for (const [other, contents] of others) {
+            await db.collection(other).drop().catch(() => {});
+            if (contents.length > 0) await db.collection(other).insertMany(typed(contents));
+        }
 
         // The source is authored in extended JSON, so `{"$numberInt": "7"}` in a
         // pipeline reaches mongod as an *int32* rather than as a document with a
@@ -139,6 +153,7 @@ async function record(client, name, src) {
         tests.push({ description: c.description, operations: [op] });
     }
     await coll.drop().catch(() => {});
+    for (const [other] of others) await db.collection(other).drop().catch(() => {});
 
     return {
         description: name,
@@ -148,10 +163,14 @@ async function record(client, name, src) {
             { client: { id: 'client0' } },
             { database: { id: 'database0', client: 'client0', databaseName: DB_NAME } },
             { collection: { id: 'collection0', database: 'database0', collectionName: 'coll' } },
-        ],
+        ].concat(others.map(([other], i) => ({
+            collection: { id: 'collection' + (i + 1), database: 'database0', collectionName: other },
+        }))),
         initialData: [
             { collectionName: 'coll', databaseName: DB_NAME, documents: src.documents },
-        ],
+        ].concat(others.map(([other, contents]) => ({
+            collectionName: other, databaseName: DB_NAME, documents: contents,
+        }))),
         tests,
     };
 }

@@ -7233,6 +7233,261 @@ fn distinct_wrong_type(
     return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
 }
 
+const BucketAuto = struct {
+    group_by: Expr,
+    buckets: i64,
+    /// The `output` accumulators, already in `$group` shape so `run_group` can
+    /// take them unchanged -- the point being that the accumulator surface here
+    /// is the same one `$group` has, not a second implementation of it.
+    output: ?[]const bson.Pair,
+};
+
+fn parse_bucket_auto(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    spec: bson.Value,
+    what: []const u8,
+) !?BucketAuto {
+    const d = doc_arg(spec) orelse {
+        try reply.put_error(40240, "Location40240", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "The argument to $bucketAuto must be an object, but found type: {s}",
+            .{spec.type_name()},
+        ));
+        return null;
+    };
+    for (d) |p| {
+        const known = [_][]const u8{ "groupBy", "buckets", "output", "granularity" };
+        for (known) |k| {
+            if (std.mem.eql(u8, p.key, k)) break;
+        } else {
+            try reply.put_error(40245, "Location40245", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Unrecognized option to $bucketAuto: {s}",
+                .{p.key},
+            ));
+            return null;
+        }
+    }
+    const group_by_v = bson.get_pair(d, "groupBy");
+    const buckets_v = bson.get_pair(d, "buckets");
+    if (group_by_v == null or buckets_v == null) {
+        try reply.put_error(40246, "Location40246", "$bucketAuto requires 'groupBy' and 'buckets' to be specified");
+        return null;
+    }
+    if (!buckets_v.?.is_number()) {
+        try reply.put_error(40241, "Location40241", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "The $bucketAuto 'buckets' field must be a numeric value, but found type: {s}",
+            .{buckets_v.?.type_name()},
+        ));
+        return null;
+    }
+    const n = Num.from(buckets_v.?).?;
+    if (n == .double and n.double != @trunc(n.double)) {
+        try reply.put_error(40242, "Location40242", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "The $bucketAuto 'buckets' field must be representable as a 32-bit integer, but found {s}",
+            .{try render(reply, buckets_v.?)},
+        ));
+        return null;
+    }
+    const buckets: i64 = @intFromFloat(n.f());
+    if (buckets <= 0) {
+        try reply.put_error(40243, "Location40243", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "The $bucketAuto 'buckets' field must be greater than 0, but found: {d}",
+            .{buckets},
+        ));
+        return null;
+    }
+    if (bson.get_pair(d, "granularity")) |g| {
+        if (g != .string) {
+            try reply.put_error(40261, "Location40261", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "The $bucketAuto 'granularity' field must be a string, but found type: {s}",
+                .{g.type_name()},
+            ));
+            return null;
+        }
+        // **Refused rather than ignored.** `granularity` rounds every boundary to
+        // a preferred-number series (R5, E12, 1-2-5, ...) and it *changes the
+        // answer*: measured, `R5` moved a boundary from 1 to 0.63. Accepting and
+        // dropping it would answer a different question than the one asked, which
+        // is what A6 forbids -- so the option is refused until the series are
+        // implemented, and the sentence says which of the two it is.
+        try reply.put_error(40257, "Location40257", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "the $bucketAuto 'granularity' option is not implemented by this server; " ++
+                "'{s}' would round every boundary to a preferred-number series and change the answer, " ++
+                "so it is refused rather than ignored",
+            .{g.string},
+        ));
+        return null;
+    }
+    var output: ?[]const bson.Pair = null;
+    if (bson.get_pair(d, "output")) |o| {
+        output = doc_arg(o) orelse {
+            try reply.put_error(40244, "Location40244", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "The $bucketAuto 'output' field must be an object, but found type: {s}",
+                .{o.type_name()},
+            ));
+            return null;
+        };
+    }
+    const compiled = (try compile_expr(reply, arena, group_by_v.?, what, &.{})) orelse return null;
+    return BucketAuto{ .group_by = compiled, .buckets = buckets, .output = output };
+}
+
+/// `$bucketAuto`, whose distribution rule was recovered from thirty-two
+/// measurements rather than read anywhere:
+///
+///   1. the target size is **`round(n / k)` computed once**, rounding half away
+///      from zero -- so 5 documents in 2 buckets is 3 and 2, not 2 and 3;
+///   2. every bucket takes the target except the last, which takes the rest;
+///   3. a bucket **may not split equal values**, so after taking the target it
+///      keeps taking while the next value equals the last one taken;
+///   4. buckets that would be empty are dropped -- 6 documents in 4 buckets is
+///      *three* buckets of 2.
+///
+/// A per-bucket `round(remaining / remaining_buckets)` also fits the 7-document
+/// cases and fails at 9; that near-miss is why the rule is written down here.
+fn run_bucket_auto(
+    ctx: *Context,
+    reply: *wire.Reply,
+    auto: BucketAuto,
+    input: []const *const bson.Document,
+) !?[]const *const bson.Document {
+    const arena = reply.arena_alloc();
+    if (input.len == 0) return &.{};
+
+    // Each document with its group value, sorted by that value.
+    const Keyed = struct { key: bson.Value, doc: *const bson.Document };
+    const keyed = try arena.alloc(Keyed, input.len);
+    for (input, 0..) |doc, i| {
+        const one = [_]*const bson.Document{doc};
+        const ec = EvalCtx{ .arena = arena, .coll = null, .src = .{ .docs = &one }, .i = 0, .diag = &ctx.expr_diag };
+        // A missing group value is null and is bucketed with the other nulls,
+        // which sort below every number -- measured.
+        keyed[i] = .{ .key = (eval_expr(ec, auto.group_by) catch |err| {
+            try report_eval(ctx, reply, err);
+            return null;
+        }) orelse .null, .doc = doc };
+    }
+    std.mem.sort(Keyed, keyed, {}, struct {
+        fn lt(_: void, a: Keyed, b: Keyed) bool {
+            return bson.compare(a.key, b.key) == .lt;
+        }
+    }.lt);
+
+    const target: usize = @intFromFloat(@max(1, @round(@as(f64, @floatFromInt(keyed.len)) /
+        @as(f64, @floatFromInt(auto.buckets)))));
+
+    // Bucket boundaries as index ranges, so the accumulators below can be run
+    // over each range without copying the documents again.
+    var ranges: std.ArrayListUnmanaged(struct { from: usize, to: usize }) = .empty;
+    var at: usize = 0;
+    var made: i64 = 0;
+    while (at < keyed.len) {
+        made += 1;
+        var to = if (made == auto.buckets) keyed.len else @min(keyed.len, at + target);
+        // Rule 3: never split equal values.
+        while (to < keyed.len and bson.compare(keyed[to - 1].key, keyed[to].key) == .eq) to += 1;
+        try ranges.append(arena, .{ .from = at, .to = to });
+        at = to;
+    }
+
+    var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+    for (ranges.items, 0..) |r, i| {
+        // `max` is the *next* bucket's minimum, except for the last bucket,
+        // whose max is its own largest value.
+        const max_v = if (i + 1 < ranges.items.len) keyed[ranges.items[i + 1].from].key else keyed[r.to - 1].key;
+        const id_pairs = try arena.alloc(bson.Pair, 2);
+        id_pairs[0] = .{ .key = "min", .value = try bson.copy_value(arena, keyed[r.from].key) };
+        id_pairs[1] = .{ .key = "max", .value = try bson.copy_value(arena, max_v) };
+        const id_value = bson.Value{ .doc = id_pairs };
+
+        const docs = try arena.alloc(*const bson.Document, r.to - r.from);
+        for (r.from..r.to, 0..) |k, j| docs[j] = keyed[k].doc;
+
+        // The bucket's own `_id` is a constant for the documents in it, so the
+        // accumulators run through `run_group` unchanged -- `output` is a
+        // `$group` body and is treated as one rather than reimplemented.
+        var group_spec: std.ArrayListUnmanaged(bson.Pair) = .empty;
+        try group_spec.append(arena, .{ .key = "_id", .value = .{ .doc = try one_pair(arena, "$literal", id_value) } });
+        if (auto.output) |o| {
+            try group_spec.appendSlice(arena, o);
+        } else {
+            try group_spec.append(arena, .{ .key = "count", .value = .{ .doc = try one_pair(arena, "$sum", .{ .int32 = 1 }) } });
+        }
+        const grouped = (try run_group(ctx, reply, null, group_spec.items, .{ .docs = docs })) orelse return null;
+        try out.appendSlice(arena, grouped.items);
+    }
+    return out.items;
+}
+
+/// `$unionWith` takes a collection name or `{coll, pipeline?}`. Every refusal is
+/// measured, and the two type errors are IDL-shaped (14) rather than Location
+/// codes because that is where mongod parses this one.
+fn union_target(reply: *wire.Reply, spec: bson.Value) !?struct { coll: []const u8, pipeline: []const bson.Value } {
+    switch (spec) {
+        .string => |name| return .{ .coll = name, .pipeline = &.{} },
+        .doc => |d| {
+            for (d) |p| {
+                if (std.mem.eql(u8, p.key, "coll") or std.mem.eql(u8, p.key, "pipeline")) continue;
+                try reply.put_error(40415, "Location40415", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "BSON field '$unionWith.{s}' is an unknown field.",
+                    .{p.key},
+                ));
+                return null;
+            }
+            const coll_v = bson.get_pair(d, "coll") orelse {
+                try reply.put_error(9, "FailedToParse", "$unionWith stage without explicit collection must have a pipeline with $documents as first stage");
+                return null;
+            };
+            const coll = switch (coll_v) {
+                .string => |x| x,
+                else => {
+                    try reply.put_error(
+                        @intFromEnum(ErrorCode.type_mismatch),
+                        "TypeMismatch",
+                        try std.fmt.allocPrint(
+                            reply.arena_alloc(),
+                            "BSON field '$unionWith.coll' is the wrong type '{s}', expected type 'string'",
+                            .{coll_v.type_name()},
+                        ),
+                    );
+                    return null;
+                },
+            };
+            const pipeline = switch (bson.get_pair(d, "pipeline") orelse bson.Value{ .array = &.{} }) {
+                .array => |a| a,
+                else => {
+                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", "A pipeline must be an array of objects");
+                    return null;
+                },
+            };
+            for (pipeline) |st| {
+                if (st == .doc and st.doc.len == 1 and std.mem.eql(u8, st.doc[0].key, "$out")) {
+                    try reply.put_error(31441, "Location31441", "$out is not allowed within a $unionWith's sub-pipeline");
+                    return null;
+                }
+            }
+            return .{ .coll = coll, .pipeline = pipeline };
+        },
+        else => {
+            try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "the $unionWith stage specification must be an object or string, but found {s}",
+                .{spec.type_name()},
+            ));
+            return null;
+        },
+    }
+}
+
 /// Expand the stages that mongod itself implements as other stages.
 ///
 /// `$sortByCount` **is** `{$group: {_id: <expr>, count: {$sum: 1}}}` followed by
@@ -7486,10 +7741,27 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             .doc => |d| d,
             else => continue,
         };
-        if (stage.len != 1 or !std.mem.eql(u8, stage[0].key, "$lookup")) continue;
-        const spec = doc_arg(stage[0].value) orelse continue;
-        if (str_arg(bson.get_pair(spec, "from"))) |from| {
-            locks.add(db_name, from) catch {
+        if (stage.len != 1) continue;
+        // **Every collection the pipeline reads, not only `$lookup`'s.**
+        // `$unionWith` reads a second one too, and it was not in this set: the
+        // stage read a collection whose lock nobody held, which is the shape of
+        // the bug `drop` taught this file. Its name is either the bare string or
+        // the `coll` field, and both forms are added here so the *lock* does not
+        // depend on which spelling the client used.
+        const from: ?[]const u8 = blk: {
+            if (std.mem.eql(u8, stage[0].key, "$lookup")) {
+                const spec = doc_arg(stage[0].value) orelse break :blk null;
+                break :blk str_arg(bson.get_pair(spec, "from"));
+            }
+            if (std.mem.eql(u8, stage[0].key, "$unionWith")) {
+                if (stage[0].value == .string) break :blk stage[0].value.string;
+                const spec = doc_arg(stage[0].value) orelse break :blk null;
+                break :blk str_arg(bson.get_pair(spec, "coll"));
+            }
+            break :blk null;
+        };
+        if (from) |name| {
+            locks.add(db_name, name) catch {
                 return bad_value(
                     reply,
                     "a pipeline may not read more collections than this server can lock at once",
@@ -7744,6 +8016,109 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
             start = 0;
             end = (if (in_trees) trees.items.len else offs.items.len);
+        } else if (std.mem.eql(u8, stage_name, "$bucketAuto")) {
+            const arena = reply.arena_alloc();
+            const auto = (try parse_bucket_auto(reply, arena, stage[0].value, "the groupBy of a $bucketAuto")) orelse return;
+            if (!in_trees) {
+                var all: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+                errdefer all.deinit(ctx.gpa);
+                for (offs.items[start..end]) |off| try all.append(ctx.gpa, try doc_tree(arena, coll.?, off));
+                trees.deinit(ctx.gpa);
+                trees = all;
+                all = .empty;
+                in_trees = true;
+                start = 0;
+                end = trees.items.len;
+            }
+            const bucketed = (try run_bucket_auto(ctx, reply, auto, trees.items[start..end])) orelse return;
+            trees.deinit(ctx.gpa);
+            trees = .empty;
+            try trees.appendSlice(ctx.gpa, bucketed);
+            in_trees = true;
+            start = 0;
+            end = trees.items.len;
+        } else if (std.mem.eql(u8, stage_name, "$sample")) {
+            const spec = doc_arg(stage[0].value) orelse {
+                return reply.put_error(28745, "Location28745", "the $sample stage specification must be an object");
+            };
+            for (spec) |p| {
+                if (std.mem.eql(u8, p.key, "size")) continue;
+                return reply.put_error(28748, "Location28748", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "unrecognized option to $sample: {s}",
+                    .{p.key},
+                ));
+            }
+            const size_v = bson.get_pair(spec, "size") orelse {
+                return reply.put_error(28749, "Location28749", "$sample stage must specify a size");
+            };
+            if (!size_v.is_number()) {
+                return reply.put_error(28746, "Location28746", "size argument to $sample must be a number");
+            }
+            // **Truncated, not rounded**: measured, `{size: 2.9}` returns two
+            // documents. And a non-positive size is refused rather than answered
+            // with an empty batch.
+            const want_f = @trunc(Num.from(size_v).?.f());
+            if (want_f <= 0) {
+                return reply.put_error(28747, "Location28747", "size argument to $sample must be a positive integer");
+            }
+            const want: usize = @intFromFloat(@min(want_f, @as(f64, @floatFromInt(end - start))));
+            // A partial Fisher-Yates over the window, which takes `want`
+            // documents uniformly without materializing a permutation of the
+            // whole stream. The seed comes from the clock rather than from a
+            // fixed number: two `$sample` stages in one pipeline must not agree.
+            var prng = std.Random.DefaultPrng.init(@bitCast(std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() +% @as(i64, @intCast(start))));
+            const rand = prng.random();
+            var i: usize = 0;
+            while (i < want) : (i += 1) {
+                const j = start + i + rand.uintLessThan(usize, end - start - i);
+                if (in_trees) {
+                    std.mem.swap(*const bson.Document, &trees.items[start + i], &trees.items[j]);
+                } else {
+                    std.mem.swap(u64, &offs.items[start + i], &offs.items[j]);
+                }
+            }
+            end = start + want;
+        } else if (std.mem.eql(u8, stage_name, "$unionWith")) {
+            const arena = reply.arena_alloc();
+            const other = (try union_target(reply, stage[0].value)) orelse return;
+            // Materialize this side first: the union appends, so the stream has
+            // to be in tree form before anything is added to it -- and it has to
+            // be *collapsed to its window*, because appending past `end` would
+            // resurrect the documents a preceding `$limit` or `$skip` removed.
+            // Measured: `$sort`, `$limit: 2`, `$unionWith` is four documents, and
+            // without this it was nine.
+            {
+                var all: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+                errdefer all.deinit(ctx.gpa);
+                if (in_trees) {
+                    try all.appendSlice(ctx.gpa, trees.items[start..end]);
+                } else {
+                    for (offs.items[start..end]) |off| try all.append(ctx.gpa, try doc_tree(arena, coll.?, off));
+                }
+                trees.deinit(ctx.gpa);
+                trees = all;
+                all = .empty;
+                in_trees = true;
+                start = 0;
+                end = trees.items.len;
+            }
+            // A collection that is not there contributes nothing -- measured,
+            // and it is the same rule `$lookup` follows.
+            if (ctx.engine.get_collection(db_name, other.coll)) |target| {
+                var input: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+                var it = target.id_index.iter();
+                while (it.next()) |e| try input.append(arena, try doc_tree(arena, target, e.off));
+                // The sub-pipeline runs over the other collection through the
+                // same runner `$facet` uses, so a stage this server refuses is
+                // refused there too rather than being skipped.
+                const produced = if (other.pipeline.len == 0)
+                    input.items
+                else
+                    (try run_facet_pipeline(ctx, reply, target, other.pipeline, input.items)) orelse return;
+                for (produced) |d| try trees.append(ctx.gpa, d);
+                end = trees.items.len;
+            }
         } else if (std.mem.eql(u8, stage_name, "$sort")) {
             const keys = try parse_sort_keys(reply, stage[0].value);
             if (keys.len > 0) {

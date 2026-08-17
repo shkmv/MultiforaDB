@@ -2120,13 +2120,66 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   corpus gives its documents three distinct group counts rather than asserting a
   tie order neither server promises.
 
+- **`$bucketAuto`, `$sample`, `$unionWith`, and a distribution rule recovered
+  from thirty-two measurements.** 71 shapes compared against mongod 8.3.7 and
+  identical on all 71, recorded as `tests/spec/aggregate/stages2.json`. Stages go
+  to 24 of 39.
+
+  **`$bucketAuto`'s bucket sizes are not documented anywhere and the obvious
+  model is wrong.** Measured across eight collection sizes (5 to 12) and four
+  bucket counts, the rule is:
+
+  1. the target size is **`round(n / k)` computed once**, rounding half *away
+     from zero* — so 5 documents in 2 buckets is 3 and 2, not 2 and 3;
+  2. every bucket takes the target; the last takes whatever remains;
+  3. a bucket **may not split equal values**, so after the target it keeps
+     taking while the next value equals the last one taken;
+  4. buckets that would be empty are dropped — **6 documents in 4 buckets is
+     three buckets of two**, not four.
+
+  The near-miss is why this is written down: a *per-bucket*
+  `round(remaining / remaining_buckets)` fits every 7-document case exactly and
+  fails at 9. Mutating the implementation to it costs 11 corpus cases; the first
+  version of this note had that model and the measurement at n=9 refuted it.
+
+  `granularity` is **refused**, not ignored: it rounds every boundary to a
+  preferred-number series and measurably changes the answer (`R5` moved a
+  boundary from 1 to 0.63), so accepting and dropping it would answer a different
+  question. The refusal says which of the two it is.
+
+  `$bucketAuto`'s `output` runs through `run_group` unchanged rather than through
+  a second accumulator implementation: the bucket's `_id` is a constant for the
+  documents in it, so a `$group` over a `$literal` key is exactly what it needs.
+
+  **`$sample` truncates a fractional size** — `{size: 2.9}` is two documents, not
+  three — and a non-positive size is refused (28747) rather than answered with an
+  empty batch. Its output order is random and therefore unpinnable; the corpus
+  pins every refusal, the counts, and that sampling the whole collection and
+  sorting it gives the collection back.
+
+  **`$unionWith` found two things.** Its collection was **not in the pipeline's
+  lock set**, which is built from `$lookup`'s `from`: the stage read a second
+  collection whose lock nobody held — the shape of the bug `drop` taught this
+  file. Both spellings (`"o"` and `{coll: "o"}`) now add it, so the lock does not
+  depend on which the client used. And the union **appended past the stream's
+  window**, so `$sort`, `$limit: 2`, `$unionWith` answered nine documents where
+  mongod answers four: the documents a `$limit` had removed came back. The stream
+  is now collapsed to its window before anything is appended to it.
+
+  Two additions to the corpus recorder came out of this. It can now seed
+  **other collections** beside `coll` (`"collections": {"o": [...]}`), which
+  `$unionWith` needs and `$lookup` will want. And the eight collection sizes live
+  in *one* collection behind a discriminator, reached by a leading `$match`,
+  because the unified format seeds `initialData` per **file** — a per-test
+  `initialData` is not in the format and the runner is right not to read one.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
 
   | | mongod 8.3.7 | here |
   |---|---|---|
-  | pipeline stages | 39 of 39 probed | **19**, and **21** with `$sortByCount` and `$bucket` |
+  | pipeline stages | 39 of 39 probed | **19**, and **24** with `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith` |
   | expression operators | 151 of 154 probed | **19**, and **117** since the string, array, arithmetic, conversion and date families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,

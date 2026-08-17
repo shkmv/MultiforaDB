@@ -1,0 +1,2515 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "$bucketAuto, $sample and $unionWith.",
+  "",
+  "$bucketAuto's distribution rule was recovered from thirty-two measurements,",
+  "not read anywhere: the target size is round(n / k) computed ONCE, rounding",
+  "half away from zero; every bucket takes the target except the last, which",
+  "takes the rest; a bucket may not split equal values, so it keeps taking",
+  "while the next value equals the last one taken; and empty buckets are",
+  "dropped, so six documents in four buckets is THREE buckets of two. A",
+  "per-bucket round(remaining / remaining_buckets) also fits every 7-document",
+  "case and fails at 9 -- which is why the cases below span 5 to 12.",
+  "",
+  "One collection with a discriminator rather than eight, because the unified",
+  "format seeds initialData per *file*: a case that needs five documents reaches",
+  "them with a leading $match on 'n', and a $project drops the discriminator so",
+  "the answers read as they would over a collection holding only those. n: 0 is",
+  "the seven-document set the $sample and $unionWith cases use; 90 has equal",
+  "values and 91 has missing ones.",
+  "",
+  "$sample's own results cannot be pinned: the order is random. What is pinned",
+  "is every refusal, the count -- including that 2.9 is TRUNCATED to two, not",
+  "rounded to three -- and that sampling the whole collection and sorting it",
+  "gives the collection back.",
+  "",
+  "$bucketAuto's 'granularity' is absent because this server refuses it: it",
+  "rounds every boundary to a preferred-number series and changes the answer",
+  "(measured: R5 moved a boundary from 1 to 0.63), so ignoring it would answer a",
+  "different question. PLAN section 6 records it."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "n": {
+    "$numberInt": "0"
+   },
+   "g": "a",
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 2,
+   "n": {
+    "$numberInt": "0"
+   },
+   "g": "a",
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 3,
+   "n": {
+    "$numberInt": "0"
+   },
+   "g": "b",
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 4,
+   "n": {
+    "$numberInt": "0"
+   },
+   "g": "b",
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 5,
+   "n": {
+    "$numberInt": "0"
+   },
+   "g": "c",
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 6,
+   "n": {
+    "$numberInt": "0"
+   },
+   "g": "c",
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 7,
+   "n": {
+    "$numberInt": "0"
+   },
+   "g": "d",
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 100,
+   "n": {
+    "$numberInt": "5"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 101,
+   "n": {
+    "$numberInt": "5"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 102,
+   "n": {
+    "$numberInt": "5"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 103,
+   "n": {
+    "$numberInt": "5"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 104,
+   "n": {
+    "$numberInt": "5"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 105,
+   "n": {
+    "$numberInt": "6"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 106,
+   "n": {
+    "$numberInt": "6"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 107,
+   "n": {
+    "$numberInt": "6"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 108,
+   "n": {
+    "$numberInt": "6"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 109,
+   "n": {
+    "$numberInt": "6"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 110,
+   "n": {
+    "$numberInt": "6"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 111,
+   "n": {
+    "$numberInt": "7"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 112,
+   "n": {
+    "$numberInt": "7"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 113,
+   "n": {
+    "$numberInt": "7"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 114,
+   "n": {
+    "$numberInt": "7"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 115,
+   "n": {
+    "$numberInt": "7"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 116,
+   "n": {
+    "$numberInt": "7"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 117,
+   "n": {
+    "$numberInt": "7"
+   },
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 118,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 119,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 120,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 121,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 122,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 123,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 124,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 125,
+   "n": {
+    "$numberInt": "8"
+   },
+   "x": {
+    "$numberInt": "8"
+   }
+  },
+  {
+   "_id": 126,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 127,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 128,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 129,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 130,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 131,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 132,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 133,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "8"
+   }
+  },
+  {
+   "_id": 134,
+   "n": {
+    "$numberInt": "9"
+   },
+   "x": {
+    "$numberInt": "9"
+   }
+  },
+  {
+   "_id": 135,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 136,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 137,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 138,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 139,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 140,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 141,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 142,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "8"
+   }
+  },
+  {
+   "_id": 143,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "9"
+   }
+  },
+  {
+   "_id": 144,
+   "n": {
+    "$numberInt": "10"
+   },
+   "x": {
+    "$numberInt": "10"
+   }
+  },
+  {
+   "_id": 145,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 146,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 147,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 148,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 149,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 150,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 151,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 152,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "8"
+   }
+  },
+  {
+   "_id": 153,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "9"
+   }
+  },
+  {
+   "_id": 154,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "10"
+   }
+  },
+  {
+   "_id": 155,
+   "n": {
+    "$numberInt": "11"
+   },
+   "x": {
+    "$numberInt": "11"
+   }
+  },
+  {
+   "_id": 156,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 157,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 158,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 159,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 160,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 161,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 162,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 163,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "8"
+   }
+  },
+  {
+   "_id": 164,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "9"
+   }
+  },
+  {
+   "_id": 165,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "10"
+   }
+  },
+  {
+   "_id": 166,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "11"
+   }
+  },
+  {
+   "_id": 167,
+   "n": {
+    "$numberInt": "12"
+   },
+   "x": {
+    "$numberInt": "12"
+   }
+  },
+  {
+   "_id": 168,
+   "n": {
+    "$numberInt": "90"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 169,
+   "n": {
+    "$numberInt": "90"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 170,
+   "n": {
+    "$numberInt": "90"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 171,
+   "n": {
+    "$numberInt": "90"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 172,
+   "n": {
+    "$numberInt": "90"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 173,
+   "n": {
+    "$numberInt": "90"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 174,
+   "n": {
+    "$numberInt": "91"
+   }
+  },
+  {
+   "_id": 175,
+   "n": {
+    "$numberInt": "91"
+   }
+  },
+  {
+   "_id": 176,
+   "n": {
+    "$numberInt": "91"
+   },
+   "x": {
+    "$numberInt": "1"
+   }
+  },
+  {
+   "_id": 177,
+   "n": {
+    "$numberInt": "91"
+   },
+   "x": {
+    "$numberInt": "2"
+   }
+  },
+  {
+   "_id": 178,
+   "n": {
+    "$numberInt": "91"
+   },
+   "x": {
+    "$numberInt": "3"
+   }
+  },
+  {
+   "_id": 179,
+   "n": {
+    "$numberInt": "91"
+   },
+   "x": {
+    "$numberInt": "4"
+   }
+  },
+  {
+   "_id": 180,
+   "n": {
+    "$numberInt": "91"
+   },
+   "x": {
+    "$numberInt": "5"
+   }
+  },
+  {
+   "_id": 181,
+   "n": {
+    "$numberInt": "91"
+   },
+   "x": {
+    "$numberInt": "6"
+   }
+  },
+  {
+   "_id": 182,
+   "n": {
+    "$numberInt": "91"
+   },
+   "x": {
+    "$numberInt": "7"
+   }
+  }
+ ],
+ "collections": {
+  "o": [
+   {
+    "_id": 20,
+    "y": {
+     "$numberInt": "1"
+    }
+   },
+   {
+    "_id": 21,
+    "y": {
+     "$numberInt": "2"
+    }
+   }
+  ]
+ },
+ "cases": [
+  {
+   "description": "$bucketAuto 2 buckets of 5 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "5"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 5 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "5"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 5 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "5"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 5 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "5"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 2 buckets of 6 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "6"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 6 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "6"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 6 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "6"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 6 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "6"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 2 buckets of 7 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "7"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 7 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "7"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 7 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "7"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 7 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "7"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 2 buckets of 8 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "8"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 8 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "8"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 8 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "8"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 8 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "8"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 2 buckets of 9 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "9"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 9 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "9"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 9 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "9"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 9 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "9"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 2 buckets of 10 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "10"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 10 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "10"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 10 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "10"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 10 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "10"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 2 buckets of 11 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "11"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 11 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "11"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 11 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "11"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 11 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "11"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 2 buckets of 12 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "12"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 3 buckets of 12 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "12"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 4 buckets of 12 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "12"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "4"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto 5 buckets of 12 documents",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "12"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto never splits equal values",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "90"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "3"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto buckets a missing field as null",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "91"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto output replaces the count",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      },
+      "output": {
+       "cnt": {
+        "$sum": {
+         "$numberInt": "1"
+        }
+       },
+       "mx": {
+        "$max": "$x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto over an empty stream",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$match": {
+      "x": {
+       "$numberInt": "999"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto after a $group",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$group": {
+      "_id": "$g",
+      "v": {
+       "$sum": "$x"
+      }
+     }
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$v",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses a non-object",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "$numberInt": "5"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses a missing groupBy",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses a missing buckets",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "groupBy": "$x"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses an unknown option",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      },
+      "zz": {
+       "$numberInt": "1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses fractional buckets",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberDouble": "2.5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses non-numeric buckets",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": "2"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses a non-object output",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      },
+      "output": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses a non-string granularity",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      },
+      "granularity": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucketAuto refuses zero buckets",
+   "pipeline": [
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "0"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sample refuses a non-numeric size",
+   "pipeline": [
+    {
+     "$sample": {
+      "size": "2"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sample refuses a missing size",
+   "pipeline": [
+    {
+     "$sample": {}
+    }
+   ]
+  },
+  {
+   "description": "$sample refuses a null size",
+   "pipeline": [
+    {
+     "$sample": {
+      "size": null
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sample refuses a size of zero",
+   "pipeline": [
+    {
+     "$sample": {
+      "size": {
+       "$numberInt": "0"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sample refuses a negative size",
+   "pipeline": [
+    {
+     "$sample": {
+      "size": {
+       "$numberInt": "-1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sample refuses a non-object",
+   "pipeline": [
+    {
+     "$sample": {
+      "$numberInt": "2"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sample refuses an unknown option",
+   "pipeline": [
+    {
+     "$sample": {
+      "size": {
+       "$numberInt": "1"
+      },
+      "zz": {
+       "$numberInt": "1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sample takes the size it was given",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$sample": {
+      "size": {
+       "$numberInt": "2"
+      }
+     }
+    },
+    {
+     "$count": "c"
+    }
+   ]
+  },
+  {
+   "description": "$sample truncates a fractional size",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$sample": {
+      "size": {
+       "$numberDouble": "2.9"
+      }
+     }
+    },
+    {
+     "$count": "c"
+    }
+   ]
+  },
+  {
+   "description": "$sample past the end takes the collection",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$sample": {
+      "size": {
+       "$numberInt": "99"
+      }
+     }
+    },
+    {
+     "$count": "c"
+    }
+   ]
+  },
+  {
+   "description": "$sample of everything, sorted, is the collection",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$sample": {
+      "size": {
+       "$numberInt": "99"
+      }
+     }
+    },
+    {
+     "$sort": {
+      "x": {
+       "$numberInt": "1"
+      }
+     }
+    },
+    {
+     "$project": {
+      "x": {
+       "$numberInt": "1"
+      },
+      "_id": {
+       "$numberInt": "0"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith by name",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$unionWith": "o"
+    },
+    {
+     "$sort": {
+      "_id": {
+       "$numberInt": "1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith with a sub-pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$unionWith": {
+      "coll": "o",
+      "pipeline": [
+       {
+        "$match": {
+         "y": {
+          "$numberInt": "1"
+         }
+        }
+       }
+      ]
+     }
+    },
+    {
+     "$count": "c"
+    }
+   ]
+  },
+  {
+   "description": "$unionWith an empty sub-pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$unionWith": {
+      "coll": "o",
+      "pipeline": []
+     }
+    },
+    {
+     "$count": "c"
+    }
+   ]
+  },
+  {
+   "description": "$unionWith a collection that is not there",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$unionWith": "nosuch"
+    },
+    {
+     "$count": "c"
+    }
+   ]
+  },
+  {
+   "description": "$unionWith keeps the window a $limit left",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$sort": {
+      "x": {
+       "$numberInt": "-1"
+      }
+     }
+    },
+    {
+     "$limit": {
+      "$numberInt": "2"
+     }
+    },
+    {
+     "$unionWith": "o"
+    }
+   ]
+  },
+  {
+   "description": "$unionWith then $group",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$unionWith": "o"
+    },
+    {
+     "$group": {
+      "_id": null,
+      "cnt": {
+       "$sum": {
+        "$numberInt": "1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith then $bucketAuto",
+   "pipeline": [
+    {
+     "$match": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$numberInt": "0"
+      }
+     }
+    },
+    {
+     "$unionWith": "o"
+    },
+    {
+     "$bucketAuto": {
+      "groupBy": "$x",
+      "buckets": {
+       "$numberInt": "2"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith refuses an unknown field",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "o",
+      "zz": {
+       "$numberInt": "1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith refuses a missing coll",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "pipeline": []
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith refuses a non-string, non-object",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "$numberInt": "5"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith refuses a non-string coll",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith refuses a non-array pipeline",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "o",
+      "pipeline": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith refuses an unknown stage in its sub-pipeline",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "o",
+      "pipeline": [
+       {
+        "$nope": {
+         "$numberInt": "1"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith refuses $out in its sub-pipeline",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "o",
+      "pipeline": [
+       {
+        "$out": "z"
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -70,6 +70,7 @@ arithmetic.json          142 pass    0 fail   0 skip
 conversions.json         119 pass    0 fail   0 skip
 dates.json               193 pass    0 fail   0 skip
 stages.json               40 pass    0 fail   0 skip
+stages2.json              71 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -79,7 +80,15 @@ anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
 1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at 0 pass / 24 fail and is green. The whole
-corpus is: 769 cases, every answer byte-identical to mongod 8.3.7.
+corpus is: 840 cases, every answer byte-identical to mongod 8.3.7.
+
+`stages2.json` holds `$bucketAuto`, `$sample` and `$unionWith`. Half of it exists
+for `$bucketAuto`'s bucket sizes, which are documented nowhere: the rule was
+recovered from eight collection sizes crossed with four bucket counts, and a
+plausible near-miss fits every 7-document case and fails at 9. PLAN §6 states the
+rule. Two features of the recorder are new here — a source may seed other
+collections beside `coll`, and the eight sizes live in one collection behind a
+discriminator, because `initialData` is seeded per file and not per test.
 
 `stages.json` holds three things at once, because one found the other two:
 `$sortByCount` and `$bucket` (which are *desugared* into `$group`+`$sort` rather
