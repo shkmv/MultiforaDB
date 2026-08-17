@@ -1333,6 +1333,21 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
                     "its session record was lost to a torn commit, so the statement cannot " ++
                     "be replayed and must not be run again",
             ) catch {};
+        } else if (is_eval_error(err)) {
+            // **An expression refusal that escaped its stage.** The aggregate
+            // walk reports these itself, but a `$match` carrying `$expr` runs the
+            // evaluator from inside the *read* paths -- `find`, `delete`,
+            // `update`, `count` -- and none of them had a reply to report to, so
+            // every one of them answered code 1, "internal error".
+            //
+            // Measured: eight refusals inside `$match: {$expr: ...}`, and all
+            // eight said "internal error" where mongod says 2, 14, 17124, 28714,
+            // 241, 28765, 28651 and 16006. The whole `$expr` surface reported one
+            // useless sentence, and every family added to the evaluator since
+            // widened it. One catch here rather than a report at each of six call
+            // sites, because the set of paths that can reach the evaluator is the
+            // thing that keeps growing.
+            report_eval_error_diag(reply, @errorCast(err), &ctx.expr_diag) catch {};
         } else {
             failed = err;
             reply.put_error(
@@ -7218,6 +7233,200 @@ fn distinct_wrong_type(
     return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
 }
 
+/// Expand the stages that mongod itself implements as other stages.
+///
+/// `$sortByCount` **is** `{$group: {_id: <expr>, count: {$sum: 1}}}` followed by
+/// `{$sort: {count: -1}}`, and `$bucket` **is** a `$group` whose `_id` is a
+/// `$switch` over the boundaries, followed by a sort. Neither is a guess:
+/// mongod's own refusal for a `$bucket` with no `default` is **7158303,
+/// "$switch could not find a matching branch for an input, and no default was
+/// specified"** -- the desugaring leaks through the error, so reproducing the
+/// desugaring reproduces the error for free rather than by transcription.
+///
+/// Runs before the walk, so every stage below sees only stages it implements.
+fn desugar_pipeline(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    stages: []const bson.Value,
+) !?[]const bson.Value {
+    var any = false;
+    for (stages) |v| {
+        if (v != .doc or v.doc.len != 1) continue;
+        const name = v.doc[0].key;
+        if (std.mem.eql(u8, name, "$sortByCount") or std.mem.eql(u8, name, "$bucket")) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return stages;
+
+    var out: std.ArrayListUnmanaged(bson.Value) = .empty;
+    for (stages) |v| {
+        const one = v == .doc and v.doc.len == 1;
+        const name = if (one) v.doc[0].key else "";
+        if (one and std.mem.eql(u8, name, "$sortByCount")) {
+            const spec = v.doc[0].value;
+            switch (spec) {
+                // Measured: a string or an object -- an expression either way --
+                // and anything else is 40149.
+                .string, .doc => {},
+                else => {
+                    try reply.put_error(40149, "Location40149", "the sortByCount field must be specified as a string or as an object");
+                    return null;
+                },
+            }
+            const group = try arena.alloc(bson.Pair, 2);
+            group[0] = .{ .key = "_id", .value = spec };
+            group[1] = .{ .key = "count", .value = .{ .doc = try one_pair(arena, "$sum", .{ .int32 = 1 }) } };
+            try out.append(arena, .{ .doc = try one_pair(arena, "$group", .{ .doc = group }) });
+            try out.append(arena, .{ .doc = try one_pair(arena, "$sort", .{
+                .doc = try one_pair(arena, "count", .{ .int32 = -1 }),
+            }) });
+            continue;
+        }
+        if (one and std.mem.eql(u8, name, "$bucket")) {
+            const expanded = (try desugar_bucket(reply, arena, v.doc[0].value)) orelse return null;
+            try out.appendSlice(arena, expanded);
+            continue;
+        }
+        try out.append(arena, v);
+    }
+    return out.items;
+}
+
+/// A value as a refusal quotes it. `render_value` is the same renderer the
+/// expression errors use, so a number reads the same wherever it is reported.
+fn render(reply: *wire.Reply, v: bson.Value) ![]const u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    bson.render_value(v, reply.arena_alloc(), &buf) catch {};
+    return buf.items;
+}
+
+fn one_pair(arena: std.mem.Allocator, key: []const u8, value: bson.Value) ![]bson.Pair {
+    const p = try arena.alloc(bson.Pair, 1);
+    p[0] = .{ .key = key, .value = value };
+    return p;
+}
+
+/// `{$bucket: {groupBy, boundaries, default?, output?}}` becomes a `$group` over
+/// a `$switch` and a `$sort`. Every refusal below is measured, and each has its
+/// own code: they are not one shape with a substituted noun.
+fn desugar_bucket(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    spec: bson.Value,
+) !?[]const bson.Value {
+    const d = doc_arg(spec) orelse {
+        try reply.put_error(40201, "Location40201", "Argument to $bucket stage must be an object");
+        return null;
+    };
+    const known = [_][]const u8{ "groupBy", "boundaries", "default", "output" };
+    for (d) |p| {
+        for (known) |k| {
+            if (std.mem.eql(u8, p.key, k)) break;
+        } else {
+            // The trailing full stop is mongod's.
+            try reply.put_error(40197, "Location40197", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Unrecognized option to $bucket: {s}.",
+                .{p.key},
+            ));
+            return null;
+        }
+    }
+    const group_by = bson.get_pair(d, "groupBy");
+    const boundaries_v = bson.get_pair(d, "boundaries");
+    if (group_by == null or boundaries_v == null) {
+        try reply.put_error(40198, "Location40198", "$bucket requires 'groupBy' and 'boundaries' to be specified.");
+        return null;
+    }
+    const bounds = switch (boundaries_v.?) {
+        .array => |a| a,
+        else => {
+            try reply.put_error(40200, "Location40200", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "The $bucket 'boundaries' field must be an array, but found type: {s}.",
+                .{boundaries_v.?.type_name()},
+            ));
+            return null;
+        },
+    };
+    if (bounds.len < 2) {
+        try reply.put_error(40192, "Location40192", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "The $bucket 'boundaries' field must have at least 2 values, but found {d} value(s).",
+            .{bounds.len},
+        ));
+        return null;
+    }
+    for (bounds[1..], 0..) |b, i| {
+        const prev = bounds[i];
+        if (bson.rank(prev) != bson.rank(b)) {
+            try reply.put_error(40193, "Location40193", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "All values in the the 'boundaries' option to $bucket must have the same type. " ++
+                    "Found conflicting types {s} and {s}.",
+                .{ prev.type_name(), b.type_name() },
+            ));
+            return null;
+        }
+        if (bson.compare(prev, b) != .lt) {
+            try reply.put_error(40194, "Location40194", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "The 'boundaries' option to $bucket must be sorted, but elements {d} and {d} are not in ascending order ({s} is not less than {s}).",
+                .{ i, i + 1, try render(reply, prev), try render(reply, b) },
+            ));
+            return null;
+        }
+    }
+    // `_id` is `{$switch: {branches: [{case: <in bucket i>, then: <lower i>}...]}}`
+    // with `default` becoming the switch's own default -- which is why a missing
+    // one answers `$switch`'s error and not one of $bucket's.
+    var branches: std.ArrayListUnmanaged(bson.Value) = .empty;
+    for (bounds[0 .. bounds.len - 1], 0..) |lower, i| {
+        const upper = bounds[i + 1];
+        const gte = try arena.alloc(bson.Value, 2);
+        gte[0] = group_by.?;
+        gte[1] = lower;
+        const lt = try arena.alloc(bson.Value, 2);
+        lt[0] = group_by.?;
+        lt[1] = upper;
+        const both = try arena.alloc(bson.Value, 2);
+        both[0] = .{ .doc = try one_pair(arena, "$gte", .{ .array = gte }) };
+        both[1] = .{ .doc = try one_pair(arena, "$lt", .{ .array = lt }) };
+        const branch = try arena.alloc(bson.Pair, 2);
+        branch[0] = .{ .key = "case", .value = .{ .doc = try one_pair(arena, "$and", .{ .array = both }) } };
+        branch[1] = .{ .key = "then", .value = .{ .doc = try one_pair(arena, "$literal", lower) } };
+        try branches.append(arena, .{ .doc = branch });
+    }
+    var switch_spec: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try switch_spec.append(arena, .{ .key = "branches", .value = .{ .array = branches.items } });
+    if (bson.get_pair(d, "default")) |dflt| {
+        try switch_spec.append(arena, .{ .key = "default", .value = .{ .doc = try one_pair(arena, "$literal", dflt) } });
+    }
+
+    // `output` replaces the default `{count: {$sum: 1}}` rather than adding to it.
+    var group: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try group.append(arena, .{ .key = "_id", .value = .{ .doc = try one_pair(arena, "$switch", .{ .doc = switch_spec.items }) } });
+    if (bson.get_pair(d, "output")) |out_spec| {
+        const od = doc_arg(out_spec) orelse {
+            try reply.put_error(40196, "Location40196", "The 'output' field to $bucket must be an object");
+            return null;
+        };
+        try group.appendSlice(arena, od);
+    } else {
+        try group.append(arena, .{ .key = "count", .value = .{ .doc = try one_pair(arena, "$sum", .{ .int32 = 1 }) } });
+    }
+
+    const out = try arena.alloc(bson.Value, 2);
+    out[0] = .{ .doc = try one_pair(arena, "$group", .{ .doc = group.items }) };
+    // Sorted by `_id`, which puts a `default` bucket wherever BSON order puts it
+    // -- measured: a string default sorts after the numbers, a negative number
+    // before them.
+    out[1] = .{ .doc = try one_pair(arena, "$sort", .{ .doc = try one_pair(arena, "_id", .{ .int32 = 1 }) }) };
+    return out;
+}
+
 fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (try refuse_let(msg, reply, "unrecognized field 'let'")) return;
     const db_name = msg.db_name() orelse return invalid_arg(reply, "aggregate requires $db");
@@ -7233,6 +7442,12 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         .array => |a| a,
         else => return bad_value(reply, "pipeline must be an array"),
     };
+    // `$sortByCount` and `$bucket` become the stages they *are* before anything
+    // else looks at the pipeline. Done here rather than in the walk so that the
+    // write-stage scan, the lock set and the count fast path below all see the
+    // expansion -- a `$bucket` is a `$group`, and every one of them needs to know
+    // that.
+    stages = (try desugar_pipeline(reply, reply.arena_alloc(), stages)) orelse return;
 
     // **`linearizable` and a write stage are refused together**, and only
     // together: measured on mongod 8.3.7, a plain pipeline under a linearizable
@@ -9264,29 +9479,61 @@ fn compile_binder(
 /// flatten into `args` as case, then, case, then; the default stays apart, so
 /// that having none is distinguishable from having one that is null.
 fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value, what: []const u8, scope: []const []const u8) CompileError!?Expr {
+    // **Ten refusals, all measured, and eight of them were wrong here.** This
+    // operator answered a generic BadValue for seven shapes mongod gives seven
+    // distinct Location codes to, and *silently accepted* two more -- an unknown
+    // argument at the top level and an unknown key inside a branch, both of which
+    // A6 forbids being ignored. Found by desugaring `$bucket` into a `$switch`,
+    // which is what mongod does: its `$bucket` refusals leak the switch through.
+    const switch_error = struct {
+        fn f(r: *wire.Reply, code: i32, comptime fmt: []const u8, args: anytype) !void {
+            try r.put_error(
+                code,
+                try std.fmt.allocPrint(r.arena_alloc(), "Location{d}", .{code}),
+                try std.fmt.allocPrint(r.arena_alloc(), fmt, args),
+            );
+        }
+    }.f;
     const d = doc_arg(spec) orelse {
-        try bad_value(reply, "$switch requires an object");
+        try switch_error(reply, 40060, "$switch requires an object as an argument, found: {s}", .{spec.type_name()});
         return null;
     };
-    const branches = switch (bson.get_pair(d, "branches") orelse bson.Value.null) {
+    for (d) |p| {
+        if (std.mem.eql(u8, p.key, "branches") or std.mem.eql(u8, p.key, "default")) continue;
+        try switch_error(reply, 40067, "$switch found an unknown argument: {s}", .{p.key});
+        return null;
+    }
+    const branches = switch (bson.get_pair(d, "branches") orelse bson.Value{ .array = &.{} }) {
         .array => |a| a,
-        else => {
-            try bad_value(reply, "$switch requires an array of branches");
+        else => |v| {
+            try switch_error(reply, 40061, "$switch expected an array for 'branches', found: {s}", .{v.type_name()});
             return null;
         },
     };
+    // An absent `branches` and an empty one are the same refusal, which is why
+    // the lookup above defaults to empty rather than branching twice.
+    if (branches.len == 0) {
+        try switch_error(reply, 40068, "$switch requires at least one branch", .{});
+        return null;
+    }
     const args = try arena.alloc(Expr, branches.len * 2);
     for (branches, 0..) |b, i| {
         const bd = doc_arg(b) orelse {
-            try bad_value(reply, "$switch branches must be objects");
+            try switch_error(reply, 40062, "$switch expected each branch to be an object, found: {s}", .{b.type_name()});
             return null;
         };
+        for (bd) |p| {
+            if (std.mem.eql(u8, p.key, "case") or std.mem.eql(u8, p.key, "then")) continue;
+            try switch_error(reply, 40063, "$switch found an unknown argument to a branch: {s}", .{p.key});
+            return null;
+        }
         const case_v = bson.get_pair(bd, "case") orelse {
-            try bad_value(reply, "$switch branch requires a case");
+            try switch_error(reply, 40064, "$switch requires each branch have a 'case' expression", .{});
             return null;
         };
+        // The trailing full stop is on this one and not on 40064. Both measured.
         const then_v = bson.get_pair(bd, "then") orelse {
-            try bad_value(reply, "$switch branch requires a then");
+            try switch_error(reply, 40065, "$switch requires each branch have a 'then' expression.", .{});
             return null;
         };
         args[i * 2] = (try compile_expr(reply, arena, case_v, what, scope)) orelse return null;
@@ -9297,6 +9544,29 @@ fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value
         const boxed = try arena.create(Expr);
         boxed.* = (try compile_expr(reply, arena, dv, what, scope)) orelse return null;
         fallback = boxed;
+    } else {
+        // **A switch every one of whose cases is a *constant* false, with no
+        // default, is refused at parse time** -- 40069, and a sentence that is
+        // not the runtime one. Measured: `{case: false}` is 40069 before a
+        // document is read, while a case that depends on a field is the runtime
+        // 40066. mongod is constant-folding, and the two errors are how it shows.
+        var all_constant_false = true;
+        for (branches, 0..) |_, i| {
+            const case_expr = args[i * 2];
+            if (case_expr != .constant or expr_truthy(case_expr.constant)) {
+                all_constant_false = false;
+                break;
+            }
+        }
+        if (all_constant_false) {
+            try switch_error(
+                reply,
+                40069,
+                "Cannot execute a switch statement where all the cases evaluate to false without a default",
+                .{},
+            );
+            return null;
+        }
     }
     return Expr{ .op = .{ .kind = .switch_, .args = args, .fallback = fallback } };
 }
@@ -9673,6 +9943,21 @@ fn unwind_spec(reply: *wire.Reply, v: bson.Value) !?UnwindSpec {
 }
 
 /// Turn a failure only a document could produce into the reply mongod gives.
+/// Whether an error escaping a handler is an expression refusal rather than a
+/// fault. Written out rather than inferred with `@errorSetCast`, which cannot
+/// answer the question without succeeding at it.
+fn is_eval_error(err: anyerror) bool {
+    return switch (err) {
+        error.DivideByZero,
+        error.SwitchNoDefault,
+        error.NonNumericArithmetic,
+        error.ReplaceRootNotDocument,
+        error.ExprRefused,
+        => true,
+        else => false,
+    };
+}
+
 fn report_eval_error(reply: *wire.Reply, err: EvalError) !void {
     return report_eval_error_diag(reply, err, null);
 }
@@ -10454,6 +10739,9 @@ fn sbe_type_error(kind: OpKind) ?SbeTypeError {
         .sin, .cos, .tan, .asin, .acos, .acosh, .atanh => .{ .code = 7157802, .text = "supports only numeric types", .lead_with_name = true },
         .atan, .sinh, .cosh, .tanh, .asinh, .degrees_to_radians, .radians_to_degrees => .{ .code = 7157800, .text = "supports only numeric types", .lead_with_name = true },
         .atan2 => .{ .code = 7157801, .text = "supports only numeric types", .lead_with_name = true },
+        // Not a type error, but the same split: `$switch` finding no branch is
+        // 40066 in a `$project` and 7158303 in a `$group`, with one sentence.
+        .switch_ => .{ .code = 7158303, .text = "$switch could not find a matching branch for an input, and no default was specified." },
         else => null,
     };
 }
@@ -10518,12 +10806,27 @@ fn date_zone(ec: EvalCtx, args: *const DateArgs) EvalError!?Tz {
 /// A value used as a date. ObjectId and Timestamp are accepted, which is worth
 /// saying because neither is a date: an ObjectId's first four bytes and a
 /// Timestamp's high word are both second counts, and mongod reads them.
-fn date_operand(ec: EvalCtx, v: bson.Value) EvalError!i64 {
+fn date_operand(ec: EvalCtx, kind: OpKind, v: bson.Value) EvalError!i64 {
     return switch (v) {
         .datetime => |ms| ms,
         .object_id => |oid| @as(i64, std.mem.readInt(u32, oid[0..4], .big)) * 1000,
         .timestamp => |ts| @as(i64, @intCast(ts >> 32)) * 1000,
-        else => expr_refuse(ec, 16006, "can't convert from BSON type {s} to Date", .{v.type_name()}),
+        // Inside a `$group` this family answers in the slot-based engine's
+        // terms like every other type error, but with a *third* sentence shape:
+        // the thirteen extractors share 5157904 and name themselves **without
+        // the `$`** ("year parameter 'date' must be coercible to date"), while
+        // `$dateToString` and `$dateTrunc` have codes of their own and keep the
+        // sigil. Measured across all fifteen.
+        else => if (ec.grouped) blk: {
+            const name = date_op_name(kind);
+            const code: i32 = switch (kind) {
+                .date_to_string => 4997901,
+                .date_trunc => 7157932,
+                else => 5157904,
+            };
+            const shown = if (date_extractor(kind)) name[1..] else name;
+            break :blk expr_refuse(ec, code, "{s} parameter 'date' must be coercible to date", .{shown});
+        } else expr_refuse(ec, 16006, "can't convert from BSON type {s} to Date", .{v.type_name()}),
     };
 }
 
@@ -10560,7 +10863,7 @@ fn eval_date_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
         }
         return bson.Value.null;
     }
-    const utc_ms = try date_operand(ec, date_v.?);
+    const utc_ms = try date_operand(ec, o.kind, date_v.?);
     const ms = tz.local(utc_ms);
     const days = @divFloor(ms, 86_400_000);
     const b = Broken.of(ms);
@@ -10651,7 +10954,7 @@ fn eval_date_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             const unit = try date_unit(ec, args.unit.?, "$dateDiff");
             const end_v = try eval_expr(ec, args.end_date.?);
             if (absent_or_null(end_v)) return bson.Value.null;
-            const end_ms = tz.local(try date_operand(ec, end_v.?));
+            const end_ms = tz.local(try date_operand(ec, o.kind, end_v.?));
             var sow: u8 = 0;
             if (args.start_of_week) |e| {
                 const v = try eval_expr(ec, e);
@@ -11567,7 +11870,19 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             while (i < o.args.len) : (i += 2) {
                 if (expr_truthy(try eval_expr(ec, o.args[i]))) return eval_expr(ec, o.args[i + 1]);
             }
-            const fallback = o.fallback orelse return error.SwitchNoDefault;
+            const fallback = o.fallback orelse return type_refuse(
+                ec,
+                .switch_,
+                // 40066 in a `$project` or a `$match`, 7158303 inside a
+                // `$group` -- the same two-engine split the arithmetic family
+                // has, and the same sentence either way. This used to answer
+                // 40069, which is mongod's *parse-time* code for a switch whose
+                // cases are all constant false; the two are different errors and
+                // `compile_switch` now raises that one where it belongs.
+                40066,
+                "$switch could not find a matching branch for an input, and no default was specified.",
+                .{},
+            );
             return eval_expr(ec, fallback.*);
         },
     }

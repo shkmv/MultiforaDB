@@ -1079,7 +1079,12 @@ pub fn is_nan(v: Value) bool {
     return v == .double and std.math.isNan(v.double);
 }
 
-fn rank(v: Value) u8 {
+/// The canonical BSON type order, which `compare` sorts by before it compares
+/// values. Public because `$bucket` needs to know whether two boundaries are
+/// the *same kind* of thing, which is a coarser question than whether they are
+/// equal: measured, mongod refuses `[0, "a"]` as conflicting types rather than
+/// sorting them.
+pub fn rank(v: Value) u8 {
     return switch (v) {
         .min_key => 0,
         .null => 1,

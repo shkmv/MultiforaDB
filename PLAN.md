@@ -2062,13 +2062,71 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   three offset spellings mongod accepts are supported (`+02:00`, `+0200`, `+02`),
   and so is the fact that **`Z` is not one of them**.
 
+- **`$sortByCount` and `$bucket` are desugarings, and desugaring them found two
+  bugs.** Neither is implemented as a stage. `$sortByCount` **is** a `$group`
+  plus a `$sort`, and `$bucket` **is** a `$group` whose `_id` is a `$switch` over
+  the boundaries — and that is not an inference: mongod's own refusal for a
+  `$bucket` with no `default` is `$switch`'s error, so the desugaring leaks
+  through the message. Reproducing the desugaring reproduces the message for
+  free instead of by transcription, and the expansion runs before the walk so
+  that the write-stage scan, the lock set and the count fast path all see a
+  `$group` where the client wrote a `$bucket`.
+
+  **What reproducing that error found: `$switch`'s refusals were wrong in eight
+  of ten shapes.** Seven answered a generic `BadValue` where mongod has seven
+  distinct Location codes, and **two were silently accepted** — an unknown
+  argument at the top level and an unknown key inside a branch, both of which A6
+  forbids being ignored:
+
+  | | mongod | here, before |
+  |---|---|---|
+  | `{branches: []}` or no `branches` | 40068 | 40069 with the runtime sentence, or 2 |
+  | non-array `branches` | 40061 | 2 |
+  | branch with no `case` / no `then` | 40064 / 40065 | 2 |
+  | non-object branch | 40062 | 2 |
+  | unknown key in a branch | 40063 | **accepted** |
+  | unknown key at the top | 40067 | **accepted** |
+  | non-object argument | 40060 | 2 |
+  | all cases constant false, no default | 40069, at **parse** time | the runtime error |
+  | no branch matched at runtime | **40066**, or 7158303 inside a `$group` | 40069 |
+
+  The last two rows are one finding: mongod has *two* errors here, and this
+  server had them fused. A switch whose cases are all constant `false` is refused
+  before a document is read — mongod constant-folds — while a case depending on a
+  field is a runtime error with a different code and a different sentence. And
+  the runtime one takes the same two-engine split the arithmetic family has.
+
+  **And the larger of the two: every expression refusal inside `$match`'s `$expr`
+  answered code 1, "internal error".** Measured across eight refusals — `$divide`
+  by zero, `$add` over a string, `$size`, `$sqrt`, `$toInt`, `$abs`, `$filter`,
+  `$year` — and all eight said the same useless thing where mongod says 2, 14,
+  17124, 28714, 241, 28765, 28651 and 16006. The cause is structural: the
+  aggregate walk reports its own evaluator errors, but a `$match` carrying
+  `$expr` runs the evaluator from inside the *read* paths — `find`, `delete`,
+  `update`, `count` — and none of them had a reply to report to. **Every family
+  added to the evaluator since had been widening this**, invisibly, because every
+  comparison harness used `$project`. Fixed in the dispatcher's own error handler
+  rather than at six call sites, because the set of paths that can reach the
+  evaluator is the thing that keeps growing.
+
+  The date family's `$group` codes were measured while there: the thirteen
+  extractors share **5157904** and name themselves *without* the `$`
+  ("year parameter 'date' must be coercible to date"), while `$dateToString` is
+  4997901 and `$dateTrunc` is 7157932 and both keep the sigil — a third sentence
+  shape for the same split.
+
+  One thing left unpinned on purpose: **`$sortByCount`'s order among equal
+  counts is unspecified.** Two runs against the same mongod disagreed, so the
+  corpus gives its documents three distinct group counts rather than asserting a
+  tie order neither server promises.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
 
   | | mongod 8.3.7 | here |
   |---|---|---|
-  | pipeline stages | 39 of 39 probed | **19** |
+  | pipeline stages | 39 of 39 probed | **19**, and **21** with `$sortByCount` and `$bucket` |
   | expression operators | 151 of 154 probed | **19**, and **117** since the string, array, arithmetic, conversion and date families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,

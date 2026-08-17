@@ -1,0 +1,859 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "Three things at once, because one found the other two.",
+  "",
+  "$sortByCount and $bucket, which are not implemented as stages but DESUGARED",
+  "into the stages they are: $sortByCount is a $group plus a $sort, and $bucket",
+  "is a $group whose _id is a $switch over the boundaries. That is what mongod",
+  "does, and its own refusal proves it -- a $bucket with no 'default' answers",
+  "$switch's error, not one of $bucket's.",
+  "",
+  "Which is how the second thing was found: reproducing that error showed the",
+  "$switch operator's refusals were wrong in EIGHT of ten shapes here, two of",
+  "them silently accepted. Every one is below.",
+  "",
+  "And the third: an expression refusal inside $match's $expr used to answer",
+  "code 1, 'internal error' -- the whole $expr surface reported one useless",
+  "sentence, because the evaluator runs from the read paths there and none of",
+  "them had a reply to report to. Nine refusals below cover it.",
+  "",
+  "The documents give three distinct group counts -- 3, 2, 1 -- on purpose.",
+  "$sortByCount's order among *equal* counts is its group table's, and two runs",
+  "against one server disagreed about it, so a case with a tie would flap."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "g": "a",
+   "x": {
+    "$numberInt": "1"
+   },
+   "s": "q"
+  },
+  {
+   "_id": 2,
+   "g": "a",
+   "x": {
+    "$numberInt": "5"
+   },
+   "s": "q"
+  },
+  {
+   "_id": 3,
+   "g": "a",
+   "x": {
+    "$numberInt": "7"
+   }
+  },
+  {
+   "_id": 4,
+   "g": "b",
+   "x": {
+    "$numberInt": "12"
+   }
+  },
+  {
+   "_id": 5,
+   "g": "b",
+   "x": {
+    "$numberInt": "40"
+   }
+  },
+  {
+   "_id": 6,
+   "g": "c",
+   "x": {
+    "$numberInt": "99"
+   }
+  }
+ ],
+ "cases": [
+  {
+   "description": "$sortByCount over a field",
+   "pipeline": [
+    {
+     "$sortByCount": "$g"
+    }
+   ]
+  },
+  {
+   "description": "$sortByCount over an expression",
+   "pipeline": [
+    {
+     "$sortByCount": {
+      "$gt": [
+       "$x",
+       {
+        "$numberInt": "10"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sortByCount of a missing field",
+   "pipeline": [
+    {
+     "$sortByCount": "$nope"
+    }
+   ]
+  },
+  {
+   "description": "$sortByCount refuses a non-expression",
+   "pipeline": [
+    {
+     "$sortByCount": {
+      "$numberInt": "5"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket over three boundaries",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       },
+       {
+        "$numberInt": "10"
+       },
+       {
+        "$numberInt": "50"
+       },
+       {
+        "$numberInt": "100"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket with a default",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       },
+       {
+        "$numberInt": "10"
+       }
+      ],
+      "default": "other"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket with no default answers $switch's error",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       },
+       {
+        "$numberInt": "10"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket output replaces the count",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       },
+       {
+        "$numberInt": "50"
+       },
+       {
+        "$numberInt": "100"
+       }
+      ],
+      "output": {
+       "n": {
+        "$sum": {
+         "$numberInt": "1"
+        }
+       },
+       "m": {
+        "$max": "$x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket sorts a string default after the numbers",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "5"
+       },
+       {
+        "$numberInt": "6"
+       }
+      ],
+      "default": "zzz"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket sorts a negative default before them",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "5"
+       },
+       {
+        "$numberInt": "6"
+       }
+      ],
+      "default": {
+       "$numberInt": "-1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket refuses one boundary",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket refuses unsorted boundaries",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "10"
+       },
+       {
+        "$numberInt": "0"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket refuses boundaries of mixed type",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       },
+       "a"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket refuses a missing groupBy",
+   "pipeline": [
+    {
+     "$bucket": {
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       },
+       {
+        "$numberInt": "10"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket refuses an unknown option",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": [
+       {
+        "$numberInt": "0"
+       },
+       {
+        "$numberInt": "10"
+       }
+      ],
+      "zz": {
+       "$numberInt": "1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$bucket refuses non-array boundaries",
+   "pipeline": [
+    {
+     "$bucket": {
+      "groupBy": "$x",
+      "boundaries": {
+       "$numberInt": "5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses no branches",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": []
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses an absent branches",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {}
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses non-array branches",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": {
+         "$numberInt": "5"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses a branch with no case",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "then": {
+           "$numberInt": "1"
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses a branch with no then",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "case": true
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses a non-object branch",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "$numberInt": "5"
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses an unknown key in a branch",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "case": true,
+          "then": {
+           "$numberInt": "1"
+          },
+          "zz": {
+           "$numberInt": "2"
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses an unknown key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "case": true,
+          "then": {
+           "$numberInt": "1"
+          }
+         }
+        ],
+        "zz": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses all-constant-false at parse time",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "case": false,
+          "then": {
+           "$numberInt": "1"
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch takes its default",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "case": false,
+          "then": {
+           "$numberInt": "1"
+          }
+         }
+        ],
+        "default": "d"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch takes a matching branch",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "case": {
+           "$eq": [
+            "$x",
+            {
+             "$numberInt": "1"
+            }
+           ]
+          },
+          "then": "hit"
+         }
+        ],
+        "default": "miss"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch refuses a non-object argument",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "$numberInt": "5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch with no match in a $project",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$switch": {
+        "branches": [
+         {
+          "case": {
+           "$eq": [
+            "$x",
+            {
+             "$numberInt": "1000"
+            }
+           ]
+          },
+          "then": "one"
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$switch with no match in a $group carries the other engine's code",
+   "pipeline": [
+    {
+     "$group": {
+      "_id": {
+       "$switch": {
+        "branches": [
+         {
+          "case": {
+           "$eq": [
+            "$x",
+            {
+             "$numberInt": "1000"
+            }
+           ]
+          },
+          "then": "one"
+         }
+        ]
+       }
+      },
+      "n": {
+       "$sum": {
+        "$numberInt": "1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $divide by zero",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$divide": [
+          "$x",
+          {
+           "$numberInt": "0"
+          }
+         ]
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $add over a string",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$add": [
+          "$s",
+          {
+           "$numberInt": "1"
+          }
+         ]
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $size of a non-array",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$size": "$x"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $sqrt of a negative",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$sqrt": {
+          "$numberInt": "-1"
+         }
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $toInt of a bad string",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$toInt": "$s"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $abs of a string",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$abs": "$s"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $filter over a non-array",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$filter": {
+          "input": "$x",
+          "cond": true
+         }
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $year of a string",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$year": "$s"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match: $switch with no match",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$switch": {
+          "branches": [
+           {
+            "case": {
+             "$eq": [
+              "$x",
+              {
+               "$numberInt": "1000"
+              }
+             ]
+            },
+            "then": {
+             "$numberInt": "1"
+            }
+           }
+          ]
+         }
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match that matches nothing is not an error",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        {
+         "$multiply": [
+          "$x",
+          {
+           "$numberInt": "2"
+          }
+         ]
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -69,6 +69,7 @@ array-expressions.json   194 pass    0 fail   0 skip
 arithmetic.json          142 pass    0 fail   0 skip
 conversions.json         119 pass    0 fail   0 skip
 dates.json               193 pass    0 fail   0 skip
+stages.json               40 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -78,7 +79,13 @@ anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
 1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at 0 pass / 24 fail and is green. The whole
-corpus is: 729 cases, every answer byte-identical to mongod 8.3.7.
+corpus is: 769 cases, every answer byte-identical to mongod 8.3.7.
+
+`stages.json` holds three things at once, because one found the other two:
+`$sortByCount` and `$bucket` (which are *desugared* into `$group`+`$sort` rather
+than implemented, the way mongod does it), the ten `$switch` refusal shapes that
+desugaring exposed as wrong, and the nine `$expr`-in-`$match` refusals that used
+to answer "internal error". PLAN §6 has the story.
 
 `dates.json` covers the date family, and about a third of it exists to hold down
 three rules that are the opposite of the obvious one: `$dateAdd` clamps a month
