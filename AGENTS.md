@@ -85,7 +85,15 @@ The forge is **Gitea** at `git.codelab.vc/dev/MultiforaDB`, not GitLab — the
 remote is SSH-only, so nothing in the repo says so and the GitLab URL shapes are
 all wrong. Gitea's API is `/api/v1/repos/{owner}/{repo}/...` and raw files are at
 `/{owner}/{repo}/raw/branch/{branch}/{path}`. The repo is public, so the
-installer needs no token; publishing needs `GITEA_TOKEN` in the environment.
+installer needs no credential at all.
+
+Publishing takes whichever of two paths is available, `--via` to force one:
+**`tea`**, Gitea's own CLI, when `tea login list` has an entry for the host —
+preferred, because tea holds the credential and no token reaches the script, the
+environment or shell history (`tea login add` once); or **`GITEA_TOKEN`** in the
+environment over `/api/v1`, the fallback for a machine without tea. The tag is
+pushed from the script under both paths rather than left to Gitea, so it points
+at the commit that was actually gated instead of at whatever `main` held.
 
 **The version lives in three places** — `src/commands.zig`'s
 `multifora_version` (wire-facing, what `buildInfo` reports), `build.zig.zon`'s

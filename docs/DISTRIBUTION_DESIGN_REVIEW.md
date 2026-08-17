@@ -121,8 +121,26 @@ could not be verified. A local script depends on nothing but a Zig and a token,
 so it works today and keeps working; wiring it into `.gitea/workflows/` later
 runs the same script rather than replacing it.
 
-Publishing reads `GITEA_TOKEN` from the environment and never takes it as a
-flag, so it stays out of shell history.
+Publishing has two paths, detected in order and forceable with `--via`.
+
+**`tea`, Gitea's own CLI, is preferred, because then no credential is part of
+this system at all.** `tea` keeps its own login, so the script passes no token,
+reads no token from the environment, and leaves none in shell history — it
+constructs `tea releases create --tag ... --asset ...` and the credential never
+crosses the boundary. Detection is `tea login list -o simple` containing the
+host, so a `tea` that is installed but not logged in falls through rather than
+failing at the upload.
+
+**`GITEA_TOKEN` over `/api/v1` is the fallback**, for a machine without tea such
+as a CI runner. It is read from the environment and never taken as a flag, so it
+stays out of shell history there too. With neither available the script refuses
+before building anything and prints both remedies.
+
+The tag is pushed by the script under both paths rather than left to Gitea. Both
+`tea releases create` and the API will create a missing tag server-side, but a
+server-side tag points at whatever the default branch held at that moment, while
+this one is the commit that was actually built and gated — and the local
+repository ends up holding the tag too.
 
 ## 5. Verify before you swap
 
