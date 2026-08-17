@@ -16,7 +16,13 @@ The direction from this MVP — a full-fledged embedded, tens-of-GB,
 maximally MongoDB-compatible database — its decision record, milestones
 and gates live in [PLAN.md](PLAN.md).
 
-**Every milestone has landed**, M0 through M9 and the C API row after them: the
+**Every milestone has landed**, M0 through M9 and the C API row after them, and
+phase two has begun: **P0 is answered** — the replica-set advertisement stands,
+and what it implies for a set of one is now delivered rather than qualified (PLAN
+amendment A9) — and **P3, the aggregation tail, is most of the way**: 117 of
+mongod's 154 expression operators and 24 of its 39 stages, up from 19 and 19.
+P1 (TLS), P2 (authorization) and P4 (replication) are untouched. The milestones
+themselves: the
 mmap + WAL foundation (gate results in
 [`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt)), server-side
 cursors, the aggregation surface and engine, the update operators and index
@@ -101,10 +107,34 @@ behind your back.
   comparison order for sorting and range queries.
 - **CRUD**: `insert`, `find` (filter, sort, skip/limit, projection),
   `update` (multi/upsert), `delete`, `findAndModify`, `count`,
-  `aggregate` (`$match`, `$sort`, `$skip`, `$limit`, `$project`, `$count`,
-  `$group` with `$sum`, `$lookup`'s equality form and `$facet`), plus
-  `create`/`drop`/`listCollections`/
+  `aggregate` (below), plus `create`/`drop`/`listCollections`/
   `listDatabases`/`dropDatabase`.
+- **Aggregation**: **24 of mongod's 39 stages** and **117 of its 154 expression
+  operators**, every family measured against a real mongod 8.3.7 rather than
+  written from documentation — `tests/spec/aggregate/` holds 840 recorded cases,
+  a third of them refusals.
+
+  Stages: `$match`, `$sort`, `$skip`, `$limit`, `$project`, `$addFields`/`$set`,
+  `$unset`, `$replaceRoot`/`$replaceWith`, `$unwind`, `$group`, `$count`,
+  `$lookup` (equality form), `$facet`, `$out`, `$merge`, `$collStats`,
+  `$changeStream`, `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample`,
+  `$unionWith`. `$sortByCount` and `$bucket` are *desugared* into the `$group`
+  and `$sort` they are, which is what mongod does — its own `$bucket` refusal
+  names `$switch`.
+
+  Accumulators: `$sum`, `$avg`, `$min`, `$max`, `$first`, `$last`, `$push`,
+  `$addToSet`, `$count`.
+
+  Expression operators: the comparison and logical families, `$cond`, `$ifNull`,
+  `$switch`, `$literal`; **strings** (`$toUpper`, `$concat`, `$substrCP`,
+  `$split`, `$trim`, `$replaceAll`, `$indexOfBytes`, …); **arrays** (`$size`,
+  `$slice`, `$in`, `$arrayElemAt`, the five `$set*`, and `$filter`/`$map`/
+  `$reduce`, which bind `$$this` and `$$value`); **arithmetic and trigonometry**
+  (`$abs`, `$round`, `$pow`, `$log`, the fifteen trigonometric functions, …);
+  **type conversion** (`$type`, `$convert` and the eight `$to*` shorthands); and
+  **dates** (the thirteen extractors, `$dateToString`, `$dateFromString`,
+  `$dateToParts`, `$dateFromParts`, `$dateAdd`, `$dateSubtract`, `$dateDiff`,
+  `$dateTrunc`).
 - **Admin/ops**: `dbStats`, `collStats` and the `$collStats` aggregation
   stage — which is what `db.c.stats()` sends in `mongosh` 2.x, so the shell's
   stats calls work rather than the command alone; `listDatabases` with
@@ -371,9 +401,25 @@ and removed.
   collection
 - `collMod`, so an index's `expireAfterSeconds` cannot be changed in
   place — drop the index and re-create it with the new expiry
-- Query operators `$expr`, `$where`, `$text`, `$jsonSchema`, the `$bits*`
-  family and the geo family — all refused with a sentence saying so. `$type`
-  and `$mod` used to be on this list and are implemented
+- **The fifteen aggregation stages not in the list above**: `$graphLookup`,
+  `$setWindowFields`, `$redact`, `$documents`, `$densify`, `$fill`, `$geoNear`,
+  `$indexStats`, `$listSessions`, `$listLocalSessions`, and the five Atlas or
+  sharding names a single node has no meaning for (`$search`, `$vectorSearch`,
+  `$listSearchIndexes`, `$queryStats`, `$shardedDataDistribution`). Each is
+  refused by name, 40324
+- **Four `$convert` targets**: `decimal`, `array`, `object` and `binData`. A
+  decimal is stored and compared here but never decoded, and the other three
+  would need a JSON reader nothing else wants; all four are refused rather than
+  approximated, and a `$convert` carrying `onError` still works over them
+- **Named time zones.** `$hour` and friends take a fixed offset (`+02:00`,
+  `+0200`, `+02`) or `UTC`; `America/New_York` needs the IANA database this
+  server does not ship and is **refused rather than read as UTC**, which would
+  be hours wrong with nothing to show it. `$bucketAuto`'s `granularity` is
+  refused for the same reason: it would change the answer
+- Query operators `$where`, `$text`, `$jsonSchema`, the `$bits*` family and the
+  geo family — all refused with a sentence saying so. `$type`, `$mod` and
+  `$expr` used to be on this list and are implemented; `$expr` shares the
+  aggregation evaluator, so every operator above is available inside a filter
 - `$mod` does not see `decimal128` values — the format is stored and compared
   but never decoded
 
