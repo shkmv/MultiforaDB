@@ -1,0 +1,2993 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "The date family: thirteen extractors, $dateToParts, $dateFromParts,",
+  "$dateToString, $dateFromString, $dateAdd, $dateSubtract, $dateDiff and",
+  "$dateTrunc.",
+  "",
+  "Three rules here are the opposite of what a reader would guess, and about a",
+  "third of the file exists to hold them down:",
+  "",
+  "  $dateAdd CLAMPS a month end: 31 January plus one month is 29 February.",
+  "  $dateFromParts ROLLS OVER instead: month 14 is next February, month 0 is",
+  "    the December before, and day 0 is the day before the first.",
+  "  $dateDiff counts BOUNDARY CROSSINGS, not elapsed time: 2019-01-31 to",
+  "    2020-03-15 is 14 months and 1 year, not 13 and 1.",
+  "",
+  "Named time zones are absent: this server has no IANA database and refuses",
+  "them rather than reading them as UTC. Fixed offsets are covered in all three",
+  "spellings mongod accepts (+02:00, +0200, +02) and so is the fact that 'Z' is",
+  "not one of them. PLAN section 6 records the divergence."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "dt": {
+    "$date": "2020-03-15T13:45:56.789Z"
+   },
+   "jan1": {
+    "$date": "2021-01-01T00:00:00Z"
+   },
+   "n": null,
+   "s": "x",
+   "i": {
+    "$numberInt": "5"
+   },
+   "oid": {
+    "$oid": "5f5f5f5f5f5f5f5f5f5f5f5f"
+   },
+   "ts": {
+    "$timestamp": {
+     "t": 1577934245,
+     "i": 1
+    }
+   }
+  }
+ ],
+ "cases": [
+  {
+   "description": "$year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$month",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$month": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$month jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$month": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$month null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$month": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$month missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$month": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$month doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$month": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$month tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$month": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfMonth",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfMonth": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfMonth jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfMonth": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfMonth null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfMonth": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfMonth missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfMonth": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfMonth doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfMonth": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfMonth tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfMonth": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfWeek",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfWeek": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfWeek jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfWeek": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfWeek null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfWeek": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfWeek missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfWeek": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfWeek doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfWeek": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfWeek tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfWeek": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfYear",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfYear": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfYear jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfYear": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfYear null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfYear": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfYear missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfYear": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfYear doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfYear": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dayOfYear tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfYear": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$minute",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$minute": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$minute jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$minute": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$minute null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$minute": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$minute missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$minute": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$minute doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$minute": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$minute tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$minute": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$second",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$second": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$second jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$second": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$second null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$second": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$second missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$second": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$second doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$second": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$second tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$second": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$millisecond",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$millisecond": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$millisecond jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$millisecond": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$millisecond null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$millisecond": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$millisecond missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$millisecond": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$millisecond doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$millisecond": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$millisecond tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$millisecond": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$week",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$week": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$week jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$week": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$week null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$week": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$week missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$week": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$week doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$week": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$week tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$week": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeek",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeek": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeek jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeek": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeek null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeek": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeek missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeek": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeek doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeek": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeek tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeek": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeekYear",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeekYear": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeekYear jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeekYear": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeekYear null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeekYear": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeekYear missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeekYear": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeekYear doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeekYear": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoWeekYear tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoWeekYear": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoDayOfWeek",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoDayOfWeek": "$dt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoDayOfWeek jan1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoDayOfWeek": "$jan1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoDayOfWeek null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoDayOfWeek": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoDayOfWeek missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoDayOfWeek": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoDayOfWeek doc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoDayOfWeek": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isoDayOfWeek tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isoDayOfWeek": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year oid",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$oid"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year ts",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": "$ts"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz bad",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": "Nowhere"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": null
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year no date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year bad key",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "zz": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz +0200",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": "+0200"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz +02",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": "+02"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz Z",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": "Z"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz +2",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": "+2"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$year tz UTC",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "date": "$dt",
+        "timezone": "UTC"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour tz +02:30",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": {
+        "date": "$dt",
+        "timezone": "+02:30"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$hour tz -05:00",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$hour": {
+        "date": "$dt",
+        "timezone": "-05:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToParts",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToParts": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToParts iso",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToParts": {
+        "date": "$dt",
+        "iso8601": true
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToParts tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToParts": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToParts null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToParts": {
+        "date": "$n"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString fmt",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "format": "%Y-%m-%d"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString all",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "format": "%Y|%m|%d|%H|%M|%S|%L|%j|%w|%u|%U|%V|%G|%z|%Z|%%"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$n"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString onNull",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$n",
+        "onNull": "none"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString badfmt",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "format": "%q"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString tz fmt",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "format": "%H %z %Z",
+        "timezone": "+02:30"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString empty",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "format": ""
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString nonstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "format": {
+         "$numberInt": "5"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString trailing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$dt",
+        "format": "%"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString no date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "format": "%Y"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateToString jan1 %U",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": "$jan1",
+        "format": "%U|%V|%G|%j|%w|%u"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberInt": "2020"
+        },
+        "month": {
+         "$numberInt": "3"
+        },
+        "day": {
+         "$numberInt": "15"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts iso",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "isoWeekYear": {
+         "$numberInt": "2020"
+        },
+        "isoWeek": {
+         "$numberInt": "12"
+        },
+        "isoDayOfWeek": {
+         "$numberInt": "7"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts over",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberInt": "2020"
+        },
+        "month": {
+         "$numberInt": "14"
+        },
+        "day": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts noyear",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "month": {
+         "$numberInt": "3"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts full",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberInt": "2020"
+        },
+        "month": {
+         "$numberInt": "3"
+        },
+        "day": {
+         "$numberInt": "15"
+        },
+        "hour": {
+         "$numberInt": "13"
+        },
+        "minute": {
+         "$numberInt": "45"
+        },
+        "second": {
+         "$numberInt": "56"
+        },
+        "millisecond": {
+         "$numberInt": "789"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberInt": "2020"
+        },
+        "month": {
+         "$numberInt": "3"
+        },
+        "day": {
+         "$numberInt": "15"
+        },
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts zeros",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberInt": "2020"
+        },
+        "month": {
+         "$numberInt": "0"
+        },
+        "day": {
+         "$numberInt": "0"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberInt": "2020"
+        },
+        "month": {
+         "$numberInt": "-1"
+        },
+        "day": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts bothy",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberInt": "2020"
+        },
+        "isoWeekYear": {
+         "$numberInt": "2020"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": {
+         "$numberDouble": "2020.5"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromParts null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromParts": {
+        "year": "$n"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "2020-03-15T13:45:56.789Z"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString fmt",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "15/03/2020",
+        "format": "%d/%m/%Y"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString bad",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "x"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString onErr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "x",
+        "onError": "bad"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "$n"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString onNull",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "$n",
+        "onNull": "none"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString nonstr",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": {
+         "$numberInt": "5"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString no ds",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "format": "%Y"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString %H",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "2020-03-15 13:45",
+        "format": "%Y-%m-%d %H:%M"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString tz arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "2020-03-15T00:00:00",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateFromString dateonly",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateFromString": {
+        "dateString": "2020-03-15"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "year",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "year",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "year"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "year"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd quarter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "quarter",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract quarter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "quarter",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc quarter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "quarter"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff quarter",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "quarter"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd week",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "week",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract week",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "week",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc week",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "week"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff week",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "week"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd month",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "month",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract month",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "month",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc month",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "month"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff month",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "month"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd day",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "day",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract day",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "day",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc day",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "day"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff day",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "day"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd hour",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "hour",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract hour",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "hour",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc hour",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "hour"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff hour",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "hour"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd minute",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "minute",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract minute",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "minute",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc minute",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "minute"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff minute",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "minute"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd second",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "second",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract second",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "second",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc second",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "second"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff second",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "second"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd millisecond",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "millisecond",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract millisecond",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": "$dt",
+        "unit": "millisecond",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc millisecond",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "millisecond"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff millisecond",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1548892800000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "millisecond"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "day",
+        "amount": {
+         "$numberInt": "-1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd badunit",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "fortnight",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd amt dbl",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "day",
+        "amount": {
+         "$numberDouble": "1.5"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd no amt",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$dt",
+        "unit": "day"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd month end",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1580428800000"
+         }
+        },
+        "unit": "month",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd year leap",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1582934400000"
+         }
+        },
+        "unit": "year",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateAdd null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateAdd": {
+        "startDate": "$n",
+        "unit": "day",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateSubtract month end",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateSubtract": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1585612800000"
+         }
+        },
+        "unit": "month",
+        "amount": {
+         "$numberInt": "1"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff sow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": {
+         "$date": {
+          "$numberLong": "1583712000000"
+         }
+        },
+        "endDate": "$dt",
+        "unit": "week",
+        "startOfWeek": "monday"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff badsow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": "$dt",
+        "endDate": "$dt",
+        "unit": "week",
+        "startOfWeek": "funday"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff null end",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": "$dt",
+        "endDate": "$n",
+        "unit": "day"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateDiff rev",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateDiff": {
+        "startDate": "$jan1",
+        "endDate": "$dt",
+        "unit": "day"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc bin3",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "month",
+        "binSize": {
+         "$numberInt": "3"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc sow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "week",
+        "startOfWeek": "monday"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc bin0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "day",
+        "binSize": {
+         "$numberInt": "0"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc bin2 day",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "day",
+        "binSize": {
+         "$numberInt": "2"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc bin5 min",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "minute",
+        "binSize": {
+         "$numberInt": "5"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc bin2 week",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "week",
+        "binSize": {
+         "$numberInt": "2"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc tz",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "day",
+        "timezone": "+02:00"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$n",
+        "unit": "day"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$dateTrunc bin4 year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateTrunc": {
+        "date": "$dt",
+        "unit": "year",
+        "binSize": {
+         "$numberInt": "4"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "epoch year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "$date": {
+         "$numberLong": "0"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "pre-epoch year",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$year": {
+        "$date": {
+         "$numberLong": "-1000"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "pre-epoch dow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dayOfWeek": {
+        "$date": {
+         "$numberLong": "-1000"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "pre-epoch string",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$dateToString": {
+        "date": {
+         "$date": {
+          "$numberLong": "-1000"
+         }
+        }
+       }
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -68,6 +68,7 @@ document-stages.json      24 pass    0 fail   0 skip
 array-expressions.json   194 pass    0 fail   0 skip
 arithmetic.json          142 pass    0 fail   0 skip
 conversions.json         119 pass    0 fail   0 skip
+dates.json               193 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -77,7 +78,14 @@ anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
 1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at 0 pass / 24 fail and is green. The whole
-corpus is: 536 cases, every answer byte-identical to mongod 8.3.7.
+corpus is: 729 cases, every answer byte-identical to mongod 8.3.7.
+
+`dates.json` covers the date family, and about a third of it exists to hold down
+three rules that are the opposite of the obvious one: `$dateAdd` clamps a month
+end, `$dateFromParts` rolls over instead, and `$dateDiff` counts boundary
+crossings rather than elapsed time. Named time zones are absent — this server
+refuses them rather than reading them as UTC, and PLAN §6 says why — but all
+three fixed-offset spellings are covered, including that `Z` is not one of them.
 
 `conversions.json` covers `$type`, the `$to*` shorthands and `$convert`, and a
 quarter of it is refusals because the conversion matrix is asymmetric — a date

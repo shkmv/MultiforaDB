@@ -8006,6 +8006,36 @@ const Expr = union(enum) {
     const Variable = struct { name: []const u8, path: []const u8 };
 };
 
+/// Every named argument the date family takes, across all twenty-one operators.
+/// One struct shared rather than one per operator: the overlap is heavy
+/// (`timezone` appears in nine of them) and a single `compile_date` can then
+/// read a field list per kind instead of a shape per kind.
+const DateArgs = struct {
+    /// `date` for most, `startDate` for `$dateAdd`/`$dateSubtract`/`$dateDiff`.
+    date: ?Expr = null,
+    end_date: ?Expr = null,
+    unit: ?Expr = null,
+    amount: ?Expr = null,
+    timezone: ?Expr = null,
+    format: ?Expr = null,
+    date_string: ?Expr = null,
+    on_error: ?Expr = null,
+    on_null: ?Expr = null,
+    iso8601: ?Expr = null,
+    bin_size: ?Expr = null,
+    start_of_week: ?Expr = null,
+    year: ?Expr = null,
+    month: ?Expr = null,
+    day: ?Expr = null,
+    iso_week_year: ?Expr = null,
+    iso_week: ?Expr = null,
+    iso_day_of_week: ?Expr = null,
+    hour: ?Expr = null,
+    minute: ?Expr = null,
+    second: ?Expr = null,
+    millisecond: ?Expr = null,
+};
+
 /// One variable an enclosing operator bound, for the length of its body.
 /// `value` is optional because a bound element can be *absent*: `$map` over
 /// `[1, null]` binds a null, but `$$this.missing` binds nothing at all, and
@@ -8129,7 +8159,81 @@ const OpKind = enum {
     to_date,
     to_object_id,
     to_decimal,
+    // The date family. The thirteen extractors take either a bare date or a
+    // `{date, timezone}` document, which is why they share a compile path; the
+    // six that follow take documents of their own.
+    year,
+    month,
+    day_of_month,
+    day_of_week_op,
+    day_of_year_op,
+    hour,
+    minute,
+    second,
+    millisecond,
+    week,
+    iso_week,
+    iso_week_year,
+    iso_day_of_week,
+    date_to_parts,
+    date_from_parts,
+    date_to_string,
+    date_from_string,
+    date_add,
+    date_subtract,
+    date_diff,
+    date_trunc,
 };
+
+/// Whether this is one of the thirteen operators that pull a single number out
+/// of a date. They all accept a bare date *or* `{date, timezone}`, and they all
+/// answer an int32 -- except `$isoWeekYear`, which answers a long. Measured, and
+/// there is no reason for it beyond mongod having chosen that.
+fn date_extractor(kind: OpKind) bool {
+    return switch (kind) {
+        .year, .month, .day_of_month, .day_of_week_op, .day_of_year_op => true,
+        .hour, .minute, .second, .millisecond => true,
+        .week, .iso_week, .iso_week_year, .iso_day_of_week => true,
+        else => false,
+    };
+}
+
+/// The whole family, extractors and document-form alike.
+fn date_operator(kind: OpKind) bool {
+    if (date_extractor(kind)) return true;
+    return switch (kind) {
+        .date_to_parts, .date_from_parts, .date_to_string, .date_from_string => true,
+        .date_add, .date_subtract, .date_diff, .date_trunc => true,
+        else => false,
+    };
+}
+
+fn date_op_name(kind: OpKind) []const u8 {
+    return switch (kind) {
+        .year => "$year",
+        .month => "$month",
+        .day_of_month => "$dayOfMonth",
+        .day_of_week_op => "$dayOfWeek",
+        .day_of_year_op => "$dayOfYear",
+        .hour => "$hour",
+        .minute => "$minute",
+        .second => "$second",
+        .millisecond => "$millisecond",
+        .week => "$week",
+        .iso_week => "$isoWeek",
+        .iso_week_year => "$isoWeekYear",
+        .iso_day_of_week => "$isoDayOfWeek",
+        .date_to_parts => "$dateToParts",
+        .date_from_parts => "$dateFromParts",
+        .date_to_string => "$dateToString",
+        .date_from_string => "$dateFromString",
+        .date_add => "$dateAdd",
+        .date_subtract => "$dateSubtract",
+        .date_diff => "$dateDiff",
+        .date_trunc => "$dateTrunc",
+        else => unreachable,
+    };
+}
 
 /// The fixed target behind each `$to*` shorthand, or null for anything else.
 fn shorthand_target(kind: OpKind) ?ConvertTo {
@@ -8171,6 +8275,14 @@ const Operator = struct {
     /// `$switch`'s `fallback` needed, for the same reason.
     has_on_error: bool = false,
     has_on_null: bool = false,
+    /// The date family's named arguments, or null for every other operator.
+    ///
+    /// A struct of optionals rather than positions in `args`, because these
+    /// operators have up to eleven named fields of which almost all are
+    /// optional -- `$dateFromParts` alone has ten. Flattening that into `args`
+    /// with presence flags would need a flag per field and would put the reader
+    /// two lookups away from knowing which slot meant what.
+    date: ?*const DateArgs = null,
     /// The variables this operator binds while evaluating its body: `$filter`
     /// and `$map` bind one, `$reduce` binds `this` and `value` in that order.
     /// Empty for every other operator.
@@ -8278,6 +8390,27 @@ fn op_kind(name: []const u8) ?OpKind {
         .{ "$toDate", OpKind.to_date },
         .{ "$toObjectId", OpKind.to_object_id },
         .{ "$toDecimal", OpKind.to_decimal },
+        .{ "$year", OpKind.year },
+        .{ "$month", OpKind.month },
+        .{ "$dayOfMonth", OpKind.day_of_month },
+        .{ "$dayOfWeek", OpKind.day_of_week_op },
+        .{ "$dayOfYear", OpKind.day_of_year_op },
+        .{ "$hour", OpKind.hour },
+        .{ "$minute", OpKind.minute },
+        .{ "$second", OpKind.second },
+        .{ "$millisecond", OpKind.millisecond },
+        .{ "$week", OpKind.week },
+        .{ "$isoWeek", OpKind.iso_week },
+        .{ "$isoWeekYear", OpKind.iso_week_year },
+        .{ "$isoDayOfWeek", OpKind.iso_day_of_week },
+        .{ "$dateToParts", OpKind.date_to_parts },
+        .{ "$dateFromParts", OpKind.date_from_parts },
+        .{ "$dateToString", OpKind.date_to_string },
+        .{ "$dateFromString", OpKind.date_from_string },
+        .{ "$dateAdd", OpKind.date_add },
+        .{ "$dateSubtract", OpKind.date_subtract },
+        .{ "$dateDiff", OpKind.date_diff },
+        .{ "$dateTrunc", OpKind.date_trunc },
     };
     inline for (table) |e| {
         if (std.mem.eql(u8, name, e[0])) return e[1];
@@ -8473,6 +8606,7 @@ fn compile_operator(
         return Expr{ .op = .{ .kind = kind, .args = args } };
     }
     if (kind == .convert) return compile_convert(reply, arena, spec, what, scope);
+    if (date_operator(kind)) return compile_date(reply, arena, kind, spec, what, scope);
     if (kind == .filter or kind == .map or kind == .reduce) return compile_binder(reply, arena, kind, name, spec, what, scope);
     // `$trim`'s family and `$replace*` take a *document* of named fields, like
     // `$cond` above. The names are flattened into `args` in a fixed order so the
@@ -8644,6 +8778,221 @@ fn compile_convert(
         .has_on_error = has_on_error,
         .has_on_null = has_on_null,
     } };
+}
+
+/// Every date operator's named arguments, compiled from the field list its kind
+/// declares. An unknown field is refused with the operator's own code -- three
+/// different ones across the family, measured.
+fn compile_date(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    kind: OpKind,
+    spec: bson.Value,
+    what: []const u8,
+    scope: []const []const u8,
+) CompileError!?Expr {
+    const name = date_op_name(kind);
+    const out = try arena.create(DateArgs);
+    out.* = .{};
+
+    // An extractor takes a bare date as well as a document, and the bare form is
+    // anything that is not a document of named fields -- including an expression
+    // that yields a date, so `{$year: {$toDate: "$s"}}` is the bare form too.
+    if (date_extractor(kind)) {
+        const d: ?[]const bson.Pair = blk: {
+            const doc = doc_arg(spec) orelse break :blk null;
+            if (doc.len == 0) break :blk doc;
+            if (doc[0].key.len > 0 and doc[0].key[0] == '$') break :blk null;
+            break :blk doc;
+        };
+        if (d == null) {
+            out.date = (try compile_expr(reply, arena, spec, what, scope)) orelse return null;
+            return Expr{ .op = .{ .kind = kind, .args = &.{}, .date = out } };
+        }
+    }
+
+    const fields: []const []const u8 = switch (kind) {
+        .date_to_parts => &.{ "date", "timezone", "iso8601" },
+        .date_from_parts => &.{
+            "year",         "month", "day",    "isoWeekYear", "isoWeek",
+            "isoDayOfWeek", "hour",  "minute", "second",      "millisecond",
+            "timezone",
+        },
+        .date_to_string => &.{ "date", "format", "timezone", "onNull" },
+        .date_from_string => &.{ "dateString", "format", "timezone", "onError", "onNull" },
+        .date_add, .date_subtract => &.{ "startDate", "unit", "amount", "timezone" },
+        .date_diff => &.{ "startDate", "endDate", "unit", "timezone", "startOfWeek" },
+        .date_trunc => &.{ "date", "unit", "binSize", "timezone", "startOfWeek" },
+        // The extractors, having reached here, are in their document form.
+        else => &.{ "date", "timezone" },
+    };
+    const d = doc_arg(spec) orelse {
+        // Only the extractors accept a non-document, and they were handled
+        // above, so anything here is a shape error.
+        try bad_value(reply, try std.fmt.allocPrint(reply.arena_alloc(), "{s} requires an object", .{name}));
+        return null;
+    };
+    for (d) |p| {
+        for (fields) |f| {
+            if (std.mem.eql(u8, p.key, f)) break;
+        } else {
+            const code: i32 = if (date_extractor(kind)) 40535 else 40518;
+            var rendered: std.ArrayListUnmanaged(u8) = .empty;
+            bson.render_element(name, spec, reply.arena_alloc(), &rendered) catch {};
+            const detail = if (date_extractor(kind))
+                try std.fmt.allocPrint(reply.arena_alloc(), "unrecognized option to {s}: \"{s}\"", .{ name, p.key })
+            else
+                try std.fmt.allocPrint(reply.arena_alloc(), "Unrecognized argument to {s}: {s}", .{ name, p.key });
+            try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
+            return null;
+        }
+        const compiled = (try compile_expr(reply, arena, p.value, what, scope)) orelse return null;
+        // The one place the field list becomes a struct field. A chain rather
+        // than a table because the names differ from the field names in three
+        // places -- `startDate` is `date`, `dateString` is its own slot.
+        if (std.mem.eql(u8, p.key, "date") or std.mem.eql(u8, p.key, "startDate")) {
+            out.date = compiled;
+        } else if (std.mem.eql(u8, p.key, "endDate")) {
+            out.end_date = compiled;
+        } else if (std.mem.eql(u8, p.key, "dateString")) {
+            out.date_string = compiled;
+        } else if (std.mem.eql(u8, p.key, "unit")) {
+            out.unit = compiled;
+        } else if (std.mem.eql(u8, p.key, "amount")) {
+            out.amount = compiled;
+        } else if (std.mem.eql(u8, p.key, "timezone")) {
+            out.timezone = compiled;
+        } else if (std.mem.eql(u8, p.key, "format")) {
+            out.format = compiled;
+        } else if (std.mem.eql(u8, p.key, "onError")) {
+            out.on_error = compiled;
+        } else if (std.mem.eql(u8, p.key, "onNull")) {
+            out.on_null = compiled;
+        } else if (std.mem.eql(u8, p.key, "iso8601")) {
+            out.iso8601 = compiled;
+        } else if (std.mem.eql(u8, p.key, "binSize")) {
+            out.bin_size = compiled;
+        } else if (std.mem.eql(u8, p.key, "startOfWeek")) {
+            out.start_of_week = compiled;
+        } else if (std.mem.eql(u8, p.key, "year")) {
+            out.year = compiled;
+        } else if (std.mem.eql(u8, p.key, "month")) {
+            out.month = compiled;
+        } else if (std.mem.eql(u8, p.key, "day")) {
+            out.day = compiled;
+        } else if (std.mem.eql(u8, p.key, "isoWeekYear")) {
+            out.iso_week_year = compiled;
+        } else if (std.mem.eql(u8, p.key, "isoWeek")) {
+            out.iso_week = compiled;
+        } else if (std.mem.eql(u8, p.key, "isoDayOfWeek")) {
+            out.iso_day_of_week = compiled;
+        } else if (std.mem.eql(u8, p.key, "hour")) {
+            out.hour = compiled;
+        } else if (std.mem.eql(u8, p.key, "minute")) {
+            out.minute = compiled;
+        } else if (std.mem.eql(u8, p.key, "second")) {
+            out.second = compiled;
+        } else if (std.mem.eql(u8, p.key, "millisecond")) {
+            out.millisecond = compiled;
+        }
+    }
+
+    // The required fields, each with its own code and sentence. `$dateAdd`'s
+    // names all three in one message where `$dateToString` names the one that is
+    // missing, which is measured rather than tidied into a single shape.
+    switch (kind) {
+        .date_add, .date_subtract => {
+            if (out.date == null or out.unit == null or out.amount == null) {
+                const code: i32 = if (kind == .date_add) 5166402 else 5166402;
+                try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "{s} requires startDate, unit, and amount to be present",
+                    .{name},
+                ));
+                return null;
+            }
+        },
+        .date_diff => {
+            if (out.date == null or out.end_date == null or out.unit == null) {
+                try reply.put_error(5166301, "Location5166301", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "$dateDiff requires startDate, endDate and unit to be present",
+                    .{},
+                ));
+                return null;
+            }
+        },
+        .date_trunc => {
+            if (out.date == null or out.unit == null) {
+                try reply.put_error(5439007, "Location5439007", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "$dateTrunc requires 'date' and 'unit' to be present",
+                    .{},
+                ));
+                return null;
+            }
+        },
+        .date_from_string => {
+            if (out.date_string == null) {
+                try reply.put_error(40542, "Location40542", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Missing 'dateString' parameter to $dateFromString",
+                    .{},
+                ));
+                return null;
+            }
+        },
+        .date_to_string => {
+            if (out.date == null) {
+                try reply.put_error(18628, "Location18628", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Missing 'date' parameter to $dateToString",
+                    .{},
+                ));
+                return null;
+            }
+        },
+        .date_from_parts => {
+            if (out.year == null and out.iso_week_year == null) {
+                try reply.put_error(40516, "Location40516", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "$dateFromParts requires either 'year' or 'isoWeekYear' to be present",
+                    .{},
+                ));
+                return null;
+            }
+            if (out.year != null and out.iso_week_year != null) {
+                try reply.put_error(40489, "Location40489", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "$dateFromParts does not allow mixing natural dates with ISO dates",
+                    .{},
+                ));
+                return null;
+            }
+        },
+        else => {
+            if (out.date == null) {
+                // The refusal quotes the whole specification back, which is why
+                // it renders rather than naming the field alone.
+                // Spaced braces: mongod writes `$year: { timezone: "+02:00" }`,
+                // which is the second of the two document spellings this
+                // codebase already had measured -- and the one a refusal uses.
+                var rendered: std.ArrayListUnmanaged(u8) = .empty;
+                if (spec == .doc) {
+                    bson.render_doc_spaced(spec.doc, reply.arena_alloc(), &rendered) catch {};
+                } else {
+                    bson.render_value(spec, reply.arena_alloc(), &rendered) catch {};
+                }
+                try reply.put_error(40539, "Location40539", try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "missing 'date' argument to {s}, provided: {s}: {s}",
+                    .{ name, name, rendered.items },
+                ));
+                return null;
+            }
+        },
+    }
+    return Expr{ .op = .{ .kind = kind, .args = &.{}, .date = out } };
 }
 
 /// `$filter`, `$map` and `$reduce`: the operators that *bind* a variable for
@@ -10018,6 +10367,513 @@ fn type_refuse(ec: EvalCtx, kind: OpKind, classic_code: i32, comptime fmt: []con
     return expr_refuse(ec, classic_code, fmt, args);
 }
 
+/// The date family's shared preamble: read the timezone, then the date.
+///
+/// A null or missing *timezone* makes the whole expression null, before the date
+/// is even looked at -- measured, `{$year: {date: "$dt", timezone: null}}` is
+/// null. Returning null here rather than an offset is what carries that.
+fn date_zone(ec: EvalCtx, args: *const DateArgs) EvalError!?Tz {
+    const e = args.timezone orelse return Tz{};
+    const v = try eval_expr(ec, e);
+    if (absent_or_null(v)) return null;
+    const name = switch (v.?) {
+        .string => |x| x,
+        else => return expr_refuse(ec, 40517, "timezone must evaluate to a string", .{}),
+    };
+    return Tz.parse(name) orelse {
+        // A named zone this server cannot resolve is refused rather than read as
+        // UTC. mongod answers 40485 for a zone that does not exist; this says
+        // which kind of gap it is, because claiming `America/New_York` is not a
+        // zone would be false.
+        if (std.mem.indexOfScalar(u8, name, '/') != null) {
+            return expr_refuse(
+                ec,
+                40485,
+                "named time zone \"{s}\" needs a zone database this server does not carry; only UTC and fixed offsets such as \"+02:00\" are supported",
+                .{name},
+            );
+        }
+        return expr_refuse(ec, 40485, "unrecognized time zone identifier: \"{s}\"", .{name});
+    };
+}
+
+/// A value used as a date. ObjectId and Timestamp are accepted, which is worth
+/// saying because neither is a date: an ObjectId's first four bytes and a
+/// Timestamp's high word are both second counts, and mongod reads them.
+fn date_operand(ec: EvalCtx, v: bson.Value) EvalError!i64 {
+    return switch (v) {
+        .datetime => |ms| ms,
+        .object_id => |oid| @as(i64, std.mem.readInt(u32, oid[0..4], .big)) * 1000,
+        .timestamp => |ts| @as(i64, @intCast(ts >> 32)) * 1000,
+        else => expr_refuse(ec, 16006, "can't convert from BSON type {s} to Date", .{v.type_name()}),
+    };
+}
+
+/// An integral named argument -- `amount`, `binSize`, and every field of
+/// `$dateFromParts`. The refusal names the field, the type *and* the value.
+fn date_int_arg(ec: EvalCtx, e: Expr, field: []const u8) EvalError!?i64 {
+    const v = try eval_expr(ec, e);
+    if (absent_or_null(v)) return null;
+    const n = Num.from(v.?) orelse return expr_refuse(ec, 40515, "'{s}' must evaluate to an integer, found {s}", .{ field, v.?.type_name() });
+    if (n == .double and n.double != @trunc(n.double)) {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        bson.render_value(v.?, ec.arena, &buf) catch {};
+        return expr_refuse(ec, 40515, "'{s}' must evaluate to an integer, found double with value {s}", .{ field, buf.items });
+    }
+    return @intFromFloat(n.f());
+}
+
+fn eval_date_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
+    const args = o.date.?;
+    const tz = (try date_zone(ec, args)) orelse return bson.Value.null;
+    switch (o.kind) {
+        .date_from_parts => return eval_date_from_parts(ec, args, tz),
+        .date_from_string => return eval_date_from_string(ec, args, tz),
+        else => {},
+    }
+
+    const date_v = try eval_expr(ec, args.date.?);
+    if (absent_or_null(date_v)) {
+        // `$dateToString`'s `onNull` is the only fallback in the family that
+        // covers a null *date*; the rest answer null and have no way to say
+        // otherwise.
+        if (o.kind == .date_to_string) {
+            if (args.on_null) |e| return eval_expr(ec, e);
+        }
+        return bson.Value.null;
+    }
+    const utc_ms = try date_operand(ec, date_v.?);
+    const ms = tz.local(utc_ms);
+    const days = @divFloor(ms, 86_400_000);
+    const b = Broken.of(ms);
+
+    if (date_extractor(o.kind)) {
+        const n: i64 = switch (o.kind) {
+            .year => b.y,
+            .month => b.month,
+            .day_of_month => b.day,
+            // 1 = Sunday, where `$isoDayOfWeek` counts 7 = Sunday.
+            .day_of_week_op => @as(i64, day_of_week(days)) + 1,
+            .day_of_year_op => day_of_year(days),
+            .hour => b.hour,
+            .minute => b.minute,
+            .second => b.second,
+            .millisecond => b.millis,
+            .week => week_of_year(days),
+            .iso_week => iso_week_of(days).week,
+            .iso_week_year => iso_week_of(days).year,
+            .iso_day_of_week => iso_week_of(days).day,
+            else => unreachable,
+        };
+        // Every extractor answers an int32 except `$isoWeekYear`, which answers
+        // a long. Measured; there is no rule behind it.
+        if (o.kind == .iso_week_year) return bson.Value{ .int64 = n };
+        return bson.Value{ .int32 = @intCast(n) };
+    }
+
+    switch (o.kind) {
+        .date_to_parts => {
+            var iso = false;
+            if (args.iso8601) |e| {
+                const v = try eval_expr(ec, e);
+                if (absent_or_null(v)) return bson.Value.null;
+                if (v.? != .bool) return expr_refuse(ec, 40521, "iso8601 must evaluate to a bool, found {s}", .{v.?.type_name()});
+                iso = v.?.bool;
+            }
+            const pairs = try ec.arena.alloc(bson.Pair, 7);
+            if (iso) {
+                const w = iso_week_of(days);
+                // An int32 here, where the `$isoWeekYear` *operator* answers a
+                // long for the same number. Measured; the two disagree.
+                pairs[0] = .{ .key = "isoWeekYear", .value = .{ .int32 = @intCast(w.year) } };
+                pairs[1] = .{ .key = "isoWeek", .value = .{ .int32 = w.week } };
+                pairs[2] = .{ .key = "isoDayOfWeek", .value = .{ .int32 = w.day } };
+            } else {
+                pairs[0] = .{ .key = "year", .value = .{ .int32 = @intCast(b.y) } };
+                pairs[1] = .{ .key = "month", .value = .{ .int32 = b.month } };
+                pairs[2] = .{ .key = "day", .value = .{ .int32 = b.day } };
+            }
+            pairs[3] = .{ .key = "hour", .value = .{ .int32 = b.hour } };
+            pairs[4] = .{ .key = "minute", .value = .{ .int32 = b.minute } };
+            pairs[5] = .{ .key = "second", .value = .{ .int32 = b.second } };
+            pairs[6] = .{ .key = "millisecond", .value = .{ .int32 = b.millis } };
+            return bson.Value{ .doc = pairs };
+        },
+        .date_to_string => {
+            var format: []const u8 = if (args.timezone == null)
+                "%Y-%m-%dT%H:%M:%S.%LZ"
+            else
+                // Measured: giving a timezone drops the trailing `Z` from the
+                // default format, because the instant is no longer in UTC.
+                "%Y-%m-%dT%H:%M:%S.%L";
+            if (args.format) |e| {
+                const v = try eval_expr(ec, e);
+                if (absent_or_null(v)) return bson.Value.null;
+                if (v.? != .string) {
+                    var buf: std.ArrayListUnmanaged(u8) = .empty;
+                    bson.render_value(v.?, ec.arena, &buf) catch {};
+                    return expr_refuse(ec, 18533, "$dateToString requires that 'format' be a string, found: {s} with value {s}", .{ v.?.type_name(), buf.items });
+                }
+                format = v.?.string;
+            }
+            return bson.Value{ .string = try format_date(ec, format, ms, tz) };
+        },
+        .date_add, .date_subtract => {
+            const unit = try date_unit(ec, args.unit.?, date_op_name(o.kind));
+            const raw = try eval_expr(ec, args.amount.?);
+            if (absent_or_null(raw)) return bson.Value.null;
+            const n = Num.from(raw.?) orelse return expr_refuse(ec, 5166405, "{s} expects integer amount of time units", .{date_op_name(o.kind)});
+            if (n == .double and n.double != @trunc(n.double)) {
+                return expr_refuse(ec, 5166405, "{s} expects integer amount of time units", .{date_op_name(o.kind)});
+            }
+            const amount: i64 = if (o.kind == .date_subtract) -@as(i64, @intFromFloat(n.f())) else @intFromFloat(n.f());
+            return bson.Value{ .datetime = tz.utc(date_shift(ms, unit, amount)) };
+        },
+        .date_diff => {
+            const unit = try date_unit(ec, args.unit.?, "$dateDiff");
+            const end_v = try eval_expr(ec, args.end_date.?);
+            if (absent_or_null(end_v)) return bson.Value.null;
+            const end_ms = tz.local(try date_operand(ec, end_v.?));
+            var sow: u8 = 0;
+            if (args.start_of_week) |e| {
+                const v = try eval_expr(ec, e);
+                if (absent_or_null(v)) return bson.Value.null;
+                if (v.? != .string) return expr_refuse(ec, 5439013, "$dateDiff requires 'startOfWeek' to be a string, but got {s}", .{v.?.type_name()});
+                sow = start_of_week(v.?.string) orelse
+                    return expr_refuse(ec, 5439016, "$dateDiff parameter 'startOfWeek' value cannot be recognized as a day of a week: {s}", .{v.?.string});
+            }
+            return bson.Value{ .int64 = date_diff(ms, end_ms, unit, sow) };
+        },
+        .date_trunc => {
+            const unit = try date_unit(ec, args.unit.?, "$dateTrunc");
+            var bin: i64 = 1;
+            if (args.bin_size) |e| {
+                bin = (try date_int_arg(ec, e, "binSize")) orelse return bson.Value.null;
+                if (bin <= 0) return expr_refuse(ec, 5439018, "$dateTrunc requires 'binSize' to be greater than 0, but got value {d}", .{bin});
+            }
+            var sow: u8 = 0;
+            if (args.start_of_week) |e| {
+                const v = try eval_expr(ec, e);
+                if (absent_or_null(v)) return bson.Value.null;
+                if (v.? != .string) return expr_refuse(ec, 5439013, "$dateTrunc requires 'startOfWeek' to be a string, but got {s}", .{v.?.type_name()});
+                sow = start_of_week(v.?.string) orelse
+                    return expr_refuse(ec, 5439017, "$dateTrunc parameter 'startOfWeek' value cannot be recognized as a day of a week: {s}", .{v.?.string});
+            }
+            return bson.Value{ .datetime = tz.utc(date_truncate(ms, unit, bin, sow)) };
+        },
+        else => unreachable,
+    }
+}
+
+fn date_unit(ec: EvalCtx, e: Expr, name: []const u8) EvalError!TimeUnit {
+    _ = name;
+    const v = try eval_expr(ec, e);
+    if (absent_or_null(v)) return error.ExprRefused;
+    if (v.? != .string) return expr_refuse(ec, 9, "unknown time unit value: {s}", .{v.?.type_name()});
+    return TimeUnit.parse(v.?.string) orelse
+        expr_refuse(ec, 9, "unknown time unit value: {s}", .{v.?.string});
+}
+
+/// Add whole units to a local instant.
+///
+/// The calendar units cannot be milliseconds, and the reason shows at a month
+/// end: **31 January plus one month is 29 February**, not 2 March -- measured,
+/// and the day is *clamped* to the target month's length rather than rolling
+/// over. `$dateFromParts` does the opposite and rolls; they are different
+/// operations and this is the one that clamps.
+fn date_shift(ms: i64, unit: TimeUnit, amount: i64) i64 {
+    if (unit.fixed_ms()) |per| return ms + amount * per;
+    const b = Broken.of(ms);
+    const months: i64 = switch (unit) {
+        .year => amount * 12,
+        .quarter => amount * 3,
+        else => amount,
+    };
+    const total = (b.y * 12 + (@as(i64, b.month) - 1)) + months;
+    const y = @divFloor(total, 12);
+    const m: i64 = @mod(total, 12) + 1;
+    const last = days_in_month(y, @intCast(m));
+    const day = @min(@as(i64, b.day), @as(i64, last));
+    const time_of_day = ms - @divFloor(ms, 86_400_000) * 86_400_000;
+    return days_from_civil(y, m, day) * 86_400_000 + time_of_day;
+}
+
+fn days_in_month(y: i64, m: u8) u8 {
+    const leap = (@rem(y, 4) == 0 and @rem(y, 100) != 0) or @rem(y, 400) == 0;
+    return switch (m) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        else => if (leap) 29 else 28,
+    };
+}
+
+/// `$dateDiff` counts **boundary crossings**, not elapsed time: from
+/// 2019-01-31 to 2020-03-15 is 14 months, because fourteen month boundaries lie
+/// between them, and it is 1 year rather than 1.1. Measured -- an elapsed-time
+/// division would have said 13 months and 1 year and looked right.
+fn date_diff(start: i64, end: i64, unit: TimeUnit, sow: u8) i64 {
+    switch (unit) {
+        .year, .quarter, .month => {
+            const a = Broken.of(start);
+            const b = Broken.of(end);
+            const months = (b.y * 12 + b.month) - (a.y * 12 + a.month);
+            return switch (unit) {
+                .year => @divTrunc(months, 12),
+                .quarter => @divTrunc(months, 3),
+                else => months,
+            };
+        },
+        .week => {
+            // Boundaries again: the count of week-starts crossed, where the week
+            // starts on `sow`.
+            const a = week_start(@divFloor(start, 86_400_000), sow);
+            const b = week_start(@divFloor(end, 86_400_000), sow);
+            return @divTrunc(b - a, 7);
+        },
+        .day => return @divFloor(end, 86_400_000) - @divFloor(start, 86_400_000),
+        else => {
+            const per = unit.fixed_ms().?;
+            return @divFloor(end, per) - @divFloor(start, per);
+        },
+    }
+}
+
+/// The day the week containing `days` begins on, for a week starting on `sow`.
+fn week_start(days: i64, sow: u8) i64 {
+    const dow = day_of_week(days);
+    const back = @mod(@as(i64, dow) - @as(i64, sow) + 7, 7);
+    return days - back;
+}
+
+/// The first day on or after `days` that begins a week starting on `sow`.
+fn week_next(days: i64, sow: u8) i64 {
+    return days + @mod(@as(i64, sow) - @as(i64, day_of_week(days)) + 7, 7);
+}
+
+fn date_truncate(ms: i64, unit: TimeUnit, bin: i64, sow: u8) i64 {
+    // The reference point every bin is counted from. mongod uses
+    // 2000-01-01T00:00:00Z, which is why `{unit: "month", binSize: 3}` lands on
+    // January and not on the month the date happens to be in.
+    const ref_days = days_from_civil(2000, 1, 1);
+    const ref_ms = ref_days * 86_400_000;
+    switch (unit) {
+        .year, .quarter, .month => {
+            const b = Broken.of(ms);
+            const per: i64 = switch (unit) {
+                .year => 12,
+                .quarter => 3,
+                else => 1,
+            };
+            const months = (b.y * 12 + (@as(i64, b.month) - 1)) - 2000 * 12;
+            const binned = @divFloor(months, per * bin) * per * bin + 2000 * 12;
+            const y = @divFloor(binned, 12);
+            const m: i64 = @mod(binned, 12) + 1;
+            return days_from_civil(y, m, 1) * 86_400_000;
+        },
+        .week => {
+            // The reference week snaps **forward**: 2000-01-01 was a Saturday, so
+            // a Sunday-based week counts from 2000-01-02 and not from the
+            // 1999-12-26 a backward snap would give. Measured -- with `binSize:
+            // 2` the two differ by exactly one week, and nothing else shows it.
+            const start = week_start(@divFloor(ms, 86_400_000), sow);
+            const ref = week_next(ref_days, sow);
+            const weeks = @divFloor(start - ref, 7);
+            return (ref + @divFloor(weeks, bin) * bin * 7) * 86_400_000;
+        },
+        else => {
+            const per = unit.fixed_ms().? * bin;
+            return ref_ms + @divFloor(ms - ref_ms, per) * per;
+        },
+    }
+}
+
+/// `$dateFromParts`: the fields **roll over** rather than being range-checked.
+/// Measured: `{year: 2020, month: 14, day: 1}` is 2021-02-01, and
+/// `{year: 2020, month: 0, day: 0}` is 2019-11-30 -- month 0 is the December
+/// before, and day 0 is the day before the first. That is the opposite of
+/// `$dateAdd`, which clamps a month end rather than rolling it.
+fn eval_date_from_parts(ec: EvalCtx, args: *const DateArgs, tz: Tz) EvalError!?bson.Value {
+    const part = struct {
+        fn get(e: EvalCtx, expr: ?Expr, field: []const u8, dflt: i64, seen: *bool) EvalError!?i64 {
+            const x = expr orelse return dflt;
+            seen.* = true;
+            return (try date_int_arg(e, x, field)) orelse null;
+        }
+    }.get;
+    var seen = false;
+
+    var days: i64 = undefined;
+    if (args.iso_week_year) |_| {
+        const wy = (try part(ec, args.iso_week_year, "isoWeekYear", 0, &seen)) orelse return bson.Value.null;
+        const wk = (try part(ec, args.iso_week, "isoWeek", 1, &seen)) orelse return bson.Value.null;
+        const wd = (try part(ec, args.iso_day_of_week, "isoDayOfWeek", 1, &seen)) orelse return bson.Value.null;
+        // The Monday of ISO week 1 is the Monday of the week holding 4 January.
+        const jan4 = days_from_civil(wy, 1, 4);
+        const jan4_iso_dow: i64 = blk: {
+            const dow = day_of_week(jan4);
+            break :blk if (dow == 0) 7 else dow;
+        };
+        const week1_monday = jan4 - (jan4_iso_dow - 1);
+        days = week1_monday + (wk - 1) * 7 + (wd - 1);
+    } else {
+        const y = (try part(ec, args.year, "year", 1970, &seen)) orelse return bson.Value.null;
+        const mo = (try part(ec, args.month, "month", 1, &seen)) orelse return bson.Value.null;
+        const dy = (try part(ec, args.day, "day", 1, &seen)) orelse return bson.Value.null;
+        // Roll the month into the year first, then let the day carry: a day of 0
+        // is the last day of the previous month, which falls out of adding
+        // `day - 1` to the first of the month rather than validating it.
+        const total = y * 12 + (mo - 1);
+        days = days_from_civil(@divFloor(total, 12), @intCast(@mod(total, 12) + 1), 1) + (dy - 1);
+    }
+
+    const h = (try part(ec, args.hour, "hour", 0, &seen)) orelse return bson.Value.null;
+    const mi = (try part(ec, args.minute, "minute", 0, &seen)) orelse return bson.Value.null;
+    const sec = (try part(ec, args.second, "second", 0, &seen)) orelse return bson.Value.null;
+    const milli = (try part(ec, args.millisecond, "millisecond", 0, &seen)) orelse return bson.Value.null;
+
+    const local = days * 86_400_000 + h * 3_600_000 + mi * 60_000 + sec * 1_000 + milli;
+    return bson.Value{ .datetime = tz.utc(local) };
+}
+
+/// `$dateFromString`. Without a `format` it takes the ISO-8601 forms `$toDate`
+/// takes; with one it reads the string through the same specifiers
+/// `$dateToString` writes.
+fn eval_date_from_string(ec: EvalCtx, args: *const DateArgs, tz: Tz) EvalError!?bson.Value {
+    const v = try eval_expr(ec, args.date_string.?);
+    if (absent_or_null(v)) {
+        if (args.on_null) |e| return eval_expr(ec, e);
+        return bson.Value.null;
+    }
+    const failed = blk: {
+        if (v.? != .string) {
+            var buf: std.ArrayListUnmanaged(u8) = .empty;
+            bson.render_value(v.?, ec.arena, &buf) catch {};
+            break :blk expr_refuse(ec, 241, "$dateFromString requires that 'dateString' be a string, found: {s} with value {s}", .{ v.?.type_name(), buf.items });
+        }
+        const str = v.?.string;
+        const parsed: ?i64 = if (args.format) |fe| p: {
+            const fv = try eval_expr(ec, fe);
+            if (absent_or_null(fv)) return bson.Value.null;
+            if (fv.? != .string) break :blk expr_refuse(ec, 40684, "$dateFromString requires that 'format' be a string, found: {s}", .{fv.?.type_name()});
+            break :p parse_date_format(str, fv.?.string, tz);
+        } else p: {
+            // The unformatted path keeps the string's own offset if it carries
+            // one, so `timezone` applies only to a string that has none.
+            const naive = parse_iso8601(str) orelse break :p null;
+            const has_zone = str.len > 10 and
+                (str[str.len - 1] == 'Z' or str[str.len - 1] == 'z' or
+                    std.mem.lastIndexOfScalar(u8, str[11..], '+') != null or
+                    std.mem.lastIndexOfScalar(u8, str[11..], '-') != null);
+            break :p if (has_zone) naive else tz.utc(naive);
+        };
+        if (parsed) |ms| return bson.Value{ .datetime = ms };
+        break :blk expr_refuse(ec, 241, "an incomplete date/time string has been found, with elements missing: \"{s}\"", .{str});
+    };
+    if (args.on_error) |e| return eval_expr(ec, e);
+    return failed;
+}
+
+/// Read a date out of `str` according to `format`, which uses the same
+/// specifiers `$dateToString` writes.
+fn parse_date_format(str: []const u8, format: []const u8, tz: Tz) ?i64 {
+    var y: i64 = 1970;
+    var mo: i64 = 1;
+    var d: i64 = 1;
+    var h: i64 = 0;
+    var mi: i64 = 0;
+    var sec: i64 = 0;
+    var milli: i64 = 0;
+    var si: usize = 0;
+    var fi: usize = 0;
+    const digits = struct {
+        fn take(s: []const u8, i: *usize, n: usize) ?i64 {
+            if (i.* + n > s.len) return null;
+            var acc: i64 = 0;
+            for (s[i.* .. i.* + n]) |c| {
+                if (!std.ascii.isDigit(c)) return null;
+                acc = acc * 10 + (c - '0');
+            }
+            i.* += n;
+            return acc;
+        }
+    }.take;
+    while (fi < format.len) {
+        if (format[fi] != '%') {
+            if (si >= str.len or str[si] != format[fi]) return null;
+            si += 1;
+            fi += 1;
+            continue;
+        }
+        if (fi + 1 >= format.len) return null;
+        const spec = format[fi + 1];
+        fi += 2;
+        switch (spec) {
+            'Y' => y = digits(str, &si, 4) orelse return null,
+            'm' => mo = digits(str, &si, 2) orelse return null,
+            'd' => d = digits(str, &si, 2) orelse return null,
+            'H' => h = digits(str, &si, 2) orelse return null,
+            'M' => mi = digits(str, &si, 2) orelse return null,
+            'S' => sec = digits(str, &si, 2) orelse return null,
+            'L' => milli = digits(str, &si, 3) orelse return null,
+            '%' => {
+                if (si >= str.len or str[si] != '%') return null;
+                si += 1;
+            },
+            else => return null,
+        }
+    }
+    if (si != str.len) return null;
+    if (mo < 1 or mo > 12 or d < 1 or d > 31) return null;
+    const local = days_from_civil(y, mo, d) * 86_400_000 + h * 3_600_000 + mi * 60_000 + sec * 1_000 + milli;
+    return tz.utc(local);
+}
+
+/// `$dateToString`'s format specifiers, all measured against mongod 8.3.7.
+/// `%w` counts Sunday as 1 while `%u` counts Monday as 1, `%U` is the
+/// Sunday-based week and `%V` the ISO one, and `%Z` is the offset **in
+/// minutes** where `%z` is the `+HHMM` text.
+fn format_date(ec: EvalCtx, format: []const u8, ms: i64, tz: Tz) EvalError![]const u8 {
+    const b = Broken.of(ms);
+    const days = @divFloor(ms, 86_400_000);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var i: usize = 0;
+    while (i < format.len) {
+        if (format[i] != '%') {
+            try out.append(ec.arena, format[i]);
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= format.len) return expr_refuse(ec, 18535, "Unmatched '%' at end of format string", .{});
+        const spec = format[i + 1];
+        i += 2;
+        const w = iso_week_of(days);
+        switch (spec) {
+            'Y' => try out.print(ec.arena, "{d:0>4}", .{@as(u64, @intCast(@max(0, b.y)))}),
+            'm' => try out.print(ec.arena, "{d:0>2}", .{b.month}),
+            'd' => try out.print(ec.arena, "{d:0>2}", .{b.day}),
+            'H' => try out.print(ec.arena, "{d:0>2}", .{b.hour}),
+            'M' => try out.print(ec.arena, "{d:0>2}", .{b.minute}),
+            'S' => try out.print(ec.arena, "{d:0>2}", .{b.second}),
+            'L' => try out.print(ec.arena, "{d:0>3}", .{b.millis}),
+            'j' => try out.print(ec.arena, "{d:0>3}", .{day_of_year(days)}),
+            'w' => try out.print(ec.arena, "{d}", .{day_of_week(days) + 1}),
+            'u' => try out.print(ec.arena, "{d}", .{w.day}),
+            'U' => try out.print(ec.arena, "{d:0>2}", .{week_of_year(days)}),
+            'V' => try out.print(ec.arena, "{d:0>2}", .{w.week}),
+            'G' => try out.print(ec.arena, "{d:0>4}", .{@as(u64, @intCast(@max(0, w.year)))}),
+            'z' => try out.print(ec.arena, "{c}{d:0>2}{d:0>2}", .{
+                @as(u8, if (tz.minutes < 0) '-' else '+'),
+                @divTrunc(@abs(tz.minutes), 60),
+                @rem(@abs(tz.minutes), 60),
+            }),
+            'Z' => try out.print(ec.arena, "{d}", .{tz.minutes}),
+            '%' => try out.append(ec.arena, '%'),
+            else => return expr_refuse(ec, 18536, "Invalid format character '%{c}' in format string", .{spec}),
+        }
+    }
+    return out.items;
+}
+
 /// `$type`, the nine `$to*` shorthands and `$convert`.
 fn eval_convert_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     if (o.kind == .type_of) {
@@ -10305,6 +11161,28 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
         .to_object_id,
         .to_decimal,
         => return eval_convert_op(ec, o),
+        .year,
+        .month,
+        .day_of_month,
+        .day_of_week_op,
+        .day_of_year_op,
+        .hour,
+        .minute,
+        .second,
+        .millisecond,
+        .week,
+        .iso_week,
+        .iso_week_year,
+        .iso_day_of_week,
+        .date_to_parts,
+        .date_from_parts,
+        .date_to_string,
+        .date_from_string,
+        .date_add,
+        .date_subtract,
+        .date_diff,
+        .date_trunc,
+        => return eval_date_op(ec, o),
         .abs,
         .ceil,
         .floor,
@@ -10747,6 +11625,151 @@ fn parse_iso8601(str: []const u8) ?i64 {
         } else return null;
     }
     return ms + sign * (oh * 3_600_000 + om * 60_000);
+}
+
+/// A time zone, as far as this server goes: **a fixed offset**.
+///
+/// mongod carries the IANA database and resolves `America/New_York` to -4 or -5
+/// depending on the instant. This server does not ship a zone database, so a
+/// named zone other than UTC is **refused** rather than silently treated as UTC
+/// -- which would be a wrong answer of exactly the kind amendment A6 forbids,
+/// and a quiet one: `$hour` would be off by hours with no sign of it.
+///
+/// The three offset spellings mongod accepts are all accepted here, measured:
+/// `+02:00`, `+0200` and `+02`. `Z` is **not** one of them -- it is a zone
+/// identifier nowhere in the database, and mongod refuses it.
+const Tz = struct {
+    minutes: i32 = 0,
+
+    fn parse(name: []const u8) ?Tz {
+        if (std.mem.eql(u8, name, "UTC") or std.mem.eql(u8, name, "GMT")) return .{};
+        if (name.len < 3 or (name[0] != '+' and name[0] != '-')) return null;
+        const sign: i32 = if (name[0] == '-') -1 else 1;
+        const body = name[1..];
+        const two = struct {
+            fn at(s: []const u8, off: usize) ?i32 {
+                if (off + 2 > s.len) return null;
+                if (!std.ascii.isDigit(s[off]) or !std.ascii.isDigit(s[off + 1])) return null;
+                return @as(i32, s[off] - '0') * 10 + @as(i32, s[off + 1] - '0');
+            }
+        }.at;
+        const h = two(body, 0) orelse return null;
+        var m: i32 = 0;
+        if (body.len == 2) {
+            // `+02`
+        } else if (body.len == 4) {
+            m = two(body, 2) orelse return null;
+        } else if (body.len == 5 and body[2] == ':') {
+            m = two(body, 3) orelse return null;
+        } else return null;
+        if (h > 23 or m > 59) return null;
+        return .{ .minutes = sign * (h * 60 + m) };
+    }
+
+    /// The instant shifted into this zone, so the calendar helpers can read it
+    /// as if it were UTC. Everything that formats or extracts goes through here.
+    fn local(tz: Tz, ms: i64) i64 {
+        return ms + @as(i64, tz.minutes) * 60_000;
+    }
+
+    fn utc(tz: Tz, local_ms: i64) i64 {
+        return local_ms - @as(i64, tz.minutes) * 60_000;
+    }
+};
+
+/// Days since the epoch to the day of the week, 0 = Sunday. 1970-01-01 was a
+/// Thursday, which is where the 4 comes from.
+fn day_of_week(days: i64) u8 {
+    return @intCast(@mod(days + 4, 7));
+}
+
+/// ISO-8601 week numbering: the week containing the year's first Thursday is
+/// week 1, and a date in early January can belong to the *previous* ISO year --
+/// measured, 2021-01-01 is week 53 of 2020.
+const IsoWeek = struct { year: i64, week: u8, day: u8 };
+
+fn iso_week_of(days: i64) IsoWeek {
+    // ISO counts Monday as 1 and Sunday as 7, where `day_of_week` counts Sunday
+    // as 0.
+    const dow = day_of_week(days);
+    const iso_dow: i64 = if (dow == 0) 7 else dow;
+    // The Thursday of this week decides which ISO year the week belongs to.
+    const thursday = days - iso_dow + 4;
+    const year = civil_from_days(thursday).y;
+    const jan1 = days_from_civil(year, 1, 1);
+    return .{
+        .year = year,
+        .week = @intCast(@divFloor(thursday - jan1, 7) + 1),
+        .day = @intCast(iso_dow),
+    };
+}
+
+/// `$week`: weeks start on Sunday and the days before the year's first Sunday
+/// are week **0** -- measured, 2021-01-01 is week 0.
+fn week_of_year(days: i64) u8 {
+    const civil = civil_from_days(days);
+    const doy = days - days_from_civil(civil.y, 1, 1);
+    return @intCast(@divFloor(doy + 6 - @as(i64, day_of_week(days)), 7));
+}
+
+fn day_of_year(days: i64) u16 {
+    const civil = civil_from_days(days);
+    return @intCast(days - days_from_civil(civil.y, 1, 1) + 1);
+}
+
+/// The units `$dateAdd`, `$dateDiff` and `$dateTrunc` share.
+const TimeUnit = enum {
+    year,
+    quarter,
+    month,
+    week,
+    day,
+    hour,
+    minute,
+    second,
+    millisecond,
+
+    fn parse(name: []const u8) ?TimeUnit {
+        const table = .{
+            .{ "year", TimeUnit.year },               .{ "quarter", TimeUnit.quarter },
+            .{ "month", TimeUnit.month },             .{ "week", TimeUnit.week },
+            .{ "day", TimeUnit.day },                 .{ "hour", TimeUnit.hour },
+            .{ "minute", TimeUnit.minute },           .{ "second", TimeUnit.second },
+            .{ "millisecond", TimeUnit.millisecond },
+        };
+        inline for (table) |e| {
+            if (std.mem.eql(u8, name, e[0])) return e[1];
+        }
+        return null;
+    }
+
+    /// Milliseconds per unit, for the units that have a fixed length. Null for
+    /// the calendar ones -- a month is not a number of milliseconds, which is
+    /// the whole reason `$dateAdd` cannot be a multiplication.
+    fn fixed_ms(u: TimeUnit) ?i64 {
+        return switch (u) {
+            .week => 7 * 86_400_000,
+            .day => 86_400_000,
+            .hour => 3_600_000,
+            .minute => 60_000,
+            .second => 1_000,
+            .millisecond => 1,
+            else => null,
+        };
+    }
+};
+
+/// Day names for `startOfWeek`, which `$dateTrunc` and `$dateDiff` both take.
+fn start_of_week(name: []const u8) ?u8 {
+    const table = .{
+        .{ "sunday", @as(u8, 0) },    .{ "monday", @as(u8, 1) },   .{ "tuesday", @as(u8, 2) },
+        .{ "wednesday", @as(u8, 3) }, .{ "thursday", @as(u8, 4) }, .{ "friday", @as(u8, 5) },
+        .{ "saturday", @as(u8, 6) },
+    };
+    inline for (table) |e| {
+        if (std.ascii.eqlIgnoreCase(name, e[0])) return e[1];
+    }
+    return null;
 }
 
 /// A `$convert` target. The name and the BSON type number both reach it,
@@ -14105,6 +15128,180 @@ test "a conversion answers the target's own type, and onError tells absent from 
         defer reply.deinit();
         try testing.expectEqual(@as(?i32, null), Agg.code(&reply));
         try testing.expectEqual(bson.Value.null, Agg.value(&reply).?);
+    }
+}
+
+test "the three date rules that are the opposite of the obvious one" {
+    // These are asserted here as well as in the corpus because each one is a
+    // *choice between two plausible behaviours*, and picking the other reads as
+    // correct in code review:
+    //
+    //   `$dateAdd` **clamps** a month end -- 31 January plus one month is 29
+    //   February, not 2 March.
+    //   `$dateFromParts` **rolls over** -- month 14 is next February, month 0 is
+    //   the December before, and day 0 is the day before the first.
+    //   `$dateDiff` counts **boundary crossings** -- 2019-01-31 to 2020-03-15 is
+    //   14 months and 1 year, where elapsed time would say 13 and 1.
+    //
+    // The ISO week numbering is here for the same reason: 2021-01-01 belongs to
+    // week 53 of **2020**, and a `$week` that returned 1 for it would look right.
+    //
+    // Mutation check: drop the `@min` clamp in `date_shift` and the first case
+    // rolls to 2 March; make `date_diff` divide elapsed milliseconds and the
+    // month count falls to 13; snap `date_truncate`'s week reference backwards
+    // and the binned week moves one week early.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
+    });
+
+    const Agg = struct {
+        fn one(c: *Context, expr: bson.Value) !wire.Reply {
+            const pipeline = [_]bson.Value{.{ .doc = &.{.{ .key = "$project", .value = .{ .doc = &.{
+                .{ .key = "r", .value = expr },
+            } } }} }};
+            var msg = try parse_fake_msg("aggregate", .{ .string = "c" }, &.{
+                .{ .key = "pipeline", .value = .{ .array = &pipeline } },
+                .{ .key = "cursor", .value = .{ .doc = &.{} } },
+            });
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+        fn value(reply: *const wire.Reply) bson.Value {
+            const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+            return bson.get_pair(bson.get_pair(cur, "firstBatch").?.array[0].doc, "r").?;
+        }
+    };
+
+    // `$dateAdd` clamps.
+    {
+        var reply = try Agg.one(&ctx, .{
+            .doc = &.{.{
+                .key = "$dateAdd",
+                .value = .{
+                    .doc = &.{
+                        .{ .key = "startDate", .value = .{ .datetime = 1580428800000 } }, // 2020-01-31
+                        .{ .key = "unit", .value = .{ .string = "month" } },
+                        .{ .key = "amount", .value = .{ .int32 = 1 } },
+                    },
+                },
+            }},
+        });
+        defer reply.deinit();
+        var buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("2020-02-29T00:00:00.000Z", format_iso8601(Agg.value(&reply).datetime, &buf));
+    }
+    // ...and a leap day plus one year lands on the 28th.
+    {
+        var reply = try Agg.one(&ctx, .{
+            .doc = &.{.{
+                .key = "$dateAdd",
+                .value = .{
+                    .doc = &.{
+                        .{ .key = "startDate", .value = .{ .datetime = 1582934400000 } }, // 2020-02-29
+                        .{ .key = "unit", .value = .{ .string = "year" } },
+                        .{ .key = "amount", .value = .{ .int32 = 1 } },
+                    },
+                },
+            }},
+        });
+        defer reply.deinit();
+        var buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("2021-02-28T00:00:00.000Z", format_iso8601(Agg.value(&reply).datetime, &buf));
+    }
+    // `$dateFromParts` rolls over, in both directions.
+    {
+        const rolls = [_]struct { month: i32, day: i32, want: []const u8 }{
+            .{ .month = 14, .day = 1, .want = "2021-02-01T00:00:00.000Z" },
+            .{ .month = 0, .day = 0, .want = "2019-11-30T00:00:00.000Z" },
+            .{ .month = -1, .day = 1, .want = "2019-11-01T00:00:00.000Z" },
+        };
+        for (rolls) |r| {
+            errdefer std.debug.print("month {d} day {d}\n", .{ r.month, r.day });
+            var reply = try Agg.one(&ctx, .{ .doc = &.{.{ .key = "$dateFromParts", .value = .{ .doc = &.{
+                .{ .key = "year", .value = .{ .int32 = 2020 } },
+                .{ .key = "month", .value = .{ .int32 = r.month } },
+                .{ .key = "day", .value = .{ .int32 = r.day } },
+            } } }} });
+            defer reply.deinit();
+            var buf: [64]u8 = undefined;
+            try testing.expectEqualStrings(r.want, format_iso8601(Agg.value(&reply).datetime, &buf));
+        }
+    }
+    // `$dateDiff` counts boundaries.
+    {
+        const units = [_]struct { unit: []const u8, want: i64 }{
+            .{ .unit = "year", .want = 1 },
+            .{ .unit = "quarter", .want = 4 },
+            .{ .unit = "month", .want = 14 },
+            .{ .unit = "day", .want = 409 },
+        };
+        for (units) |u| {
+            errdefer std.debug.print("unit {s}\n", .{u.unit});
+            var reply = try Agg.one(&ctx, .{
+                .doc = &.{.{
+                    .key = "$dateDiff",
+                    .value = .{
+                        .doc = &.{
+                            .{ .key = "startDate", .value = .{ .datetime = 1548892800000 } }, // 2019-01-31
+                            .{ .key = "endDate", .value = .{ .datetime = 1584279956789 } }, // 2020-03-15T13:45:56.789
+                            .{ .key = "unit", .value = .{ .string = u.unit } },
+                        },
+                    },
+                }},
+            });
+            defer reply.deinit();
+            // A long, not an int32 -- every `$dateDiff` answers one.
+            try testing.expectEqual(u.want, Agg.value(&reply).int64);
+        }
+    }
+    // The ISO week that belongs to the previous year, and the Sunday-based week
+    // that is zero for the same day.
+    {
+        const jan1 = days_from_civil(2021, 1, 1);
+        const w = iso_week_of(jan1);
+        try testing.expectEqual(@as(i64, 2020), w.year);
+        try testing.expectEqual(@as(u8, 53), w.week);
+        try testing.expectEqual(@as(u8, 5), w.day); // a Friday
+        try testing.expectEqual(@as(u8, 0), week_of_year(jan1));
+        // And 2020-03-15 is a Sunday, so it is day 7 of ISO week 11 and day 1 of
+        // the Sunday-based week.
+        const mar15 = days_from_civil(2020, 3, 15);
+        try testing.expectEqual(@as(u8, 11), iso_week_of(mar15).week);
+        try testing.expectEqual(@as(u8, 7), iso_week_of(mar15).day);
+        try testing.expectEqual(@as(u8, 0), day_of_week(mar15));
+        try testing.expectEqual(@as(u8, 11), week_of_year(mar15));
+    }
+    // `$dateTrunc` counts bins from a reference week that snaps **forward** past
+    // 2000-01-01, a Saturday. Only a binSize above 1 can show it.
+    {
+        var reply = try Agg.one(&ctx, .{ .doc = &.{.{ .key = "$dateTrunc", .value = .{ .doc = &.{
+            .{ .key = "date", .value = .{ .datetime = 1584279956789 } },
+            .{ .key = "unit", .value = .{ .string = "week" } },
+            .{ .key = "binSize", .value = .{ .int32 = 2 } },
+        } } }} });
+        defer reply.deinit();
+        var buf: [64]u8 = undefined;
+        try testing.expectEqualStrings("2020-03-15T00:00:00.000Z", format_iso8601(Agg.value(&reply).datetime, &buf));
+    }
+    // A named zone is refused rather than read as UTC: reading it as UTC would be
+    // hours wrong with nothing to show it.
+    {
+        var reply = try Agg.one(&ctx, .{ .doc = &.{.{ .key = "$hour", .value = .{ .doc = &.{
+            .{ .key = "date", .value = .{ .datetime = 1584279956789 } },
+            .{ .key = "timezone", .value = .{ .string = "America/New_York" } },
+        } } }} });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 40485), bson.get_pair(reply.pairs.items, "code").?.int32);
     }
 }
 

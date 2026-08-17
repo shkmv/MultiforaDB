@@ -1932,6 +1932,51 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   1969-12-31T23:59:59Z. A test round-trips every day from 1900 through 2099 and
   pins that anchor; the mutation to `@divTrunc` fails it.
 
+- **The date family: twenty-one operators, and three rules that are the opposite
+  of the obvious one.** The thirteen extractors, `$dateToParts`,
+  `$dateFromParts`, `$dateToString`, `$dateFromString`, `$dateAdd`,
+  `$dateSubtract`, `$dateDiff`, `$dateTrunc`. **193 shapes compared against
+  mongod 8.3.7 and identical on all 193**, recorded as
+  `tests/spec/aggregate/dates.json`.
+
+  Each of these three is a *choice between two plausible behaviours*, and the
+  wrong one reads as correct in review:
+
+  | | |
+  |---|---|
+  | `$dateAdd` | **clamps** a month end: 31 January plus one month is 29 February, not 2 March |
+  | `$dateFromParts` | **rolls over**: month 14 is next February, month 0 the December before, day 0 the day before the first |
+  | `$dateDiff` | counts **boundary crossings**: 2019-01-31 to 2020-03-15 is 14 months and 1 year, where elapsed time says 13 and 1 |
+
+  Two adjacent operators disagree on the same number, twice. `$isoWeekYear`
+  answers a **long** while every other extractor answers an int32 -- and
+  `$dateToParts` writes that same `isoWeekYear` as an **int32**. Both measured;
+  neither follows from anything.
+
+  `$dateTrunc` counts its bins from a reference of 2000-01-01, and for `week` it
+  snaps that reference **forward** to the next start-of-week -- 2000-01-01 was a
+  Saturday, so a Sunday-based week counts from 2000-01-02 and not from the
+  1999-12-26 a backward snap gives. Only a `binSize` above 1 can show the
+  difference, which is why the corpus carries one.
+
+  `$dateToString`'s default format **loses its trailing `Z` when a timezone is
+  given**: the instant is no longer in UTC, so `"...789Z"` becomes `"...789"`.
+  `%Z` is the offset **in minutes** where `%z` is the `+HHMM` text, `%w` counts
+  Sunday as 1 while `%u` counts Monday as 1, and `%U` is the Sunday-based week
+  where `%V` is the ISO one -- `$week` of 2021-01-01 is **0** and its `$isoWeek`
+  is **53, of 2020**.
+
+  **Named time zones are refused, and this is a deliberate divergence.** mongod
+  carries the IANA database and resolves `America/New_York` per instant; this
+  server has no zone database, so a named zone other than UTC or GMT is refused
+  with 40485 and a sentence saying which kind of gap it is. Reading it as UTC
+  would be hours wrong with nothing to show it -- the quietest possible failure,
+  and exactly what A6 forbids. The cost is that a zone that genuinely does not
+  exist gets our sentence rather than mongod's "unrecognized time zone
+  identifier": without the database the two cases are indistinguishable. All
+  three offset spellings mongod accepts are supported (`+02:00`, `+0200`, `+02`),
+  and so is the fact that **`Z` is not one of them**.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
@@ -1939,7 +1984,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   | | mongod 8.3.7 | here |
   |---|---|---|
   | pipeline stages | 39 of 39 probed | **19** |
-  | expression operators | 151 of 154 probed | **19**, and **96** since the string, array, arithmetic and conversion families |
+  | expression operators | 151 of 154 probed | **19**, and **117** since the string, array, arithmetic, conversion and date families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,
   `$fill`, `$geoNear`, `$graphLookup`, `$indexStats`, `$listSessions`,
