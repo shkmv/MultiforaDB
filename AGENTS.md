@@ -69,7 +69,41 @@ zig build capi                     # libmultiforadb.a + include/multiforadb.h
 zig build capi-smoke               # the C lifecycle gate (in `test` too)
 zig build capi-diff                # the C library's replies vs a real TCP server's
 zig build wasm                     # the browser module
+
+zig-out/bin/multiforadb --version  # "multiforadb 0.0.1", one line, opens nothing
 ```
+
+## Shipping (install.sh, tools/release.sh)
+
+```sh
+tools/release.sh 0.1.0 --dry-run   # cross-compile the 4 shipped targets, hash them
+tools/release.sh 0.1.0             # the same, then tag, create the Gitea release, upload
+sh install.sh --help               # the installer's options
+```
+
+The forge is **Gitea** at `git.codelab.vc/dev/MultiforaDB`, not GitLab — the
+remote is SSH-only, so nothing in the repo says so and the GitLab URL shapes are
+all wrong. Gitea's API is `/api/v1/repos/{owner}/{repo}/...` and raw files are at
+`/{owner}/{repo}/raw/branch/{branch}/{path}`. The repo is public, so the
+installer needs no token; publishing needs `GITEA_TOKEN` in the environment.
+
+**The version lives in three places** — `src/commands.zig`'s
+`multifora_version` (wire-facing, what `buildInfo` reports), `build.zig.zon`'s
+`.version`, and the git tag. Nothing keeps them in step, so `tools/release.sh`
+refuses to build unless all three agree. Bump all three in one commit.
+
+Shipped targets are `x86_64-linux-musl`, `aarch64-linux-musl`, `aarch64-macos`
+and `x86_64-macos`. **Windows is absent because it does not compile**, not
+because nobody packaged it: `src/pager.zig:90` selects `.mmap` for every
+non-wasm target and those arms call `std.posix.mmap`/`munmap`/`msync`. The
+`.buffer` backing is not a substitute — it holds the whole database in one heap
+allocation and that same file calls it "not a deployment". Deferred in PLAN §6.
+
+`--version`'s output shape is a contract: `install.sh` reads field 2 of it to
+decide whether an upgrade is needed and to check that a downloaded asset matches
+its own name. Do not prepend anything to that line.
+
+Design write-up: `docs/DISTRIBUTION_DESIGN_REVIEW.md`.
 
 **`--repl-set` defaults to `multifora`, not to empty.** Anything comparing this
 server's replies against another process's must pass `--repl-set ""` to both

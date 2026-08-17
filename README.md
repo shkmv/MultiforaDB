@@ -42,7 +42,58 @@ The compatibility work is measured rather than asserted. Beside the pinned
 expectation recorded from a real mongod 8.3.7 — see `tests/spec/*/README.md`,
 which also record what measuring settled and what still differs.
 
-## Quick start
+## Install
+
+```sh
+curl -fsSL https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh
+```
+
+One binary, verified against the release's `SHA256SUMS`, into
+`~/.multiforadb/bin`. Nothing needs `sudo`, nothing is written outside that
+prefix, and re-running the same line is how you upgrade.
+
+Built for **linux-x86_64**, **linux-aarch64** (static, musl — no glibc
+dependency), **macos-arm64** and **macos-x86_64**.
+
+**Windows has no build**, and the reason is not packaging: the storage layer
+memory-maps its data file (`src/pager.zig` selects the `.mmap` backing for every
+non-wasm target, calling `std.posix.mmap`/`munmap`/`msync`), so it does not
+compile for Windows at all. The one alternative backing keeps the whole database
+in a single heap allocation and is documented in that file as "not a deployment"
+with no durability guarantee, so shipping it would advertise a database capped by
+RAM that survives nothing. Use WSL2; a Win32 `MapViewOfFile` backing is deferred
+work in PLAN §6.
+
+A piped script receives no arguments, so options go after `sh -s --`:
+
+```sh
+curl -fsSL .../install.sh | sh -s -- --version 0.1.0   # pin a version
+curl -fsSL .../install.sh | sh -s -- --no-modify-path  # leave shell rc alone
+curl -fsSL .../install.sh | sh -s -- --build-from-source
+
+sh install.sh --list        # installed versions, and which is active
+sh install.sh --rollback    # back to the version this one replaced
+sh install.sh --uninstall
+```
+
+Versions are kept side by side under `~/.multiforadb/versions/`, and the active
+one is a symlink swapped by `rename(2)`, so an upgrade is atomic and
+`--rollback` is a link move rather than a re-download.
+
+Without a release to download — or with `--build-from-source` — the installer
+fetches a pinned **Zig 0.16.0** (checksum-verified against
+`ziglang.org/download/index.json`), fetches the source archive, and builds
+`ReleaseFast`. It pins the toolchain rather than trusting a system `zig` because
+0.16 is a breaking release and this project does not build on 0.15 or earlier.
+
+`install.sh` verifies a download against `SHA256SUMS` published with the
+release. That detects corruption and a truncated transfer; it is **not** a
+signature, because the checksums are served by the same host as the tarballs.
+Signing is deferred, and named as deferred rather than implied by the checksum.
+
+## Build from a checkout
+
+For contributors, and the path the rest of this README assumes:
 
 ```sh
 zig build                # build the server

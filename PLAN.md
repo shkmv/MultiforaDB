@@ -1203,13 +1203,40 @@ sentence nobody has read off the wire — the BSON-value renderer, `$bit`,
 `distinct`'s 16 MB cap and the five unmeasured transaction refusals are all in
 the second group. Guessing at them is how a divergence gets replaced with a
 different divergence and a green corpus recorded against it. One design is still deferred —
-the **C API** — and the rest of this section is a record of what the delivered
+the **Win32 pager backing**, the entry directly below, the C API having since
+landed — and the rest of this section is a record of what the delivered
 ones settled, plus the divergences and leftovers each left behind. A row that
 has since closed is struck through with what closed it rather than deleted,
 because the reason a prediction was wrong is the part worth keeping; a row that
 is still open says so in bold and names where in the source it was last checked.
 Where a number appears without a date it is the number at the time that entry
 was written — §3's gate column and the corpus READMEs are the current ones.
+
+- **(open) There is no Windows build, because the pager has no Win32 backing.**
+  Surfaced by the distribution work (`docs/DISTRIBUTION_DESIGN_REVIEW.md`), which
+  needed a target list and found this one unbuildable rather than unpackaged.
+  `src/pager.zig:90` selects the backing as `.mmap` for every non-wasm target and
+  those arms call `std.posix.mmap`, `munmap` and `msync`, none of which Windows
+  has, so `-Dtarget=x86_64-windows` does not compile at all.
+
+  The `.buffer` backing added by amendment A8 is **not** the answer, and the file
+  itself says why (`src/pager.zig:72-88`): one heap allocation stands in for the
+  mapping, and "It is not a deployment... nothing about `.buffer` is a durability
+  guarantee." Routing Windows through it would advertise a tens-of-GB database
+  capped by RAM that survives nothing — the empty answer dressed as a real one
+  that A6 exists to forbid. So Windows is *refused*: `install.sh` refuses on
+  `MINGW*|MSYS*|CYGWIN*` naming this reason, `install.ps1` is a refusal pointing
+  at WSL2, and the shipped targets are the four POSIX ones.
+
+  What a real design owes, per D8, before any of it is relied on:
+  `CreateFileMapping`/`MapViewOfFile` against the `.mmap` contract this file is
+  written to, `FlushViewOfFile` where `msync` publishes a range, and an
+  address-space reservation story — `grow_to`'s reserve-then-commit has no direct
+  Win32 equivalent, and A1's copy-on-write checkpoint depends on that reservation.
+  Two further unknowns are not the pager's: the data file is little-endian host
+  pages, which is fine on x86_64 and aarch64 Windows but is another platform
+  assumption to state, and the server's `std.Io` networking path has never been
+  compiled for Windows, so the pager may not be the only thing in the way.
 
 - **(closed) The advertisement made three concern answers wrong, and `tests/spec/concerns/`
   now passes for the wrong reason.** That corpus recorded a *standalone* mongod,

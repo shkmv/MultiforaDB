@@ -41,8 +41,17 @@ const usage =
     \\                live data size, so total rewrite traffic stays linear
     \\                no matter how large the collection grows.
     \\  --help        show this help
+    \\  --version     print the version and exit, opening nothing
     \\
 ;
+
+/// `--version`'s entire output. Comptime, because the version is a comptime
+/// constant and this way there is no buffer to size and no format call to fail.
+///
+/// One line, on stdout, and the shape is a contract: install.sh reads the
+/// version out of field 2 to decide whether an upgrade is needed. Nothing may be
+/// appended before it -- no build date, no target triple.
+const version_line = "multiforadb " ++ mongo.commands.multifora_version ++ "\n";
 
 /// Parse a size with k/m/g suffix ("16m", "1g", "512k"), or null.
 fn parse_size_suffix(v: []const u8) ?u64 {
@@ -88,6 +97,10 @@ const Options = struct {
     max_open_cursors: u32 = mongo.cursor.default_capacity,
     /// Set when --help was given: print usage and exit without opening anything.
     help: bool = false,
+    /// `--version`: print the version and exit. Answered before the engine opens,
+    /// so asking an installed binary what it is never creates a database file --
+    /// which is the whole reason install.sh can ask.
+    version: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -95,6 +108,14 @@ pub fn main(init: std.process.Init) !void {
         try std.Io.File.writeStreamingAll(.stdout(), init.io, usage);
         return;
     };
+
+    // Before Engine.open: a version query must not create, touch or lock a
+    // database file. `multiforadb --version` in a directory is otherwise a
+    // command that leaves two files behind.
+    if (opts.version) {
+        try std.Io.File.writeStreamingAll(.stdout(), init.io, version_line);
+        return;
+    }
 
     const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
     var engine = try mongo.db.Engine.open(init.gpa, init.io, opts.db_path);
@@ -171,6 +192,10 @@ fn parse_args(init: std.process.Init) !?Options {
             o.compact_threshold = parsed;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             return null;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            // No value, and it wins over everything else on the line: main
+            // answers it and returns before it opens anything.
+            o.version = true;
         } else if (try parse_cursor_flag(arg, &it, &o)) {
             // Handled: one of the cursor-registry flags.
         } else {
