@@ -1778,6 +1778,103 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   neither stage nor value, and `{$skip: 0}` is simply legal. Eleven shapes
   compared and identical on all eleven; they are in the corpus.
 
+- **Arithmetic and trigonometry: twenty-seven operators, and the numeric tower
+  the first five never had.** `$abs`, `$ceil`, `$floor`, `$trunc`, `$round`,
+  `$sqrt`, `$pow`, `$exp`, `$ln`, `$log`, `$log10`, `$isNumber` and the fifteen
+  trigonometric functions, plus a rewrite of `$add`, `$subtract`, `$multiply`,
+  `$divide` and `$mod`. **142 shapes compared against mongod 8.3.7 and identical
+  on all 142** (one deliberate exception below), recorded as
+  `tests/spec/aggregate/arithmetic.json`.
+
+  **The old five accumulated in an `f64` throughout, and that was wrong in two
+  directions at once.** `{$divide: [6, 3]}` came back int32 where mongod answers
+  a double, and `{$add: [<two large longs>]}` lost low bits of a value both
+  servers represent exactly. The three BSON numeric types are a *tower*, and the
+  measured rule is that a result **widens one step rather than failing**:
+
+  | | |
+  |---|---|
+  | int32 + int32 | int32, or **int64** when it will not fit |
+  | int64 + int64 | int64, or **double** when it will not fit -- not an error |
+  | anything + double | double |
+  | `$divide` | **always** a double, even dividing exactly |
+  | `$mod` | the wider of the two integer types |
+  | `$abs`, `$ceil`, `$floor`, `$trunc`, `$round` | the type they were given, so `$ceil` of `2.5` is the **double** 3 |
+  | `$sqrt`, `$exp`, the logarithms, all trigonometry | always a double |
+  | `$pow` | multiplication's widening, and a double once the exponent goes negative |
+
+  Also measured rather than assumed: `$round` is **half to even** (2.5 rounds
+  *down*, 3.5 up), `$mod` truncates toward zero (-7 mod 3 is -1), `{$add: []}` is
+  0 and `{$multiply: []}` is 1, and `$add` accepts **one** date and any number of
+  numbers while two dates is 16612.
+
+  **The finding worth keeping: the error code depends on which of mongod's two
+  query engines ran the expression.** A `$group` evaluates its `_id` and its
+  accumulator arguments in the slot-based engine, and that engine has its own
+  codes *and its own wording* for a **type** error while agreeing exactly on
+  every **domain** error. Measured across `$project`, `$match`'s `$expr` and
+  `$group`:
+
+  | | `$project` / `$expr` | inside `$group` |
+  |---|---|---|
+  | `{$add: ["x", 1]}` | 14, "$add only supports numeric or date types, not string" | 7157723, "only numbers and dates are allowed in an $add expression" |
+  | `{$divide: [1, 0]}` | 2 | **4848401**, same sentence |
+  | `{$mod: [1, 0]}` | 16610 | **4848403**, same sentence |
+  | `{$abs: "x"}` | 28765 | 7157700, and the type is no longer named |
+  | `{$sin: "x"}` | 28765, "only supports numeric" | 7157802, "**supports only** numeric" |
+  | `{$sqrt: -1}` | 28714 | 28714 -- *domain*, so unchanged |
+  | `{$ln: 0}`, `{$asin: 2}`, `{$abs: <long min>}` | 28766, 50989, 28680 | the same, all three |
+
+  The split is type-versus-domain, not operator-by-operator, and it is
+  reproduced rather than smoothed over: a client switching on the code sees both
+  numbers from one real server, so a server answering one of them everywhere
+  would be wrong half the time. The trigonometric functions also split across
+  two codes (7157800 and 7157802) on a line nothing in their names explains, so
+  that part is a list and not a rule.
+
+  **`decimal128` is refused, not computed.** mongod does decimal arithmetic and
+  lets the type infect the result (`{$add: [NumberDecimal("2.5"), 1]}` is a
+  decimal `3.5`); this server keeps a decimal as sixteen opaque bytes and has no
+  arithmetic for it, so an operand of that type is refused rather than read as
+  something else.
+
+  **One shape is deliberately left out of the corpus: `{$exp: 1}`.** macOS libm
+  answers `2.7182818284590455` where the glibc mongod is built against answers
+  `2.718281828459045`; checked against exact arithmetic, glibc is correctly
+  rounded and macOS is one ULP high. It is the *platform*, not the
+  implementation -- Zig's `std.math.exp`, the `@exp` builtin and macOS's own
+  `exp(3)` all agree with each other and differ from glibc -- so recording it
+  would make the corpus red on one machine and green on another. Every other
+  transcendental value checked, 43 of 45, is bit-identical.
+
+- **Re-recording the aggregate corpus in extended JSON found three wrong
+  expectations and two runner bugs.** The corpus recorder read its sources with
+  plain `JSON.parse` and wrote results with plain `JSON.stringify`, so it could
+  not express an int32, a long or a double at all -- which this family needs,
+  because `int32max + 1` is a long and the same arithmetic on doubles is not.
+  Fixing that surfaced four separate faults:
+
+  1. `EJSON.parse` in **relaxed** mode turns `{"$numberLong": "..."}` into a JS
+     double, so every typed operand was silently widened -- `$abs` of long-min
+     *answered* instead of refusing. `run.js` had always used
+     `{relaxed: false}`; the recorder now uses the same call.
+  2. Without `promoteValues: false` the driver hands back a plain JS number,
+     which carries no type, and `EJSON.stringify` guessed: an integral double
+     past int32 range was written into the corpus as a **`$numberLong`**, and
+     `9223372036854776000` is not a long -- it wrapped to negative when the
+     runner replayed it. Three expectations were wrong that way.
+  3. `run.js` compared a recorded `NaN` as *differing* from the identical `NaN`
+     beside it -- "expected NaN, got NaN" -- because NaN is not `===` itself.
+  4. `$addToSet`'s element order is not defined by mongod: two recordings of one
+     case against one server disagreed. That case now sorts its result through
+     `$setUnion`, so it asserts the set rather than an accident of iteration.
+
+  What the corpus still cannot hold: the unified format compares numbers **by
+  value**, widening an Int32, a Long and a Double to one JS number before
+  comparing, so no corpus case can tell an int32 `3` from a double `3`. The
+  return-type table above is therefore pinned by a unit test against the BSON
+  tag, which is the only place it can be.
+
 - **The aggregation tail, counted at last.** PLAN §3's P3 row says counting is
   the first task; probing every name against both servers with an operand that
   cannot evaluate (so nothing runs, and nothing can block):
@@ -1785,7 +1882,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   | | mongod 8.3.7 | here |
   |---|---|---|
   | pipeline stages | 39 of 39 probed | **19** |
-  | expression operators | 151 of 154 probed | **19**, and **59** since the string and array families |
+  | expression operators | 151 of 154 probed | **19**, and **86** since the string, array and arithmetic families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,
   `$fill`, `$geoNear`, `$graphLookup`, `$indexStats`, `$listSessions`,

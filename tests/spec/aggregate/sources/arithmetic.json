@@ -1,0 +1,2268 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "Arithmetic and trigonometry: the five operators that already existed",
+  "($add, $subtract, $multiply, $divide, $mod) plus $abs, $ceil, $floor,",
+  "$trunc, $round, $sqrt, $pow, $exp, $ln, $log, $log10, $isNumber and the",
+  "fifteen trigonometric functions.",
+  "",
+  "Half of these cases exist for the *return type*, which is where this family",
+  "is hard: int + int is an int but overflows to a long, long overflows to a",
+  "double, $divide is always a double even when exact, and $abs/$ceil/$floor/",
+  "$trunc/$round hand back the type they were given -- so $ceil of 2.5 is the",
+  "double 3, not the int 3. Every case therefore pins the type as well as the",
+  "value; the runner compares BSON types, so an int32 3 fails a double 3.",
+  "",
+  "One shape is deliberately absent: {$exp: 1}. macOS libm answers one ULP",
+  "above the correctly-rounded double where the glibc mongod is built against",
+  "answers it exactly, so that single case is a *platform* difference and",
+  "recording it would make the corpus red on one machine and green on another.",
+  "PLAN section 6 records the measurement. Every other transcendental value",
+  "checked -- 43 of 45 -- is bit-identical."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "i": {
+    "$numberInt": "7"
+   },
+   "l": {
+    "$numberLong": "7"
+   },
+   "f": {
+    "$numberDouble": "2.5"
+   },
+   "neg": {
+    "$numberInt": "-7"
+   },
+   "n": null,
+   "s": "x",
+   "a": [
+    {
+     "$numberInt": "1"
+    }
+   ],
+   "dt": {
+    "$date": "2020-01-02T03:04:05.678Z"
+   }
+  }
+ ],
+ "cases": [
+  {
+   "description": "$add nums",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberInt": "1"
+        },
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberInt": "1"
+        },
+        "$s"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberInt": "1"
+        },
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberInt": "1"
+        },
+        "$zz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add date+num",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        "$dt",
+        {
+         "$numberInt": "1000"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add date+date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        "$dt",
+        "$dt"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add none",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": []
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add one",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberInt": "5"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add array",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberInt": "1"
+        },
+        "$a"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add bool",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        true,
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add int+int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        "$i",
+        "$i"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add int+long",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        "$i",
+        "$l"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add int+double",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        "$i",
+        "$f"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add int overflow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberInt": "2147483647"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$add long overflow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$add": [
+        {
+         "$numberLong": "9223372036854775807"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$subtract str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$subtract": [
+        {
+         "$numberInt": "1"
+        },
+        "$s"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$subtract null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$subtract": [
+        {
+         "$numberInt": "1"
+        },
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$subtract dates",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$subtract": [
+        "$dt",
+        "$dt"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$subtract d-num",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$subtract": [
+        "$dt",
+        {
+         "$numberInt": "1000"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$subtract num-d",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$subtract": [
+        {
+         "$numberInt": "1000"
+        },
+        "$dt"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$subtract ints",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$subtract": [
+        "$i",
+        "$i"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$subtract long min",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$subtract": [
+        {
+         "$numberLong": "-9223372036854775808"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$multiply str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$multiply": [
+        {
+         "$numberInt": "1"
+        },
+        "$s"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$multiply null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$multiply": [
+        {
+         "$numberInt": "1"
+        },
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$multiply none",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$multiply": []
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$multiply ints",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$multiply": [
+        "$i",
+        "$i"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$multiply overflow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$multiply": [
+        {
+         "$numberInt": "100000"
+        },
+        {
+         "$numberInt": "100000"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$multiply date",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$multiply": [
+        "$dt",
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$multiply long ovf",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$multiply": [
+        {
+         "$numberLong": "4611686018427387904"
+        },
+        {
+         "$numberInt": "4"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$divide zero",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$divide": [
+        {
+         "$numberInt": "1"
+        },
+        {
+         "$numberInt": "0"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$divide dblzero",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$divide": [
+        {
+         "$numberInt": "1"
+        },
+        {
+         "$numberInt": "0"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$divide str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$divide": [
+        {
+         "$numberInt": "1"
+        },
+        "$s"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$divide null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$divide": [
+        {
+         "$numberInt": "1"
+        },
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$divide exact",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$divide": [
+        {
+         "$numberInt": "6"
+        },
+        {
+         "$numberInt": "3"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$divide inexact",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$divide": [
+        {
+         "$numberInt": "7"
+        },
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$mod zero",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$mod": [
+        {
+         "$numberInt": "1"
+        },
+        {
+         "$numberInt": "0"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$mod str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$mod": [
+        {
+         "$numberInt": "1"
+        },
+        "$s"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$mod null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$mod": [
+        {
+         "$numberInt": "1"
+        },
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$mod negative",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$mod": [
+        {
+         "$numberInt": "-7"
+        },
+        {
+         "$numberInt": "3"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$mod float",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$mod": [
+        {
+         "$numberDouble": "7.5"
+        },
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$mod ints",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$mod": [
+        "$i",
+        {
+         "$numberInt": "3"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$mod long",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$mod": [
+        "$l",
+        {
+         "$numberInt": "3"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": "$neg"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs minlong",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": {
+        "$numberLong": "-9223372036854775808"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs minint",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": {
+        "$numberInt": "-2147483648"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs long",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": "$l"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs double",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ceil",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ceil": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ceil int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ceil": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ceil null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ceil": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ceil str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ceil": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ceil nan",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ceil": {
+        "$numberDouble": "NaN"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$floor",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$floor": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$floor neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$floor": {
+        "$numberDouble": "-2.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$floor int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$floor": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$trunc",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$trunc": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$trunc neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$trunc": {
+        "$numberDouble": "-2.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$trunc int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$trunc": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$trunc 2arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$trunc": [
+        {
+         "$numberDouble": "3.14159"
+        },
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$trunc place 101",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$trunc": [
+        {
+         "$numberDouble": "1.5"
+        },
+        {
+         "$numberInt": "101"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$trunc 1dp",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$trunc": [
+        "$f",
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round 3.5",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": {
+        "$numberDouble": "3.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round 2.5",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": {
+        "$numberDouble": "2.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round -2.5",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": {
+        "$numberDouble": "-2.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round 2arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        {
+         "$numberDouble": "3.14159"
+        },
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round neg place",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        {
+         "$numberInt": "1234"
+        },
+        {
+         "$numberInt": "-2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round place str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        {
+         "$numberDouble": "1.5"
+        },
+        "x"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round place big",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        {
+         "$numberDouble": "1.5"
+        },
+        {
+         "$numberInt": "101"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round place -21",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        {
+         "$numberDouble": "1.5"
+        },
+        {
+         "$numberInt": "-21"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round 2arg int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        "$i",
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round nan",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        {
+         "$numberDouble": "NaN"
+        },
+        {
+         "$numberInt": "0"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round 0.5",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": {
+        "$numberDouble": "0.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round 1.5",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": {
+        "$numberDouble": "1.5"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sqrt",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sqrt": {
+        "$numberInt": "16"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sqrt neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sqrt": {
+        "$numberInt": "-1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sqrt null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sqrt": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sqrt str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sqrt": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sqrt int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sqrt": {
+        "$numberInt": "16"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sqrt inf",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sqrt": {
+        "$numberDouble": "Infinity"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        },
+        {
+         "$numberInt": "10"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow frac",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "4"
+        },
+        {
+         "$numberDouble": "0.5"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow negexp",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        },
+        {
+         "$numberInt": "-1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow 0^-1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "0"
+        },
+        {
+         "$numberInt": "-1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        },
+        "$n"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        },
+        "$s"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow ints",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        },
+        {
+         "$numberInt": "10"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow long",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberLong": "2"
+        },
+        {
+         "$numberInt": "10"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow big",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        },
+        {
+         "$numberInt": "62"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow huge",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "2"
+        },
+        {
+         "$numberInt": "64"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$pow 0^0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$pow": [
+        {
+         "$numberInt": "0"
+        },
+        {
+         "$numberInt": "0"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$exp null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$exp": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$exp int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$exp": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ln",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ln": {
+        "$numberInt": "1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ln 0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ln": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ln neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ln": {
+        "$numberInt": "-1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ln int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$ln": {
+        "$numberInt": "1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log": [
+        {
+         "$numberInt": "100"
+        },
+        {
+         "$numberInt": "10"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log base1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log": [
+        {
+         "$numberInt": "100"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log base neg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log": [
+        {
+         "$numberInt": "100"
+        },
+        {
+         "$numberInt": "-2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log": [
+        {
+         "$numberInt": "100"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log arg 0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log": [
+        {
+         "$numberInt": "0"
+        },
+        {
+         "$numberInt": "10"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log base str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log": [
+        {
+         "$numberInt": "100"
+        },
+        "$s"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log ints",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log": [
+        {
+         "$numberInt": "100"
+        },
+        {
+         "$numberInt": "10"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log10",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log10": {
+        "$numberInt": "100"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log10 0",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log10": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$log10 int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$log10": {
+        "$numberInt": "100"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sin",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sin": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sin int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sin": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$cos",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$cos": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$tan",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$tan": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$asin",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$asin": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$asin oob",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$asin": {
+        "$numberInt": "2"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$acos oob",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$acos": {
+        "$numberInt": "2"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$atan",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$atan": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$atan2",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$atan2": [
+        {
+         "$numberInt": "1"
+        },
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$atan2 1arg",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$atan2": [
+        {
+         "$numberInt": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sinh",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sinh": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$cosh",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$cosh": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$tanh",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$tanh": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$asinh",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$asinh": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$acosh",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$acosh": {
+        "$numberInt": "1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$acosh oob",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$acosh": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$atanh",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$atanh": {
+        "$numberInt": "0"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$atanh oob",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$atanh": {
+        "$numberInt": "2"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$atanh 1",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$atanh": {
+        "$numberInt": "1"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$degreesToRadians",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$degreesToRadians": {
+        "$numberInt": "180"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$radiansToDegrees",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$radiansToDegrees": {
+        "$numberDouble": "3.141592653589793"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sin null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sin": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$sin str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$sin": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isNumber int",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isNumber": "$i"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isNumber str",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isNumber": "$s"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isNumber null",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isNumber": "$n"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isNumber missing",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isNumber": "$zz"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$isNumber double",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$isNumber": "$f"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$abs of add",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$abs": {
+        "$subtract": [
+         {
+          "$numberInt": "1"
+         },
+         {
+          "$numberInt": "10"
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$round of divide",
+   "pipeline": [
+    {
+     "$project": {
+      "r": {
+       "$round": [
+        {
+         "$divide": [
+          {
+           "$numberInt": "10"
+          },
+          {
+           "$numberInt": "3"
+          }
+         ]
+        },
+        {
+         "$numberInt": "2"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

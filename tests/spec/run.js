@@ -237,7 +237,11 @@ function matchesType(actual, alias) {
 
 function scalarEqual(expected, actual) {
     const en = numeric(expected), an = numeric(actual);
-    if (en !== null && an !== null) return en === an; // flexible numerics
+    // NaN is the one number that is not equal to itself, so `===` reported a
+    // recorded NaN as differing from the identical NaN it was compared with --
+    // "expected NaN, got NaN". `{$ceil: NaN}` is a legitimate case and the
+    // runner, not the server, was wrong about it.
+    if (en !== null && an !== null) return (Number.isNaN(en) && Number.isNaN(an)) || en === an;
     if (expected === null) return actual === null;
     if (expected instanceof Date) return actual instanceof Date && +expected === +actual;
     if (expected instanceof ObjectId) return actual instanceof ObjectId && expected.equals(actual);

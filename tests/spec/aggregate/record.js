@@ -23,7 +23,17 @@ const fs = require('fs');
 const path = require('path');
 // The same pinned driver `run.js` uses, resolved the same way: there is one
 // lockfile in this repo and it lives with the e2e suites.
-const { MongoClient } = require(path.join(__dirname, '..', '..', 'e2e', 'node_modules', 'mongodb'));
+const DRIVER = path.join(__dirname, '..', '..', 'e2e', 'node_modules', 'mongodb');
+const { MongoClient } = require(DRIVER);
+const { EJSON } = require(path.join(DRIVER, 'lib', 'bson.js'));
+
+/// Extended JSON, decoded the way `run.js` decodes the file this writes --
+/// **`relaxed: false`**, so `{"$numberLong": "..."}` stays a long instead of
+/// becoming a JS double. Relaxed mode silently widened every typed operand here,
+/// which made `$abs` of long-min answer instead of refusing.
+function typed(v) {
+    return EJSON.parse(JSON.stringify(v), { relaxed: false });
+}
 
 const argv = process.argv.slice(2);
 function opt(name, dflt) {
@@ -53,7 +63,16 @@ async function main() {
     // `directConnection` because the reference mongod is a single-node replica
     // set: without it the driver reads the set's advertised host and port and
     // dials 27017, which is not where this one is listening.
-    const client = new MongoClient(`mongodb://127.0.0.1:${PORT}/?directConnection=true`, { serverSelectionTimeoutMS: 3000 });
+    // `promoteValues: false` keeps the BSON wrappers on the way back. Without
+    // it the driver hands back a plain JS number, which carries no type, and
+    // `EJSON.stringify` then guesses: an integral double past int32 range was
+    // written into the corpus as a **`$numberLong`**, and `9223372036854776000`
+    // is not a long -- it wrapped to negative when the runner replayed it. Three
+    // recorded expectations were wrong that way before this line existed.
+    const client = new MongoClient(`mongodb://127.0.0.1:${PORT}/?directConnection=true`, {
+        serverSelectionTimeoutMS: 3000,
+        promoteValues: false,
+    });
     try {
         await client.connect();
     } catch (e) {
@@ -77,7 +96,10 @@ async function main() {
         const name = path.basename(file, '.json');
         const out = await record(client, name, src);
         const target = path.join(__dirname, `${name}.json`);
-        fs.writeFileSync(target, JSON.stringify(out, null, 2) + '\n');
+        // `relaxed: false`, so a long in a result is written as a long and not as
+        // the driver's `{low, high, unsigned}` object -- which is what plain
+        // `JSON.stringify` would have made of it.
+        fs.writeFileSync(target, EJSON.stringify(out, { relaxed: false, indent: 2 }) + '\n');
         const errs = out.tests.filter((t) => t.operations[0].expectError).length;
         console.log(`  ${name}: ${out.tests.length} cases, ${errs} of them errors`);
     }
@@ -92,11 +114,20 @@ async function record(client, name, src) {
 
     for (const c of src.cases) {
         await coll.drop().catch(() => {});
-        await coll.insertMany(structuredClone(src.documents));
+        await coll.insertMany(typed(c.documents || src.documents));
 
+        // The source is authored in extended JSON, so `{"$numberInt": "7"}` in a
+        // pipeline reaches mongod as an *int32* rather than as a document with a
+        // funny key. It matters here because this corpus has cases whose answer
+        // depends on the operand's width -- int32max + 1 is a long, and the same
+        // arithmetic on doubles is not.
+        //
+        // The output keeps the source's extended JSON verbatim, so the file this
+        // writes says what was authored, and `run.js` reconstructs the same
+        // types when it replays it.
         const op = { object: 'collection0', name: 'aggregate', arguments: { pipeline: c.pipeline } };
         try {
-            const got = await coll.aggregate(structuredClone(c.pipeline)).toArray();
+            const got = await coll.aggregate(typed(c.pipeline)).toArray();
             op.expectResult = got;
         } catch (e) {
             // The code, not the message: message text is mongod's to change

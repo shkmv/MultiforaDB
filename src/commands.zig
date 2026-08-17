@@ -8082,6 +8082,39 @@ const OpKind = enum {
     filter,
     map,
     reduce,
+    // The rest of arithmetic, and trigonometry. This family is the *regular*
+    // one for a change -- almost every operator shares code 28765 for a
+    // non-numeric operand and answers null for a null one -- but its **return
+    // types are not**: `$abs`, `$ceil`, `$floor`, `$trunc` and `$round` hand
+    // back the type they were given, while `$sqrt`, `$exp`, the logarithms and
+    // every trigonometric function always answer a double.
+    abs,
+    ceil,
+    floor,
+    trunc,
+    round,
+    sqrt,
+    pow,
+    exp,
+    ln,
+    log,
+    log10,
+    is_number,
+    sin,
+    cos,
+    tan,
+    asin,
+    acos,
+    atan,
+    atan2,
+    sinh,
+    cosh,
+    tanh,
+    asinh,
+    acosh,
+    atanh,
+    degrees_to_radians,
+    radians_to_degrees,
 };
 
 /// Whether this operator takes `{input: ..., ...}` rather than an array of
@@ -8171,6 +8204,33 @@ fn op_kind(name: []const u8) ?OpKind {
         .{ "$filter", OpKind.filter },
         .{ "$map", OpKind.map },
         .{ "$reduce", OpKind.reduce },
+        .{ "$abs", OpKind.abs },
+        .{ "$ceil", OpKind.ceil },
+        .{ "$floor", OpKind.floor },
+        .{ "$trunc", OpKind.trunc },
+        .{ "$round", OpKind.round },
+        .{ "$sqrt", OpKind.sqrt },
+        .{ "$pow", OpKind.pow },
+        .{ "$exp", OpKind.exp },
+        .{ "$ln", OpKind.ln },
+        .{ "$log", OpKind.log },
+        .{ "$log10", OpKind.log10 },
+        .{ "$isNumber", OpKind.is_number },
+        .{ "$sin", OpKind.sin },
+        .{ "$cos", OpKind.cos },
+        .{ "$tan", OpKind.tan },
+        .{ "$asin", OpKind.asin },
+        .{ "$acos", OpKind.acos },
+        .{ "$atan", OpKind.atan },
+        .{ "$atan2", OpKind.atan2 },
+        .{ "$sinh", OpKind.sinh },
+        .{ "$cosh", OpKind.cosh },
+        .{ "$tanh", OpKind.tanh },
+        .{ "$asinh", OpKind.asinh },
+        .{ "$acosh", OpKind.acosh },
+        .{ "$atanh", OpKind.atanh },
+        .{ "$degreesToRadians", OpKind.degrees_to_radians },
+        .{ "$radiansToDegrees", OpKind.radians_to_degrees },
     };
     inline for (table) |e| {
         if (std.mem.eql(u8, name, e[0])) return e[1];
@@ -8207,6 +8267,10 @@ fn op_arity(kind: OpKind) ?usize {
         .size, .is_array, .first_elem, .last_elem, .reverse_array => 1,
         .object_to_array, .array_to_object, .all_elements_true, .any_element_true => 1,
         .array_elem_at, .in_array, .set_difference, .set_is_subset => 2,
+        .abs, .ceil, .floor, .sqrt, .exp, .ln, .log10, .is_number => 1,
+        .sin, .cos, .tan, .asin, .acos, .atan, .sinh, .cosh, .tanh => 1,
+        .asinh, .acosh, .atanh, .degrees_to_radians, .radians_to_degrees => 1,
+        .pow, .log, .atan2 => 2,
         else => null,
     };
 }
@@ -8218,6 +8282,9 @@ fn op_arity(kind: OpKind) ?usize {
 fn op_arity_span(kind: OpKind) ?struct { min: usize, max: usize } {
     return switch (kind) {
         .slice_array, .range => .{ .min = 2, .max = 3 },
+        // `{$round: 2.5}` and `{$round: [2.5, 1]}` are both legal; the bare
+        // form arrives as a one-element `args` from `compile_operator`.
+        .round, .trunc => .{ .min = 1, .max = 2 },
         .index_of_array => .{ .min = 2, .max = 4 },
         else => null,
     };
@@ -9190,6 +9257,21 @@ const EvalCtx = struct {
     /// Null in the paths that predate the string family; those operators only
     /// raise the fixed-sentence errors.
     diag: ?*ExprDiag = null,
+    /// True while evaluating a `$group`'s `_id` or an accumulator argument.
+    ///
+    /// mongod runs those in its **slot-based engine**, which has its own codes
+    /// and its own wording for a *type* error while agreeing exactly on every
+    /// *domain* error. Measured across `$project`, `$match`'s `$expr` and
+    /// `$group`: `{$sqrt: -1}` is 28714 in all three, but `{$abs: "x"}` is 28765
+    /// in the first two and 7157700 in the third -- and the trigonometric
+    /// functions swap the words, "supports only numeric types" where everything
+    /// else says "only supports numeric types".
+    ///
+    /// This is mongod's implementation showing through, and it is reproduced
+    /// rather than smoothed over: a client switching on the code sees both
+    /// numbers from a real server, so a server that answered one of them
+    /// everywhere would be wrong half the time. `see sbe_type_error`.
+    grouped: bool = false,
     /// Variables bound by enclosing operators, innermost last -- so a nested
     /// `$map` shadows the outer `$$this` by being found first when scanned
     /// backwards, which is what mongod does.
@@ -9756,6 +9838,266 @@ fn eval_binder(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     }
 }
 
+/// The code and sentence a *type* error carries inside a `$group`, or null for
+/// an operator whose refusal is the same in every context.
+///
+/// Every entry measured against mongod 8.3.7 in all three contexts. Note what is
+/// *not* here: `$sqrt`'s negative argument, `$ln`'s non-positive one, `$asin`'s
+/// out-of-range one, `$round`'s precision, `$abs` of long-min, `$add`'s two
+/// dates, `$log`'s base. Those are domain errors and they are identical
+/// everywhere -- the split is type-versus-domain, not operator-by-operator.
+fn sbe_type_error(kind: OpKind) ?SbeTypeError {
+    return switch (kind) {
+        // The five arithmetic operators each get a bespoke sentence, and the two
+        // divide-by-zero refusals keep their wording but change their code.
+        .add => .{ .code = 7157723, .text = "only numbers and dates are allowed in an $add expression" },
+        .subtract => .{ .code = 7157720, .text = "Only numbers and dates are allowed in an $subtract expression. To subtract a number from a date, the date must be the first argument." },
+        .multiply => .{ .code = 7157721, .text = "only numbers are allowed in an $multiply expression" },
+        .divide => .{ .code = 7157719, .text = "$divide only supports numeric types" },
+        .mod => .{ .code = 7157718, .text = "$mod only supports numeric types" },
+        // The unary maths keep the classic wording without naming the type.
+        .abs => .{ .code = 7157700, .text = "$abs only supports numeric types" },
+        .ceil => .{ .code = 7157702, .text = "$ceil only supports numeric types" },
+        .floor => .{ .code = 7157703, .text = "$floor only supports numeric types" },
+        .exp => .{ .code = 7157704, .text = "$exp only supports numeric types" },
+        .ln => .{ .code = 7157705, .text = "$ln only supports numeric types" },
+        .log10 => .{ .code = 7157707, .text = "$log10 only supports numeric types" },
+        .sqrt => .{ .code = 7157709, .text = "$sqrt only supports numeric types" },
+        // `$round` and `$trunc` share one code, and it is not in the 71577xx run.
+        .round => .{ .code = 5155300, .text = "$round only supports numeric types" },
+        .trunc => .{ .code = 5155300, .text = "$trunc only supports numeric types" },
+        .pow => .{ .code = 5154200, .text = "$pow only supports numeric types" },
+        // Trigonometry says "supports only", and splits across two codes on a
+        // line nothing in the names explains -- so it is a list, not a rule.
+        .sin, .cos, .tan, .asin, .acos, .acosh, .atanh => .{ .code = 7157802, .text = "supports only numeric types", .lead_with_name = true },
+        .atan, .sinh, .cosh, .tanh, .asinh, .degrees_to_radians, .radians_to_degrees => .{ .code = 7157800, .text = "supports only numeric types", .lead_with_name = true },
+        .atan2 => .{ .code = 7157801, .text = "supports only numeric types", .lead_with_name = true },
+        else => null,
+    };
+}
+
+/// `lead_with_name` because the trigonometric entries hold the *tail* of their
+/// sentence: every one of them reads "<operator> supports only numeric types",
+/// so the shared half is stored once and the name is put in front of it.
+///
+/// This used to be inferred from whether the text began with a `$`, which was
+/// wrong in a way that took the server down: `$add`'s bespoke sentence begins
+/// "only numbers and dates...", so it took the name-leading branch and asked
+/// `math_op_name` for a name it has no entry for -- `unreachable`, which in
+/// ReleaseFast is not a panic but whatever follows it. A flag cannot be
+/// mis-inferred.
+const SbeTypeError = struct { code: i32, text: []const u8, lead_with_name: bool = false };
+
+/// Refuse a type error in whichever engine's terms the caller is standing in.
+/// `classic_code` and the formatted sentence are the `$project` answer; the
+/// `$group` answer comes from the table above.
+fn type_refuse(ec: EvalCtx, kind: OpKind, classic_code: i32, comptime fmt: []const u8, args: anytype) EvalError {
+    if (ec.grouped) {
+        if (sbe_type_error(kind)) |sbe| {
+            if (sbe.lead_with_name) {
+                return expr_refuse(ec, sbe.code, "{s} {s}", .{ math_op_name(kind), sbe.text });
+            }
+            return expr_refuse(ec, sbe.code, "{s}", .{sbe.text});
+        }
+    }
+    return expr_refuse(ec, classic_code, fmt, args);
+}
+
+/// The rest of arithmetic, and trigonometry.
+///
+/// Almost every operator here shares one refusal -- 28765, "$X only supports
+/// numeric types, not Y" -- and answers null for a null or missing operand.
+/// What they do *not* share is the return type, which is the part that had to be
+/// measured: `$abs`, `$ceil`, `$floor`, `$trunc` and `$round` hand back the type
+/// they were given (so `$ceil` of `2.5` is the **double** `3`, not the int `3`),
+/// while everything else answers a double whatever it was handed.
+fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
+    const name = math_op_name(o.kind);
+    const first = try eval_expr(ec, o.args[0]);
+    if (o.kind == .is_number) {
+        return bson.Value{ .bool = if (first) |v| Num.from(v) != null else false };
+    }
+    if (absent_or_null(first)) return bson.Value.null;
+    const a = Num.from(first.?) orelse return type_refuse(ec, o.kind, 28765, "{s} only supports numeric types, not {s}", .{ name, first.?.type_name() });
+
+    switch (o.kind) {
+        .abs => return switch (a) {
+            // `-int32min` does not fit an int32, so it widens rather than
+            // wrapping. `-int64min` has nowhere left to go and is 28680.
+            .int32 => |x| Num.integral(@as(i64, @intCast(@abs(@as(i64, x)))), x != std.math.minInt(i32)).value(),
+            .int64 => |x| if (x == std.math.minInt(i64))
+                expr_refuse(ec, 28680, "can't take $abs of long long min", .{})
+            else
+                bson.Value{ .int64 = @intCast(@abs(x)) },
+            .double => |x| bson.Value{ .double = @abs(x) },
+        },
+        .ceil, .floor => {
+            // An integer is already whole, and comes back untouched *as an
+            // integer*; a double comes back a double even though it is whole.
+            if (a != .double) return a.value();
+            return bson.Value{ .double = if (o.kind == .ceil) @ceil(a.double) else @floor(a.double) };
+        },
+        .round, .trunc => {
+            var place: i64 = 0;
+            if (o.args.len > 1) {
+                const p = try eval_expr(ec, o.args[1]);
+                if (absent_or_null(p)) return bson.Value.null;
+                const pn = Num.from(p.?) orelse return expr_refuse(ec, 16004, "can't convert from BSON type {s} to long", .{p.?.type_name()});
+                place = @intFromFloat(pn.f());
+                // Measured range, and the sentence names the operator -- the
+                // one place in this family where the two share a code (51083)
+                // but not a wording.
+                if (place < -20 or place > 100) {
+                    return expr_refuse(ec, 51083, "cannot apply {s} with precision value {d} value must be in [-20, 100]", .{ name, place });
+                }
+            }
+            if (a != .double and place >= 0) return a.value();
+            const scale = std.math.pow(f64, 10, @floatFromInt(place));
+            const scaled = a.f() * scale;
+            const whole = if (o.kind == .round) round_half_even(scaled) else @trunc(scaled);
+            const out = whole / scale;
+            if (a == .double) return bson.Value{ .double = out };
+            return Num.integral(@intFromFloat(out), a == .int32).value();
+        },
+        .pow => {
+            const e_v = try eval_expr(ec, o.args[1]);
+            if (absent_or_null(e_v)) return bson.Value.null;
+            const b = Num.from(e_v.?) orelse return type_refuse(ec, o.kind, 28763, "$pow's exponent must be numeric, not {s}", .{e_v.?.type_name()});
+            if (a.f() == 0 and b.f() < 0) return expr_refuse(ec, 28764, "$pow cannot take a base of 0 and a negative exponent", .{});
+            // Two integers and a non-negative exponent stay integral, widening
+            // through int64 to a double exactly as multiplication does -- which
+            // is what this is, so it reuses `num_binop` rather than repeating
+            // the rule and drifting from it.
+            if (a != .double and b != .double and b.i() >= 0) {
+                var acc: Num = .{ .int32 = 1 };
+                var k: i64 = 0;
+                const narrow = a == .int32 and b == .int32;
+                while (k < b.i()) : (k += 1) {
+                    acc = num_binop(acc, a, .mul);
+                    if (acc == .double) break;
+                }
+                if (acc != .double) return Num.integral(acc.i(), narrow).value();
+                return bson.Value{ .double = std.math.pow(f64, a.f(), b.f()) };
+            }
+            return bson.Value{ .double = std.math.pow(f64, a.f(), b.f()) };
+        },
+        .sqrt => {
+            if (a.f() < 0) return expr_refuse(ec, 28714, "$sqrt's argument must be greater than or equal to 0", .{});
+            return bson.Value{ .double = @sqrt(a.f()) };
+        },
+        // `@exp` and not `std.math.exp`: measured, the latter answers
+        // 2.7182818284590455 for `{$exp: 1}` where mongod answers
+        // 2.718281828459045 -- one ULP, and one ULP is a different document.
+        .exp => return bson.Value{ .double = @exp(a.f()) },
+        .ln, .log10 => {
+            if (!(a.f() > 0)) {
+                var buf: std.ArrayListUnmanaged(u8) = .empty;
+                bson.render_value(first.?, ec.arena, &buf) catch {};
+                return expr_refuse(
+                    ec,
+                    if (o.kind == .ln) 28766 else 28761,
+                    "{s}'s argument must be a positive number, but is {s}",
+                    .{ name, buf.items },
+                );
+            }
+            return bson.Value{ .double = if (o.kind == .ln) @log(a.f()) else @log10(a.f()) };
+        },
+        .log => {
+            const base_v = try eval_expr(ec, o.args[1]);
+            if (absent_or_null(base_v)) return bson.Value.null;
+            const base = Num.from(base_v.?) orelse return expr_refuse(ec, 28757, "$log's base must be numeric, not {s}", .{base_v.?.type_name()});
+            if (!(a.f() > 0)) {
+                var buf: std.ArrayListUnmanaged(u8) = .empty;
+                bson.render_value(first.?, ec.arena, &buf) catch {};
+                return expr_refuse(ec, 28758, "$log's argument must be a positive number, but is {s}", .{buf.items});
+            }
+            if (!(base.f() > 0) or base.f() == 1) {
+                var buf: std.ArrayListUnmanaged(u8) = .empty;
+                bson.render_value(base_v.?, ec.arena, &buf) catch {};
+                return expr_refuse(ec, 28759, "$log's base must be a positive number not equal to 1, but is {s}", .{buf.items});
+            }
+            return bson.Value{ .double = @log(a.f()) / @log(base.f()) };
+        },
+        .atan2 => {
+            const y_v = try eval_expr(ec, o.args[1]);
+            if (absent_or_null(y_v)) return bson.Value.null;
+            const y = Num.from(y_v.?) orelse return type_refuse(ec, o.kind, 28765, "$atan2 only supports numeric types, not {s}", .{y_v.?.type_name()});
+            return bson.Value{ .double = std.math.atan2(a.f(), y.f()) };
+        },
+        // The bounded inverse functions share one code and one sentence shape,
+        // differing only in the interval they name.
+        .asin, .acos, .atanh, .acosh => {
+            const x = a.f();
+            const ok = switch (o.kind) {
+                .acosh => x >= 1,
+                else => x >= -1 and x <= 1,
+            };
+            if (!ok) {
+                var buf: std.ArrayListUnmanaged(u8) = .empty;
+                bson.render_value(first.?, ec.arena, &buf) catch {};
+                return expr_refuse(ec, 50989, "cannot apply {s} to {s}, value must be in {s}", .{
+                    name,
+                    buf.items,
+                    if (o.kind == .acosh) "[1,inf]" else "[-1,1]",
+                });
+            }
+            return bson.Value{ .double = switch (o.kind) {
+                .asin => std.math.asin(x),
+                .acos => std.math.acos(x),
+                .atanh => std.math.atanh(x),
+                else => std.math.acosh(x),
+            } };
+        },
+        .sin => return bson.Value{ .double = @sin(a.f()) },
+        .cos => return bson.Value{ .double = @cos(a.f()) },
+        .tan => return bson.Value{ .double = @tan(a.f()) },
+        .atan => return bson.Value{ .double = std.math.atan(a.f()) },
+        .sinh => return bson.Value{ .double = std.math.sinh(a.f()) },
+        .cosh => return bson.Value{ .double = std.math.cosh(a.f()) },
+        .tanh => return bson.Value{ .double = std.math.tanh(a.f()) },
+        .asinh => return bson.Value{ .double = std.math.asinh(a.f()) },
+        .degrees_to_radians => return bson.Value{ .double = a.f() * std.math.pi / 180.0 },
+        .radians_to_degrees => return bson.Value{ .double = a.f() * 180.0 / std.math.pi },
+        else => unreachable,
+    }
+}
+
+/// The name each math operator calls itself in a refusal. A table rather than
+/// `@tagName`, because the tags are snake_case house style and the sentences
+/// have to be mongod's exactly.
+fn math_op_name(kind: OpKind) []const u8 {
+    return switch (kind) {
+        .abs => "$abs",
+        .ceil => "$ceil",
+        .floor => "$floor",
+        .trunc => "$trunc",
+        .round => "$round",
+        .sqrt => "$sqrt",
+        .pow => "$pow",
+        .exp => "$exp",
+        .ln => "$ln",
+        .log => "$log",
+        .log10 => "$log10",
+        .is_number => "$isNumber",
+        .sin => "$sin",
+        .cos => "$cos",
+        .tan => "$tan",
+        .asin => "$asin",
+        .acos => "$acos",
+        .atan => "$atan",
+        .atan2 => "$atan2",
+        .sinh => "$sinh",
+        .cosh => "$cosh",
+        .tanh => "$tanh",
+        .asinh => "$asinh",
+        .acosh => "$acosh",
+        .atanh => "$atanh",
+        .degrees_to_radians => "$degreesToRadians",
+        .radians_to_degrees => "$radiansToDegrees",
+        else => unreachable,
+    };
+}
+
 fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     switch (o.kind) {
         .size,
@@ -9782,6 +10124,34 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
         .map,
         .reduce,
         => return eval_array_op(ec, o),
+        .abs,
+        .ceil,
+        .floor,
+        .trunc,
+        .round,
+        .sqrt,
+        .pow,
+        .exp,
+        .ln,
+        .log,
+        .log10,
+        .is_number,
+        .sin,
+        .cos,
+        .tan,
+        .asin,
+        .acos,
+        .atan,
+        .atan2,
+        .sinh,
+        .cosh,
+        .tanh,
+        .asinh,
+        .acosh,
+        .atanh,
+        .degrees_to_radians,
+        .radians_to_degrees,
+        => return eval_math_op(ec, o),
         .literal => return o.args[0].constant,
         .add, .multiply, .subtract, .divide, .mod => return eval_arithmetic(ec, o),
         .eq, .ne, .lt, .lte, .gt, .gte, .cmp => {
@@ -10061,36 +10431,200 @@ fn expr_truthy(v: ?bson.Value) bool {
     };
 }
 
-fn eval_arithmetic(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
-    var acc: f64 = if (o.kind == .multiply) 1 else 0;
-    for (o.args, 0..) |arg, i| {
-        const v = try eval_expr(ec, arg);
-        // Absent or null makes the whole expression null -- not an error, and
-        // not a zero. Measured: `{$add: ["$missing", 1]}` is null.
-        const present = v orelse return bson.Value.null;
-        const x: f64 = switch (present) {
-            .int32 => |n| @floatFromInt(n),
-            .int64 => |n| @floatFromInt(n),
-            .double => |n| n,
-            .null => return bson.Value.null,
-            else => return error.NonNumericArithmetic,
+/// A number as the arithmetic operators carry it.
+///
+/// The three BSON numeric types are a *tower*: int32 widens to int64 widens to
+/// double, and mongod returns the narrowest type that held every operand --
+/// except where the result does not fit, which **widens one more step rather
+/// than failing**. Measured: `int32max + 1` is a *long*, `int64max + 1` is a
+/// *double*, and neither is an error.
+///
+/// This replaced an accumulator that was an `f64` throughout. That was wrong in
+/// two directions at once: `{$divide: [6, 3]}` came back int32 where mongod
+/// answers double, and `{$add: [<two large longs>]}` lost the low bits of a
+/// value both servers can represent exactly.
+///
+/// `decimal128` is deliberately absent. mongod computes with it and lets it
+/// infect the result type; this server stores it as sixteen opaque bytes and has
+/// no arithmetic for it, so a decimal operand is **refused** rather than
+/// silently read as something else. PLAN §6 records the divergence.
+const Num = union(enum) {
+    int32: i32,
+    int64: i64,
+    double: f64,
+
+    fn from(v: bson.Value) ?Num {
+        return switch (v) {
+            .int32 => |x| .{ .int32 = x },
+            .int64 => |x| .{ .int64 = x },
+            .double => |x| .{ .double = x },
+            else => null,
         };
-        switch (o.kind) {
-            .add => acc += x,
-            .multiply => acc *= x,
-            .subtract => acc = if (i == 0) x else acc - x,
-            .divide, .mod => {
-                if (i == 0) {
-                    acc = x;
-                } else {
-                    if (x == 0) return error.DivideByZero;
-                    acc = if (o.kind == .divide) acc / x else @rem(acc, x);
-                }
-            },
-            else => unreachable,
-        }
     }
-    return numeric_value(acc);
+
+    fn f(n: Num) f64 {
+        return switch (n) {
+            .int32 => |x| @floatFromInt(x),
+            .int64 => |x| @floatFromInt(x),
+            .double => |x| x,
+        };
+    }
+
+    fn is_double(n: Num) bool {
+        return n == .double;
+    }
+
+    fn i(n: Num) i64 {
+        return switch (n) {
+            .int32 => |x| x,
+            .int64 => |x| x,
+            .double => unreachable,
+        };
+    }
+
+    fn value(n: Num) bson.Value {
+        return switch (n) {
+            .int32 => |x| .{ .int32 = x },
+            .int64 => |x| .{ .int64 = x },
+            .double => |x| .{ .double = x },
+        };
+    }
+
+    /// An integral result, narrowed to the type the operands justify: int32
+    /// only when both were int32 *and* it still fits, int64 otherwise.
+    fn integral(x: i64, both_narrow: bool) Num {
+        if (both_narrow and x >= std.math.minInt(i32) and x <= std.math.maxInt(i32)) {
+            return .{ .int32 = @intCast(x) };
+        }
+        return .{ .int64 = x };
+    }
+};
+
+const NumOp = enum { add, sub, mul };
+
+fn num_binop(a: Num, b: Num, op: NumOp) Num {
+    if (a.is_double() or b.is_double()) {
+        const x = a.f();
+        const y = b.f();
+        return .{ .double = switch (op) {
+            .add => x + y,
+            .sub => x - y,
+            .mul => x * y,
+        } };
+    }
+    const narrow = a == .int32 and b == .int32;
+    const r = switch (op) {
+        .add => @addWithOverflow(a.i(), b.i()),
+        .sub => @subWithOverflow(a.i(), b.i()),
+        .mul => @mulWithOverflow(a.i(), b.i()),
+    };
+    // Past int64 the answer becomes a double rather than an error -- measured,
+    // and the reason this is not a checked arithmetic error.
+    if (r[1] != 0) return .{ .double = switch (op) {
+        .add => a.f() + b.f(),
+        .sub => a.f() - b.f(),
+        .mul => a.f() * b.f(),
+    } };
+    return Num.integral(r[0], narrow);
+}
+
+/// Half-to-even, which is what `$round` does and what neither `@round` nor a
+/// `+0.5` truncation gives: measured, 3.5 rounds to 4 and **2.5 rounds to 2**.
+fn round_half_even(x: f64) f64 {
+    const down = @floor(x);
+    const frac = x - down;
+    if (frac > 0.5) return down + 1;
+    if (frac < 0.5) return down;
+    return if (@rem(down, 2) == 0) down else down + 1;
+}
+
+fn eval_arithmetic(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
+    // `$add` and `$multiply` are variadic and check each operand as they go;
+    // `$subtract`, `$divide` and `$mod` are binary and name *both* types in
+    // their refusals, so they must read both before judging either.
+    if (o.kind == .add or o.kind == .multiply) {
+        // No operands at all is the identity, not an error: measured, `{$add:
+        // []}` is 0 and `{$multiply: []}` is 1.
+        var acc: Num = if (o.kind == .multiply) .{ .int32 = 1 } else .{ .int32 = 0 };
+        var date: ?i64 = null;
+        for (o.args) |arg| {
+            const v = try eval_expr(ec, arg);
+            const present = v orelse return bson.Value.null;
+            if (present == .null) return bson.Value.null;
+            if (present == .datetime) {
+                if (o.kind == .multiply) return type_refuse(ec, o.kind, 14, "$multiply only supports numeric types, not date", .{});
+                // One date and any number of numbers is a date shifted by their
+                // sum; two dates is 16612 rather than a number twice as large.
+                if (date != null) return expr_refuse(ec, 16612, "only one date allowed in an $add expression", .{});
+                date = present.datetime;
+                continue;
+            }
+            const n = Num.from(present) orelse return type_refuse(
+                ec,
+                o.kind,
+                14,
+                "{s} only supports numeric{s} types, not {s}",
+                .{ if (o.kind == .add) "$add" else "$multiply", if (o.kind == .add) " or date" else "", present.type_name() },
+            );
+            acc = num_binop(acc, n, if (o.kind == .add) .add else .mul);
+        }
+        if (date) |ms| return bson.Value{ .datetime = ms + @as(i64, @intFromFloat(acc.f())) };
+        return acc.value();
+    }
+
+    const a_v = try eval_expr(ec, o.args[0]);
+    const b_v = try eval_expr(ec, o.args[1]);
+    if (a_v == null or b_v == null) return bson.Value.null;
+    const a = a_v.?;
+    const b = b_v.?;
+    if (a == .null or b == .null) return bson.Value.null;
+
+    if (o.kind == .subtract) {
+        // Three legal shapes, and the fourth -- a number minus a date -- is the
+        // one that reads as a mistake. `date - date` is the elapsed
+        // milliseconds as a *long*, which is why it is not run through `Num`.
+        if (a == .datetime and b == .datetime) return bson.Value{ .int64 = a.datetime - b.datetime };
+        if (a == .datetime) {
+            const n = Num.from(b) orelse return subtract_refusal(ec, a, b);
+            return bson.Value{ .datetime = a.datetime - @as(i64, @intFromFloat(n.f())) };
+        }
+        const x = Num.from(a) orelse return subtract_refusal(ec, a, b);
+        const y = Num.from(b) orelse return subtract_refusal(ec, a, b);
+        return num_binop(x, y, .sub).value();
+    }
+
+    const code: i32 = if (o.kind == .divide) 14 else 16611;
+    const x = Num.from(a) orelse return pair_refusal(ec, o.kind, code, a, b);
+    const y = Num.from(b) orelse return pair_refusal(ec, o.kind, code, a, b);
+    if (o.kind == .divide) {
+        // `$divide` is the one arithmetic operator whose answer is **always a
+        // double**, even where the division is exact: measured, `{$divide: [6,
+        // 3]}` is `2.0` and not `2`. The old implementation ran every result
+        // through the accumulator's int-if-integral rule and got this wrong.
+        if (y.f() == 0) return expr_refuse(ec, if (ec.grouped) 4848401 else 2, "can't $divide by zero", .{});
+        return bson.Value{ .double = x.f() / y.f() };
+    }
+    if (y.f() == 0) return expr_refuse(ec, if (ec.grouped) 4848403 else 16610, "can't $mod by zero", .{});
+    if (x.is_double() or y.is_double()) return bson.Value{ .double = @rem(x.f(), y.f()) };
+    // Truncated toward zero, so `-7 % 3` is -1 -- which is what `@rem` gives
+    // and what mongod answers; `@mod` would give 2.
+    return Num.integral(@rem(x.i(), y.i()), x == .int32 and y == .int32).value();
+}
+
+/// `$subtract`'s refusal names both types and reads as a sentence: "can't
+/// $subtract string from int". The order is *operand two from operand one*.
+fn subtract_refusal(ec: EvalCtx, a: bson.Value, b: bson.Value) EvalError {
+    return type_refuse(ec, .subtract, 14, "can't $subtract {s} from {s}", .{ b.type_name(), a.type_name() });
+}
+
+/// `$divide` and `$mod` name both types in a list rather than a sentence, and
+/// they name them even when only one is at fault.
+fn pair_refusal(ec: EvalCtx, kind: OpKind, code: i32, a: bson.Value, b: bson.Value) EvalError {
+    return type_refuse(ec, kind, code, "{s} only supports numeric types, not {s} and {s}", .{
+        if (kind == .divide) "$divide" else "$mod",
+        a.type_name(),
+        b.type_name(),
+    });
 }
 
 /// A running total as MongoDB reports it: an integral value inside int32 range
@@ -10526,7 +11060,10 @@ fn run_group(
     defer walk_arena.deinit();
     var i: usize = 0;
     while (i < src.len()) : (i += 1) {
-        const ec: EvalCtx = .{ .arena = walk_arena.allocator(), .coll = coll, .src = src, .i = i, .diag = &ctx.expr_diag };
+        // `grouped`: this is the one evaluator call inside a `$group`, so it is
+        // the one that answers in the slot-based engine's terms. See
+        // `sbe_type_error` for what that changes and what it does not.
+        const ec: EvalCtx = .{ .arena = walk_arena.allocator(), .coll = coll, .src = src, .i = i, .diag = &ctx.expr_diag, .grouped = true };
         const id_value: bson.Value = (eval_expr(ec, id_class) catch |err| {
             try report_eval(ctx, reply, err);
             return null;
@@ -12373,13 +12910,22 @@ test "every operator that indexes a fixed argument declares its arity" {
     // it is the process: an ordinary `aggregate` from any client killed the
     // server.
     const fixed = [_]OpKind{
-        .literal,           .not,              .subtract,        .divide,
-        .mod,               .cmp,              .eq,              .ne,
-        .lt,                .lte,              .gt,              .gte,
-        .cond,              .size,             .is_array,        .first_elem,
-        .last_elem,         .reverse_array,    .object_to_array, .array_to_object,
-        .all_elements_true, .any_element_true, .array_elem_at,   .in_array,
+        .literal,           .not,              .subtract,           .divide,
+        .mod,               .cmp,              .eq,                 .ne,
+        .lt,                .lte,              .gt,                 .gte,
+        .cond,              .size,             .is_array,           .first_elem,
+        .last_elem,         .reverse_array,    .object_to_array,    .array_to_object,
+        .all_elements_true, .any_element_true, .array_elem_at,      .in_array,
         .set_difference,    .set_is_subset,
+        // The arithmetic and trigonometry family: every one of these reads
+        // `args[0]`, and `$pow`, `$log` and `$atan2` read `args[1]` too.
+           .abs,                .ceil,
+        .floor,             .sqrt,             .exp,                .ln,
+        .log10,             .is_number,        .sin,                .cos,
+        .tan,               .asin,             .acos,               .atan,
+        .sinh,              .cosh,             .tanh,               .asinh,
+        .acosh,             .atanh,            .degrees_to_radians, .radians_to_degrees,
+        .pow,               .log,              .atan2,
     };
     for (fixed) |kind| {
         errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
@@ -12389,11 +12935,13 @@ test "every operator that indexes a fixed argument declares its arity" {
     // `args[2]`/`args[3]` when present, so a *floor* discharges the same debt --
     // and it must be a floor of at least two, which is the part worth pinning:
     // a span with `min = 1` would put `$slice` back where `$eq` was.
-    const spanned = [_]OpKind{ .slice_array, .range, .index_of_array };
+    // `$round` and `$trunc` join them: both read `args[0]` always and `args[1]`
+    // when there is one, so a floor of *one* is what they owe rather than two.
+    const spanned = [_]OpKind{ .slice_array, .range, .index_of_array, .round, .trunc };
     for (spanned) |kind| {
         errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
         const span = op_arity_span(kind) orelse return error.TestUnexpectedResult;
-        try testing.expect(span.min >= 2);
+        try testing.expect(span.min >= 1);
         try testing.expect(op_arity(kind) == null);
     }
     // And the ones that iterate are legitimately variadic, so they must *not*
@@ -12559,6 +13107,167 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
         const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
         try testing.expectEqual(@as(usize, 0), bson.get_pair(cur, "firstBatch").?.array.len);
         try testing.expectEqual(@as(f64, 1), bson.get_pair(reply.pairs.items, "ok").?.double);
+    }
+}
+
+test "arithmetic returns the type its operands justify, and $group refuses in other words" {
+    // Two invariants the corpus cannot hold, for two different reasons.
+    //
+    // **The return type.** The unified test format compares numbers *by value*
+    // -- `run.js`'s `numeric()` widens an Int32, a Long and a Double to one JS
+    // number before comparing -- so a corpus case cannot tell an int32 `3` from
+    // a double `3`. This family's whole difficulty is exactly that distinction:
+    // int + int is an int until it overflows to a long, a long overflows to a
+    // double, `$divide` is *always* a double even when exact, and `$ceil` of a
+    // double is a double. So the types are pinned here, against the BSON tag.
+    //
+    // **The two engines.** mongod runs a `$group`'s expressions in its
+    // slot-based engine, which answers a *type* error with a different code and
+    // different words while agreeing on every *domain* error. Both are asserted
+    // below, because a server that answered one of them everywhere would be
+    // wrong half the time -- and the corpus does hold this one, so this test is
+    // the cheaper place to notice it breaking.
+    //
+    // Mutation check: make `num_binop` compute in f64 throughout and the int
+    // cases fall to double; make `$divide` use `numeric_value` and the exact
+    // division comes back int32; drop `.grouped` from `run_group`'s context and
+    // the last two assertions get the `$project` codes.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try dispatch_insert(&tdb, io, "c", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "i", .value = .{ .int32 = 7 } },
+            .{ .key = "l", .value = .{ .int64 = 7 } },
+            .{ .key = "d", .value = .{ .double = 2.5 } },
+            .{ .key = "s", .value = .{ .string = "x" } },
+        } },
+    });
+
+    const Agg = struct {
+        fn project(c: *Context, expr: bson.Value) !wire.Reply {
+            const pipeline = [_]bson.Value{.{ .doc = &.{.{ .key = "$project", .value = .{ .doc = &.{
+                .{ .key = "r", .value = expr },
+            } } }} }};
+            return run(c, &pipeline);
+        }
+        /// The same expression as a `$group` key, which is where the other
+        /// engine's codes come from.
+        fn grouped(c: *Context, expr: bson.Value) !wire.Reply {
+            const pipeline = [_]bson.Value{.{ .doc = &.{.{ .key = "$group", .value = .{ .doc = &.{
+                .{ .key = "_id", .value = expr },
+            } } }} }};
+            return run(c, &pipeline);
+        }
+        fn run(c: *Context, pipeline: []const bson.Value) !wire.Reply {
+            var msg = try parse_fake_msg("aggregate", .{ .string = "c" }, &.{
+                .{ .key = "pipeline", .value = .{ .array = pipeline } },
+                .{ .key = "cursor", .value = .{ .doc = &.{} } },
+            });
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+        fn value(reply: *const wire.Reply, key: []const u8) bson.Value {
+            const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+            return bson.get_pair(bson.get_pair(cur, "firstBatch").?.array[0].doc, key).?;
+        }
+        fn code(reply: *const wire.Reply) i32 {
+            return bson.get_pair(reply.pairs.items, "code").?.int32;
+        }
+    };
+
+    // Every operand list below is written out as a literal. A helper returning
+    // `&.{ a, b }` from its parameters was the first attempt and it returns a
+    // pointer into its own frame -- the slice dangled, and the first case read
+    // whatever was left there and reported a double.
+    const Case = struct { name: []const u8, expr: bson.Value, want: std.meta.Tag(bson.Value) };
+    const cases = [_]Case{
+        // int and int stay int; past int32 the *same* operator answers a long,
+        // and past int64 a double -- neither is an error.
+        .{ .name = "int + int", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int32 = 7 }, .{ .int32 = 7 } } } }} }, .want = .int32 },
+        .{ .name = "int32 overflow", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int32 = 2147483647 }, .{ .int32 = 1 } } } }} }, .want = .int64 },
+        .{ .name = "int64 overflow", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int64 = 9223372036854775807 }, .{ .int32 = 1 } } } }} }, .want = .double },
+        .{ .name = "int + long", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int32 = 7 }, .{ .int64 = 7 } } } }} }, .want = .int64 },
+        .{ .name = "int + double", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int32 = 7 }, .{ .double = 2.5 } } } }} }, .want = .double },
+        // `$divide` is the exception: always a double, even when it divides
+        // exactly. The old evaluator answered int32 here.
+        .{ .name = "divide exactly", .expr = .{ .doc = &.{.{ .key = "$divide", .value = .{ .array = &.{ .{ .int32 = 6 }, .{ .int32 = 3 } } } }} }, .want = .double },
+        // `$mod` keeps the wider of the two integer types.
+        .{ .name = "mod ints", .expr = .{ .doc = &.{.{ .key = "$mod", .value = .{ .array = &.{ .{ .int32 = 7 }, .{ .int32 = 3 } } } }} }, .want = .int32 },
+        .{ .name = "mod long", .expr = .{ .doc = &.{.{ .key = "$mod", .value = .{ .array = &.{ .{ .int64 = 7 }, .{ .int32 = 3 } } } }} }, .want = .int64 },
+        // The rounding family hands back what it was given, so a whole double
+        // stays a double.
+        .{ .name = "ceil of double", .expr = .{ .doc = &.{.{ .key = "$ceil", .value = .{ .double = 2.5 } }} }, .want = .double },
+        .{ .name = "ceil of int", .expr = .{ .doc = &.{.{ .key = "$ceil", .value = .{ .int32 = 7 } }} }, .want = .int32 },
+        .{ .name = "abs of long", .expr = .{ .doc = &.{.{ .key = "$abs", .value = .{ .int64 = -7 } }} }, .want = .int64 },
+        .{ .name = "abs of int32 min", .expr = .{ .doc = &.{.{ .key = "$abs", .value = .{ .int32 = -2147483648 } }} }, .want = .int64 },
+        // `$pow` follows multiplication's widening, and a negative exponent
+        // leaves the integers behind entirely.
+        .{ .name = "pow ints", .expr = .{ .doc = &.{.{ .key = "$pow", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = 10 } } } }} }, .want = .int32 },
+        .{ .name = "pow past int32", .expr = .{ .doc = &.{.{ .key = "$pow", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = 62 } } } }} }, .want = .int64 },
+        .{ .name = "pow negative exponent", .expr = .{ .doc = &.{.{ .key = "$pow", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = -1 } } } }} }, .want = .double },
+        // Everything transcendental answers a double whatever it was handed.
+        .{ .name = "sqrt of int", .expr = .{ .doc = &.{.{ .key = "$sqrt", .value = .{ .int32 = 16 } }} }, .want = .double },
+        .{ .name = "sin of int", .expr = .{ .doc = &.{.{ .key = "$sin", .value = .{ .int32 = 0 } }} }, .want = .double },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        var reply = try Agg.project(&ctx, c.expr);
+        defer reply.deinit();
+        try testing.expectEqual(c.want, std.meta.activeTag(Agg.value(&reply, "r")));
+    }
+
+    // Three values, not types: the rules a reader would most likely write down
+    // wrongly from memory. `$round` is **half to even**, so 2.5 goes *down*;
+    // `$mod` truncates toward zero, so -7 mod 3 is -1 and not 2; and `$trunc`
+    // with a precision keeps the digits rather than rounding them.
+    {
+        const values = [_]struct { name: []const u8, expr: bson.Value, want: f64 }{
+            .{ .name = "round 2.5 down", .expr = .{ .doc = &.{.{ .key = "$round", .value = .{ .double = 2.5 } }} }, .want = 2 },
+            .{ .name = "round 3.5 up", .expr = .{ .doc = &.{.{ .key = "$round", .value = .{ .double = 3.5 } }} }, .want = 4 },
+            .{ .name = "round -2.5 toward even", .expr = .{ .doc = &.{.{ .key = "$round", .value = .{ .double = -2.5 } }} }, .want = -2 },
+            .{ .name = "trunc keeps digits", .expr = .{ .doc = &.{.{ .key = "$trunc", .value = .{ .array = &.{ .{ .double = 3.14159 }, .{ .int32 = 2 } } } }} }, .want = 3.14 },
+        };
+        for (values) |v| {
+            errdefer std.debug.print("value case: {s}\n", .{v.name});
+            var reply = try Agg.project(&ctx, v.expr);
+            defer reply.deinit();
+            try testing.expectEqual(v.want, Agg.value(&reply, "r").double);
+        }
+        // `$mod` keeps its int32 type, so it is read as one.
+        var reply = try Agg.project(&ctx, .{ .doc = &.{.{ .key = "$mod", .value = .{ .array = &.{ .{ .int32 = -7 }, .{ .int32 = 3 } } } }} });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, -1), Agg.value(&reply, "r").int32);
+    }
+
+    // A type error in a `$project` and the same one in a `$group`: two codes.
+    {
+        const bad_add = bson.Value{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .string = "x" }, .{ .int32 = 1 } } } }} };
+        var a = try Agg.project(&ctx, bad_add);
+        defer a.deinit();
+        try testing.expectEqual(@as(i32, 14), Agg.code(&a));
+        var b = try Agg.grouped(&ctx, bad_add);
+        defer b.deinit();
+        try testing.expectEqual(@as(i32, 7157723), Agg.code(&b));
+    }
+    // ...and a *domain* error, which is the same number in both. This pair is
+    // the whole reason the table is per-operator and not a blanket rule.
+    {
+        const bad_sqrt = bson.Value{ .doc = &.{.{ .key = "$sqrt", .value = .{ .int32 = -1 } }} };
+        var a = try Agg.project(&ctx, bad_sqrt);
+        defer a.deinit();
+        try testing.expectEqual(@as(i32, 28714), Agg.code(&a));
+        var b = try Agg.grouped(&ctx, bad_sqrt);
+        defer b.deinit();
+        try testing.expectEqual(@as(i32, 28714), Agg.code(&b));
     }
 }
 

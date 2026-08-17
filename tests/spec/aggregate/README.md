@@ -66,6 +66,7 @@ group-accumulators.json   19 pass    0 fail   0 skip
 expressions.json          27 pass    0 fail   0 skip
 document-stages.json      24 pass    0 fail   0 skip
 array-expressions.json   194 pass    0 fail   0 skip
+arithmetic.json          142 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -75,7 +76,21 @@ anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
 1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at 0 pass / 24 fail and is green. The whole
-corpus is: 264 cases, every answer byte-identical to mongod 8.3.7.
+corpus is: 417 cases, every answer byte-identical to mongod 8.3.7.
+
+`arithmetic.json` covers the arithmetic and trigonometry family, and about half
+its cases exist for the *return type* rather than the value -- int + int is an
+int until it overflows to a long, `$divide` is always a double even when exact,
+and `$ceil` of a double is a double. Be aware of what this corpus cannot check:
+the unified format compares numbers **by value**, so an int32 `3` passes against
+a recorded double `3`. The return types are pinned by a unit test in
+`src/commands.zig` instead, and PLAN §6 says why.
+
+Recording this file is also what found that the recorder could not express a
+numeric type at all — it read sources with plain `JSON.parse` and wrote results
+with plain `JSON.stringify`. Both now go through extended JSON with
+`relaxed: false`, the client keeps BSON wrappers, and re-recording corrected
+three expectations that had been written as longs when they were doubles.
 
 `array-expressions.json` is the largest single file here and the newest: the
 twenty-three array operators, **87 of its 194 cases refusals**. It is that
