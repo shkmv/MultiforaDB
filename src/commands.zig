@@ -2162,7 +2162,7 @@ fn cmd_transaction_control(ctx: *Context, msg: *wire.Message, reply: *wire.Reply
 /// `buildInfo` reply saying *which build of this database* answered, which a
 /// bug report needs and a release needs more. Kept in step with
 /// `build.zig.zon` by hand -- there is one caller and one place to change.
-pub const multifora_version = "0.0.1";
+pub const multifora_version = "0.0.2";
 
 fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("version", .{ .string = "4.4.0" });

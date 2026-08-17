@@ -427,7 +427,11 @@ export fn mfdb_version() [*:0]const u8 {
     return version;
 }
 
-const version: [*:0]const u8 = "0.0.1";
+/// Derived, not repeated. This was a second `"0.0.1"` literal, and the release
+/// gate that checks the version sites knew nothing about it -- so `mfdb_version`
+/// would have kept answering 0.0.1 out of a 0.0.2 library, which is exactly the
+/// question a host asks it in order to refuse a mismatch.
+const version: [*:0]const u8 = commands.multifora_version;
 
 comptime {
     // The handle is an `int32` in the header and an index into `instances`
