@@ -1,0 +1,240 @@
+# Changelog
+
+Notable changes per release. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are
+[semantic](https://semver.org/), with the caveat that everything below 0.1.0
+carried no compatibility promise of any kind.
+
+Two version numbers are deliberately different things and are easy to confuse:
+the entries here track the **library/server version** (`--version`,
+`mfdb_version`, `build.zig.zon`). The **MongoDB version reported on the wire**
+is `4.4.0` and does not move with them — it is what makes a driver skip
+features this engine does not implement, and `buildInfo` answers it.
+
+## [Unreleased]
+
+Work toward v0.1.0, the first version intended to be deployed. PLAN §3 records
+what the bar is and what it contains.
+
+### Security
+- **A connection ceiling.** `--max-connections` (default 1024). The server
+  spent a thread per connection with no bound at all, so an unauthenticated
+  peer could open them until the process died. Past the ceiling a connection
+  is accepted and closed with no reply, which is what mongod does at
+  `maxIncomingConnections`. `docs/TIGER_STYLE.md` has required this since
+  before the server was written — "put a limit on everything".
+- **A handshake timeout.** `--handshake-timeout-ms` (default 30000). A peer
+  that connects and never sends a message is closed. It times the *handshake*,
+  not the connection: every driver keeps authenticated sockets open and idle
+  for minutes, and reaping those would break ordinary clients to stop a
+  hypothetical one. The clock stops at the first complete message and never
+  restarts.
+- **The server refuses to start with `--auth`, no users, and a network bind.**
+  In that state the first client may create the first account without
+  credentials — a concession that is meant to be localhost-only, and that
+  stops being one as soon as a proxy fronts the server and every peer appears
+  to arrive from 127.0.0.1.
+- **Abandoned transactions are aborted after 60 seconds**, matching mongod's
+  `transactionLifetimeLimitSeconds`. An open transaction pins a snapshot, and a
+  pinned snapshot stops the engine reclaiming space any version it might read
+  lives in — measured at 2000 documents rewritten eight times, +66.9 MB with
+  one transaction open against +9.6 MB with none. A client that opened one and
+  went away therefore cost disk for the session's whole 30-minute life. The
+  transaction is aborted rather than the session reaped, so a client that comes
+  back is told the transaction was aborted (251) instead of being told it never
+  existed.
+- **Idle sessions are reaped.** `session.Table.sweep` had existed since M4.5
+  and was called by nothing outside its own tests, so a session table only ever
+  grew for the life of the process. It now rides the cursor monitor's tick.
+- `mfdb_sweep_sessions` in the C API, because a library handle has no timer
+  fiber and an embedded host had no way to end an abandoned transaction at all.
+- **The first-user exception is restricted to loopback.** With `--auth` and an
+  empty user table, `createUser` is allowed without authenticating, or there
+  would be no way to create the first account. That exception applied from any
+  address, so a server started `--auth --bind 0.0.0.0` handed its first admin
+  account to whichever client on the network connected first. mongod calls the
+  same rule the *localhost* exception; this had implemented every part of it
+  except the localhost.
+
+### Added
+- **`currentOp` and `killOp`.** A running query could not be seen or stopped;
+  now `currentOp` names it — opid, operation type, namespace, running time,
+  connection and client address — and `killOp` ends it, with the victim
+  answering `Interrupted` (11601), "operation was interrupted". Every shape and
+  refusal measured against mongod 8.3.7 side by side: Unauthorized (13) outside
+  the `admin` database, NoSuchKey (4) with no `op` field, TypeMismatch (14) for
+  a non-numeric one, and `ok` with "attempting to kill op" for an id matching
+  nothing, which is what mongod answers and why the word is *attempting*.
+
+  The row is short on purpose. mongod's carries about thirty-five fields and
+  most describe machinery this engine does not have — `numYields` on an engine
+  that does not yield, `lockStats` for a lock model that is not mongod's.
+  Sending those as zeros is the silent wrong answer amendment A6 exists to
+  remove, so they are absent instead.
+
+  `opid` is an int32, as mongod's is. A first cut used a 51-bit nonce and
+  produced ids above 2^53, which every JavaScript tool can print and none can
+  round-trip.
+- **`maxTimeMS` is honoured.** It had been accepted and thrown away — the field
+  appeared in `src/` exactly once, in an unrelated comment — so a client asking
+  for a one-second bound got no bound at all. An operation past its budget now
+  answers `MaxTimeMSExpired` (50), "operation exceeded time limit", and a bad
+  value is refused with the code mongod gives it: BadValue for a negative or an
+  over-`int32` one, TypeMismatch for a string or a bool, FailedToParse for a
+  non-integral double. `0` and `null` mean "no limit", as they do there. Every
+  one of those measured against mongod 8.3.7 side by side rather than recalled.
+
+  Checked in the scan loop every read command shares, in the cursor batch fill
+  and its skip loops, in the update and delete apply passes, in `distinct`, in
+  a transaction's view, at aggregation stage boundaries, and inside `$group`
+  and both of `$lookup`'s nested loops — the last being the pipeline's worst
+  case, since it uses no index on the foreign side.
+- **A documented deployment model, in place of TLS.** There is still no
+  transport encryption; the supported shape is a TLS-terminating gateway in
+  front with this process on loopback or a private network — the same
+  architecture TigerBeetle documents, which also ships without TLS and puts it
+  on a roadmap. A non-loopback bind now warns at startup, naming what crosses
+  in clear. `README.md` has the topology and PLAN records why in-process TLS
+  was deferred: the only pure-Zig candidate needs Zig 0.17-dev and has no tags,
+  it would be the project's first external dependency, and it would put
+  github.com on `install.sh --build-from-source`'s path.
+- **A clean shutdown.** SIGTERM and SIGINT are handled: the server logs, waits
+  up to `--drain-ms` (default 10s) for open connections, checkpoints, and
+  exits. It had no signal handler at all, so `systemctl stop` was an abrupt
+  stop — which recovery survives, the log being a write-ahead log, but which
+  made every ordinary restart pay a full replay. Measured: a 1.35 MB log became
+  16 bytes across a SIGTERM, and all 40,000 documents were there afterwards.
+
+  It drains **operations, not connections** — a distinction that cost a
+  regression to learn. The first version waited for open connections to reach
+  zero, which never happens under an ordinary client: every driver keeps a pool
+  of authenticated sockets open and idle, so the drain sat out its whole
+  deadline on a healthy server. `e2e6.js` caught it, its own five-second
+  patience being shorter than the ten-second drain, and the harness moved on
+  while the old process still held the database.
+
+  What it does *not* do is interrupt work in flight: an in-flight command is
+  waited for and, past the deadline, abandoned. That is safe rather than merely
+  tolerable — an acknowledged write is already fsynced before its reply, so the
+  checkpoint buys a short replay, not durability.
+
+  Deliberately **not** added: a `shutdown` command. Until authorization exists
+  (PLAN P2), a wire command that stops the database is one any connected client
+  could send.
+- **A config file.** `--config <path>`, holding the same flags one per line
+  with `#` comments; the command line overrides it. It is parsed by the
+  argument parser rather than a second one, so a new flag is a new config key
+  for free and the two spellings cannot drift.
+- **Structured logging.** `--log-level` (debug/info/warn/error) and
+  `--log-file`, over `std.log` so an embedder can install its own `logFn`.
+  Every message used to be an unlevelled, untimestamped `std.debug.print` to
+  stderr — a routine startup note and a corruption warning looked identical and
+  neither could be correlated with anything. Per-connection protocol errors are
+  `debug` now, so one malformed client cannot fill a log at the default level.
+  The log file is opened `O_APPEND`, which is what keeps a line intact when
+  `logrotate --copytruncate` moves it.
+- **A deployment story**: `deploy/multiforadb.service`,
+  `deploy/vc.codelab.multiforadb.plist`, `deploy/Dockerfile`, and a "How to
+  deploy it" section in the README. The plist is lint-clean; the unit and the
+  Dockerfile were written on a machine with neither systemd nor Docker and are
+  **unverified**, which is said here rather than discovered later.
+- **A backup procedure, measured rather than asserted.** Stop the server and
+  copy both files, or use `mongodump`. Copying the files of a *running* server
+  is not a backup and the README shows why: a log copied six seconds before its
+  data file produced a database that opened without an error and was missing
+  98,306 documents from the middle of its id range.
+- **CI** (`.gitea/workflows/ci.yml`), running what a person runs by hand in the
+  same order. Whether it executes depends on a registered Gitea Actions runner,
+  which could not be verified from outside the host.
+- **Release signing.** `tools/release.sh` signs `SHA256SUMS` with minisign or
+  gpg and **refuses to publish unsigned** unless `--unsigned` is passed;
+  `install.sh` verifies when a public key is configured and says plainly when
+  it cannot. The gap was named "the largest" in the distribution review and had
+  outlived two releases.
+- `LICENSE` — MIT. The first two releases shipped tarballs with no terms at
+  all; `tools/release.sh` now refuses to build without it rather than copying
+  it when it happens to exist.
+- `SECURITY.md` — where to report a vulnerability, and the current limits that
+  are documented gaps rather than findings.
+- This changelog.
+- The server learns its peer's address, via `getpeername` on the accepted
+  socket. It is what the loopback check above tests, and it is also what
+  `whatsmyuri` now answers.
+
+### Fixed
+- **`getCmdLineOpts` reported a hardcoded `dbpath` and `port`** whatever was
+  passed — to the one command a person runs when they want to know how a
+  running server was configured. It now reports the real argv and mongod's
+  nested `parsed` shape (`net.bindIp`, `net.port`, `storage.dbPath`, and
+  `security`/`replication` when they apply). With no command line at all — the
+  C API, wasm — the answer is empty rather than invented.
+- **A format mismatch and a corrupt data file answered the same bare error.**
+  Only one of them has a remedy, and the startup message now names it. The
+  `DatabaseMismatch` message explicitly warns *against* deleting the `.data` to
+  force a replay: a checkpoint truncates the log, so below the last watermark
+  the data file is the only copy.
+- **`serverStatus.connections.current` counted connections ever accepted**, not
+  connections open now, so it only ever rose. A tool watching it for a leak
+  found one on every healthy server, and one watching for saturation never saw
+  a recovery. It is now the live count, with `available` beside it and the
+  monotonic figure kept under the name that means it, `totalCreated`.
+- `whatsmyuri` answered a hardcoded `127.0.0.1:0` to every client on every
+  connection.
+- The comment on `bson.max_nesting_depth` still described the 200-level guess
+  the bound was first written under, three commits after `22ab473` replaced it
+  with a measured 181 (which puts the boundary at mongod's own 178). The
+  README repeated the stale number and its stale reasoning. The constant was
+  correct throughout; only the documentation was wrong.
+
+## [0.0.2] — 2026-08-17
+
+A release-engineering patch, not a feature slice.
+
+### Fixed
+- `Engine.open`'s failures reached the user as a bare error name. `--db
+  ~/multifora/data.log` with no `~/multifora` answered `error: FileNotFound`,
+  naming neither the path nor the missing directory — on the very command
+  `install.sh` prints. The server still does not create the parent directory
+  (mongod does not create its `dbpath` either, and silently building a tree for
+  a mistyped path is how a database ends up somewhere nobody meant), so the
+  message carries the remedy instead.
+- The C API held a second version literal the release gate could not see:
+  `mfdb_version` returned a hardcoded `"0.0.1"` independently of
+  `build.zig.zon` and `src/commands.zig`. It is derived from the same constant
+  now, so the three-way gate in `tools/release.sh` covers it.
+
+## [0.0.1] — 2026-08-17
+
+First published build. Milestones M0–M9 and the C API row were already closed
+at this point; the release itself was about distribution, not the engine.
+
+### Added
+- `install.sh` — installer and updater. Downloads one prebuilt binary, verifies
+  it against the release's `SHA256SUMS`, keeps versions side by side under
+  `~/.multiforadb/versions/` and activates one with an atomically renamed
+  symlink. `--build-from-source` fetches a pinned Zig 0.16.0 and builds
+  instead. Verification runs on the staged binary *before* the link moves.
+- `install.ps1` — a refusal pointing at WSL2. There is no Windows build:
+  `src/pager.zig` selects an mmap backing for every non-wasm target and Windows
+  has no `mmap`/`munmap`/`msync`, so it is a compile failure rather than a
+  packaging gap.
+- `tools/release.sh` — cross-compiles `x86_64-linux-musl`,
+  `aarch64-linux-musl`, `aarch64-macos` and `x86_64-macos` from one host,
+  writes `SHA256SUMS`, and publishes to Gitea via `tea` (preferred — no
+  credential passes through the script) or `GITEA_TOKEN`. Refuses to build
+  unless `build.zig.zon`, `src/commands.zig` and the git tag agree on the
+  version.
+- `multiforadb --version`, answered before `Engine.open` so that asking does
+  not create a database in the current directory. Its output shape is a
+  contract: `install.sh` reads field 2.
+
+### Known gaps at this release
+Stated because a checksum in an installer reads as more assurance than it is:
+`SHA256SUMS` detects a corrupted or truncated transfer and is **not** a
+signature — it comes from the same host as the tarballs. No release signing, no
+service unit, no LICENSE, and the installer's Linux paths had never been
+executed on Linux.
+
+[Unreleased]: https://git.codelab.vc/dev/MultiforaDB/compare/v0.0.2...main
+[0.0.2]: https://git.codelab.vc/dev/MultiforaDB/releases/tag/v0.0.2
+[0.0.1]: https://git.codelab.vc/dev/MultiforaDB/releases/tag/v0.0.1

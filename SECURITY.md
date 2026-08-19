@@ -1,0 +1,79 @@
+# Security
+
+## Reporting a vulnerability
+
+Email **dev@shakhmatov.com** with `MultiforaDB security` in the
+subject. Please do not open a public issue on the Gitea repository for a
+vulnerability report.
+
+Include what you need to make the problem reproducible: the version
+(`multiforadb --version`), the command or wire traffic that triggers it, and
+what you expected instead. A proof of concept helps and is not required.
+
+Expect an acknowledgement within a week. This is a small project with no
+security team and no bug bounty; what it offers in return is a straight answer
+about whether something is a bug or a documented limit, and credit in the
+changelog if you want it.
+
+## Supported versions
+
+Only the latest release. There are no backported security fixes below it.
+
+## What is in scope
+
+The engine, the wire protocol, the C API, and the installer. In particular:
+crashes or memory-safety failures reachable from a client, a query that reads
+or writes data the caller should not reach, anything that makes an
+acknowledged write disappear, and anything in `install.sh` that could execute
+or install unintended bytes.
+
+## What is a known limit rather than a vulnerability
+
+**These are documented gaps, not findings.** Reporting them is welcome as a
+nudge on priority, but they are already recorded — see `README.md`'s
+"Not (yet) implemented" and `PLAN.md` §3 phase two.
+
+- **There is no transport encryption.** Every document and every query crosses
+  the wire in clear. Said precisely, because the imprecise version is easy to
+  repeat and gets the risk wrong in both directions: SCRAM *authentication*
+  does not send the password — it sends a proof, and an eavesdropper gets the
+  salt, the iteration count and that proof, which is an offline dictionary
+  attack rather than a handed-over credential. What does cross in clear is the
+  `pwd` field of `createUser`, and all of the data. This is `PLAN.md`'s P1 row.
+  Until it lands, the supported deployment is TLS terminated by a gateway in
+  front, with the server on loopback or a private network — the default bind is
+  `127.0.0.1` for this reason.
+- **There is no authorization.** Authentication works (`--auth`,
+  SCRAM-SHA-256), but roles are refused rather than stored unenforced, so every
+  authenticated client can do everything. This is the P2 row.
+- **A kill is cooperative, so a few things cannot be interrupted.** `killOp`
+  sets a flag the operation notices at its next check. That reaches every loop
+  that can run long, but not an operation blocked waiting for a lock, and not
+  one inside a sort — those run to completion whatever `killOp` says.
+- **Authentication is off by default.** With `--auth` set and an empty user
+  table, a client may create the first user without authenticating — otherwise
+  there would be no way to create one. That exception is restricted to the
+  loopback interface, as mongod's is.
+- **Credentials are stored unencrypted in the log file** and the server
+  enforces no permissions on it. Protect the data directory with filesystem
+  permissions.
+- **Release signing is available but only as strong as the key you have.**
+  `tools/release.sh` signs `SHA256SUMS` (minisign preferred, gpg as a
+  fallback) and now *refuses* to publish unsigned unless `--unsigned` is
+  passed. `install.sh` verifies when a public key is configured:
+
+  ```sh
+  MULTIFORADB_MINISIGN_PUBKEY='RWQ...' sh install.sh   # or MULTIFORADB_GPG_KEY=<id>
+  ```
+
+  With no key configured the installer says so and installs anyway on the
+  checksum alone — which detects a corrupted transfer and not a compromised
+  forge. Getting the public key from somewhere other than the release host is
+  the whole point; a key shipped inside a script that host serves proves
+  nothing.
+- **Data pages are not checksummed.** The file header and both watermark slots
+  are hashed; B+tree node pages and the document slab are not, so corruption
+  inside a data extent is not detected on read.
+
+Each of these is being worked. What would make any of them a *report* rather
+than a limit is a way to reach further than the description above admits.

@@ -705,7 +705,7 @@ there — the advertisement stands.*
 | # | Milestone | Scope | Gate |
 |---|---|---|---|
 | P0 | **The advertisement, decided** | **Answered: the advertisement stands, and everything it implies that a set of one can deliver is delivered rather than qualified.** See amendment A9 for the reasoning and for what the answer made obligatory — `replSetGetStatus`/`replSetGetConfig` implemented, `local.oplog.rs` refused instead of read as empty, and `--repl-set ""` gating the set-only surface the way a standalone mongod gates it. **The row is closed** | the decision, recorded as amendment A9 with the measurements behind it; the enforcement carried by a mutation-checked test |
-| P1 | **TLS** | The smallest of the three and a precondition for the other two being worth anything: today every credential, every document and every query crosses the wire in clear. `src/auth.zig` already records the consequence — SCRAM's channel binding (`p=`) cannot be offered without it, so the strongest SCRAM mode is unreachable. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, the same e2e matrix over TLS, and `saslSupportedMechs` offering the channel-binding mode |
+| P1 | **TLS** | **Deferred, with the deployment model documented in its place — see the v0.1.0 row below.** Two claims in this row's original text were wrong and are corrected there: "every credential crosses the wire in clear" (SCRAM sends a proof, not a password; `createUser`'s `pwd` is the one credential that does), and the gate's demand for channel binding (mongod offers no `SCRAM-SHA-256-PLUS` at all, so `src/auth.zig:232-237` refusing `p=` is already parity, not a gap). What remains true and is the reason the row stays open: every document and every query crosses in clear. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, and the same e2e matrix over TLS. The channel-binding clause is **struck**: it asked for a mechanism the reference does not implement |
 | P2 | **Authorization** | M7 built authentication and refused roles rather than storing ones it would not enforce, which was right and leaves the hole: any authenticated client can do anything. Needs a role model (built-in roles first: `read`, `readWrite`, `dbAdmin`, `userAdmin`, `root`), storage beside the user record, and a check in the dispatch — the one place that already sees every command and its namespace | a corpus recorded from mongod: each built-in role against each command, asserting the *code* a refused one answers (13 `Unauthorized`) and that a permitted one is unchanged |
 | P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator, and the tail has been counted and then closed family by family: **117 of mongod's 154 expression operators and 24 of its 39 stages**, up from 19 and 19 — the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`. §6 records what measuring settled in each, and it was not small: the arithmetic operators had been accumulating in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and **every `$expr` refusal inside a `$match` answered "internal error"**. What is left: `$graphLookup`, `$setWindowFields`, `$redact`, `$documents`, `$densify`/`$fill`, `$geoNear` (which wants geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names a single node has no meaning for | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern — `tests/spec/aggregate/` is **840 cases, 0 fail**, from 70 |
 | P4 | **Replication** | The largest row this plan has ever carried, and it is not a feature but an architecture: an oplog (which this engine does not have — its log is a WAL, and §6's change-stream review already established that a feed cannot be rebuilt from it), secondaries, initial sync, elections, read preference routing, and a write concern that can actually wait for `w: 2`. Everything M4.5 built — the cluster clock, retryable writes, transactions — was shaped for this and currently runs against a set of one | the upstream suites that need `configureFailPoint` and a real topology: 31 of the 35 retryable-write files, the transaction files that step down a primary, and a `--topology replicaset` runner |
@@ -727,6 +727,227 @@ about the "safe to run" part. §6 keeps them.
 Cross-cutting in every milestone: **error-code parity** with MongoDB for
 the commands touched (the spec tests assert codes), scorecard + benchmark
 results committed.
+
+### v0.1.0 — the release bar, and what the version number is for
+
+*Decided 2026-08-17, when the question "what besides TLS does v0.1.0 need"
+turned out to have no document to answer it from.*
+
+**The finding that came first: v0.1.0 was not defined anywhere.** Every
+occurrence of `0.1.0` in this repository is a placeholder in an example —
+`install.sh`'s `--version 0.1.0` usage line, `AGENTS.md`'s
+`tools/release.sh 0.1.0`, the symlink illustration in
+`docs/DISTRIBUTION_DESIGN_REVIEW.md` §5. Nothing said what the version would
+contain. Version numbers had been running as release-engineering patches
+(0.0.1 shipped the installer, 0.0.2 fixed an error message and a stray
+literal) on a track entirely separate from M0–M9 and P0–P4, and nothing tied
+the two together. So the number could not mean anything to a reader, and this
+section exists to give it a meaning before it is published.
+
+**The bar: v0.1.0 is the first version that may be deployed.** Not
+feature-complete against mongod — the compatibility rows measure that
+separately and will keep moving for a long time. Deployable: a server that can
+be bound to something other than loopback and left running, by someone who is
+not its author. That is this phase's own stated subject, "the safe to run
+part", so the bar is the phase's, applied to a version number.
+
+**Why the bar is not "TLS".** Because the compatibility work measured one
+thing — *does this server answer what mongod answers* — and answered it well,
+which makes it easy to mistake for readiness. Audited against the deployment
+bar instead, TLS is roughly a sixth of the work, and three of the gaps beside
+it each block a network deployment on their own:
+
+- **P2, authorization, is not a refinement of P1 — it is half the point.**
+  M7 refused roles rather than storing ones it would not enforce, which was
+  right, and leaves every authenticated client root. TLS without it secures
+  the channel to a server where the distinction between users does not exist.
+- **One client can wedge the server, and nobody can see it or stop it.**
+  `server.zig`'s accept loop takes `async_limit = .unlimited` — deliberately,
+  for a reason its comment records, and with no cap the consequence is a
+  thread per connection and no bound on connections. There are no socket
+  timeouts, so a connection that sends nothing holds a thread forever.
+  `maxTimeMS` is accepted and ignored. There is no `currentOp` and no
+  `killOp`. Each of those is reachable *before* authentication.
+- **There is no way to take a backup.** D6.6 named a `backup` command as a
+  thing the layout must not block, and it was never built. D6.6 also records
+  why the absence is not neutral: *raw file copies are not consistent while
+  the checkpoint lags*. So the obvious procedure is quietly wrong, and the
+  README does not mention backups at all.
+
+**And the class of bug this project already has a rule for, found in its own
+operational surface.** Amendment A6 says an unimplemented construct is refused
+rather than answered with a plausible-looking nothing, and it has been applied
+to collation, to the aggregation accumulators, to `let`, to
+`readConcern`/`writeConcern`, to `local.oplog.rs`. It has never been applied to
+the commands an *operator* asks. `getCmdLineOpts` answers a hardcoded
+`dbpath: "multiforadb.log"` and `port: 27017` whatever was passed.
+`serverStatus` answers a hardcoded `host` and a `connections.current` that is
+the monotonic connection counter rather than the live count, so it only ever
+rises. `hint`, `allowDiskUse`, `comment` and `bypassDocumentValidation` are
+accepted and dropped — appearing nowhere in `src/` at all. These are the same
+lie the milestones spent themselves removing, told to whoever is holding the
+pager at 3am, and v0.1.0 is where they stop.
+
+**What is in, grouped by what it buys rather than by subsystem.** The full
+breakdown, with file references and the gate each owes, is the working
+document; the rows are: LICENSE and the release hygiene around it; P1 TLS;
+P2 authorization; the peer address the server never learned; connection caps,
+socket timeouts, `maxTimeMS`, `currentOp`/`killOp`; a signal handler and a
+clean shutdown, which the server has never had; structured logging in place of
+108 `std.debug.print` calls; the honest operational answers above; a backup
+procedure; and a written statement about on-disk format compatibility.
+
+**Done so far, and two of them cost a correction each.** The connection ceiling
+and the handshake timeout (`--max-connections`, `--handshake-timeout-ms`); the
+live connection gauge, which fixed `serverStatus.connections.current` reporting
+the monotonic total; the abandoned-transaction abort and the idle-session reap,
+the latter calling a `sweep` that had existed since M4.5 with no production
+caller at all; the refusal to start with `--auth`, no users, and a network bind;
+and `maxTimeMS`, honoured across sixteen sites with every refusal code measured
+against mongod 8.3.7 side by side.
+
+Two things that argument got wrong, recorded because the reason is the useful
+part. **The ceiling cannot go on `async_limit`**: past it `groupAsync` runs the
+handler inline on the accept fiber, and an inline task is additionally invisible
+to the group and not cancelable at all, so the bound would have cost more than
+it bought. And **`SO_RCVTIMEO` is unusable** with `std.Io`, which treats the
+`EAGAIN` it produces as a programmer bug and panics in Debug — the idle reaper
+is a fiber calling `shutdown(2)` instead. A third: the plan predicted the pinned
+scorecard would move once `maxTimeMS` stopped being ignored. It did not move, by
+a single byte, because the runner rewrites `maxTimeMS` from CSOT `timeoutMS` and
+§6 already records that as the one assertion it declines to make.
+
+**Two of those are done, and the smaller one was hiding the larger.**
+`client_desc` was the literal `"127.0.0.1:0"` on every connection, which made
+`whatsmyuri` answer a fixed string — a cosmetic bug, and the reason a real one
+could not be seen. mongod's first-user exception is the *localhost* exception:
+with `--auth` and an empty user table, `createUser` is allowed without
+credentials, from loopback and nowhere else. This server had implemented every
+part of that except the localhost, because the dispatch had no address to test
+— so `--auth --bind 0.0.0.0` gave its first admin account to whichever client
+on the network connected first. `server.zig` now calls `getpeername` on the
+accepted socket (a `std.posix` reach against the house style, with the same
+"there is no `std.Io` way to ask" justification `pager.zig` records for its
+own), and dispatch tests `ctx.client_is_loopback`. Loopback is the whole of
+`127.0.0.0/8`, `::1`, and the v4-mapped form a dual-stack listener sees; a
+`getpeername` that fails is *not* loopback, so an unidentifiable peer gets no
+privileges. Covered by a unit test that asserts the refusal, the loopback
+success, and that the exception is spent once a user exists — mutation-checked
+by deleting the conjunct, which turns the first assertion from 13 to null.
+
+**That last one is a decision, not a task, and it is the one most likely to be
+skipped.** `pager.zig` checks its format byte for strict equality and answers
+`InvalidDataFile` otherwise — the same error as corruption, through an
+`open_failed` path that only knows how to explain `FileNotFound`. There is no
+migration tool and no dump/restore, so the first format bump strands every
+database written before it. Below 0.1.0 that was fine because nothing was
+promised. At 0.1.0 it has to be one of: the format is stable from here, or
+there is an upgrade path, or the release says in plain words that it is
+neither. Saying nothing is the option that is not available, because a version
+number that reads as a commitment is itself a claim.
+
+**What is explicitly out, named so it does not resurface as a surprise.**
+P4 replication (larger than M0–M9 together, and A9 recorded that the
+advertisement does not depend on it). Windows (§6's one remaining `(open)`
+row; a compile failure, not a packaging gap). P3's tail. `explain`, which is
+not implemented and — alone among the gaps — is not even listed in the
+README's own "Not (yet) implemented". `collMod`, tailable cursors, ICU
+collation, geo/text/wildcard indexes, snappy and zstd, a query profiler. And
+per-page data checksums: the header and both watermark slots are hashed,
+B+tree pages and the document slab are not, so corruption inside an extent is
+undetected — a real gap, recorded here rather than fixed here.
+
+### The TLS decision: a gateway, and why the objections to it did not hold
+
+*Decided 2026-08-18, after being asked how TigerBeetle solves the same problem.*
+
+**TigerBeetle does not solve it — it scopes it out.** Measured from the source
+rather than from reputation: no TLS code in the repository, no TLS issue by
+title, TLS between clients and replicas sitting on the roadmap (issue #259). The
+documentation is explicit — *"You should never allow untrusted users or services
+to interact with it directly"*, *"TigerBeetle does not support authentication"* —
+and the recommended architecture puts a stateless gateway in front to do authN,
+authZ and TLS, with the database behind it on a trusted network.
+
+**Two objections to copying that were raised here and neither survived checking.**
+Recorded because the checking is the useful part:
+
+- *"Without TLS, passwords cross in clear."* **Not so.** SCRAM does not transmit
+  the password — `src/scram.zig:8-12` says so and it is correct. An eavesdropper
+  gets the salt, the iteration count and a nonce-bound proof, which is an offline
+  dictionary attack, not a handed-over credential. The one place a password does
+  cross is `createUser`'s `pwd` (`src/commands.zig:3913`). This row's own P1 text
+  said "every credential", and that was this plan overstating its own gap.
+- *"MongoDB drivers require TLS."* **They do not.** Plain `mongodb://` is
+  ordinary; only `mongodb+srv://` defaults it on. A driver connects with
+  `tls=true` to the gateway and the gateway speaks clear to the database, which
+  is how pgbouncer fronts Postgres.
+
+**What genuinely does not transplant is one specific interaction, and it is with
+something built two commits earlier.** `client_is_loopback` is what restricts the
+first-user exception, and a gateway on loopback makes *every* client look like
+loopback — so the hole closed by the `getpeername` work reopens through exactly
+the deployment being recommended. Detecting the proxy is not available: the
+MongoDB wire protocol carries no forwarded-for. So the dependency on the address
+is removed instead — the plan is `--bootstrap-user` at startup, and the shipped
+stopgap is a **refusal to start** with `--auth`, an empty user table and a
+non-loopback bind. Ten lines, and it closes the window rather than narrowing it.
+
+**Why in-process TLS was deferred rather than built.** Three reasons, in order of
+weight. The only pure-Zig candidate, `ianic/tls.zig`, declares
+`minimum_zig_version = 0.17.0-dev` on main and has **no tags at all**; a
+compatible window exists (`fe60069`, 2026-04-15, "upgrade to zig 0.16.0";
+`5452baf`, 2026-05-11, still min 0.16) but adopting it means vendoring an
+unlabelled three-month-old commit and maintaining the fork. It would be the
+project's first external dependency, and cryptography is the worst category for a
+first. And `install.sh --build-from-source` fetches a source archive from Gitea
+and runs `zig build`, so a `build.zig.zon` dependency would add github.com to the
+install path. The row returns when the project moves to 0.17, or when tls.zig
+lands in std — its author is upstreaming it.
+
+**What ships instead**: the deployment model stated in `README.md` and
+`SECURITY.md` rather than implied, and a startup warning on a non-loopback bind
+naming what crosses in clear. A supported configuration is only supported if the
+person running it knows they are in it.
+
+### What the v0.1.0 row still owes, and why each is not simply unwritten
+
+Everything in the release bar is built. Three items are *written and
+unverified*, and the distinction matters because the project's habit is to say
+which:
+
+- **The systemd unit and the Dockerfile** (`deploy/`) were authored on a machine
+  with neither systemd nor Docker. The launchd plist passes `plutil -lint`; the
+  other two have been read and not run. This is the same admission
+  `docs/DISTRIBUTION_DESIGN_REVIEW.md` §9 made about `install.sh`'s Linux paths,
+  and it is still open for the same reason.
+- **CI** (`.gitea/workflows/ci.yml`) runs what a person runs by hand, in the
+  same order. Whether it ever executes depends on a registered Gitea Actions
+  runner, which the API reports as *enabled* without revealing whether one is
+  attached.
+- **Signing** has its mechanism: `release.sh` signs and refuses to publish
+  unsigned without `--unsigned`; `install.sh` verifies when a public key is
+  configured and says so plainly when it is not. What it does not have is a
+  key, and it deliberately does not ship one — a public key baked into a script
+  the release host serves proves nothing against a compromised release host, so
+  the key comes from the environment and getting it by another route is the
+  operator's job.
+
+*Both of the two things this paragraph used to say were not built now are.*
+`--config` reuses the argument parser over the file's tokens, so the file and
+the command line cannot drift apart; and SIGTERM/SIGINT drain, checkpoint and
+exit, which took a 1.35 MB log to 16 bytes in the measurement and left all
+40,000 documents intact. A `shutdown` *command* was considered and declined:
+until P2 exists, a wire command that stops the database is one any client can
+send.
+
+**Sequencing, where it differs from the P-row order and why.** Resource
+control comes *before* the TLS code, not after. The server is already
+exhaustible by an unauthenticated client, and a TLS handshake makes a
+connection more expensive to establish, not less — landing P1 first makes that
+row worse before it makes it better. The peer address and the loopback gate
+come next because they are small and the gate closes a live hole. Then P1,
+then P2 in the order this plan already argued for. The rest is independent.
 
 ### Bug found by the spec harness: `$sort` in an aggregate crashes the server
 

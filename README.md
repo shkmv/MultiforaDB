@@ -21,7 +21,9 @@ phase two has begun: **P0 is answered** — the replica-set advertisement stands
 and what it implies for a set of one is now delivered rather than qualified (PLAN
 amendment A9) — and **P3, the aggregation tail, is most of the way**: 117 of
 mongod's 154 expression operators and 24 of its 39 stages, up from 19 and 19.
-P1 (TLS), P2 (authorization) and P4 (replication) are untouched. The milestones
+**P1 (TLS) is deferred with its deployment model documented instead** — see
+"How to deploy it" below — and P2 (authorization) and P4 (replication) are
+untouched. The milestones
 themselves: the
 mmap + WAL foundation (gate results in
 [`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt)), server-side
@@ -37,10 +39,147 @@ because one that differs from MongoDB's is worth a paragraph rather than a
 checkmark. PLAN §6 is the standing list of every divergence that is left, and
 which of them are decisions rather than gaps.
 
+**This is not yet a database you should deploy, and the version number says
+so.** Everything above measures one thing — whether this server answers what
+mongod answers. It measures nothing about whether the result is safe to run:
+there is no transport encryption, no authorization, no cap on connections or
+queries, no clean shutdown and no backup procedure. **v0.1.0 is the release
+that changes that**, and PLAN §3 records what it contains, what it explicitly
+leaves out, and why the list is longer than "TLS". Until then the supported
+deployment is the default one: bound to `127.0.0.1`, on a machine you trust.
+`SECURITY.md` has the current limits in one place.
+
 The compatibility work is measured rather than asserted. Beside the pinned
 `mongodb/specifications` corpus there are seven corpora written here, with every
 expectation recorded from a real mongod 8.3.7 — see `tests/spec/*/README.md`,
 which also record what measuring settled and what still differs.
+
+## How to deploy it
+
+**There is no TLS in this server, so the supported deployment puts a
+TLS-terminating gateway in front of it and keeps this process on loopback or a
+private network.** That is the same shape TigerBeetle documents, for the same
+reason: the database is a trusted component and the edge is somebody else's job.
+
+```
+client --TLS--> nginx / haproxy / stunnel --plain--> multiforadb (127.0.0.1)
+```
+
+The default bind is `127.0.0.1`, and a non-loopback bind prints a warning saying
+what crosses in clear. Said precisely, because the imprecise version gets the
+risk wrong in both directions: SCRAM authentication does **not** send the
+password — it sends a nonce-bound proof, so an eavesdropper gets an offline
+dictionary attack rather than a credential. What does cross in clear is every
+document, every query, and the `pwd` field of `createUser`.
+
+Two things to know before binding to a network address:
+
+- **Create the first user on loopback.** With `--auth` and no users yet, the
+  first client may create the first account without credentials — that is
+  mongod's localhost exception and it is restricted to loopback here too. The
+  server *refuses to start* in the one combination where that would be
+  dangerous (`--auth`, no users, a network bind), so the order is: start on
+  loopback, create the user, restart bound where you want it.
+- **A gateway on loopback makes every client look local.** The loopback check
+  above reads the peer address, and behind a proxy that address is the proxy's.
+  Until `--bootstrap-user` lands, create users with the gateway bypassed.
+
+Resource limits worth setting for a real deployment: `--max-connections`
+(default 1024, one thread each), `--handshake-timeout-ms` (default 30000, closes
+peers that connect and say nothing), and `--max-open-cursors`. Clients should
+send `maxTimeMS`; it is honoured, and `currentOp`/`killOp` are there for what
+gets past it.
+
+`SECURITY.md` has the full list of what is and is not covered.
+
+## How to back it up
+
+**There is no `backup` command yet, and copying the files of a running server
+is not a backup.** Two procedures work today.
+
+**With the server stopped**, copy both files together:
+
+```sh
+cp mydb.log mydb.log.data /backups/
+```
+
+Both, always: the `.data` file is the checkpoint and the `.log` is the
+write-ahead log in front of it, and either one alone is not a database.
+Verified end to end — 30,000 documents and their indexes restored by copying the
+pair to a new directory and pointing `--db` at it.
+
+**With the server running**, use `mongodump`, which goes over the wire and sees
+a consistent answer per collection:
+
+```sh
+mongodump --uri "mongodb://127.0.0.1:27017" --out /backups/today
+```
+
+### Why a file copy of a *running* server is not a backup
+
+Because it appears to work, which is the whole problem. A checkpoint may land
+between the moment the log is copied and the moment the data file is, and the
+result is a data file describing a state the log copy does not cover.
+
+Measured, not asserted. A server under continuous insert, its log copied and
+then its data file copied six seconds later:
+
+```
+docs = 279694 | max _id = 377999 | holes = 98306
+```
+
+That database **opened without an error** and answered queries. It was missing
+98,306 documents from the middle of its id range. A backup that restores
+cleanly and is silently incomplete is worse than one that fails loudly, so:
+stop the server, or use `mongodump`.
+
+## On-disk format compatibility
+
+**No compatibility is promised across versions before 1.0, and there is no
+in-place upgrade.** The data file carries a format version and the check is
+strict equality: a file written by a different version is refused, with the
+same error a damaged file gets — the startup message distinguishes them and
+names the remedy, which is to go back to the older binary and `mongodump`.
+
+Two more properties worth knowing before moving files between machines:
+
+- **The data file is little-endian only** and holds raw host memory for B+tree
+  pages, by design (on-disk format == in-memory format, no serialization on
+  page-in). It is not portable across architectures of different endianness.
+- **The log is portable** — it is framed field by field. So a `mongodump` is
+  the portable artifact, and the file pair is not.
+
+## Running it as a service
+
+`deploy/` has a systemd unit, a launchd plist and a Dockerfile. All three bind
+`127.0.0.1` by default for the reason above.
+
+```sh
+sudo cp deploy/multiforadb.service /etc/systemd/system/   # Linux
+sudo cp deploy/vc.codelab.multiforadb.plist /Library/LaunchDaemons/   # macOS
+docker build -f deploy/Dockerfile -t multiforadb .
+```
+
+Settings can go in a config file instead of the unit's `ExecStart`:
+
+```sh
+multiforadb --config /etc/multiforadb.conf
+```
+
+The file holds the same flags, one per line, `#` starts a comment, and anything
+on the command line overrides it. It is parsed by the argument parser rather
+than a second one, so there is no separate spelling for an option to drift from.
+
+`systemctl stop` is a clean stop: the server catches SIGTERM and SIGINT, waits
+up to `--drain-ms` (default 10s) for open connections, checkpoints, and exits.
+The checkpoint is the point — without it, every restart replays the log from
+wherever the write path last happened to checkpoint. Keep the supervisor's stop
+timeout comfortably above `--drain-ms`, or it will `SIGKILL` the process
+mid-drain and neither the drain nor the checkpoint happens.
+
+`deploy/multiforadb.service` and `deploy/Dockerfile` were written on macOS and
+have **not been executed** — no systemd and no Docker on the machine that
+produced them. The launchd plist passes `plutil -lint`.
 
 ## Install
 
