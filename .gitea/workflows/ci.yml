@@ -1,0 +1,112 @@
+# CI for MultiforaDB.
+#
+# **Whether this ever runs depends on a registered Gitea Actions runner**, which
+# the repository's API says is enabled (`has_actions: true`) but whose presence
+# could not be verified from outside. If no runner is registered this file is
+# inert and the recipes in AGENTS.md remain the only gate -- which is the state
+# `tools/release.sh` was written for and explains.
+#
+# It runs what a person is expected to run by hand, in the same order, so a
+# green pipeline means the same thing a green laptop does.
+
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  ZIG_VERSION: "0.16.0"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned, not taken from a package index: AGENTS.md pins 0.16 and it is a
+      # breaking release -- a system Zig of 0.15 fails in a way that reads as a
+      # source problem rather than a toolchain one.
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -eu
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+
+      # `zig build test` includes the `zig fmt --check` gate, but running it
+      # first makes a formatting failure say so instead of hiding behind a
+      # compile error.
+      - name: Format
+        run: zig build fmt
+
+      - name: Unit tests (ReleaseFast)
+        run: zig build test
+
+      # The second mode is not redundant: safety checks catch what ReleaseFast
+      # lets past, and the discipline in AGENTS.md is both every time.
+      - name: Unit tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe
+
+      - name: Build the server
+        run: zig build
+
+      # Not part of `zig build test`: it spawns a real server and compares the
+      # library's replies against it byte for byte.
+      - name: C API differential
+        run: zig build capi-diff
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the driver
+        working-directory: tests/e2e
+        run: npm ci
+
+      # The self-contained suites, which spawn their own servers.
+      - name: e2e (self-contained)
+        run: |
+          set -eu
+          node tests/e2e/e2e6.js
+          node tests/e2e/e2e7.js
+          node tests/e2e/auth.js
+          node tests/e2e/limits.js
+
+      # The rest need a server on 27020, which is what the recipes in AGENTS.md
+      # say too.
+      - name: e2e (against a running server)
+        run: |
+          set -eu
+          ./zig-out/bin/multiforadb --port 27020 --db "$RUNNER_TEMP/ci.log" --ttl-sweep-secs 1 &
+          SRV=$!
+          trap 'kill $SRV 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            node -e 'require("net").connect(27020,"127.0.0.1").on("connect",()=>process.exit(0)).on("error",()=>process.exit(1))' && break
+            sleep 1
+          done
+          node tests/e2e/e2e.js
+          node tests/e2e/e2e2.js concurrent
+          node tests/e2e/e2e3.js
+          node tests/e2e/e2e4.js
+          node tests/e2e/e2e5.js
+
+      # The crash pair is its own step because it kills the server on purpose,
+      # and it reuses 27020 because `e2e2.js` hardcodes that port -- it takes no
+      # environment override, which is worth knowing before assuming one.
+      - name: Crash recovery
+        run: |
+          set -eu
+          DB="$RUNNER_TEMP/crash.log"
+          ./zig-out/bin/multiforadb --port 27020 --db "$DB" &
+          SRV=$!
+          sleep 2
+          node tests/e2e/e2e2.js crash-a
+          kill -9 $SRV
+          # The whole point: the same data directory, opened by a new process
+          # after an unclean stop.
+          ./zig-out/bin/multiforadb --port 27020 --db "$DB" &
+          SRV=$!
+          sleep 2
+          node tests/e2e/e2e2.js crash-b
+          kill $SRV 2>/dev/null || true

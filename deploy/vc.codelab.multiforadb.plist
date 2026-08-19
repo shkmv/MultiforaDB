@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd job for MultiforaDB on macOS.
+
+    sudo cp deploy/vc.codelab.multiforadb.plist /Library/LaunchDaemons/
+    sudo mkdir -p /usr/local/var/multiforadb
+    sudo launchctl load /Library/LaunchDaemons/vc.codelab.multiforadb.plist
+
+  Bound to 127.0.0.1 for the same reason the systemd unit is: there is no TLS
+  in this server, and the supported deployment puts a terminating gateway in
+  front of it.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>vc.codelab.multiforadb</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/multiforadb</string>
+    <string>--bind</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>27017</string>
+    <string>--db</string>
+    <string>/usr/local/var/multiforadb/multifora.log</string>
+    <string>--log-level</string>
+    <string>info</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>WorkingDirectory</key>
+  <string>/usr/local/var/multiforadb</string>
+  <key>StandardOutPath</key>
+  <string>/usr/local/var/log/multiforadb.log</string>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/log/multiforadb.log</string>
+
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+</dict>
+</plist>

@@ -375,6 +375,42 @@ update_path() {
     note "for this shell, run: $export_line"
 }
 
+
+# Check SHA256SUMS against a detached signature, if both a signature and a key
+# are available. Never fatal for a missing signature -- releases before signing
+# existed have none -- but always fatal for a signature that does not verify.
+verify_signature() {
+    _base="$1"; _tmp="$2"
+    if [ -n "${MULTIFORADB_MINISIGN_PUBKEY:-}" ] && command -v minisign >/dev/null 2>&1; then
+        download "$_base/SHA256SUMS.minisig" "$_tmp/SHA256SUMS.minisig" 2>/dev/null || {
+            printf 'multiforadb: a public key is configured but this release publishes no\n' >&2
+            printf '  minisign signature -- refusing to install.\n' >&2
+            exit 1
+        }
+        if [ -f "${MULTIFORADB_MINISIGN_PUBKEY}" ]; then
+            minisign -Vm "$_tmp/SHA256SUMS" -p "$MULTIFORADB_MINISIGN_PUBKEY" >/dev/null \
+                || die "SHA256SUMS signature does not verify -- refusing to install"
+        else
+            minisign -Vm "$_tmp/SHA256SUMS" -P "$MULTIFORADB_MINISIGN_PUBKEY" >/dev/null \
+                || die "SHA256SUMS signature does not verify -- refusing to install"
+        fi
+        note "signature verified (minisign)"
+        return 0
+    fi
+    if [ -n "${MULTIFORADB_GPG_KEY:-}" ] && command -v gpg >/dev/null 2>&1; then
+        download "$_base/SHA256SUMS.asc" "$_tmp/SHA256SUMS.asc" 2>/dev/null || {
+            printf 'multiforadb: a gpg key is configured but this release publishes no\n' >&2
+            printf '  signature -- refusing to install.\n' >&2
+            exit 1
+        }
+        gpg --verify "$_tmp/SHA256SUMS.asc" "$_tmp/SHA256SUMS" >/dev/null 2>&1 \
+            || die "SHA256SUMS signature does not verify -- refusing to install"
+        note "signature verified (gpg)"
+        return 0
+    fi
+    note "signature not checked: no public key configured (see SECURITY.md)"
+}
+
 # ---------------------------------------------------------------------------
 # Install from a release
 # ---------------------------------------------------------------------------
@@ -409,6 +445,24 @@ install_release() {
         exit 1
     fi
     note "sha256 $got"
+
+    # ---------------------------------------------------------------------
+    # Signature, when one is published and a public key is configured.
+    #
+    # **The checksum above proves the transfer, not the origin**: SHA256SUMS
+    # comes from the same host as the tarball, so a compromised forge serves a
+    # matching pair. A signature is what separates the two, and it is only
+    # worth anything against a key obtained somewhere other than that host --
+    # which is why this reads one from the environment rather than shipping
+    # one inside a script the same host serves.
+    #
+    #   MULTIFORADB_MINISIGN_PUBKEY='RWQ...'      (the key string, or a path)
+    #   MULTIFORADB_GPG_KEY=<key id>              (already in your keyring)
+    #
+    # With neither set the signature is downloaded and *not* checked, and that
+    # is reported rather than passed over in silence.
+    # ---------------------------------------------------------------------
+    verify_signature "$base" "$tmp"
 
     step "installing $v"
     ( cd "$tmp" && tar xzf "$tarball" )

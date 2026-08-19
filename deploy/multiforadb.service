@@ -1,0 +1,72 @@
+# systemd unit for MultiforaDB.
+#
+#   sudo cp deploy/multiforadb.service /etc/systemd/system/
+#   sudo useradd --system --home /var/lib/multiforadb --shell /usr/sbin/nologin multiforadb
+#   sudo install -d -o multiforadb -g multiforadb -m 0700 /var/lib/multiforadb
+#   sudo systemctl daemon-reload && sudo systemctl enable --now multiforadb
+#
+# **Bound to 127.0.0.1 on purpose.** This server has no TLS; the supported
+# deployment terminates it in a gateway in front. Changing ExecStart to a
+# network address without one puts every document and query on the wire in
+# clear, and the server will say so at startup.
+#
+# Settings can live in /etc/multiforadb.conf instead of in ExecStart -- the file
+# holds the same flags, one per line, and anything on the command line here
+# overrides it. Kept inline below so this unit reads as one thing.
+
+[Unit]
+Description=MultiforaDB
+Documentation=https://git.codelab.vc/dev/MultiforaDB
+After=network.target
+
+[Service]
+Type=simple
+User=multiforadb
+Group=multiforadb
+
+ExecStart=/usr/local/bin/multiforadb \
+    --bind 127.0.0.1 \
+    --port 27017 \
+    --db /var/lib/multiforadb/multifora.log \
+    --log-level info \
+    --max-connections 1024 \
+    --drain-ms 10000
+
+# SIGTERM is what systemctl stop sends, and the server handles it: it stops
+# taking work, waits up to --drain-ms for open connections, checkpoints, and
+# exits. The checkpoint is why this matters -- without it every restart replays
+# the log from wherever the write path last happened to checkpoint.
+#
+# TimeoutStopSec must stay comfortably above --drain-ms, or systemd SIGKILLs
+# the process mid-drain and neither the drain nor the checkpoint happens.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+# Logs go to the journal. --log-file is the alternative when something else
+# collects files; do not use both.
+StandardOutput=journal
+StandardError=journal
+
+# The data directory is the only thing this process should be able to write.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/multiforadb
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+
+# The engine reserves a large address-space mapping (MAP_NORESERVE) rather than
+# committing memory, so an address-space limit would refuse a healthy start.
+LimitAS=infinity
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

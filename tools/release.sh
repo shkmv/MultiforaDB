@@ -47,12 +47,14 @@ note() { printf '==> %s\n' "$*"; }
 version=''
 dry_run=0
 skip_tests=0
+sign=yes
 publish_with=auto
 
 while [ $# -gt 0 ]; do
     case $1 in
         --dry-run) dry_run=1 ;;
         --skip-tests) skip_tests=1 ;;
+        --unsigned) sign=no ;;
         --via)
             [ $# -ge 2 ] || die "--via needs a value (tea or api)"
             publish_with=$2
@@ -209,6 +211,47 @@ note "SHA256SUMS"
   fi )
 sed 's/^/    /' "$stage/SHA256SUMS"
 
+# ---------------------------------------------------------------------------
+# Sign SHA256SUMS.
+#
+# **A checksum is integrity, a signature is authenticity, and only the second
+# survives a compromised forge.** SHA256SUMS is served by the same host as the
+# tarballs, so anyone who can replace one can replace the other; that has been
+# written in the README and in the distribution review since the first release
+# and it stayed a gap. This closes it, with one deliberate property: an unsigned
+# release is now a *choice somebody typed*, not a default nobody noticed.
+#
+# minisign first because a signify-style keypair is one small file and needs no
+# agent, keyring or trust model. gpg is the fallback for a machine that has one
+# already.
+# ---------------------------------------------------------------------------
+signed_with=none
+if [ "$sign" = "yes" ]; then
+    if [ -n "${MULTIFORADB_MINISIGN_KEY:-}" ] && command -v minisign >/dev/null 2>&1; then
+        note "signing SHA256SUMS with minisign"
+        minisign -Sm "$stage/SHA256SUMS" -s "$MULTIFORADB_MINISIGN_KEY" \
+            || die "minisign failed; nothing is published unsigned unless you pass --unsigned"
+        signed_with=minisign
+    elif [ -n "${MULTIFORADB_GPG_KEY:-}" ] && command -v gpg >/dev/null 2>&1; then
+        note "signing SHA256SUMS with gpg key $MULTIFORADB_GPG_KEY"
+        gpg --batch --yes --local-user "$MULTIFORADB_GPG_KEY" \
+            --output "$stage/SHA256SUMS.asc" --armor --detach-sign "$stage/SHA256SUMS" \
+            || die "gpg failed; nothing is published unsigned unless you pass --unsigned"
+        signed_with=gpg
+    else
+        printf 'release: refusing to publish unsigned.\n' >&2
+        printf '  A SHA256SUMS served by the same host as the tarballs detects a corrupted\n' >&2
+        printf '  download and nothing else. To sign, set one of:\n' >&2
+        printf '    MULTIFORADB_MINISIGN_KEY=/path/to/minisign.key   (with minisign installed)\n' >&2
+        printf '    MULTIFORADB_GPG_KEY=<key id or email>            (with gpg installed)\n' >&2
+        printf '  Or pass --unsigned to publish without a signature on purpose.\n' >&2
+        exit 1
+    fi
+    note "signed with $signed_with"
+else
+    note "WARNING: --unsigned; SHA256SUMS proves transfer integrity, not origin"
+fi
+
 if [ "$dry_run" -eq 1 ]; then
     note "--dry-run: built and hashed, nothing published"
     note "assets in $stage"
@@ -237,6 +280,14 @@ notes="$stage/RELEASE_NOTES.md"
         "$host" "$owner" "$repo"
     printf 'Prebuilt for linux-x86_64, linux-aarch64 (static, musl), macos-arm64\n'
     printf 'and macos-x86_64. Verify a download against `SHA256SUMS`.\n\n'
+    if [ "$signed_with" != none ]; then
+        printf 'SHA256SUMS is signed (%s). Verifying the signature is what proves the\n' "$signed_with"
+        printf 'release came from us; the checksums alone only prove the transfer was\n'
+        printf 'not corrupted.\n\n'
+    else
+        printf '**This release is unsigned.** SHA256SUMS detects a corrupted download and\n'
+        printf 'nothing more: it is served by the same host as the tarballs.\n\n'
+    fi
     printf 'Windows has no build: the storage layer requires mmap. Use WSL2.\n'
 } > "$notes"
 
@@ -247,7 +298,8 @@ if [ "$publish_via" = tea ]; then
     # to the tag just pushed and uploads every asset in one call.
     set -- --repo "$owner/$repo" --tag "v$version" --title "v$version" \
         --note-file "$notes"
-    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS"; do
+    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc; do
+        [ -f "$asset" ] || continue
         set -- "$@" --asset "$asset"
     done
     tea releases create "$@" \
@@ -269,7 +321,8 @@ else
     [ -n "$release_id" ] || die "could not read the release id out of Gitea's reply"
     note "release id $release_id"
 
-    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS"; do
+    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc; do
+        [ -f "$asset" ] || continue
         base=$(basename "$asset")
         note "uploading $base"
         curl -fsS -X POST "$api/releases/$release_id/assets?name=$base" \
