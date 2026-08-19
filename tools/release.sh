@@ -115,6 +115,13 @@ if [ "$zon_version" != "$version" ] || [ "$src_version" != "$version" ]; then
 fi
 note "version $version agrees across build.zig.zon, src/commands.zig and the argument"
 
+# Publishing binaries with no license terms is not a thing to do by accident.
+# This used to be a `[ -f LICENSE ] &&` further down that shipped the file when
+# it happened to exist and said nothing when it did not, so the first releases
+# went out with no terms at all. A gate rather than a conditional copy: the
+# tarball either carries terms or it is not built.
+[ -f LICENSE ] || die "no LICENSE in the repository; a release must carry terms"
+
 # How to publish. `tea` is preferred when it has a login for this host, because
 # then no token passes through the environment or this script at all -- tea holds
 # its own credential. GITEA_TOKEN over the API is the fallback for a machine
@@ -184,9 +191,8 @@ for entry in $targets; do
     cp "$stage/build/$triple/bin/multiforadb" "$stage/$name/multiforadb"
     chmod 755 "$stage/$name/multiforadb"
     cp README.md "$stage/$name/README.md"
-    # No LICENSE exists in the repo yet; ship it the moment one does rather
-    # than needing a second edit here.
-    [ -f LICENSE ] && cp LICENSE "$stage/$name/LICENSE"
+    # Unconditional: the gate above refused to build without it.
+    cp LICENSE "$stage/$name/LICENSE"
 
     ( cd "$stage" && tar czf "$name.tar.gz" "$name" && rm -rf "$name" )
 done
