@@ -66,6 +66,18 @@ pub const timeout_minutes: i32 = 30;
 
 pub const default_idle_timeout_ms: i64 = @as(i64, timeout_minutes) * 60 * 1000;
 
+/// How long a transaction may stay open before it is aborted. mongod's
+/// `transactionLifetimeLimitSeconds`, and its default of 60 seconds.
+///
+/// **Why this is not just the session timeout.** An open transaction pins a
+/// snapshot, and a pinned snapshot stops the slab reclaiming anything a version
+/// it might read lives in -- measured at 2000 documents rewritten eight times,
+/// +66.9 MB with one transaction open against +9.6 MB with none. A client that
+/// opens a transaction and goes away therefore costs disk for as long as its
+/// session survives, and a session survives 30 minutes. Sixty seconds is
+/// mongod's answer to the same problem.
+pub const default_txn_lifetime_ms: i64 = 60 * 1000;
+
 /// Sessions held at once. The same 4096 as the cursor registry, and for the
 /// same reason -- it is a client-driven count, not a data-driven one.
 pub const default_capacity: u32 = 4096;
@@ -147,6 +159,13 @@ pub const Session = struct {
     /// every read it makes sees the same world -- which is what "repeatable"
     /// means and what a snapshot is for. Zero outside a transaction.
     txn_snapshot: u64 = 0,
+    /// When this transaction opened, for the lifetime limit. Distinct from
+    /// `last_use_ms`, which every operation refreshes: mongod's
+    /// `transactionLifetimeLimitSeconds` bounds how long a transaction may be
+    /// *open*, not how long it may be idle, so a busy transaction that never
+    /// commits is expired just the same. Meaningful only while
+    /// `txn_state == .open`.
+    txn_started_ms: i64 = 0,
     /// What an open transaction has written and not yet applied.
     ///
     /// A transaction cannot apply as it goes: there is no undo in this engine
@@ -510,6 +529,8 @@ pub const Table = struct {
     budget_bytes: u64 = default_budget_bytes,
     used_bytes: u64 = 0,
     idle_timeout_ms: i64 = default_idle_timeout_ms,
+    /// Milliseconds a transaction may stay open; 0 disables the limit.
+    txn_lifetime_ms: i64 = default_txn_lifetime_ms,
     gpa: std.mem.Allocator,
 
     pub fn init(gpa: std.mem.Allocator, capacity: u32, budget_bytes: u64) Table {
@@ -849,6 +870,40 @@ pub const Table = struct {
         return reaped;
     }
 
+    /// Abort every transaction that has been open past `txn_lifetime_ms`, and
+    /// report how many. mongod's periodic transaction cleanup.
+    ///
+    /// **Aborted, not reaped.** Removing the session would make a client that
+    /// comes back look like one that never had a transaction; leaving the row
+    /// in `.aborted` answers NoSuchTransaction (251) with the sentence that
+    /// says "has been aborted", which is how a client tells the two apart --
+    /// and is what mongod answers after the same timeout. The row itself is
+    /// still reaped later by `sweep`, on the session timeout, as it would be
+    /// if the transaction had been aborted by its client.
+    ///
+    /// A busy session is skipped: a command is running inside that transaction
+    /// right now, and tearing its buffer out from under it is the failure
+    /// `destroy` asserts against.
+    pub fn abort_expired_transactions(self: *Table, io: std.Io, now_ms: i64) u32 {
+        if (self.txn_lifetime_ms <= 0) return 0;
+        self.mutex.lock(io) catch return 0;
+        defer self.mutex.unlock(io);
+        var aborted: u32 = 0;
+        for (self.map.values()) |s| {
+            if (s.txn_state != .open) continue;
+            if (s.busy or s.waiters > 0) continue;
+            if (now_ms -| s.txn_started_ms < self.txn_lifetime_ms) continue;
+            s.txn_state = .aborted;
+            // The buffered writes go with it -- this is the half that gives the
+            // slab its windows back, since the snapshot stops being counted by
+            // `oldest_snapshot` the moment the state is no longer `.open`.
+            s.txn_clear();
+            self.recharge(s);
+            aborted += 1;
+        }
+        return aborted;
+    }
+
     /// Put a session back as an open found it: from the catalog section a
     /// checkpoint wrote, or from a log record replayed on top of that.
     ///
@@ -1171,6 +1226,50 @@ test "a reaped session forgets, and the sweep spares one in use" {
     try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 900_000));
     try testing.expectEqual(@as(u32, 1), tt.table.live(tt.io()));
     tt.table.checkin(tt.io(), s, 900_000);
+}
+
+test "an abandoned transaction is aborted, and stops pinning a snapshot" {
+    // The failure this prevents is not a wrong answer, it is a growing file: an
+    // open transaction pins a slab snapshot, so a client that opens one and
+    // goes away costs disk until something ends it. `oldest_snapshot` is what
+    // reclamation asks, so that is what this asserts on.
+    var tt = TestTable.init(default_capacity, default_budget_bytes);
+    tt.table.txn_lifetime_ms = 1000;
+    defer tt.deinit();
+
+    {
+        const s = try tt.table.checkout(tt.io(), sid(1), 1, 0);
+        defer tt.table.checkin(tt.io(), s, 0);
+        s.txn_state = .open;
+        s.txn_started_ms = 0;
+        s.txn_snapshot = 42;
+    }
+    try testing.expectEqual(@as(?u64, 42), tt.table.oldest_snapshot(tt.io()));
+
+    // Inside its lifetime: left alone.
+    try testing.expectEqual(@as(u32, 0), tt.table.abort_expired_transactions(tt.io(), 999));
+    try testing.expectEqual(@as(?u64, 42), tt.table.oldest_snapshot(tt.io()));
+
+    // Past it: aborted, and the snapshot stops being counted.
+    try testing.expectEqual(@as(u32, 1), tt.table.abort_expired_transactions(tt.io(), 1000));
+    try testing.expectEqual(@as(?u64, null), tt.table.oldest_snapshot(tt.io()));
+
+    // Aborted rather than reaped, so a client that comes back is told the
+    // transaction was aborted instead of being told it never existed.
+    {
+        const s = try tt.table.checkout(tt.io(), sid(1), 1, 1000);
+        defer tt.table.checkin(tt.io(), s, 1000);
+        try testing.expectEqual(TxnState.aborted, s.txn_state);
+    }
+
+    // And a transaction under a running command is spared however old it looks:
+    // tearing the buffer out from under it is what `destroy` asserts against.
+    const busy = try tt.table.checkout(tt.io(), sid(2), 1, 1000);
+    busy.txn_state = .open;
+    busy.txn_started_ms = 1000;
+    try testing.expectEqual(@as(u32, 0), tt.table.abort_expired_transactions(tt.io(), 900_000));
+    try testing.expectEqual(TxnState.open, busy.txn_state);
+    tt.table.checkin(tt.io(), busy, 900_000);
 }
 
 test "reaping a session gives its budget back" {

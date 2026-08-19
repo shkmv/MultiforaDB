@@ -12,6 +12,8 @@ pub const update = @import("update.zig");
 pub const index = @import("index.zig");
 pub const clock = @import("clock.zig");
 pub const cursor = @import("cursor.zig");
+pub const op = @import("op.zig");
+pub const log = @import("log.zig");
 pub const feed = @import("feed.zig");
 pub const versions = @import("versions.zig");
 pub const scram = @import("scram.zig");
@@ -32,6 +34,8 @@ test {
     _ = @import("index.zig");
     _ = @import("clock.zig");
     _ = @import("cursor.zig");
+    _ = @import("op.zig");
+    _ = @import("log.zig");
     _ = @import("feed.zig");
     _ = @import("versions.zig");
     _ = @import("scram.zig");

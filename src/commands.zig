@@ -11,6 +11,7 @@ const query = @import("query.zig");
 const update = @import("update.zig");
 const index = @import("index.zig");
 const cursor = @import("cursor.zig");
+const op_mod = @import("op.zig");
 const feed_mod = @import("feed.zig");
 const auth_mod = @import("auth.zig");
 const scram_mod = @import("scram.zig");
@@ -20,12 +21,51 @@ const clock = @import("clock.zig");
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
 
+/// How often the deadline check reads the clock, in documents.
+///
+/// **A clock read per document is not free**, and the scan loop this sits in is
+/// the one every read command shares -- `range-scan` is a benchmark row. Once
+/// per 1024 documents bounds the overshoot at 1024 documents' work, which at
+/// the measured scan rate is well under a millisecond, and costs one masked
+/// increment per document instead of a syscall.
+const deadline_check_stride: u32 = 1024;
+
+/// The two ways an operation is told to stop from outside itself: its own
+/// `maxTimeMS` budget, and somebody else's `killOp`.
+pub const Interrupt = error{ MaxTimeMSExpired, Interrupted };
+
 pub const Context = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     oid_gen: *bson.ObjectIdGen,
     connection_id: u32,
     client_desc: []const u8,
+    /// Whether the peer reached this server over the loopback interface.
+    ///
+    /// Separate from parsing `client_desc`, deliberately: that string is a
+    /// display value (`whatsmyuri` answers it, and the C API and the wasm build
+    /// set it to something that is not an address at all), and a security
+    /// decision must not depend on re-parsing a field whose job is to be shown
+    /// to a human. Whoever builds the Context decides, once, from what it
+    /// actually knows.
+    ///
+    /// **Defaults to true, and that is the safe default here rather than the
+    /// dangerous one**: the two in-process front-ends (`capi.zig`, `wasm.zig`)
+    /// have no socket and no remote peer, so a caller that already holds the
+    /// database file is as local as it is possible to be. `server.zig` is the
+    /// only front-end with a peer to ask about, and it always sets this
+    /// explicitly from `getpeername`.
+    client_is_loopback: bool = true,
+    /// Live connection count and its ceiling, for `serverStatus`. A pointer
+    /// because the count changes under the connection this Context belongs to,
+    /// so a copy taken when the Context was built would be stale by the time
+    /// anything asked.
+    ///
+    /// Null for the in-process front-ends (`capi.zig`, `wasm.zig`), which have
+    /// no listener and no connections to count -- they report the one caller
+    /// they have rather than inventing a number.
+    connections: ?*const std.atomic.Value(u32) = null,
+    max_connections: u32 = 0,
     engine: *db.Engine,
     server_start: std.Io.Timestamp,
     /// The point in time a read is being served as of, and the namespace it is
@@ -45,6 +85,27 @@ pub const Context = struct {
     compressor: ?wire.Compressor = null,
     /// The in-flight SCRAM exchange, if one has started.
     conversation: auth_mod.Conversation = .{},
+    /// When this command must be finished by, from `maxTimeMS`. Null means no
+    /// limit, which is both the default and what `maxTimeMS: 0` asks for.
+    ///
+    /// An absolute instant rather than a duration, because the check is on a
+    /// per-document path and reading a clock is the expensive half: a deadline
+    /// is one comparison against a timestamp, where a budget would be a
+    /// subtraction against a start that also has to be carried.
+    ///
+    /// Set by `dispatch` for every command, cleared by it too -- one Context
+    /// serves a whole connection, so a limit left behind would silently apply
+    /// to the next command on it.
+    deadline_ms: ?i64 = null,
+    /// This command's row in the operation registry, or 0 when it has none --
+    /// either because the registry was full or because dispatch has not reached
+    /// the registration point yet.
+    op_id: i32 = 0,
+    /// How the server was started, or null in-process. `capi.zig` and
+    /// `wasm.zig` leave it null because there was no command line -- and
+    /// `getCmdLineOpts` then answers an empty one rather than inventing the
+    /// flags an embedder never passed.
+    cmd_line: ?*const CmdLine = null,
     read_snapshot: ?struct {
         seq: u64,
         /// The cluster time the snapshot was taken at, which is what the reply
@@ -133,6 +194,69 @@ pub const Context = struct {
     /// actually connected to, or a driver rediscovers the server under a second
     /// name and monitors it twice.
     me: []const u8 = "127.0.0.1:27017",
+    /// Documents seen since the deadline was last checked. See
+    /// `deadline_check_stride`.
+    deadline_tick: u32 = 0,
+
+    /// Should this operation stop? Called from inside the loops that can run
+    /// long.
+    ///
+    /// **Two reasons to stop, one set of call sites.** `maxTimeMS` and `killOp`
+    /// are the same question asked by different people, so they are checked
+    /// together -- which is what lets `killOp` reach every loop `maxTimeMS`
+    /// reaches without a second set of insertion points to keep in step.
+    ///
+    /// Does no work at all when neither applies, which is the common case and
+    /// has to stay free.
+    pub fn check_deadline(self: *Context) Interrupt!void {
+        if (self.deadline_ms == null and self.op_id == 0) return;
+        self.deadline_tick +%= 1;
+        // The *first* call checks, then every `deadline_check_stride` after it.
+        // Firing only on exact multiples would mean a loop of fewer than a
+        // stride's iterations never checked at all -- so a budget already spent
+        // before the loop began would go unnoticed, and 1023 arbitrarily
+        // expensive iterations would run unchecked.
+        if ((self.deadline_tick -% 1) % deadline_check_stride != 0) return;
+        return self.check_deadline_now();
+    }
+
+    /// The same two questions without the stride, for a loop whose every
+    /// iteration is expensive enough that the checks beside it are noise -- a
+    /// `$lookup` scanning a whole foreign collection per document, say.
+    pub fn check_deadline_now(self: *Context) Interrupt!void {
+        // Killed is asked first: a client that explicitly ended this operation
+        // should be told that, not told it ran out of time.
+        if (self.op_id != 0 and self.engine.ops.killed(self.io, self.op_id)) {
+            return error.Interrupted;
+        }
+        const deadline = self.deadline_ms orelse return;
+        const now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        if (now >= deadline) return error.MaxTimeMSExpired;
+    }
+
+    /// This command's deadline in the shape `index.zig` takes, or null.
+    pub fn index_deadline(self: *const Context) ?index.Deadline {
+        const at = self.deadline_ms orelse return null;
+        return .{ .io = self.io, .at_ms = at };
+    }
+};
+
+/// How this server was actually started, for `getCmdLineOpts`.
+///
+/// **It exists because that command used to lie.** It answered a hardcoded
+/// `dbpath: "multiforadb.log"` and `port: 27017` whatever was passed, which is
+/// the amendment-A6 failure applied to the one command a person runs when they
+/// want to know how a server was started -- and a fresh install is exactly when
+/// they first ask.
+pub const CmdLine = struct {
+    /// The process's own argv, reported verbatim as mongod reports it.
+    argv: []const []const u8,
+    bind_ip: []const u8,
+    port: u16,
+    db_path: []const u8,
+    auth: bool,
+    /// Empty for a standalone.
+    repl_set: []const u8,
 };
 
 /// A write an aggregation pipeline asked the epilogue to perform.
@@ -510,6 +634,19 @@ pub const ErrorCode = enum(i32) {
     query_plan_killed = 175,
     unauthorized = 13,
     type_mismatch = 14,
+    /// An operation that ran past its `maxTimeMS`. Measured against mongod
+    /// 8.3.7: code 50, `MaxTimeMSExpired`, "operation exceeded time limit" --
+    /// the same three for `find`, `count` and `aggregate`.
+    max_time_ms_expired = 50,
+    /// An operation somebody ended with `killOp`. Measured against mongod
+    /// 8.3.7: 11601, `Interrupted`, "operation was interrupted". mongod wraps
+    /// that sentence in a per-command one for an aggregate ("Executor error
+    /// during aggregate command on namespace: t.c :: caused by :: ..."); this
+    /// server sends the core sentence for every command, which is a divergence
+    /// in the prose and not in the code.
+    interrupted = 11601,
+    /// `killOp` with no `op` field. Measured: 4, `NoSuchKey`.
+    no_such_key = 4,
     /// `PathNotViable`, measured on mongod 8.3.7: what an update answers when
     /// a path segment names a field inside something that cannot hold one --
     /// in practice, a non-numeric segment applied to an array.
@@ -720,6 +857,12 @@ const command_table = [_]Command{
     .{ .name = "hostInfo", .kind = .none, .handler = cmd_host_info },
     .{ .name = "getCmdLineOpts", .kind = .none, .handler = cmd_get_cmd_line_opts },
     .{ .name = "serverStatus", .kind = .none, .handler = cmd_server_status },
+    // `.none` like `killCursors`, and for the same reason: the operation
+    // registry is a separate resource with its own leaf mutex, and no engine
+    // data is read or written. The admin-database restriction is inside the
+    // handler, where `listDatabases` and `renameCollection` keep theirs.
+    .{ .name = "currentOp", .kind = .none, .handler = cmd_current_op },
+    .{ .name = "killOp", .kind = .none, .handler = cmd_kill_op },
     .{ .name = "endSessions", .kind = .none, .handler = cmd_end_sessions },
     .{ .name = "startSession", .kind = .none, .handler = cmd_start_session },
     .{ .name = "refreshSessions", .kind = .none, .handler = cmd_refresh_sessions },
@@ -912,6 +1055,21 @@ fn command_for(comptime name: []const u8) *const Command {
     return &command_table[comptime command_index.get(name).?];
 }
 
+/// Which of mongod's `currentOp` operation types this command counts as.
+///
+/// mongod's `op` field is one of a small closed set and tools filter on it, so
+/// this maps rather than inventing names. Everything that is not one of the
+/// four write shapes, a plain read or a `getMore` is `command`, which is what
+/// mongod calls the rest too.
+fn op_kind_of(cmd: *const Command) op_mod.Kind {
+    if (std.mem.eql(u8, cmd.name, "insert")) return .insert;
+    if (std.mem.eql(u8, cmd.name, "update")) return .update;
+    if (std.mem.eql(u8, cmd.name, "delete")) return .remove;
+    if (std.mem.eql(u8, cmd.name, "getMore")) return .getmore;
+    if (std.mem.eql(u8, cmd.name, "find")) return .query;
+    return .command;
+}
+
 pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const name = msg.command_name();
     const cmd = if (command_index.get(name)) |i| &command_table[i] else {
@@ -955,11 +1113,23 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // needs above all others: a command that forgets to ask is a command that
     // answers without credentials.
     //
-    // The empty-table exception is mongod's localhost one, narrowed: with `--auth`
-    // and no users at all, `createUser` is allowed, or there would be no way to
-    // create the first user and the server would be a brick.
+    // The empty-table exception is mongod's localhost one: with `--auth` and no
+    // users at all, `createUser` is allowed, or there would be no way to create
+    // the first user and the server would be a brick.
+    //
+    // **It has to be `and ctx.client_is_loopback`, and for a while it was not.**
+    // This comment used to claim the exception was mongod's "narrowed", and the
+    // narrowing was by *command* -- only `createUser` -- with no test on where
+    // the caller was. mongod's exception is named for the half that was missing:
+    // it applies to connections from the loopback interface and to nothing else.
+    // Without it, a server started `--auth --bind 0.0.0.0` with an empty user
+    // table hands its first admin account to whichever client on the network
+    // connects first, which is the opposite of what `--auth` was asked for. The
+    // address itself was unavailable until `server.zig` learned to call
+    // `getpeername`; both halves landed together.
     if (ctx.auth_required and !ctx.authenticated and !cmd.no_auth) {
         const first_user = std.mem.eql(u8, cmd.name, "createUser") and
+            ctx.client_is_loopback and
             ctx.engine.users.is_empty(ctx.io);
         if (!first_user) {
             const text = try std.fmt.allocPrint(
@@ -983,6 +1153,11 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // is a promise the comparator, the sort and the index key encoder would all
     // have to keep.
     if (try refuse_collation(msg, reply)) return;
+    // Cleared and re-read per command: one Context serves a whole connection,
+    // so a limit left behind would quietly apply to everything after it.
+    ctx.deadline_ms = null;
+    ctx.deadline_tick = 0;
+    if (try take_max_time_ms(ctx, msg, reply)) return;
     if (try take_gossiped_time(ctx, msg, reply)) return;
     if (try reject_bad_read_concern(ctx, msg, reply, cmd)) return;
     if (try reject_bad_session_fields(msg, reply, cmd)) return;
@@ -1093,6 +1268,40 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     "because an empty oplog and no oplog are different answers to every question worth asking of one.",
             );
         }
+    }
+
+    // **Registered here: after the namespace is known, before any lock is
+    // taken.** After, so `currentOp` can name what the operation is working on
+    // rather than showing a blank; before, so an operation *blocked acquiring*
+    // a lock is visible -- which is the state an operator most wants to see and
+    // the one a registration inside the handler would miss entirely.
+    //
+    // `defer`, never `errdefer`. Between the top of this function and here
+    // there are around ten plain `return reply.put_error(...)` paths, and a
+    // plain return runs neither an `errdefer` nor any explicit unwind -- that
+    // exact shape leaked the catalog lock for the life of the process once
+    // already, and the comment above records it. A `defer` fires on all of
+    // them.
+    //
+    // A null id means the registry was full: the command runs untracked rather
+    // than failing, and `release` ignores a zero id.
+    var op_ns_buf: [op_mod.max_ns]u8 = undefined;
+    const op_ns: []const u8 = if (ns) |n|
+        std.fmt.bufPrint(&op_ns_buf, "{s}.{s}", .{ n.db, n.coll }) catch &op_ns_buf
+    else
+        msg.db_name() orelse "";
+    ctx.op_id = ctx.engine.ops.claim(
+        ctx.io,
+        ctx.connection_id,
+        cmd.name,
+        op_kind_of(cmd),
+        op_ns,
+        ctx.client_desc,
+        std.Io.Timestamp.now(ctx.io, .real).toMilliseconds(),
+    ) orelse 0;
+    defer {
+        ctx.engine.ops.release(ctx.io, ctx.op_id);
+        ctx.op_id = 0;
     }
 
     switch (cmd.locks.catalog) {
@@ -1212,8 +1421,8 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     // this cannot become a failure the client acts on. What it
                     // costs is a retry after a restart running a second time,
                     // said out loud rather than swallowed.
-                    std.debug.print(
-                        "multiforadb: WARNING: a retryable write was not logged as one ({s}); " ++
+                    std.log.warn(
+                        "a retryable write was not logged as one ({s}); " ++
                             "a retry of it after a restart will run a second time\n",
                         .{@errorName(err)},
                     );
@@ -1241,12 +1450,12 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 // Durability is unaffected -- the log still holds everything.
                 // The cost is a slower next open, which is not the client's
                 // problem, so report and carry on.
-                std.debug.print("multiforadb: checkpoint failed: {s}\n", .{@errorName(err)});
+                std.log.warn("checkpoint failed: {s}", .{@errorName(err)});
             };
         }
         if (ctx.engine.take_compact()) {
             ctx.engine.compact() catch |err| {
-                std.debug.print("multiforadb: compaction failed: {s}\n", .{@errorName(err)});
+                std.log.warn("compaction failed: {s}", .{@errorName(err)});
                 ctx.engine.request_compact();
             };
         }
@@ -1293,7 +1502,23 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
         // The transaction is left aborted by the same rule every other error
         // inside one follows, which is what makes the client's next command
         // NoSuchTransaction rather than a second conflict.
-        if (err == error.SnapshotTooOld) {
+        if (err == error.Interrupted) {
+            reply.put_error(
+                @intFromEnum(ErrorCode.interrupted),
+                "Interrupted",
+                "operation was interrupted",
+            ) catch {};
+        } else if (err == error.MaxTimeMSExpired) {
+            // Not transient and not labelled: a driver must not retry it on its
+            // own, because a retry would spend the same time again. Measured
+            // against mongod 8.3.7 -- code 50, `MaxTimeMSExpired`, and this
+            // sentence exactly, the same three for find, count and aggregate.
+            reply.put_error(
+                @intFromEnum(ErrorCode.max_time_ms_expired),
+                "MaxTimeMSExpired",
+                "operation exceeded time limit",
+            ) catch {};
+        } else if (err == error.SnapshotTooOld) {
             // The transaction cannot be served the world it began in, so it
             // cannot be served at all. Transient, because retrying it takes a
             // fresh snapshot and that one is inside the window.
@@ -1495,6 +1720,91 @@ fn reply_failed(reply: *const wire.Reply) bool {
 /// Whether a `collation` was refused. Absent, or `{locale: "simple"}` with
 /// nothing else, is fine; everything else is a construct this server does not
 /// implement and says so.
+/// Read `maxTimeMS` and turn it into a deadline, or answer the way mongod
+/// answers a bad one. Returns true when it has answered.
+///
+/// **This used to be accepted and thrown away** -- the field appeared in `src/`
+/// exactly once, in an unrelated comment -- so a client asking for a one-second
+/// bound got no bound, which is the class of silent wrong answer amendment A6
+/// exists to remove. It sits in `dispatch` for the reason the collation refusal
+/// does: this is the one place that sees every command.
+///
+/// Every rule below was measured against mongod 8.3.7 rather than recalled:
+///
+/// | sent | mongod |
+/// |---|---|
+/// | `-1` | BadValue (2), "value must be >= 0" |
+/// | `"abc"`, `true` | TypeMismatch (14) |
+/// | `5.5` | FailedToParse (9), "Expected an integer" |
+/// | `0` | accepted, and means no limit |
+/// | `null` | accepted, and means no limit |
+/// | `2147483648` | BadValue (2), "value must be <= 2147483647" |
+///
+/// One deliberate divergence: mongod's TypeMismatch sentence names the command's
+/// IDL request type (`FindCommandRequest.maxTimeMS`), which would need a
+/// per-command name this server does not carry. The code matches; the sentence
+/// is this server's own.
+fn take_max_time_ms(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool {
+    const v = msg.body.get("maxTimeMS") orelse return false;
+    const ms: i64 = switch (v) {
+        // Accepted and ignored, which is mongod's answer and is not the A6
+        // failure it resembles: an absent limit is exactly what was asked for.
+        .null => return false,
+        .int32 => |n| n,
+        .int64 => |n| n,
+        .double => |d| blk: {
+            if (d != @trunc(d)) {
+                const text = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "Expected an integer: maxTimeMS: {d}",
+                    .{d},
+                );
+                try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+                return true;
+            }
+            // Past i64 the conversion itself is undefined, and such a value is
+            // over the int32 ceiling anyway -- so it takes the same refusal.
+            if (d < @as(f64, @floatFromInt(std.math.minInt(i64))) or
+                d > @as(f64, @floatFromInt(std.math.maxInt(i64))))
+            {
+                break :blk std.math.maxInt(i64);
+            }
+            break :blk @intFromFloat(d);
+        },
+        else => {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "BSON field 'maxTimeMS' is the wrong type, expected types '[long, decimal, int, double]'",
+                .{},
+            );
+            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            return true;
+        },
+    };
+    if (ms < 0) {
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "BSON field 'maxTimeMS' value must be >= 0, actual value '{d}'",
+            .{ms},
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+        return true;
+    }
+    if (ms > std.math.maxInt(i32)) {
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "BSON field 'maxTimeMS' value must be <= 2147483647, actual value '{d}'",
+            .{ms},
+        );
+        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+        return true;
+    }
+    // Zero is "no limit", not "already expired".
+    if (ms == 0) return false;
+    ctx.deadline_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() + ms;
+    return false;
+}
+
 fn refuse_collation(msg: *wire.Message, reply: *wire.Reply) !bool {
     if (msg.body.get("collation")) |v| {
         if (try refuse_collation_spec(v, reply)) return true;
@@ -1668,6 +1978,7 @@ fn transaction_step(
             return true;
         } else {
             s.txn_state = .open;
+            s.txn_started_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
             // **The snapshot is taken here, when the transaction opens.** Taking
             // it at the first read would be closer to mongod, which defers it,
             // but it would also mean two reads in one transaction could straddle
@@ -2222,13 +2533,154 @@ fn cmd_host_info(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-fn cmd_get_cmd_line_opts(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
-    const argv = try reply.arena_alloc().alloc(bson.Pair, 2);
-    argv[0] = .{ .key = "dbpath", .value = .{ .string = "multiforadb.log" } };
-    argv[1] = .{ .key = "port", .value = .{ .int32 = 27017 } };
-    try reply.put("argv", .{ .array = &.{} });
-    try reply.put("parsed", .{ .doc = argv });
+/// `getCmdLineOpts`: how this server was actually started.
+///
+/// **This answered a hardcoded `dbpath` and `port` whatever was passed** --
+/// amendment A6's failure told to whoever is trying to find out how a running
+/// server was configured, which is the question a fresh install prompts first.
+///
+/// The nested `parsed` shape is mongod's, measured: `net.bindIp`, `net.port`,
+/// `storage.dbPath`, and `security.authorization` when `--auth` was given. The
+/// keys this server has no mongod equivalent for -- `--repl-set` maps onto
+/// `replication.replSetName`, which does exist -- are reported under the names
+/// mongod uses so a tool reading either finds the same thing.
+///
+/// With no command line at all (the C API, wasm) the answer is an empty `argv`
+/// and an empty `parsed`. That is the honest answer to "how were you started"
+/// from something that was not started: absent, rather than invented.
+fn cmd_get_cmd_line_opts(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    const arena = reply.arena_alloc();
+    const cl = ctx.cmd_line orelse {
+        try reply.put("argv", .{ .array = &.{} });
+        try reply.put("parsed", .{ .doc = &.{} });
+        return reply.put_ok();
+    };
+
+    const argv = try arena.alloc(bson.Value, cl.argv.len);
+    for (cl.argv, 0..) |a, i| argv[i] = .{ .string = a };
+    try reply.put("argv", .{ .array = argv });
+
+    const net = try arena.alloc(bson.Pair, 2);
+    net[0] = .{ .key = "bindIp", .value = .{ .string = cl.bind_ip } };
+    net[1] = .{ .key = "port", .value = .{ .int32 = cl.port } };
+    const storage = try arena.alloc(bson.Pair, 1);
+    storage[0] = .{ .key = "dbPath", .value = .{ .string = cl.db_path } };
+
+    var parsed: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    try parsed.append(arena, .{ .key = "net", .value = .{ .doc = net } });
+    try parsed.append(arena, .{ .key = "storage", .value = .{ .doc = storage } });
+    if (cl.auth) {
+        const sec = try arena.alloc(bson.Pair, 1);
+        sec[0] = .{ .key = "authorization", .value = .{ .string = "enabled" } };
+        try parsed.append(arena, .{ .key = "security", .value = .{ .doc = sec } });
+    }
+    if (cl.repl_set.len > 0) {
+        const repl = try arena.alloc(bson.Pair, 1);
+        repl[0] = .{ .key = "replSetName", .value = .{ .string = cl.repl_set } };
+        try parsed.append(arena, .{ .key = "replication", .value = .{ .doc = repl } });
+    }
+    try reply.put("parsed", .{ .doc = parsed.items });
     try reply.put_ok();
+}
+
+/// `currentOp`: what is running right now.
+///
+/// **A deliberately short row.** mongod's is about thirty-five fields, and most
+/// describe machinery this engine does not have -- `numYields` on an engine
+/// that does not yield, `lockStats`/`waitingForLock`/`queues` for a lock model
+/// that is not mongod's, `planSummary` for a planner that reports differently.
+/// Sending those as zeros would be amendment A6's failure exactly: a monitoring
+/// tool reading `numYields: 0` concludes the operation is not yielding, which
+/// is true here and means something else entirely. So the fields sent are the
+/// ones that are true, and the rest are absent rather than fabricated.
+///
+/// `command` carries the command's name and its namespace, not the whole
+/// request: retaining every request would mean copying it into the registry,
+/// and the name plus the namespace is what somebody killing something needs.
+fn cmd_current_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (try refuse_outside_admin(msg, reply, "currentOp")) return;
+    const arena = reply.arena_alloc();
+    var rows: std.ArrayListUnmanaged(op_mod.Row) = .empty;
+    defer rows.deinit(ctx.gpa);
+    try ctx.engine.ops.snapshot(ctx.io, ctx.gpa, &rows);
+
+    const at_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
+    var inprog: std.ArrayListUnmanaged(bson.Value) = .empty;
+    for (rows.items) |row| {
+        const running_ms: i64 = at_ms -| row.started_ms;
+        const ns_copy = try arena.dupe(u8, row.ns());
+        const cmd_doc = try arena.alloc(bson.Pair, 1);
+        cmd_doc[0] = .{
+            .key = try arena.dupe(u8, row.command),
+            .value = .{ .string = ns_copy },
+        };
+        const fields = try arena.alloc(bson.Pair, 10);
+        fields[0] = .{ .key = "type", .value = .{ .string = "op" } };
+        fields[1] = .{ .key = "opid", .value = .{ .int32 = row.id } };
+        fields[2] = .{ .key = "active", .value = .{ .bool = true } };
+        fields[3] = .{ .key = "op", .value = .{ .string = row.kind.name() } };
+        fields[4] = .{ .key = "ns", .value = .{ .string = ns_copy } };
+        fields[5] = .{ .key = "command", .value = .{ .doc = cmd_doc } };
+        fields[6] = .{ .key = "secs_running", .value = .{ .int64 = @divTrunc(running_ms, 1000) } };
+        fields[7] = .{ .key = "microsecs_running", .value = .{ .int64 = running_ms * 1000 } };
+        fields[8] = .{ .key = "connectionId", .value = .{ .int64 = row.connection_id } };
+        fields[9] = .{ .key = "client", .value = .{ .string = try arena.dupe(u8, row.client()) } };
+        try inprog.append(arena, .{ .doc = fields });
+    }
+    try reply.put("inprog", .{ .array = inprog.items });
+    try reply.put_ok();
+}
+
+/// `killOp`: ask an operation to stop.
+///
+/// **Answers ok whether or not the id matched anything**, which is mongod's
+/// behaviour measured rather than assumed: `{killOp: 1, op: 999999999}` against
+/// a fresh server answers `{info: "attempting to kill op", ok: 1}`. The word
+/// *attempting* is the whole of it -- a kill is a request, the operation
+/// notices at its next check, and by the time this replies it may already have
+/// finished on its own. Reporting "not found" would invite a caller to retry
+/// something that had already worked.
+fn cmd_kill_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (try refuse_outside_admin(msg, reply, "killOp")) return;
+    const v = msg.body.get("op") orelse {
+        return reply.put_error(
+            @intFromEnum(ErrorCode.no_such_key),
+            "NoSuchKey",
+            "Missing expected field \"op\"",
+        );
+    };
+    const id: i32 = switch (v) {
+        .int32 => |n| n,
+        // Anything outside int32 cannot name a live operation, and saturating
+        // is what makes that a miss rather than a wrapped hit on a real one.
+        .int64 => |n| std.math.lossyCast(i32, n),
+        .double => |d| std.math.lossyCast(i32, d),
+        else => {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "Expected field \"op\" to have numeric type, but found {s}",
+                .{v.type_name()},
+            );
+            return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+        },
+    };
+    _ = ctx.engine.ops.kill(ctx.io, id);
+    try reply.put("info", .{ .string = "attempting to kill op" });
+    try reply.put_ok();
+}
+
+/// Both of the above are admin-only, and mongod says so with Unauthorized (13)
+/// even when authentication is off entirely -- measured. The sentence is its.
+fn refuse_outside_admin(msg: *wire.Message, reply: *wire.Reply, name: []const u8) !bool {
+    const db_name = msg.db_name() orelse "";
+    if (std.mem.eql(u8, db_name, "admin")) return false;
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "{s} may only be run against the admin database.",
+        .{name},
+    );
+    try reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+    return true;
 }
 
 fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
@@ -2240,8 +2692,28 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     try reply.put("process", .{ .string = "mongod" });
     try reply.put("uptime", .{ .double = @floatFromInt(uptime) });
     try reply.put("localTime", .{ .datetime = now.toMilliseconds() });
-    const connections = try reply.arena_alloc().alloc(bson.Pair, 1);
-    connections[0] = .{ .key = "current", .value = .{ .int32 = @intCast(ctx.connection_id) } };
+    // **`current` used to be `ctx.connection_id`**, which is the monotonic
+    // count of connections ever accepted -- a number that only ever rises. A
+    // tool watching it for a connection leak found one on every healthy server,
+    // and a tool watching for saturation never saw the server recover. The
+    // three fields mongod reports are three different questions, so they are
+    // three different counters here rather than one answering all of them.
+    const live: i32 = if (ctx.connections) |c| @intCast(c.load(.monotonic)) else 1;
+    const connections = try reply.arena_alloc().alloc(bson.Pair, 3);
+    connections[0] = .{ .key = "current", .value = .{ .int32 = live } };
+    // Saturating, because the accept loop claims a slot before it judges it:
+    // a connection that is about to be refused is counted for the moment
+    // between the `fetchAdd` and the `fetchSub`, so `live` can read one over
+    // the ceiling. mongod never reports a negative `available`, and neither
+    // should a gauge whose whole job this release is to make trustworthy.
+    connections[1] = .{
+        .key = "available",
+        .value = .{ .int32 = if (ctx.max_connections > 0)
+            @as(i32, @intCast(ctx.max_connections)) -| live
+        else
+            0 },
+    };
+    connections[2] = .{ .key = "totalCreated", .value = .{ .int32 = @intCast(ctx.connection_id) } };
     try reply.put("connections", .{ .doc = connections });
 
     // Not a MongoDB section, and named so nobody mistakes it for one. It is
@@ -2251,7 +2723,7 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     // `reclaimedBytes` rising while `allocTail` stays put is the shape that
     // says the free list is carrying the workload, and no ratio shows that.
     const s = ctx.engine.slab_stats();
-    const mf = try reply.arena_alloc().alloc(bson.Pair, 10);
+    const mf = try reply.arena_alloc().alloc(bson.Pair, 11);
     mf[0] = .{ .key = "liveBytes", .value = .{ .int64 = @intCast(s.live_bytes) } };
     mf[1] = .{ .key = "deadBytes", .value = .{ .int64 = @intCast(s.dead_bytes) } };
     mf[2] = .{ .key = "slabBytes", .value = .{ .int64 = @intCast(s.slab_bytes) } };
@@ -2272,6 +2744,10 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
         .key = "oldestSnapshotWritesBehind",
         .value = .{ .int64 = if (oldest) |at| @intCast(ctx.engine.last_write_seq -| at) else 0 },
     };
+    // **A full operation registry is a gauge, not a failure**, so it has to be
+    // visible somewhere or the one consequence -- a `currentOp` that cannot see
+    // everything and a `killOp` that cannot reach it -- is silent.
+    mf[10] = .{ .key = "untrackedOps", .value = .{ .int64 = @intCast(ctx.engine.ops.untracked) } };
     try reply.put("multifora", .{ .doc = mf });
     try reply.put_ok();
 }
@@ -5356,6 +5832,10 @@ fn transaction_view(
     // Then the buffer, in write order, over the top.
     var it = claim.session.txn_iter();
     while (it.next()) |e| {
+        // Quadratic below -- every buffered write scans the view built so far
+        // -- so a transaction with a large write set spends its time here and
+        // nowhere the scan loop can see.
+        try ctx.check_deadline();
         if (!std.mem.eql(u8, e.db, db_name)) continue;
         if (!std.mem.eql(u8, e.coll, coll_name)) continue;
         var found: ?usize = null;
@@ -5559,7 +6039,7 @@ fn scan_planned(
             else
                 .{ .scan = plan.index.iter() };
         } else {
-            try plan.search(ctx.gpa, &offs);
+            try plan.search(ctx.gpa, &offs, ctx.index_deadline());
             cands = .{ .list = .{ .items = offs.items } };
         }
     } else {
@@ -5571,6 +6051,10 @@ fn scan_planned(
     }
 
     while (cands.next()) |off| {
+        // **The one chokepoint every non-aggregate read passes through.** find,
+        // count, distinct, update, delete and findAndModify all reach the
+        // collection through here, so one check covers all six.
+        try ctx.check_deadline();
         if (!try doc_matches(ctx, filter, coll.doc_bytes(off))) continue;
         if (out) |list| try list.append(ctx.gpa, off);
         n += 1;
@@ -5674,6 +6158,13 @@ fn peek_bytes(
         .offsets => |*o| {
             const c = coll orelse return null;
             while (o.next < o.items.len) {
+                // **The check in `fill_batch` is not enough**, and a
+                // side-by-side run against mongod is what showed it: this loop
+                // skips candidates the filter rejects without ever returning,
+                // so a `find` whose filter matches nothing does its entire scan
+                // between two of that caller's iterations. Measured at 13 ms
+                // against a 1 ms budget before this line existed.
+                try ctx.check_deadline();
                 var bytes = c.doc_bytes(o.items[o.next]);
                 // Under a snapshot the scan's answer is only a candidate: what
                 // this reader should see is what the document was at its
@@ -5706,6 +6197,8 @@ fn peek_bytes(
             const sc = &(feed.scan orelse return null);
             if (sc.pending) |p| return c.doc_bytes(p.off);
             while (sc.next()) |p| {
+                // The streaming half of the same skip, and the same reason.
+                try ctx.check_deadline();
                 const bytes = c.doc_bytes(p.off);
                 if (!try doc_matches(ctx, filter, bytes)) {
                     // A candidate the filter rejects is still progress: the
@@ -5878,6 +6371,11 @@ fn fill_batch(
         // what lets `batchSize == limit` finish in a single round trip.
         if (feed.limit_exhausted()) return true;
         if (builder.full()) return false;
+        // The cursor path. `peek_bytes` below skips over non-matching
+        // candidates in a loop of its own, so a `find` whose filter matches
+        // nothing late in a large collection spends all its time here rather
+        // than in `scan_planned`.
+        try ctx.check_deadline();
         const bytes = try peek_bytes(ctx, coll, filter, feed) orelse return true;
         // The stored length is exact with no projection and an upper bound with
         // one, since `query.project` only ever drops fields.
@@ -6629,6 +7127,9 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         n_matched += @intCast(matched.items.len);
         const coll = ctx.engine.get_collection(db_name, coll_name) orelse return;
         for (matched.items) |off| {
+            // The apply pass runs *after* `scan_matching` returned, so the
+            // check in the scan loop has already stopped covering it.
+            try ctx.check_deadline();
             // Work on a copy: the log write must precede any visible change,
             // and a rejected update must not corrupt the stored document.
             const doc = try doc_tree(reply.arena_alloc(), coll, off);
@@ -6785,6 +7286,7 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
             defer id_arena.deinit();
             for (matched.items) |off| {
+                try ctx.check_deadline();
                 const id = (try bson.get_at(id_arena.allocator(), coll.doc_bytes(off), "_id")) orelse continue;
                 if (try ctx.engine.remove_by_id(db_name, coll_name, id)) removed += 1;
             }
@@ -7149,6 +7651,9 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     var values: std.ArrayListUnmanaged(bson.Value) = .empty;
     var at_key: std.ArrayListUnmanaged(bson.Value) = .empty;
     for (sources.items) |bytes| {
+        // The value-collection pass, which runs after `scan_matching` and is
+        // therefore past the scan loop's check.
+        try ctx.check_deadline();
         at_key.clearRetainingCapacity();
         // Byte-walked, and the same traversal the matcher and the index use:
         // a path through an array of subdocuments collects from each of them.
@@ -7982,6 +8487,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     var count_stage: ?[]const u8 = null;
 
     for (stages) |stage_v| {
+        // Coarse on its own -- a stage boundary says nothing about a stage that
+        // runs for a minute -- which is why `$lookup` and `$group` carry their
+        // own checks below. This one catches a long pipeline of cheap stages,
+        // which the per-stage checks would not.
+        try ctx.check_deadline_now();
         const stage = switch (stage_v) {
             .doc => |pairs| pairs,
             else => return bad_value(reply, "pipeline stages must be documents"),
@@ -13270,6 +13780,12 @@ fn run_lookup(
     const foreign_coll = ctx.engine.get_collection(db_name, from_name);
     var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     for (input) |doc| {
+        // **The worst case in the whole pipeline.** No index is used on the
+        // foreign side, so this is every input document against every foreign
+        // document: 100k x 100k is 10^10 comparisons in one command. Checked on
+        // both loops -- the outer one without the stride, because one iteration
+        // of it is already a full foreign scan.
+        try ctx.check_deadline_now();
         var matched: std.ArrayListUnmanaged(bson.Value) = .empty;
         if (foreign_coll) |fc| {
             // The values on the left, which is where the array semantics live: an
@@ -13283,6 +13799,7 @@ fn run_lookup(
 
             var it = fc.id_index.iter();
             while (it.next()) |e| {
+                try ctx.check_deadline();
                 const bytes = fc.doc_bytes(e.off);
                 var theirs: std.ArrayListUnmanaged(bson.Value) = .empty;
                 try query.collect_values_bytes(arena, bytes, foreign_path, &theirs, 0);
@@ -13343,6 +13860,10 @@ fn run_facet_pipeline(
     try docs.appendSlice(arena, input);
 
     for (stages) |stage_v| {
+        // `run_facet_pipeline` is a second, independent copy of the stage
+        // switch above, so every guard the main loop grows has to be added here
+        // too or `$facet` is a hole in it.
+        try ctx.check_deadline_now();
         const stage = switch (stage_v) {
             .doc => |d| d,
             else => {
@@ -13537,6 +14058,7 @@ fn run_group(
     defer walk_arena.deinit();
     var i: usize = 0;
     while (i < src.len()) : (i += 1) {
+        try ctx.check_deadline();
         // `grouped`: this is the one evaluator call inside a `$group`, so it is
         // the one that answers in the slot-based engine's terms. See
         // `sbe_type_error` for what that changes and what it does not.
@@ -15386,6 +15908,67 @@ fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_i
     };
 }
 
+test "the first-user exception is loopback-only" {
+    // **The half that was missing.** `--auth` with an empty user table has to
+    // let *someone* create the first account or the server is a brick, and this
+    // server allowed it from anywhere -- so `--auth --bind 0.0.0.0` handed the
+    // first admin to whichever client on the network connected first. mongod
+    // calls the same rule the *localhost* exception, which is the half this had
+    // dropped.
+    //
+    // Both directions are asserted, because only checking the refusal would
+    // pass equally well against a server that had bricked itself.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var t = try TestDb.init(io);
+    defer t.deinit();
+
+    // A remote peer, no users yet: refused, and specifically as Unauthorized
+    // rather than by falling through to some other complaint about the command.
+    var remote = t.ctx(io);
+    remote.auth_required = true;
+    remote.client_is_loopback = false;
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.unauthorized)),
+        try run_for_code_db(&remote, "createUser", .{ .string = "u" }, &.{
+            .{ .key = "pwd", .value = .{ .string = "p" } },
+            .{ .key = "roles", .value = .{ .array = &.{} } },
+        }, "admin"),
+    );
+
+    // Nothing was created by the attempt -- the refusal is not merely cosmetic.
+    try testing.expect(t.engine.users.is_empty(io));
+
+    // The same command over loopback succeeds, which is what keeps the server
+    // usable and what makes the assertion above mean something.
+    var local = t.ctx(io);
+    local.auth_required = true;
+    local.client_is_loopback = true;
+    try testing.expectEqual(
+        @as(?i32, null),
+        try run_for_code_db(&local, "createUser", .{ .string = "u" }, &.{
+            .{ .key = "pwd", .value = .{ .string = "p" } },
+            .{ .key = "roles", .value = .{ .array = &.{} } },
+        }, "admin"),
+    );
+    try testing.expect(!t.engine.users.is_empty(io));
+
+    // And once a user exists the exception is spent: a second unauthenticated
+    // `createUser` is refused even on loopback. Without this the gate would be
+    // "empty table OR loopback" for anyone who read it quickly.
+    var local_again = t.ctx(io);
+    local_again.auth_required = true;
+    local_again.client_is_loopback = true;
+    try testing.expectEqual(
+        @as(?i32, @intFromEnum(ErrorCode.unauthorized)),
+        try run_for_code_db(&local_again, "createUser", .{ .string = "v" }, &.{
+            .{ .key = "pwd", .value = .{ .string = "p" } },
+            .{ .key = "roles", .value = .{ .array = &.{} } },
+        }, "admin"),
+    );
+}
+
 test "every operator that indexes a fixed argument declares its arity" {
     // The rule this test exists to keep, stated as a test because a comment did
     // not: **an operator whose evaluation reads `args` at a fixed position owes
@@ -16332,6 +16915,194 @@ test "ping and hello replies parse" {
     const primary = bson.get_pair(reply2.pairs.items, "isWritablePrimary").?;
     try testing.expect(primary.bool);
     try testing.expectEqual(@as(i32, 9), bson.get_pair(reply2.pairs.items, "maxWireVersion").?.int32);
+}
+
+test "maxTimeMS is judged exactly as mongod judges it" {
+    // Every expectation here was read off mongod 8.3.7 rather than recalled --
+    // the table is in `take_max_time_ms`'s doc comment. Before this the field
+    // was accepted and thrown away, so a client asking for a bound got none.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const c_bad_value = @intFromEnum(ErrorCode.bad_value);
+    const c_type_mismatch = @intFromEnum(ErrorCode.type_mismatch);
+    const c_failed_to_parse = @intFromEnum(ErrorCode.failed_to_parse);
+
+    const cases = [_]struct { v: bson.Value, want: ?i32 }{
+        // Refused, and each with its own code -- three different ones, which is
+        // why guessing a single "invalid argument" would have been wrong.
+        .{ .v = .{ .int32 = -1 }, .want = c_bad_value },
+        .{ .v = .{ .string = "abc" }, .want = c_type_mismatch },
+        .{ .v = .{ .bool = true }, .want = c_type_mismatch },
+        .{ .v = .{ .double = 5.5 }, .want = c_failed_to_parse },
+        .{ .v = .{ .int64 = 2147483648 }, .want = c_bad_value },
+        // Accepted. Zero and null both mean "no limit" -- accepted-and-ignored
+        // here is mongod's answer and is not the A6 failure it resembles,
+        // because an absent limit is exactly what was asked for.
+        .{ .v = .{ .int32 = 0 }, .want = null },
+        .{ .v = .null, .want = null },
+        .{ .v = .{ .int32 = 60_000 }, .want = null },
+        .{ .v = .{ .double = 1000.0 }, .want = null },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(c.want, try run_for_code(&ctx, "find", .{ .string = "c" }, &.{
+            .{ .key = "maxTimeMS", .value = c.v },
+        }));
+    }
+}
+
+test "a deadline does not survive the command that set it" {
+    // One Context serves a whole connection, so a limit left behind would
+    // quietly apply to everything after it -- and the second command would fail
+    // for a reason its own request never mentioned. `dispatch` clears it; this
+    // is what says so.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "find", .{ .string = "c" }, &.{
+        .{ .key = "maxTimeMS", .value = .{ .int32 = 60_000 } },
+    }));
+    try testing.expect(ctx.deadline_ms != null);
+
+    // A command carrying no maxTimeMS must leave no deadline behind it.
+    try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "find", .{ .string = "c" }, &.{}));
+    try testing.expectEqual(@as(?i64, null), ctx.deadline_ms);
+}
+
+test "the deadline check fires on the first call, and not before it is due" {
+    // The stride is what makes a per-document check affordable, and the `-% 1`
+    // is what stops it also making the check *skippable*: without it a loop of
+    // fewer than `deadline_check_stride` iterations would never read the clock,
+    // so a budget already spent before the loop began would go unnoticed and
+    // 1023 arbitrarily expensive iterations would run unchecked.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    // No limit asked for: never fires, however many times it is called.
+    ctx.deadline_ms = null;
+    for (0..3000) |_| try ctx.check_deadline();
+
+    // A deadline already past: caught on the very first call.
+    ctx.deadline_ms = std.Io.Timestamp.now(io, .real).toMilliseconds() - 1;
+    ctx.deadline_tick = 0;
+    try testing.expectError(error.MaxTimeMSExpired, ctx.check_deadline());
+    try testing.expectError(error.MaxTimeMSExpired, ctx.check_deadline_now());
+
+    // A deadline comfortably ahead: never fires, across more than a stride so
+    // the periodic clock read is exercised too.
+    ctx.deadline_ms = std.Io.Timestamp.now(io, .real).toMilliseconds() + 600_000;
+    ctx.deadline_tick = 0;
+    for (0..3000) |_| try ctx.check_deadline();
+    try ctx.check_deadline_now();
+}
+
+test "getCmdLineOpts reports how the server was started" {
+    // It used to answer a hardcoded `dbpath: "multiforadb.log"` and
+    // `port: 27017` whatever was passed -- to the one command a person runs
+    // when they want to know how a running server was configured.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    const args = [_][]const u8{ "multiforadb", "--port", "31337" };
+    const cl = CmdLine{
+        .argv = &args,
+        .bind_ip = "10.0.0.7",
+        .port = 31337,
+        .db_path = "/srv/data/mine.log",
+        .auth = true,
+        .repl_set = "rs0",
+    };
+    ctx.cmd_line = &cl;
+
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    var msg = try parse_fake_msg("getCmdLineOpts", .{ .int32 = 1 }, &.{});
+    defer msg.deinit();
+    try dispatch(&ctx, &msg, &reply);
+
+    const argv = bson.get_pair(reply.pairs.items, "argv").?.array;
+    try testing.expectEqual(@as(usize, 3), argv.len);
+    try testing.expectEqualStrings("--port", argv[1].string);
+
+    const parsed = bson.get_pair(reply.pairs.items, "parsed").?.doc;
+    const net = bson.get_pair(parsed, "net").?.doc;
+    try testing.expectEqualStrings("10.0.0.7", bson.get_pair(net, "bindIp").?.string);
+    try testing.expectEqual(@as(i32, 31337), bson.get_pair(net, "port").?.int32);
+    const storage = bson.get_pair(parsed, "storage").?.doc;
+    try testing.expectEqualStrings("/srv/data/mine.log", bson.get_pair(storage, "dbPath").?.string);
+    const sec = bson.get_pair(parsed, "security").?.doc;
+    try testing.expectEqualStrings("enabled", bson.get_pair(sec, "authorization").?.string);
+    const repl = bson.get_pair(parsed, "replication").?.doc;
+    try testing.expectEqualStrings("rs0", bson.get_pair(repl, "replSetName").?.string);
+
+    // With no command line -- the C API and wasm -- the answer is empty rather
+    // than invented. "You were not started from one" is the true answer.
+    var ctx2 = tdb.ctx(io);
+    var reply2 = wire.Reply.init(testing.allocator);
+    defer reply2.deinit();
+    var msg2 = try parse_fake_msg("getCmdLineOpts", .{ .int32 = 1 }, &.{});
+    defer msg2.deinit();
+    try dispatch(&ctx2, &msg2, &reply2);
+    try testing.expectEqual(@as(usize, 0), bson.get_pair(reply2.pairs.items, "argv").?.array.len);
+    try testing.expectEqual(@as(usize, 0), bson.get_pair(reply2.pairs.items, "parsed").?.doc.len);
+}
+
+test "serverStatus counts live connections, not connections ever made" {
+    // **The bug this pins.** `current` was `ctx.connection_id`, the monotonic
+    // count of connections ever accepted, so it never came back down. Here the
+    // Context's `connection_id` is deliberately set to something much larger
+    // than the live count, because that gap is the whole bug: on the old code
+    // `current` reports the big number.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+
+    var live: std.atomic.Value(u32) = .init(3);
+    var ctx = tdb.ctx(io);
+    ctx.connection_id = 900;
+    ctx.connections = &live;
+    ctx.max_connections = 10;
+
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    var msg = try parse_fake_msg("serverStatus", .{ .int32 = 1 }, &.{});
+    defer msg.deinit();
+    try dispatch(&ctx, &msg, &reply);
+
+    const conns = bson.get_pair(reply.pairs.items, "connections").?.doc;
+    try testing.expectEqual(@as(i32, 3), bson.get_pair(conns, "current").?.int32);
+    try testing.expectEqual(@as(i32, 7), bson.get_pair(conns, "available").?.int32);
+    // The monotonic number is still reported -- under the name that means it.
+    try testing.expectEqual(@as(i32, 900), bson.get_pair(conns, "totalCreated").?.int32);
+
+    // And it tracks: a connection closing has to move `current` back down,
+    // which is the half a one-shot read cannot show.
+    _ = live.fetchSub(1, .monotonic);
+    var reply2 = wire.Reply.init(testing.allocator);
+    defer reply2.deinit();
+    var msg2 = try parse_fake_msg("serverStatus", .{ .int32 = 1 }, &.{});
+    defer msg2.deinit();
+    try dispatch(&ctx, &msg2, &reply2);
+    const conns2 = bson.get_pair(reply2.pairs.items, "connections").?.doc;
+    try testing.expectEqual(@as(i32, 2), bson.get_pair(conns2, "current").?.int32);
 }
 
 test "serverStatus reports what the slab is doing" {

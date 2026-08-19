@@ -2747,8 +2747,17 @@ pub const Plan = struct {
         self: *const Plan,
         gpa: std.mem.Allocator,
         out: *std.ArrayListUnmanaged(u64),
+        deadline: ?Deadline,
     ) !void {
         for (self.lookup_keys.items) |key| {
+            // **Checked here and not only in the caller's scan loop**, because
+            // this runs to completion *before* that loop starts: a `$in` with
+            // ten thousand keys does ten thousand descents, and a wide range
+            // materializes the whole collection, all of it invisible to a check
+            // placed after `search` returns. Per key rather than per entry --
+            // one key's work is bounded by the tree depth plus its range, and
+            // a clock read per entry would be on the hottest path there is.
+            if (deadline) |d| try d.check();
             if (self.lo == null and self.hi == null) {
                 try self.index.lookup_eq(gpa, key, out);
             } else {
@@ -2773,6 +2782,22 @@ pub const Plan = struct {
                 }
             }
             out.items.len = w;
+        }
+    }
+};
+
+/// A `maxTimeMS` deadline, in the narrowest shape that lets this module honour
+/// one without learning about `commands.zig`.
+///
+/// The module is deliberately pure -- `std`, `bson`, `assert` -- so it takes the
+/// clock and the instant rather than a Context. `commands.Context` builds one.
+pub const Deadline = struct {
+    io: std.Io,
+    at_ms: i64,
+
+    pub fn check(self: Deadline) error{MaxTimeMSExpired}!void {
+        if (std.Io.Timestamp.now(self.io, .real).toMilliseconds() >= self.at_ms) {
+            return error.MaxTimeMSExpired;
         }
     }
 };
@@ -4586,7 +4611,7 @@ test "the _id index plan covers equality, ranges and _id sort order" {
         try testing.expectEqual(@as(usize, 1), p.key_len());
         var ids: std.ArrayListUnmanaged(u64) = .empty;
         defer ids.deinit(gpa);
-        try p.search(gpa, &ids);
+        try p.search(gpa, &ids, null);
         try testing.expectEqual(@as(usize, 1), ids.items.len);
         try testing.expectEqual(@as(u64, 3), ids.items[0]);
     }
@@ -4597,7 +4622,7 @@ test "the _id index plan covers equality, ranges and _id sort order" {
         defer p.deinit(gpa);
         var ids: std.ArrayListUnmanaged(u64) = .empty;
         defer ids.deinit(gpa);
-        try p.search(gpa, &ids);
+        try p.search(gpa, &ids, null);
         try testing.expectEqual(@as(usize, 1), ids.items.len);
         try testing.expectEqual(@as(u64, 3), ids.items[0]);
     }
@@ -4608,7 +4633,7 @@ test "the _id index plan covers equality, ranges and _id sort order" {
         defer p.deinit(gpa);
         var ids: std.ArrayListUnmanaged(u64) = .empty;
         defer ids.deinit(gpa);
-        try p.search(gpa, &ids);
+        try p.search(gpa, &ids, null);
         try testing.expectEqual(@as(usize, 3), ids.items.len);
         try testing.expectEqual(@as(u64, 3), ids.items[0]);
         try testing.expectEqual(@as(u64, 5), ids.items[2]);
@@ -4622,7 +4647,7 @@ test "the _id index plan covers equality, ranges and _id sort order" {
         try testing.expect(p.provides_sort and !p.backward);
         var ids: std.ArrayListUnmanaged(u64) = .empty;
         defer ids.deinit(gpa);
-        try p.search(gpa, &ids);
+        try p.search(gpa, &ids, null);
         try testing.expectEqual(@as(usize, 5), ids.items.len);
         try testing.expectEqual(@as(u64, 1), ids.items[0]);
         try testing.expectEqual(@as(u64, 5), ids.items[4]);
@@ -4635,7 +4660,7 @@ test "the _id index plan covers equality, ranges and _id sort order" {
         try testing.expect(p.provides_sort and p.backward);
         var ids: std.ArrayListUnmanaged(u64) = .empty;
         defer ids.deinit(gpa);
-        try p.search(gpa, &ids);
+        try p.search(gpa, &ids, null);
         try testing.expectEqual(@as(u64, 5), ids.items[0]);
         try testing.expectEqual(@as(u64, 1), ids.items[4]);
     }
@@ -4674,7 +4699,7 @@ test "a key's declared direction does not decide which way the leaves are read" 
     try testing.expect(p.provides_sort and !p.backward);
     var ids: std.ArrayListUnmanaged(u64) = .empty;
     defer ids.deinit(gpa);
-    try p.search(gpa, &ids);
+    try p.search(gpa, &ids, null);
     try testing.expectEqual(@as(u64, 1), ids.items[0]);
     try testing.expectEqual(@as(u64, 4), ids.items[3]);
 

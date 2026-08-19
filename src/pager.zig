@@ -1162,9 +1162,9 @@ pub const Pager = struct {
             // read: a data file that simply never reached its first checkpoint
             // is the normal state of a young database, and warning about it
             // trains people to ignore the warning that matters.
-            std.debug.print(
-                "multiforadb: WARNING: data file '{s}' has a damaged watermark; " ++
-                    "treating it as having no checkpoint and replaying the log in full\n",
+            std.log.warn(
+                "data file '{s}' has a damaged watermark; " ++
+                    "treating it as having no checkpoint and replaying the log in full",
                 .{self.path},
             );
         }
@@ -1431,7 +1431,7 @@ pub const Pager = struct {
         if (want_len != wm.freelist_len) return;
         const at: usize = @intCast(8 + count * 8);
         if (header_hash(buf[0..at]) != std.mem.readInt(u64, buf[at..][0..8], .little)) {
-            std.debug.print("multiforadb: WARNING: data file free list is corrupt; its pages stay in use\n", .{});
+            std.log.warn("data file free list is corrupt; its pages stay in use", .{});
             return;
         }
         // Everything the previous generations freed is reusable now: this open

@@ -103,6 +103,19 @@ int32_t mfdb_sweep_ttl(int32_t handle);
 int32_t mfdb_sweep_cursors(int32_t handle);
 
 /*
+ * Abort transactions left open past the lifetime limit (sixty seconds, matching
+ * mongod's transactionLifetimeLimitSeconds) and reap idle sessions. Returns how
+ * many transactions were aborted, or -1. Zero is an answer, not a failure.
+ *
+ * A host that never calls this grows its data file. An open transaction pins a
+ * snapshot, and a pinned snapshot stops the engine reclaiming space any version
+ * it might read lives in -- so a caller that opens a transaction and abandons it
+ * costs disk until something ends it. The server has a timer fiber for this; a
+ * library handle has no fibers, so it is yours. Once a minute is ample.
+ */
+int32_t mfdb_sweep_sessions(int32_t handle);
+
+/*
  * Publish a checkpoint now: everything durable, the log reclaimed. Returns 0,
  * or -1.
  *

@@ -23,6 +23,7 @@ const storage = @import("storage.zig");
 const index = @import("index.zig");
 const pgr = @import("pager.zig");
 const cursor = @import("cursor.zig");
+const op = @import("op.zig");
 const session = @import("session.zig");
 const clock = @import("clock.zig");
 const feed_mod = @import("feed.zig");
@@ -891,6 +892,11 @@ pub const Engine = struct {
     /// is a leaf and is taken before any catalog or collection lock, never
     /// after: see `session.Table`.
     sessions: session.Table,
+    /// Operations in flight, so `currentOp` can name one and `killOp` can ask
+    /// it to stop. Beside `cursors` and `sessions` for the same three reasons:
+    /// its mutex is a leaf, the unit tests build an Engine with no server, and
+    /// the C API seam owns neither.
+    ops: op.Registry,
     /// The cluster clock: what `operationTime` and `$clusterTime` report.
     ///
     /// Advanced by `log_append` and by nothing else, which is measured rather
@@ -1040,6 +1046,7 @@ pub const Engine = struct {
             .seq = 0,
             .compact_threshold = 16 * 1024 * 1024,
             .cursors = try default_cursor_store(gpa, io),
+            .ops = try op.Registry.init(gpa, io, op.default_capacity),
             .sessions = session.Table.init(gpa, session.default_capacity, session.default_budget_bytes),
             // The generation is drawn once per open and stamped into every
             // resume token, so a token from a previous run is recognisably not
@@ -1059,6 +1066,7 @@ pub const Engine = struct {
             engine.doc_versions.deinit();
             engine.feed.deinit();
             engine.cursors.deinit();
+            engine.ops.deinit();
             engine.sessions.deinit();
             engine.pager.deinit();
             engine.dbs.deinit(gpa);
@@ -1073,9 +1081,9 @@ pub const Engine = struct {
                 // The image is unusable but the log is not. Warn, drop
                 // everything loaded, and fall back to a full replay -- the
                 // database must always open.
-                std.debug.print(
-                    "multiforadb: WARNING: data file catalog unreadable ({s}); " ++
-                        "replaying the log in full\n",
+                std.log.warn(
+                    "data file catalog unreadable ({s}); " ++
+                        "replaying the log in full",
                     .{@errorName(err)},
                 );
                 engine.reset_after_failed_catalog();
@@ -1181,6 +1189,7 @@ pub const Engine = struct {
         // reversed, which is the only order that stays obviously correct as
         // cursors grow to hold more.
         self.cursors.deinit();
+        self.ops.deinit();
         self.sessions.deinit();
         self.feed.deinit();
         self.doc_versions.deinit();
@@ -3293,9 +3302,9 @@ pub const Engine = struct {
         while (doc_it.next()) |entry| {
             ix.append_doc_entries(self.gpa, coll.doc_bytes(entry.off), entry.off) catch |err| switch (err) {
                 error.ParallelArrays, error.HashedArray => {
-                    std.debug.print(
-                        "multiforadb: WARNING: index '{s}' cannot index an existing " ++
-                            "document; entry skipped\n",
+                    std.log.warn(
+                        "index '{s}' cannot index an existing " ++
+                            "document; entry skipped",
                         .{
                             ix.name,
                         },
@@ -3308,9 +3317,9 @@ pub const Engine = struct {
         // Tolerated, not enforced: the database must always open.
         defer self.pager.release_reservation(&ix.hold);
         if (try ix.finish_bulk(self.gpa, false)) {
-            std.debug.print(
-                "multiforadb: WARNING: unique index '{s}' has duplicate keys in existing " ++
-                    "data; duplicates not enforced for existing documents\n",
+            std.log.warn(
+                "unique index '{s}' has duplicate keys in existing " ++
+                    "data; duplicates not enforced for existing documents",
                 .{
                     ix.name,
                 },
@@ -3619,9 +3628,9 @@ pub const Engine = struct {
                 // a session that could not be restored means a retry of it runs
                 // again, which is the thirty-minute cliff arriving early. Never
                 // a reason to refuse to open.
-                std.debug.print(
-                    "multiforadb: WARNING: a session could not be restored from the " ++
-                        "catalog ({s}); a retry of it will run a second time\n",
+                std.log.warn(
+                    "a session could not be restored from the " ++
+                        "catalog ({s}); a retry of it will run a second time",
                     .{@errorName(err)},
                 );
             };
@@ -4024,13 +4033,13 @@ pub const Engine = struct {
                 // next open; it does not lose anything, because the records are
                 // still there and still above no watermark. Not worth failing
                 // the checkpoint that already succeeded.
-                std.debug.print("multiforadb: WARNING: log truncation failed: {s}\n", .{@errorName(err)});
+                std.log.warn("log truncation failed: {s}", .{@errorName(err)});
             };
             self.committed_seq = snapshot_seq;
             self.log_lock.unlock(self.io);
             return;
         }
-        std.debug.print("multiforadb: WARNING: checkpoint gave up after {d} attempts under sustained writes\n", .{attempt_max});
+        std.log.warn("checkpoint gave up after {d} attempts under sustained writes", .{attempt_max});
     }
 
     /// Register an (empty) index from a persisted spec document. A repeated
@@ -4098,9 +4107,9 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     // this whole mechanism improves on and not a worse one.
     if (record.stmt_key) |key| {
         self.sessions.note_ran_replay(self.io, key.lsid, key.txn, key.stmt_id) catch |err| {
-            std.debug.print(
-                "multiforadb: WARNING: a retryable write's statement key could not be " ++
-                    "noted ({s}); a retry of it will run a second time\n",
+            std.log.warn(
+                "a retryable write's statement key could not be " ++
+                    "noted ({s}); a retry of it will run a second time",
                 .{@errorName(err)},
             );
         };
@@ -4114,9 +4123,9 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             // The database must always open. A session that could not be
             // restored means a retry of it re-executes, which is the same cliff
             // the thirty-minute reap has -- worth a line, not a refusal.
-            std.debug.print(
-                "multiforadb: WARNING: a retryable-write session record could not be " ++
-                    "restored ({s}); a retry of it will run a second time\n",
+            std.log.warn(
+                "a retryable-write session record could not be " ++
+                    "restored ({s}); a retry of it will run a second time",
                 .{@errorName(err)},
             );
         };
@@ -4131,7 +4140,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     switch (record.type) {
         storage.record_type_index_create => {
             const registered = self.register_index_from_spec(coll, doc) catch |err| {
-                std.debug.print("multiforadb: index create record failed to apply: {s}\n", .{
+                std.log.warn("index create record failed to apply: {s}", .{
                     @errorName(err),
                 });
                 return;
@@ -4155,9 +4164,9 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
                     // The database must always open (ground rule 4). A failure
                     // here leaves the index short, so say so rather than leaving
                     // a query to be quietly wrong about it.
-                    std.debug.print(
-                        "multiforadb: WARNING: index '{s}' could not be built over existing " ++
-                            "documents during replay: {s}; drop and re-create it\n",
+                    std.log.warn(
+                        "index '{s}' could not be built over existing " ++
+                            "documents during replay: {s}; drop and re-create it",
                         .{ ix.name, @errorName(err) },
                     );
                 };
@@ -4243,7 +4252,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     }
 
     const id_value = doc.get("_id") orelse {
-        std.debug.print("multiforadb: log record without _id, skipping\n", .{});
+        std.log.warn("log record without _id, skipping", .{});
         return;
     };
     var id_enc_list: std.ArrayListUnmanaged(u8) = .empty;
@@ -7883,10 +7892,10 @@ fn warn_on_equal_id_collision(
     const old_bytes = bson.serialize_value(a, old_id) catch return;
     const new_bytes = bson.serialize_value(a, new_id) catch return;
     if (std.mem.eql(u8, old_bytes, new_bytes)) return; // an ordinary replace
-    std.debug.print(
-        "multiforadb: WARNING: {s}.{s} holds two documents whose _id values compare " ++
+    std.log.warn(
+        "{s}.{s} holds two documents whose _id values compare " ++
             "equal but were stored differently; keeping the later one. This is a " ++
-            "one-way migration -- _id uniqueness is canonical now, as in MongoDB.\n",
+            "one-way migration -- _id uniqueness is canonical now, as in MongoDB.",
         .{ record.db, record.coll },
     );
 }

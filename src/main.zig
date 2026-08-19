@@ -1,5 +1,16 @@
 const std = @import("std");
 const mongo = @import("mongo");
+const log = mongo.log;
+
+/// Route every `std.log` line through this project's logger.
+///
+/// `log_level` stays wide open at compile time and the real filter is
+/// `log.min_level`, a runtime value -- `--log-level` has to work on a binary
+/// somebody installed, not on one they rebuilt.
+pub const std_options: std.Options = .{
+    .log_level = .debug,
+    .logFn = log.log_fn,
+};
 
 const usage =
     \\MultiforaDB — lightweight MongoDB-compatible document database
@@ -20,6 +31,28 @@ const usage =
     \\  --cursor-sweep-secs <n>
     \\                seconds between idle-cursor sweeps (default 4, matching
     \\                MongoDB's clientCursorMonitorFrequencySecs; 0 disables)
+    \\  --config <path>
+    \\                read options from a file first; anything on the command
+    \\                line overrides it. One flag per line, exactly as typed
+    \\                here, '#' starts a comment.
+    \\  --drain-ms <n>
+    \\                on SIGTERM/SIGINT, milliseconds to wait for open
+    \\                connections before checkpointing and exiting (default
+    \\                10000). Keep it under the supervisor's stop timeout.
+    \\  --log-level <lvl>
+    \\                debug, info, warn or error (default info)
+    \\  --log-file <path>
+    \\                append log lines to a file instead of stderr. No rotation:
+    \\                use logrotate with copytruncate, or a supervisor.
+    \\  --max-connections <n>
+    \\                most connections served at once (default 1024). Past it a
+    \\                connection is accepted and closed with no reply, which is
+    \\                what mongod does at maxIncomingConnections.
+    \\  --handshake-timeout-ms <n>
+    \\                milliseconds a connection may stay silent before it is
+    \\                closed (default 30000, 0 disables). Times the handshake
+    \\                only: once a client has sent a message it may idle for
+    \\                as long as it likes, which is what driver pools do.
     \\  --max-open-cursors <n>
     \\                cursor registry capacity (default 4096). At capacity the
     \\                least recently used cursor is evicted, and its client
@@ -67,6 +100,36 @@ fn open_failed(err: anyerror, db_path: []const u8) noreturn {
         db_path,
         @errorName(err),
     });
+    // **A format mismatch and a corrupt file answer the same error**, and only
+    // one of them has a remedy. `pager.zig` checks its version byte for strict
+    // equality and returns `InvalidDataFile` either way, so without this the
+    // person who upgraded is told exactly what the person with a damaged disk
+    // is told. There is no migration tool -- see the compatibility statement in
+    // README -- so the remedy is the honest one: keep the old binary.
+    if (err == error.InvalidDataFile) {
+        std.debug.print(
+            "  the data file is not one this build can read. Either it is damaged,\n" ++
+                "  or it was written by a different on-disk format version.\n" ++
+                "  There is no in-place upgrade: if this database was working under an\n" ++
+                "  older multiforadb, go back to that binary and dump it with mongodump\n" ++
+                "  before upgrading. '{s}.data' is the file in question.\n",
+            .{db_path},
+        );
+    }
+    if (err == error.DatabaseMismatch) {
+        // **Not "move the .data aside and replay".** A checkpoint truncates the
+        // log (`db.zig:7`), so below the watermark the data file is the only
+        // copy and discarding it discards the database. The only safe remedy is
+        // to find the matching file.
+        std.debug.print(
+            "  '{s}' and '{s}.data' are from different databases: the data file records\n" ++
+                "  the uuid of the log it belongs to, and these two disagree. Find the\n" ++
+                "  matching pair -- do NOT delete the .data to force a replay, because a\n" ++
+                "  checkpoint truncates the log and the .data is the only copy of\n" ++
+                "  everything below the last watermark.\n",
+            .{ db_path, db_path },
+        );
+    }
     if (err == error.FileNotFound) {
         if (std.fs.path.dirname(db_path)) |dir| {
             std.debug.print("  the directory '{s}' does not exist, and the server does" ++
@@ -74,6 +137,19 @@ fn open_failed(err: anyerror, db_path: []const u8) noreturn {
         }
     }
     std.process.exit(1);
+}
+
+/// Whether a bind address only reachable from this machine.
+///
+/// Deliberately narrow: anything this cannot prove is loopback is treated as a
+/// network address. `0.0.0.0` and `::` are the cases that matter and both are
+/// correctly *not* loopback -- they bind every interface, loopback included.
+fn is_loopback_bind(ip: []const u8) bool {
+    if (std.mem.eql(u8, ip, "::1")) return true;
+    // The whole of 127.0.0.0/8, which is what the kernel treats as loopback,
+    // not just 127.0.0.1.
+    if (std.mem.startsWith(u8, ip, "127.")) return true;
+    return false;
 }
 
 /// Parse a size with k/m/g suffix ("16m", "1g", "512k"), or null.
@@ -118,6 +194,11 @@ const Options = struct {
     cursor_timeout_ms: i64 = mongo.cursor.default_idle_timeout_ms,
     cursor_sweep_secs: i64 = 4,
     max_open_cursors: u32 = mongo.cursor.default_capacity,
+    max_connections: u32 = mongo.server.default_max_connections,
+    drain_ms: i64 = mongo.server.default_drain_ms,
+    log_level: mongo.log.Level = .info,
+    log_file: ?[]const u8 = null,
+    handshake_timeout_ms: i64 = mongo.server.default_handshake_timeout_ms,
     /// Set when --help was given: print usage and exit without opening anything.
     help: bool = false,
     /// `--version`: print the version and exit. Answered before the engine opens,
@@ -127,6 +208,9 @@ const Options = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    // Before anything that might log: a line written before the clock arrives
+    // is written without a timestamp, which is honest but not useful.
+    log.set_clock(init.io);
     const opts = try parse_args(init) orelse {
         try std.Io.File.writeStreamingAll(.stdout(), init.io, usage);
         return;
@@ -140,6 +224,21 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    log.set_level(opts.log_level);
+    if (opts.log_file) |path| {
+        log.set_file(init.io, path) catch |err| {
+            // Refused rather than silently kept on stderr: an operator who
+            // asked for a log file and got stderr finds out when they go
+            // looking for the file after an incident.
+            std.debug.print("multiforadb: cannot open log file '{s}': {s}\n", .{
+                path,
+                @errorName(err),
+            });
+            std.process.exit(1);
+        };
+    }
+    defer log.close_file(init.io);
+
     const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
     var engine = mongo.db.Engine.open(init.gpa, init.io, opts.db_path) catch |err| {
         open_failed(err, opts.db_path);
@@ -150,11 +249,79 @@ pub fn main(init: std.process.Init) !void {
     // needs no configuration; the CLI replaces it when asked for something else.
     try engine.reconfigure_cursors(opts.max_open_cursors, opts.cursor_timeout_ms);
     engine.reconfigure_feed(opts.change_stream_events, opts.change_stream_bytes);
-    std.debug.print("multiforadb v{s}: opened database '{s}' (compact threshold {d})\n", .{
+    std.log.info("multiforadb v{s}: opened database '{s}' (compact threshold {d})", .{
         mongo.commands.multifora_version,
         opts.db_path,
         opts.compact_threshold,
     });
+
+    // **The one startup combination that hands the database away.** With
+    // `--auth` and no users yet, `createUser` is allowed without credentials --
+    // otherwise there would be no way to make the first account. That exception
+    // is restricted to loopback, which is mongod's rule, but the restriction is
+    // only as good as the server's idea of where a peer is: put a TLS
+    // terminator or any other proxy in front and every client arrives from
+    // 127.0.0.1, so the exception reopens to the whole network.
+    //
+    // Rather than try to detect a proxy -- the MongoDB wire protocol carries no
+    // forwarded-for, so there is nothing honest to detect it with -- refuse the
+    // combination outright. The remedies are both one step, and the message
+    // names them, because an error that only says no on the command install.sh
+    // prints is the failure e4ab1a2 already fixed once.
+    if (opts.auth and !is_loopback_bind(opts.bind_ip) and engine.users.is_empty(init.io)) {
+        std.debug.print(
+            "multiforadb: refusing to start: --auth with no users yet and --bind {s}.\n" ++
+                "  The first user may be created without credentials, and that is\n" ++
+                "  meant to be possible only from this machine. Bound to a network\n" ++
+                "  address, any client could take the account.\n" ++
+                "  Either start on 127.0.0.1, create the user, and restart bound where\n" ++
+                "  you want it -- or drop --auth if this database needs no accounts.\n",
+            .{opts.bind_ip},
+        );
+        std.process.exit(1);
+    }
+
+    // **Bound to a network address, everything crosses in clear.** There is no
+    // transport encryption in this server (PLAN P1): the supported deployment
+    // is a TLS-terminating gateway in front of it, with this process on
+    // loopback or a private network. That is the shape TigerBeetle documents
+    // for the same reason, and it is only a supported deployment if the person
+    // running it knows they are in it -- so a network bind says so once, at the
+    // moment the decision is being made, rather than in a document.
+    //
+    // A warning and not a refusal: a private network behind a gateway is the
+    // *recommended* configuration and it needs a network bind. Refusing it
+    // would be refusing the thing being recommended.
+    if (!is_loopback_bind(opts.bind_ip)) {
+        std.log.warn(
+            "bound to {s}, and this server has no TLS. Every document and query " ++
+                "crosses the wire in clear, and createUser sends the password that way " ++
+                "too. Put a TLS-terminating gateway in front and keep this process on a " ++
+                "private network or loopback. See SECURITY.md.",
+            .{opts.bind_ip},
+        );
+    }
+
+    // Collected once, from the same iterator `parse_args` read, so what
+    // `getCmdLineOpts` reports is what this process was actually given rather
+    // than a reconstruction from the parsed options.
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(init.gpa);
+    {
+        var it = std.process.Args.Iterator.init(init.minimal.args);
+        defer it.deinit();
+        while (it.next()) |a| try argv.append(init.gpa, try init.gpa.dupe(u8, a));
+    }
+    defer for (argv.items) |a| init.gpa.free(a);
+
+    const cmd_line = mongo.commands.CmdLine{
+        .argv = argv.items,
+        .bind_ip = opts.bind_ip,
+        .port = opts.port,
+        .db_path = opts.db_path,
+        .auth = opts.auth,
+        .repl_set = opts.repl_set,
+    };
 
     var server = mongo.server.Server{
         .gpa = init.gpa,
@@ -168,17 +335,90 @@ pub fn main(init: std.process.Init) !void {
         .repl_set = opts.repl_set,
         .auth_required = opts.auth,
         .cursor_sweep_secs = opts.cursor_sweep_secs,
+        .max_connections = opts.max_connections,
+        .handshake_timeout_ms = opts.handshake_timeout_ms,
+        .cmd_line = &cmd_line,
+        .drain_ms = opts.drain_ms,
     };
     try server.run();
 }
 
 /// Null means --help: the caller prints usage and exits.
+/// Options in the order they are applied: the config file first, the command
+/// line over the top.
+///
+/// **The config file is parsed by the argument parser, not by a second one.**
+/// Its lines are the flags exactly as they would be typed, so there is no
+/// mapping table between two spellings of the same option and no way for the
+/// two to drift -- adding a flag adds a config key for free. `#` starts a
+/// comment; tokens are whitespace-separated.
+const Tokens = struct {
+    items: []const []const u8,
+    at: usize = 0,
+
+    fn next(self: *Tokens) ?[]const u8 {
+        if (self.at >= self.items.len) return null;
+        defer self.at += 1;
+        return self.items[self.at];
+    }
+};
+
+/// Split a config file into flag tokens. Comments run to end of line.
+fn tokenize_config(gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayListUnmanaged([]const u8)) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = if (std.mem.indexOfScalar(u8, raw, '#')) |h| raw[0..h] else raw;
+        var words = std.mem.tokenizeAny(u8, line, " \t\r");
+        while (words.next()) |w| try out.append(gpa, w);
+    }
+}
+
 fn parse_args(init: std.process.Init) !?Options {
+    var tokens: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer tokens.deinit(init.gpa);
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(init.gpa);
+    {
+        var raw = std.process.Args.Iterator.init(init.minimal.args);
+        defer raw.deinit();
+        _ = raw.next(); // program name
+        while (raw.next()) |a| try argv.append(init.gpa, a);
+    }
+
+    // The config file is found by a pre-scan rather than in the main loop,
+    // because its contents must come *before* the command line for the command
+    // line to win -- and the main loop cannot go back and re-order itself.
+    // **Deliberately not freed.** Every option parsed out of this file is a
+    // slice *into* it -- `--db`'s path, `--bind`'s address -- so freeing it at
+    // the end of this function leaves `Options` pointing at reused memory. The
+    // first version did exactly that and the server tried to open a database
+    // named by a hundred and forty spaces. It is one small allocation that
+    // lives as long as the process, which is precisely the lifetime the things
+    // pointing into it have.
+    var config_text: ?[]u8 = null;
+    for (argv.items, 0..) |a, i| {
+        if (!std.mem.eql(u8, a, "--config")) continue;
+        if (i + 1 >= argv.items.len) return error.MissingValue;
+        const path = argv.items[i + 1];
+        config_text = std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(1 << 20)) catch |err| {
+            std.debug.print("multiforadb: cannot read config '{s}': {s}\n", .{ path, @errorName(err) });
+            return error.InvalidConfig;
+        };
+        break;
+    }
+    if (config_text) |t| try tokenize_config(init.gpa, t, &tokens);
+    try tokens.appendSlice(init.gpa, argv.items);
+
     var o = Options{};
-    var it = std.process.Args.Iterator.init(init.minimal.args);
-    defer it.deinit();
-    _ = it.next(); // program name
+    var it = Tokens{ .items = tokens.items };
     while (it.next()) |arg| {
+        // Consumed by the pre-scan above; skipped here so it is not an unknown
+        // option, and skipped *with* its value so the value is not either.
+        if (std.mem.eql(u8, arg, "--config")) {
+            _ = it.next();
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--port")) {
             const v = it.next() orelse return error.MissingValue;
             o.port = std.fmt.parseInt(u16, v, 10) catch {
@@ -233,7 +473,7 @@ fn parse_args(init: std.process.Init) !?Options {
 
 /// The cursor-registry flags, grouped so `parse_args` stays one flat table of
 /// options. Returns whether `arg` was one of them; consumes its value if so.
-fn parse_cursor_flag(arg: []const u8, it: *std.process.Args.Iterator, o: *Options) !bool {
+fn parse_cursor_flag(arg: []const u8, it: *Tokens, o: *Options) !bool {
     if (std.mem.eql(u8, arg, "--cursor-timeout-ms")) {
         const v = it.next() orelse return error.MissingValue;
         o.cursor_timeout_ms = std.fmt.parseInt(i64, v, 10) catch -1;
@@ -268,6 +508,42 @@ fn parse_cursor_flag(arg: []const u8, it: *std.process.Args.Iterator, o: *Option
         if (o.max_open_cursors == 0 or o.max_open_cursors > mongo.cursor.max_capacity) {
             std.debug.print("multiforadb: invalid max open cursors '{s}'\n", .{v});
             return error.InvalidMaxOpenCursors;
+        }
+    } else if (std.mem.eql(u8, arg, "--max-connections")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.max_connections = std.fmt.parseInt(u32, v, 10) catch 0;
+        // Zero is refused rather than read as "no limit". A server told to
+        // serve nobody is a typo every time, and "0 means unlimited" is the
+        // convention that puts an unbounded server one keystroke away.
+        if (o.max_connections == 0) {
+            std.debug.print("multiforadb: invalid max connections '{s}'\n", .{v});
+            return error.InvalidMaxConnections;
+        }
+    } else if (std.mem.eql(u8, arg, "--drain-ms")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.drain_ms = std.fmt.parseInt(i64, v, 10) catch -1;
+        // Zero is legal: "do not wait, checkpoint and go".
+        if (o.drain_ms < 0) {
+            std.debug.print("multiforadb: invalid drain timeout '{s}'\n", .{v});
+            return error.InvalidDrainTimeout;
+        }
+    } else if (std.mem.eql(u8, arg, "--log-level")) {
+        const v = it.next() orelse return error.MissingValue;
+        o.log_level = mongo.log.parse_level(v) orelse {
+            std.debug.print("multiforadb: invalid log level '{s}'\n", .{v});
+            return error.InvalidLogLevel;
+        };
+    } else if (std.mem.eql(u8, arg, "--log-file")) {
+        o.log_file = it.next() orelse return error.MissingValue;
+    } else if (std.mem.eql(u8, arg, "--handshake-timeout-ms")) {
+        const v = it.next() orelse return error.MissingValue;
+        // Zero *is* meaningful here, unlike --max-connections: it turns the
+        // reaper off, which is what a test harness pausing under a debugger
+        // wants and what nothing else should.
+        o.handshake_timeout_ms = std.fmt.parseInt(i64, v, 10) catch -1;
+        if (o.handshake_timeout_ms < 0) {
+            std.debug.print("multiforadb: invalid handshake timeout '{s}'\n", .{v});
+            return error.InvalidHandshakeTimeout;
         }
     } else {
         return false;

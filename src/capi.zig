@@ -342,6 +342,24 @@ export fn mfdb_sweep_cursors(handle: i32) i32 {
     return @intCast(@min(reaped, std.math.maxInt(i32)));
 }
 
+/// Abort transactions left open past the lifetime limit and reap idle sessions.
+/// Returns how many transactions were aborted, or -1. Zero is an answer.
+///
+/// **A host that never calls this grows a file.** An open transaction pins a
+/// slab snapshot, and a pinned snapshot stops reclamation freeing anything a
+/// version it might read lives in -- so a client that opens one and goes away
+/// costs disk until something ends it. The server ends it on a timer fiber;
+/// this handle has no fibers, so it is the host's to drive, exactly as
+/// `mfdb_sweep_ttl` and `mfdb_sweep_cursors` are. Once a minute is ample: the
+/// limit itself is sixty seconds.
+export fn mfdb_sweep_sessions(handle: i32) i32 {
+    const inst = enter(handle) orelse return -1;
+    const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
+    const aborted = inst.engine.sessions.abort_expired_transactions(engine_io(), now_ms);
+    _ = inst.engine.sessions.sweep(engine_io(), now_ms);
+    return @intCast(@min(aborted, std.math.maxInt(i32)));
+}
+
 /// Publish a checkpoint now. Returns 0, or -1.
 ///
 /// The engine arms one of its own from the log's growth and the dispatch
