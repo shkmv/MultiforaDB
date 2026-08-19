@@ -388,8 +388,10 @@ and removed.
   and `afterClusterTime` with 20, exactly as a standalone mongod refuses them.
 
 - **Three bounds a client can meet, all of them refusals rather than
-  approximations.** A document may nest **200 levels** (mongod documents 100, so
-  nothing it accepts is refused here); one update may name **512 distinct
+  approximations.** A document may nest **178 levels**, which is mongod's own
+  boundary measured rather than its documented one — 8.3.7 accepts 178 and
+  refuses 179, where the documentation says 100 — so the two servers accept and
+  refuse exactly the same documents; one update may name **512 distinct
   paths**, because the check that stops an update writing the same path twice is
   quadratic and a bound is what keeps it on the stack; and a change stream's
   history is **1024 events or 4 MiB**, whichever runs out first

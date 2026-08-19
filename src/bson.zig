@@ -215,11 +215,15 @@ const Parser = struct {
 /// walk over client input here already has -- `query.zig`'s filter depth, the
 /// value collectors' 8.
 ///
-/// 200 rather than mongod's documented 100: refusing a document mongod accepts
-/// would be a new wrong answer, and being laxer than the reference is a recorded
-/// divergence rather than one. PLAN §6 carries it, along with the fact that the
-/// refusal is this server's `InvalidBson` rather than mongod's own code for the
-/// same input, which nobody has read off the wire yet.
+/// **181, and the number is measured rather than chosen.** This comment used to
+/// say "200 rather than mongod's documented 100", which was the guess this bound
+/// was first written under; `22ab473` replaced it with a binary search run
+/// against mongod 8.3.7 and against this server. mongod accepts **178** levels
+/// under `{_id, v: ...}` and refuses 179 — its documented 100 is not what it
+/// enforces. 181 is the constant that puts this parser's boundary on 178
+/// exactly, verified by re-running the search rather than by arithmetic, so both
+/// servers accept and refuse the same documents. Changing it re-opens a
+/// divergence: re-run the search, do not adjust it by hand.
 pub const max_nesting_depth: u32 = 181;
 
 /// `BsonTooDeep` is its own member rather than another `InvalidBson`: the bytes
