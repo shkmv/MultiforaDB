@@ -691,40 +691,50 @@ With the ReleaseFast default build (MongoDB 8.3.7 on the same Mac):
 
 | benchmark | MultiforaDB | mongodb | winner |
 |---|---|---|---|
-| insertOne (sequential) ×200 | 0.24 ms | 5.6 ms | **MultiforaDB ×23** |
-| bulk insert (insertMany) | 480 MB/s | 687 MB/s | mongodb ×1.4 |
-| createIndex({k: 1}) | 28.1 ms | 92.6 ms | **MultiforaDB ×3** |
-| countDocuments({}) | 2.5 ms | 13.4 ms | **MultiforaDB ×5** |
-| findOne({_id}) | 0.70 ms | 0.71 ms | parity |
-| findOne indexed | 0.35 ms | 1.6 ms | **MultiforaDB ×5** |
-| range-scan count | 11.5 ms | 16.1 ms | **MultiforaDB** |
-| sort + limit(20) on `_id` | 2.2 ms | 2.2 ms | parity |
-| projection + limit(1000) | 3.5 ms | 5.0 ms | **MultiforaDB** |
-| aggregate $group | 10.5 ms | 17.0 ms | **MultiforaDB ×2** |
-| updateOne({_id}) ×50 | 0.25 ms | 0.21 ms | mongodb |
-| updateMany (65 docs) | 2.1 ms | 6.0 ms | **MultiforaDB ×3** |
-| deleteOne + insert | 0.80 ms | 5.0 ms | **MultiforaDB ×6** |
-| concurrent durable writes, 32 clients | 26,644/s | 3,447/s | **MultiforaDB ×8** |
-| server RSS after the load | 1.06 GB | 1.47 GB | MultiforaDB |
+| insertOne (sequential) ×200 | 0.23 ms | 5.6 ms | **MultiforaDB ×24** |
+| bulk insert (insertMany) | 502 MB/s | 647 MB/s | mongodb ×1.3 |
+| createIndex({k: 1}) | 27.3 ms | 84.1 ms | **MultiforaDB ×3** |
+| countDocuments({}) | 2.8 ms | 13.3 ms | **MultiforaDB ×4.8** |
+| findOne({_id}) | 0.43 ms | 0.70 ms | **MultiforaDB ×1.6** |
+| findOne indexed | 0.26 ms | 0.92 ms | **MultiforaDB ×3.5** |
+| range-scan count | 11.3 ms | 14.0 ms | MultiforaDB ×1.2 |
+| sort + limit(20) on `_id` | 2.1 ms | 2.3 ms | parity |
+| projection + limit(1000) | 3.4 ms | 4.5 ms | MultiforaDB ×1.3 |
+| aggregate $group | 11.6 ms | 15.8 ms | MultiforaDB ×1.4 |
+| updateOne({_id}) ×50 | 0.21 ms | 0.20 ms | too noisy to call |
+| updateMany (65 docs) | 3.1 ms | 6.1 ms | **MultiforaDB ×2** |
+| deleteOne + insert | 0.62 ms | 4.8 ms | **MultiforaDB ×7.7** |
+| concurrent durable writes, 32 clients | 27,021/s | 3,005/s | **MultiforaDB ×9** |
+| server RSS after the load | 1.07 GB | 1.50 GB | MultiforaDB |
 | kill -9 → reopen | 0.3 s | 1.3 s | **MultiforaDB ×4** |
-| db on disk | 833 MB | 107 MB | **mongodb ×8** |
+| db on disk | 811 MB | 107 MB | **mongodb ×7.6** |
 
-Recorded at `284ebe2` on 2026-08-12; every run is kept under
+Recorded at `423c073` on 2026-08-19; every run is kept under
 `tests/e2e/results/` and `bench-run.sh` prints the delta against the previous
-one. Since the last recorded run (2026-08-03, before M4 and M4.5) **reads got
-20–50% faster and durable writes 7–19% slower**: the write path gained a
-cluster-clock tick, the retryable-write session table and read/write-concern
-judgement, all of which run per write. An A/B of the write path against the
-start of the session that measured this found the query work in it free to
-within noise, so the drift is those features' cost rather than accumulated
-sloppiness — but it is a cost, and it is the reason `updateOne({_id})` is the
-one row mongod now wins.
+one. **Nothing regressed against the previous recorded run (2026-08-13).**
+`createIndex`, `countDocuments`, `updateOne` and `projection + limit(1000)`
+came back with identical numbers, and the concurrency sweep moved by at most
+3%. Three rows did move — `findOne({_id})` −48%, `bulk insert` +10%,
+`aggregate $group` +16% — but each has a run-to-run spread at least as wide as
+its own move, so none of them is a result yet; the `findOne({_id})` gain in
+particular sits inside a row that varied by ±29% within this run and ±48% in
+the last one.
 
-Each cell is the best of three runs of the same suite, for both servers. That
+`updateOne({_id})` is the row to distrust. Its three runs disagreed by 89%, so
+the 0.21 / 0.20 ms pairing above cannot establish who wins it either way. Older
+revisions of this table called it a mongod win on a margin this thin, and
+attributed the loss to the per-write cost of the cluster-clock tick, the
+retryable-write session table and read/write-concern judgement. That per-write
+cost is real and measured elsewhere, but this row's spread never supported using
+it as the evidence.
+
+Each cell is the median of three runs of the same suite, for both servers,
+and `bench-run.sh` prints each row's spread across those runs beside it. That
 is not fussiness: two consecutive runs of the *same* binary moved the sub-10 ms
 rows by 27–51% on this machine, so a single run's ratios say more about the
 minute they were taken in than about either database. Treat differences under
-about 1.5× as noise.
+about 1.5× as noise — those are the rows left unbolded above, with their ratio
+shown so you can see how thin the lean is.
 
 Two rows in that table changed direction with the mmap foundation and are
 worth being explicit about.
