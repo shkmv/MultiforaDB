@@ -1,5 +1,5 @@
 # mongo-lite vs MongoDB benchmark
-# date: 2026-08-03T08:26:46Z  git: c8d547f+dirty
+# date: 2026-08-03T08:26:46Z  git: 19c4391+dirty
 # args: size=128m doc-size=8k wc=j clients=1 2 4 per-client=2000
 # reproduce: bash tests/e2e/bench-run.sh 128m 8k "1 2 4"
 

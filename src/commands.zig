@@ -9094,7 +9094,7 @@ fn apply_pending_write(ctx: *Context, pending: PendingWrite) !void {
     // `*Collection` other fibers hold pointers to -- and then create and write
     // one, all of which mutate the maps every other command reads under the
     // catalog lock. An `$out` concurrent with a `drop`, a `create`, or a write
-    // to the target was the same use-after-free `drop` itself had at `3c5eee2`,
+    // to the target was the same use-after-free `drop` itself had at `a7a08a4`,
     // reachable from any pipeline.
     //
     // Exclusive on the catalog is enough and a collection lock is not also

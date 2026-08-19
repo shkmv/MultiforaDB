@@ -951,7 +951,7 @@ then P2 in the order this plan already argued for. The rest is independent.
 
 ### Bug found by the spec harness: `$sort` in an aggregate crashes the server
 
-**Severity: remote, client-triggerable heap corruption. Present at `d4c9b04`.**
+**Severity: remote, client-triggerable heap corruption. Present at `86c6283`.**
 Fix this before anything else in M0.
 
 In `commands.cmd_aggregate`'s `$sort` stage, the branch that materializes a
@@ -1671,7 +1671,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   being a lie.
 - **`drop` unlocked the collection it had just freed** — *fixed.* Found while
   writing the positional-refusal tests and not caused by them; it reproduced
-  at `3c5eee2` with that work stashed.
+  at `a7a08a4` with that work stashed.
 
   A use-after-free, not an allocator quirk. Dispatch held `drop`'s collection
   lock across the handler, the handler freed the `Collection` the lock lives
@@ -1714,7 +1714,7 @@ was written — §3's gate column and the corpus READMEs are the current ones.
   pointers to), created one, and wrote documents and index entries, while every
   other command was reading those maps under the catalog lock. An `$out`
   concurrent with a `drop`, a `create`, or a write to the target is the same
-  use-after-free `drop` itself had at `3c5eee2`, reachable from any pipeline.
+  use-after-free `drop` itself had at `a7a08a4`, reachable from any pipeline.
   The fix is `lock_catalog(true)`, and exclusive on the catalog is enough for
   the reason `cmd_drop` already gives: every collection lock in this engine is
   taken while holding the catalog at least shared.

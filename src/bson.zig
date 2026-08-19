@@ -217,7 +217,7 @@ const Parser = struct {
 ///
 /// **181, and the number is measured rather than chosen.** This comment used to
 /// say "200 rather than mongod's documented 100", which was the guess this bound
-/// was first written under; `22ab473` replaced it with a binary search run
+/// was first written under; `c63d761` replaced it with a binary search run
 /// against mongod 8.3.7 and against this server. mongod accepts **178** levels
 /// under `{_id, v: ...}` and refuses 179 — its documented 100 is not what it
 /// enforces. 181 is the constant that puts this parser's boundary on 178

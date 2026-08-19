@@ -267,7 +267,7 @@ pub fn main(init: std.process.Init) !void {
     // forwarded-for, so there is nothing honest to detect it with -- refuse the
     // combination outright. The remedies are both one step, and the message
     // names them, because an error that only says no on the command install.sh
-    // prints is the failure e4ab1a2 already fixed once.
+    // prints is the failure 821407b already fixed once.
     if (opts.auth and !is_loopback_bind(opts.bind_ip) and engine.users.is_empty(init.io)) {
         std.debug.print(
             "multiforadb: refusing to start: --auth with no users yet and --bind {s}.\n" ++

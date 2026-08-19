@@ -12,7 +12,7 @@ by side:
 |---|---|
 | standalone mongod 8.3.7 | `:27099` |
 | single-node replica set `rs0`, mongod 8.3.7 | `:27098` |
-| this server at `35c1e65` | `:27020` |
+| this server at `d6404f6` | `:27020` |
 
 The replica set is here because the standalone turned out not to be able to
 answer the questions this milestone asks.

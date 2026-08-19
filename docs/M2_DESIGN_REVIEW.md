@@ -9,7 +9,7 @@ stage/expression tiers, which spec files are the gate, and whether
 This document answers them, and reports one finding that has to be settled
 before any of the rest is worth discussing.
 
-Everything below is measured against the M1 tip (`a748a3d`) unless it says
+Everything below is measured against the M1 tip (`d5a8b48`) unless it says
 otherwise. Nothing here is recalled.
 
 ---

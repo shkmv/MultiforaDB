@@ -5,7 +5,7 @@ The last line of M3's row. Written before any code, like the M2 and
 disagreed with the plan before the implementation did.
 
 Everything below was measured on 2026-08-10 against mongod 8.3.7 on `:27099`
-and this server at `98fde82` on `:27020`, running the identical probe against
+and this server at `89e47b4` on `:27020`, running the identical probe against
 both.
 
 ---

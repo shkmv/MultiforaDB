@@ -1,6 +1,6 @@
 # Phase 8 gate — mongo-lite vs MongoDB 8.3.7, 1g dataset / ~16k docs
 # Ratio < 1.0 = mongo-lite faster. Reproduce: bash tests/e2e/bench-run.sh 1g 16k
-# Working tree: c8d547f + uncommitted diff (epilogue-commit/group-commit work) +
+# Working tree: 19c4391 + uncommitted diff (epilogue-commit/group-commit work) +
 # three bugs found and fixed while benchmarking (details at the bottom).
 # Machine-readable copy: tests/e2e/results/bench-latest.txt (auto-diffed on
 # every bench-run.sh invocation).

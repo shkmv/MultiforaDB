@@ -7,11 +7,11 @@ This one is no exception, but it fails in a new direction — the plan names a
 *missing feature*, and the measurement found a *data-loss bug*.
 
 Everything below was measured on 2026-08-10 against mongod 8.3.7 on
-`:27099` and this server at `5942f5e` on `:27020`, running the identical
+`:27099` and this server at `e62f8c0` on `:27020`, running the identical
 probe against both.
 
 **Outcome.** All of it landed, in the order §6 recommended: the refusal
-(`f04e712`), the corpus (`e5a84c0`), then the implementation in two commits.
+(`acf93b0`), the corpus (`c6fda95`), then the implementation in two commits.
 The corpus is 51/51 and the pinned crud scorecard moved 204 → 218. Two of the
 review's own guesses were wrong and the corpus caught both — a reused
 identifier is accepted, and `$[]` in first position answers the array-filter

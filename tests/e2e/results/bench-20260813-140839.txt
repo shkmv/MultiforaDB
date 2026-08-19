@@ -1,5 +1,5 @@
 # multiforadb vs MongoDB benchmark
-# date: 2026-08-13T11:10:17Z  git: c22ce2f
+# date: 2026-08-13T11:10:17Z  git: d84a36f
 # args: size=1g doc-size=16k wc=j clients=1 4 8 16 32 per-client=2000
 # reproduce: bash tests/e2e/bench-run.sh 1g 16k "1 4 8 16 32"
 

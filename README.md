@@ -709,7 +709,7 @@ With the ReleaseFast default build (MongoDB 8.3.7 on the same Mac):
 | kill -9 → reopen | 0.3 s | 1.3 s | **MultiforaDB ×4** |
 | db on disk | 811 MB | 107 MB | **mongodb ×7.6** |
 
-Recorded at `423c073` on 2026-08-19; every run is kept under
+Recorded at `8108cf4` on 2026-08-19; every run is kept under
 `tests/e2e/results/` and `bench-run.sh` prints the delta against the previous
 one. **Nothing regressed against the previous recorded run (2026-08-13).**
 `createIndex`, `countDocuments`, `updateOne` and `projection + limit(1000)`

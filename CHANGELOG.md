@@ -181,7 +181,7 @@ what the bar is and what it contains.
 - `whatsmyuri` answered a hardcoded `127.0.0.1:0` to every client on every
   connection.
 - The comment on `bson.max_nesting_depth` still described the 200-level guess
-  the bound was first written under, three commits after `22ab473` replaced it
+  the bound was first written under, three commits after `c63d761` replaced it
   with a measured 181 (which puts the boundary at mongod's own 178). The
   README repeated the stale number and its stale reasoning. The constant was
   correct throughout; only the documentation was wrong.

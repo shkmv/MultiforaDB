@@ -79,7 +79,7 @@
 
 [D7.5] benchmark parity vs the pre-mmap engine
   reproduce: bash tests/e2e/bench-run.sh 1g 16k "1 4 8 16 32"
-  baseline:  tests/e2e/results/phase8.txt (c8d547f, all-in-RAM engine)
+  baseline:  tests/e2e/results/phase8.txt (19c4391, all-in-RAM engine)
   M0:        three runs, tests/e2e/results/bench-2026080{3-223947,3-225128,3-225322}.txt
   Read the range, not a single delta. Two consecutive runs of the *same* binary
   moved the sub-10 ms rows by 27-51% on this machine, so any one comparison
@@ -171,7 +171,7 @@
                --mode delete-refill --rounds 6
              node tests/e2e/churn.js --docs 40000 --doc-size 16k --index \
                --mode update --multiple 5
-  baseline:  the same harness against the end-of-Stage-2 binary (e416ad1),
+  baseline:  the same harness against the end-of-Stage-2 binary (803e5fd),
              which has no reclamation and no `multifora` section.
 
   The harness is committed this time (`tests/e2e/churn.js`), which is half the
