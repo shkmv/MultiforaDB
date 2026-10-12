@@ -5,6 +5,30 @@ command semantics: it turns "maximally compatible" into a concrete list of test
 files rather than a judgement call. This directory holds the runner and the
 committed scorecard.
 
+`authorization/` is the initial **P2 reference matrix**, not a completed server
+feature. It records 522 command/role/database outcomes from mongod **8.3.9
+standalone**, including the five proposed built-in roles and an empty-role user.
+Its recorded privileges come from `rolesInfo`; every command expectation comes
+from execution. Replay on that reference is 522/522. Existing 8.3.7 corpora stay
+pinned; that binary refuses to start on the Linux kernel used for this audit.
+
+Use only a disposable authenticated server: the recorder/replayer replaces
+`authz_gate`, `authz_other`, and its `authz_*` test users. URL credentials are
+supplied through the environment. The recorder does not modify expectations in
+verification mode:
+
+```sh
+AUTHZ_REFERENCE_URL='<authenticated disposable mongod URI>' node tests/spec/authorization/record.js
+AUTHZ_URL='<authenticated disposable server URI>' node tests/spec/authorization/record.js --verify
+```
+
+`run.js --suite-dir authorization` is not this gate; it needs authenticated
+principals rather than the unified runner's single client. MultiforaDB still
+refuses role grants, so its P2 gate is not green. Cursor/session ownership,
+revocation, transactions and unauthorized-write side effects remain additional
+cases to add before calling authorization complete. The design proposal is in
+PLAN §6 and awaits the human review required by D8.
+
 ```sh
 bash tests/spec/fetch.sh                  # pinned suites (~175 files, gitignored)
 zig build                                 # the runner spawns this binary

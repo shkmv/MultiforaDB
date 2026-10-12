@@ -30,7 +30,13 @@ The GitLab-shaped raw URL returns 404 against this host. A `curl | sh` one-liner
 is a URL in a README that nobody re-derives, so getting this from the live host
 rather than from habit was the difference between a working line and a 404.
 
-**The repository is public and anonymously readable over HTTPS.** `visibility:
+**Historical observation; rechecked 2026-10-12:** the repository is now private.
+Its authenticated API reports `private: true`, and anonymous API requests return
+404. The public installer requires an accessible release channel before public
+distribution. The current git remote uses HTTPS; the SSH URL below records the
+original setup. Repository visibility has not been changed by the agent.
+
+**At this review's original measurement the repository was public and anonymously readable over HTTPS.** `visibility:
 "public"`, `has_releases: true`. The releases API, the raw-file path and the
 source archive each answer 200 with no credentials. This is what makes the
 conventional design possible at all: had it been private, `install.sh` would have

@@ -39,14 +39,12 @@ because one that differs from MongoDB's is worth a paragraph rather than a
 checkmark. PLAN §6 is the standing list of every divergence that is left, and
 which of them are decisions rather than gaps.
 
-**This is not yet a database you should deploy, and the version number says
-so.** Everything above measures one thing — whether this server answers what
-mongod answers. It measures nothing about whether the result is safe to run:
-there is no transport encryption, no authorization, no cap on connections or
-queries, no clean shutdown and no backup procedure. **v0.1.0 is the release
-that changes that**, and PLAN §3 records what it contains, what it explicitly
-leaves out, and why the list is longer than "TLS". Until then the supported
-deployment is the default one: bound to `127.0.0.1`, on a machine you trust.
+**The beta/v0.1.0 deployment bar remains in progress.** Connection and handshake
+limits, query deadlines, clean shutdown, logging, configuration and measured
+backup procedures are implemented. Authorization is still missing: every
+authenticated user has full access. Transport encryption is provided by a gateway
+in the supported deployment model. PLAN §3 records the remaining release gates;
+until they close, use the default loopback bind on a machine you trust.
 `SECURITY.md` has the current limits in one place.
 
 The compatibility work is measured rather than asserted. Beside the pinned
@@ -151,13 +149,15 @@ Two more properties worth knowing before moving files between machines:
 
 ## Running it as a service
 
-`deploy/` has a systemd unit, a launchd plist and a Dockerfile. All three bind
-`127.0.0.1` by default for the reason above.
+`deploy/` has a systemd unit, a launchd plist and a Dockerfile. The service units
+bind `127.0.0.1`. The container listens on its container network; publish its
+port on the host's loopback interface as shown below.
 
 ```sh
 sudo cp deploy/multiforadb.service /etc/systemd/system/   # Linux
 sudo cp deploy/vc.codelab.multiforadb.plist /Library/LaunchDaemons/   # macOS
 docker build -f deploy/Dockerfile -t multiforadb .
+docker run --rm -p 127.0.0.1:27017:27017 -v multifora-data:/data multiforadb
 ```
 
 Settings can go in a config file instead of the unit's `ExecStart`:
@@ -177,9 +177,18 @@ wherever the write path last happened to checkpoint. Keep the supervisor's stop
 timeout comfortably above `--drain-ms`, or it will `SIGKILL` the process
 mid-drain and neither the drain nor the checkpoint happens.
 
-`deploy/multiforadb.service` and `deploy/Dockerfile` were written on macOS and
-have **not been executed** — no systemd and no Docker on the machine that
-produced them. The launchd plist passes `plutil -lint`.
+The Docker image has been built and exercised on Linux x86_64: 22 checks cover
+a fresh named volume, its non-root writer, SIGTERM drain, SIGKILL recovery, data
+and unique-index retention. Run that gate after building the image:
+`DOCKER_IMAGE=multiforadb node tests/e2e/docker.js`.
+Host bind mounts must be writable by UID/GID `65534:65534`; a fresh named volume
+inherits that ownership from the image. The systemd unit has passed
+`systemd-analyze verify` with a staged executable; its installed service lifecycle
+remains unverified. The launchd plist passes `plutil -lint`.
+
+The forge repository is currently private. Anonymous installer/release URLs need
+an accessible release channel before public distribution; local builds and
+authenticated repository access work. Its visibility is a release decision.
 
 ## Install
 

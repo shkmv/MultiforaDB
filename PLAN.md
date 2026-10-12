@@ -939,19 +939,18 @@ person running it knows they are in it.
 
 ### What the v0.1.0 row still owes, and why each is not simply unwritten
 
-Everything in the release bar is built. Three items are *written and
-unverified*, and the distinction matters because the project's habit is to say
-which:
+The operational pieces of the release bar are implemented; **P2 authorization
+is still open**. Deployment verification was revisited on 2026-10-12:
 
-- **The systemd unit and the Dockerfile** (`deploy/`) were authored on a machine
-  with neither systemd nor Docker. The launchd plist passes `plutil -lint`; the
-  other two have been read and not run. This is the same admission
-  `docs/DISTRIBUTION_DESIGN_REVIEW.md` §9 made about `install.sh`'s Linux paths,
-  and it is still open for the same reason.
-- **CI** (`.gitea/workflows/ci.yml`) runs what a person runs by hand, in the
-  same order. Whether it ever executes depends on a registered Gitea Actions
-  runner, which the API reports as *enabled* without revealing whether one is
-  attached.
+- **Docker is exercised on Linux x86_64**: 22 checks cover a fresh named volume,
+  the non-root writer, clean drain, crash recovery, data and unique indexes.
+  `/data` ownership and a build context containing local data/cache files were
+  corrected. The systemd unit passes `systemd-analyze verify` with a staged
+  executable; the installed service lifecycle remains unverified. The launchd
+  plist passes `plutil -lint`.
+- **CI has a registered runner**: run 1873 executed commit `6bb1ee5` and failed
+  downloading Zig, before running tests. Compiler downloads now have bounded
+  retries and caching; a successful hosted gate is still owed.
 - **Signing** has its mechanism: `release.sh` signs and refuses to publish
   unsigned without `--unsigned`; `install.sh` verifies when a public key is
   configured and says so plainly when it is not. What it does not have is a
@@ -959,6 +958,23 @@ which:
   the release host serves proves nothing against a compromised release host, so
   the key comes from the environment and getting it by another route is the
   operator's job.
+
+- **The repository is now private**, confirmed through authenticated Gitea API
+  access. Anonymous repository/release API requests return 404. The installer
+  instructions' public-distribution assumption needs an accessible release
+  channel; repository visibility is a human decision, not an automatic fix.
+
+**A release-blocking authentication bug was reproduced and fixed in this audit.**
+The M7 user table never reached the checkpoint catalog, despite its design
+requiring that. Checkpoint truncated its only durable log records; a clean
+restart could therefore erase every account and reopen the first-user exception.
+The new optional trailing catalog section stores credentials and role bytes
+inside the catalog checksum. User mutations exclude checkpoint through both the
+WAL append and the table update. Empty collection catalogs also restore their
+watermark sequence; testing for `dbs.count() > 0` was not a valid loaded-image
+test. The regression fails before the fix and when the user section is omitted;
+the real-driver auth gate adds clean checkpoint/restart checks. Already-truncated
+user records cannot be reconstructed by this fix.
 
 *Both of the two things this paragraph used to say were not built now are.*
 `--config` reuses the argument parser over the file's tokens, so the file and
@@ -3572,6 +3588,50 @@ refuses and which the correlated form is written in, so this row sits behind the
     exactly what `drop`'s lock bug taught. What is open: whether roles are stored
     in the user's log record (M7's shape, and a format change) or in a catalog
     section, and what `usersInfo` shows of them.
+    **Proposal for human review, 2026-10-12, not yet implemented:**
+    - Start with `read`, `readWrite`, `dbAdmin`, `userAdmin` on a named database
+      and `root` on `admin`. Refuse custom roles and unsupported built-ins rather
+      than storing a grant that does nothing. `userAdmin` includes the ability
+      to grant roles on its database; granting `root` requires an admin-scoped
+      grant privilege. This is a security-sensitive permission, not a data role.
+    - Normalize grants to `{role, db}` documents, serialize them as BSON inside
+      the existing user record's `roles` binary field, and echo the normalized
+      grants in `usersInfo` and `connectionStatus`. There is already an opaque
+      role field in both the table and the durable record; no page or WAL framing
+      change is needed. Verify retention across checkpoint, compaction, clean
+      restart, and kill -9 before calling persistence complete.
+    - With `--auth`, check privileges before any command side effect, including
+      session/retry checkout. A new command has no grant by default. Check every
+      namespace a pipeline reads or writes (`$lookup`, `$unionWith`, `$facet`,
+      `$out`, `$merge`), rename source and target, and protected `system.*`
+      namespaces. A command lock class is not a privilege classification.
+    - Record an authenticated principal independently of the in-flight SCRAM
+      conversation. Bind cursors and sessions/retry history/transaction state
+      to that principal, not to a socket, so pooled connections of one user work
+      and another user cannot reuse an id. Recheck permissions after role/user
+      changes; revocation must cover a pending transaction at commit too.
+    - Empty roles mean no data or administrative privileges, including for
+      existing pre-P2 users. Do not silently convert old users to root. Upgrades
+      need a documented local maintenance step with the listener isolated and
+      authentication disabled to assign an explicit admin grant. Creating the
+      first user over loopback remains the existing bootstrap exception; warn
+      or refuse a first user that would leave the operator without an admin.
+    - `--auth` off retains its current trusted-host semantics. Beta is the
+      standalone/embedded deployment defined by the v0.1.0 bar, with TLS at a
+      gateway, bounded operations, tested backup/restore and deployment paths;
+      P4 replication and the P3 aggregation tail remain outside that bar.
+    - The gate is a role/command/database matrix recorded from mongod 8.3.7,
+      plus cross-namespace, cursor/session isolation, revocation, durability and
+      unauthorized-write-no-side-effect cases. Mutation-check the enforcement
+      and isolation checks, then run the existing fast/safe/e2e/spec gates and
+      the performance comparison. Unsupported reference features are disclosed
+      rather than counted as passes.
+      The initial 522-case command/role/database matrix is recorded in
+      `tests/spec/authorization/commands.json` from **mongod 8.3.9 standalone**.
+      8.3.7 refuses to start on this host's kernel (SERVER-121912); 8.3.9 carries
+      the corrected startup check. Existing 8.3.7 corpora are unchanged.
+      This measures the reference, not P2 completion: isolation and revocation
+      cases still need to be added, and MultiforaDB still refuses role grants.
   - **P3, `$expr`.** It is an expression evaluated *per document* inside a
     filter, and this server has an expression evaluator already — M2.5's. The
     question is whether the two paths share it or the filter grows its own, and
