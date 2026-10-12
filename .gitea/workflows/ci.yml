@@ -1,10 +1,8 @@
 # CI for MultiforaDB.
 #
-# **Whether this ever runs depends on a registered Gitea Actions runner**, which
-# the repository's API says is enabled (`has_actions: true`) but whose presence
-# could not be verified from outside. If no runner is registered this file is
-# inert and the recipes in AGENTS.md remain the only gate -- which is the state
-# `tools/release.sh` was written for and explains.
+# A registered runner executes this workflow. Its first verified run after the
+# Zig 0.17 migration failed downloading the compiler, before any tests ran.
+# Keep downloads bounded and retry transient failures; do not hide test failures.
 #
 # It runs what a person is expected to run by hand, in the same order, so a
 # green pipeline means the same thing a green laptop does.
@@ -24,19 +22,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/multiforadb-zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}
+
       # Keep this pin in step with mise.toml and the source installer.
       - name: Install Zig ${{ env.ZIG_VERSION }}
         run: |
           set -eu
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
-          mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
-          echo "/opt/zig" >> "$GITHUB_PATH"
+          ZIG_DIR="$RUNNER_TEMP/multiforadb-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 \
+              "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              -o "$RUNNER_TEMP/zig.tar.xz"
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          test "$("$ZIG_DIR/zig" version)" = "$ZIG_VERSION"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
 
       # `zig build test` includes the `zig fmt --check` gate, but running it
       # first makes a formatting failure say so instead of hiding behind a
       # compile error.
       - name: Format
-        run: zig build fmt
+        run: zig fmt --check src tools build.zig
 
       - name: Unit tests (ReleaseFast)
         run: zig build test
@@ -78,7 +88,7 @@ jobs:
           set -eu
           ./zig-out/bin/multiforadb --port 27020 --db "$RUNNER_TEMP/ci.log" --ttl-sweep-secs 1 &
           SRV=$!
-          trap 'kill $SRV 2>/dev/null || true' EXIT
+          trap 'kill "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true' EXIT
           for i in $(seq 1 60); do
             node -e 'require("net").connect(27020,"127.0.0.1").on("connect",()=>process.exit(0)).on("error",()=>process.exit(1))' && break
             sleep 1
@@ -98,9 +108,11 @@ jobs:
           DB="$RUNNER_TEMP/crash.log"
           ./zig-out/bin/multiforadb --port 27020 --db "$DB" &
           SRV=$!
+          trap 'kill "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true' EXIT
           sleep 2
           node tests/e2e/e2e2.js crash-a
           kill -9 $SRV
+          wait "$SRV" 2>/dev/null || true
           # The whole point: the same data directory, opened by a new process
           # after an unclean stop.
           ./zig-out/bin/multiforadb --port 27020 --db "$DB" &

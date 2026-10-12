@@ -31,9 +31,13 @@ RUN case "$TARGETARCH" in \
       arm64) ZTARGET=aarch64-linux-musl ;; \
     esac && \
     zig build -Dtarget=$ZTARGET -Doptimize=fast --prefix /out
+# Docker initializes a new named volume from the image directory's ownership.
+# A scratch image's implicit /data would be root-owned and nobody could open it.
+RUN mkdir -p /out/data && chmod 0700 /out/data
 
 FROM scratch
 COPY --from=build /out/bin/multiforadb /multiforadb
+COPY --from=build --chown=65534:65534 /out/data /data
 # The database lives here; mount a volume over it or the data dies with the
 # container, which is the one mistake this image can make on your behalf.
 VOLUME ["/data"]

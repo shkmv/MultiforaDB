@@ -1,0 +1,14 @@
+# Only the inputs the Zig build graph needs belong in the build context.
+# In particular, do not upload database files, mmap images, .git, or caches.
+**
+!build.zig
+!build.zig.zon
+!src/
+!src/**
+!include/
+!include/**
+!tools/
+!tools/**
+!tests/
+!tests/capi/
+!tests/capi/**
