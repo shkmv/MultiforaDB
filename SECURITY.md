@@ -54,9 +54,9 @@ nudge on priority, but they are already recorded — see `README.md`'s
   table, a client may create the first user without authenticating — otherwise
   there would be no way to create one. That exception is restricted to the
   loopback interface, as mongod's is.
-- **Credentials are stored unencrypted in the log file** and the server
-  enforces no permissions on it. Protect the data directory with filesystem
-  permissions.
+- **SCRAM credential material is stored unencrypted in both the WAL and the
+  checkpoint data file.** The server enforces no permissions on those files.
+  Protect the data directory and backups with filesystem permissions.
 - **Release signing is available but only as strong as the key you have.**
   `tools/release.sh` signs `SHA256SUMS` (minisign preferred, gpg as a
   fallback) and now *refuses* to publish unsigned unless `--unsigned` is

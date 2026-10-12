@@ -177,9 +177,9 @@ wherever the write path last happened to checkpoint. Keep the supervisor's stop
 timeout comfortably above `--drain-ms`, or it will `SIGKILL` the process
 mid-drain and neither the drain nor the checkpoint happens.
 
-The Docker image has been built and exercised on Linux x86_64: 22 checks cover
+The Docker image has been built and exercised on Linux x86_64: 25 checks cover
 a fresh named volume, its non-root writer, SIGTERM drain, SIGKILL recovery, data
-and unique-index retention. Run that gate after building the image:
+and unique-index and SCRAM credential retention. Run that gate after building the image:
 `DOCKER_IMAGE=multiforadb node tests/e2e/docker.js`.
 Host bind mounts must be writable by UID/GID `65534:65534`; a fresh named volume
 inherits that ownership from the image. The systemd unit has passed

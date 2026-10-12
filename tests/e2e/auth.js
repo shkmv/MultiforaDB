@@ -138,23 +138,34 @@ async function codeOf(f) {
     const exitCode = await cleanExit;
     clearTimeout(cleanTimer);
     ok('clean shutdown exits successfully', exitCode === 0, `got ${exitCode}`);
-    ok('clean shutdown truncated the user WAL', fs.statSync(path.join(dir, 'auth.log')).size === 16);
-    const third = spawn(BIN, ['--port', String(PORT), '--db', path.join(dir, 'auth.log'), '--auth'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const logSize = fs.statSync(path.join(dir, 'auth.log')).size;
+    ok('clean shutdown truncated the user WAL', logSize === 16);
+    const third = spawn(BIN,
+        ['--port', String(PORT), '--db', path.join(dir, 'auth.log'), '--auth'],
+        { stdio: ['ignore', 'pipe', 'pipe'] });
     try {
         let c3;
         for (let i = 0; i < 60; i++) {
-            try { c3 = await new MongoClient(url('alice:secret'), { serverSelectionTimeoutMS: 500 }).connect(); break; }
+            try {
+                c3 = await new MongoClient(url('alice:secret'), {
+                    serverSelectionTimeoutMS: 500,
+                }).connect();
+                break;
+            }
             catch (e) { await sleep(250); }
         }
         ok('credentials survived the checkpoint', c3 !== undefined);
         if (c3) {
-            ok('checkpoint preserved documents too', (await c3.db('t').collection('c').findOne({ _id: 1 }))?._id === 1);
+            const recovered = await c3.db('t').collection('c').findOne({ _id: 1 });
+            ok('checkpoint preserved documents too', recovered?._id === 1);
             await c3.close();
         }
     } finally {
-        const stopped = new Promise((resolve) => third.once('exit', resolve));
-        third.kill('SIGKILL');
-        await stopped;
+        if (third.exitCode === null && third.signalCode === null) {
+            const stopped = new Promise((resolve) => third.once('exit', resolve));
+            third.kill('SIGKILL');
+            await stopped;
+        }
     }
 
     fs.rmSync(dir, { recursive: true, force: true });

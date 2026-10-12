@@ -942,7 +942,7 @@ person running it knows they are in it.
 The operational pieces of the release bar are implemented; **P2 authorization
 is still open**. Deployment verification was revisited on 2026-10-12:
 
-- **Docker is exercised on Linux x86_64**: 22 checks cover a fresh named volume,
+- **Docker is exercised on Linux x86_64**: 25 checks cover a fresh named volume,
   the non-root writer, clean drain, crash recovery, data and unique indexes.
   `/data` ownership and a build context containing local data/cache files were
   corrected. The systemd unit passes `systemd-analyze verify` with a staged

@@ -17,10 +17,14 @@ async function drop_user(admin, database, name) {
 async function fixture(admin) {
     for (const database of [corpus.db, corpus.other]) {
         await admin.db(database).dropDatabase();
-        await admin.db(database).collection('c').insertMany([{ _id: 1, v: 1 }, { _id: 2, v: 2 }]);
+        await admin.db(database).collection('c').insertMany([
+            { _id: 1, v: 1 }, { _id: 2, v: 2 },
+        ]);
         await admin.db(database).collection('c').createIndex({ v: 1 });
         await admin.db(database).collection('foreign').insertOne({ _id: 9, v: 1 });
-        for (const name of ['temporary_gate', 'drop_target']) await drop_user(admin, database, name);
+        for (const name of ['temporary_gate', 'drop_target']) {
+            await drop_user(admin, database, name);
+        }
         await admin.db(database).command({ createUser: 'drop_target', pwd: password, roles: [] });
     }
 }
@@ -43,16 +47,20 @@ async function main() {
     if (!url) throw new Error('AUTHZ_REFERENCE_URL must name an authenticated disposable mongod');
     const admin = await new MongoClient(url, options).connect();
     const output = { recordedAgainst: {}, rolePrivileges: [], cases: [] };
-    const expected = verify ? JSON.parse(fs.readFileSync(path.join(__dirname, 'commands.json'))) : null;
+    const expected = verify
+        ? JSON.parse(fs.readFileSync(path.join(__dirname, 'commands.json'))) : null;
     let checked = 0;
     try {
         const build = await admin.db('admin').command({ buildInfo: 1 });
         const hello = await admin.db('admin').command({ hello: 1 });
-        output.recordedAgainst = { version: build.version, topology: hello.setName ? 'replicaset' : 'standalone' };
+        output.recordedAgainst = {
+            version: build.version, topology: hello.setName ? 'replicaset' : 'standalone',
+        };
         for (const role of corpus.roles) {
             const name = `authz_${role}`;
             await drop_user(admin, 'admin', name);
-            const grants = role === 'none' ? [] : [{ role, db: role === 'root' ? 'admin' : corpus.db }];
+            const grants = role === 'none'
+                ? [] : [{ role, db: role === 'root' ? 'admin' : corpus.db }];
             await admin.db('admin').command({ createUser: name, pwd: password, roles: grants });
             if (role !== 'none') {
                 const info = await admin.db(role === 'root' ? 'admin' : corpus.db).command({
@@ -70,7 +78,8 @@ async function main() {
                     await fixture(admin);
                     const actual = await outcome(user, test);
                     if (verify) {
-                        const saved = expected.cases.find((item) => item.role === role && item.name === test.name);
+                        const saved = expected.cases.find((item) =>
+                            item.role === role && item.name === test.name);
                         assert.ok(saved, `missing expectation: ${role} ${test.name}`);
                         assert.deepEqual(actual, saved.expected, `${role} ${test.name}`);
                         checked += 1;
@@ -85,7 +94,9 @@ async function main() {
             assert.equal(checked, expected.cases.length, 'every recorded case must run');
             console.log(`${checked}/${checked} cases passed\nAUTHORIZATION_OK`);
         } else {
-            fs.writeFileSync(path.join(__dirname, 'commands.json'), JSON.stringify(output, null, 2) + '\n');
+            fs.writeFileSync(
+                path.join(__dirname, 'commands.json'), JSON.stringify(output, null, 2) + '\n',
+            );
             console.log(`${output.cases.length} cases from mongod ${build.version}`);
         }
     } finally { await admin.close(); }

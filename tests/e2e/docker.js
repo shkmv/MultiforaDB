@@ -54,11 +54,28 @@ async function verify_data(label, count) {
     check(`${label}: document count`, await collection.countDocuments({}) === count);
     check(`${label}: original document`, (await collection.findOne({ _id: 7 }))?.value === 7);
     const indexes = await collection.listIndexes().toArray();
-    check(`${label}: unique index`, indexes.some((index) => index.name === 'value_1' && index.unique));
+    check(`${label}: unique index`, indexes.some((index) =>
+        index.name === 'value_1' && index.unique));
     let duplicate;
     try { await collection.insertOne({ _id: 999, value: 7 }); }
     catch (error) { duplicate = error.code; }
     check(`${label}: uniqueness enforced`, duplicate === 11000);
+}
+
+async function verify_auth(label) {
+    // The container runs without --auth, but a client supplying credentials
+    // still performs SCRAM. A fresh connection proves the checkpoint retained
+    // the credential, rather than reusing an already authenticated socket.
+    const authenticated = new MongoClient(
+        `mongodb://docker_gate:local_password@127.0.0.1:${port}/` +
+        '?authSource=admin&directConnection=true&retryWrites=false',
+        { serverSelectionTimeoutMS: 3000, timeoutMS: 5000 },
+    );
+    try {
+        await authenticated.connect();
+        const result = await authenticated.db('admin').command({ ping: 1 });
+        check(`${label}: SCRAM user retained`, result.ok === 1);
+    } finally { await authenticated.close(); }
 }
 
 async function clean_stop(label, leave_client_open) {
@@ -74,7 +91,8 @@ async function clean_stop(label, leave_client_open) {
 }
 
 async function main() {
-    check('image runs as nobody', JSON.parse(docker('image', 'inspect', image))[0].Config.User === '65534:65534');
+    const image_config = JSON.parse(docker('image', 'inspect', image))[0].Config;
+    check('image runs as nobody', image_config.User === '65534:65534');
     docker('volume', 'create', volume);
     created_volume = true;
     docker('run', '--detach', '--name', name, '--publish', `127.0.0.1:${port}:27017`,
@@ -83,10 +101,15 @@ async function main() {
     client = await connect();
     const state = inspect();
     check('fresh named volume is writable', state.State.Running);
-    check('published only on loopback', state.NetworkSettings.Ports['27017/tcp'].every((p) => p.HostIp === '127.0.0.1'));
+    check('published only on loopback', state.NetworkSettings.Ports['27017/tcp'].every((p) =>
+        p.HostIp === '127.0.0.1'));
     const collection = client.db('deploy_gate').collection('docs');
     await collection.createIndex({ value: 1 }, { unique: true });
     await collection.insertMany(Array.from({ length: 50 }, (_, i) => ({ _id: i, value: i })));
+    const user = await client.db('admin').command({
+        createUser: 'docker_gate', pwd: 'local_password', roles: [],
+    });
+    check('test user created', user.ok === 1);
     await verify_data('initial write', 50);
     // Keep a driver pool connected: docker stop must reach the server at PID 1
     // and finish its bounded drain without Docker resorting to SIGKILL.
@@ -94,6 +117,7 @@ async function main() {
     docker('start', name);
     client = await connect();
     await verify_data('clean restart', 50);
+    await verify_auth('clean restart');
     await client.db('deploy_gate').collection('docs').insertMany(
         Array.from({ length: 50 }, (_, i) => ({ _id: i + 50, value: i + 50 })),
     );
@@ -104,6 +128,7 @@ async function main() {
     docker('start', name);
     client = await connect();
     await verify_data('crash restart', 100);
+    await verify_auth('crash restart');
     await clean_stop('SIGTERM after recovery', false);
     console.log(`${checks}/${checks} checks passed\nDOCKER_OK`);
 }

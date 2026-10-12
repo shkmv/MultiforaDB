@@ -193,6 +193,12 @@ pub fn build(b: *std.Build) void {
         .root_module = test_mod,
     });
     const run_tests = b.addRunArtifact(test_step);
+    // A hosted runner stalled without naming its current test. Keep the
+    // structured local runner by default, and expose the standalone runner's
+    // per-test output for diagnosing the same gate in CI.
+    if (b.option(bool, "test-verbose", "Print each unit test as it runs") orelse false) {
+        run_tests.stdio = .inherit;
+    }
     const test_help = b.step("test", "Run unit tests");
     test_help.dependOn(&run_tests.step);
 

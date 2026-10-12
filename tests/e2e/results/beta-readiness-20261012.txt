@@ -9,9 +9,11 @@ New regression after fix: PASS
 Mutation omitting write_user_catalog: FAIL TestUnexpectedResult
 Fast unit gate: 353 pass, 1 architecture skip, 0 fail (354 core tests)
 Safe unit gate: 353 pass, 1 architecture skip, 0 fail
+Verbose standalone unit mode: fast/safe both PASS, per-test names printed
 serve.zig: 2 tests, cached PASS
 C API smoke: 38 checks, PASS
 C API differential: 24 command bodies identical, 1 cursor ID masked
+WASM: build PASS; all 19 tutorial starter/solution/check cases PASS
 Auth driver gate: 27/27, includes SIGTERM checkpoint/truncated WAL/restart
 Full lifecycle: 72/72
 Cursors: 88/88
@@ -38,14 +40,19 @@ Transactions: 71/2/185 (existing failures, no new ones)
 
 [deployment]
 Docker source build: PASS, Zig 0.17.0, x86_64-linux-musl
-Docker driver gate: 22/22, non-root fresh volume, loopback publication,
-  SIGTERM with idle pool, SIGKILL, data/index/uniqueness retained
+Docker driver gate: 25/25, non-root fresh volume, loopback publication,
+  SIGTERM with idle pool, SIGKILL, data/index/uniqueness and SCRAM retained
 Mutation recreating original scratch /data ownership: FAIL AccessDenied
+Old-binary container with corrected /data ownership: FAIL AuthenticationFailed
+Final source-built image digest:
+  sha256:08fb9890c207cf4d69735f097bae9e9846cd7745cffe3c265ca61fe1efbd9d7c
 Docker context excludes local data, .git, Zig output/cache and node_modules
 systemd-analyze verify: PASS with staged executable path substituted
 Installed systemd service lifecycle: NOT VERIFIED
 Gitea CI runner: CONFIRMED, run 1873 failed compiler download before tests
-Compiler retry/cache and shutdown ordering fixes: pushed, new hosted gate pending
+Compiler retry/cache and shutdown ordering fixes: pushed; downloads now succeed
+Hosted unit gate remained in progress; add per-test output and 30-minute timeout
+A complete green hosted gate is still owed
 Repository API: private=true; anonymous API requests return 404
 Release-signing mechanism: unchanged; production release-key setup NOT VERIFIED
 
