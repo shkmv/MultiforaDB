@@ -1077,6 +1077,7 @@ pub const Engine = struct {
         // holds its effect.
         var replay_from: u64 = 0;
         if (engine.pager.loaded.generation != 0) {
+            var catalog_loaded = true;
             engine.read_catalog() catch |err| {
                 // The image is unusable but the log is not. Warn, drop
                 // everything loaded, and fall back to a full replay -- the
@@ -1087,9 +1088,11 @@ pub const Engine = struct {
                     .{@errorName(err)},
                 );
                 engine.reset_after_failed_catalog();
-                replay_from = 0;
+                catalog_loaded = false;
             };
-            if (replay_from == 0 and engine.dbs.count() > 0) {
+            // An empty collection catalog may still hold users and sessions.
+            // Its watermark must seed the sequence just like a populated one.
+            if (catalog_loaded) {
                 replay_from = engine.pager.loaded.seq;
                 engine.replay_maintains_indexes = true;
                 engine.seq = replay_from;
@@ -2164,6 +2167,12 @@ pub const Engine = struct {
         cred: scram_mod.Credential,
         roles: []const u8,
     ) !void {
+        // Exclude checkpoint through both the WAL append and the table update.
+        // A snapshot between them would omit a user while covering its record.
+        try self.checkpoint_lock.lock(self.io);
+        defer self.checkpoint_lock.unlock(self.io);
+        if (self.users.credential(self.io, db_name, name) != null) return error.UserExists;
+        if (self.users.count(self.io) >= auth_mod.max_users) return error.TooManyUsers;
         var rec: std.ArrayListUnmanaged(u8) = .empty;
         defer rec.deinit(self.gpa);
         try bson.write_doc(&[_]bson.Pair{
@@ -2180,6 +2189,8 @@ pub const Engine = struct {
     /// Drop a user. Logged as a record with an empty document, which is how the
     /// drops already spell "this is gone" -- replay reads the absence of keys.
     pub fn drop_user(self: *Engine, db_name: []const u8, name: []const u8) !bool {
+        try self.checkpoint_lock.lock(self.io);
+        defer self.checkpoint_lock.unlock(self.io);
         if (self.users.credential(self.io, db_name, name) == null) return false;
         try self.log_append(.user, db_name, name, &empty_doc);
         return self.users.remove(self.io, db_name, name);
@@ -3453,6 +3464,7 @@ pub const Engine = struct {
         // timestamp from before it would otherwise have its `afterClusterTime`
         // refused for a write that did happen.
         try put_u64(gpa, out, self.clock.read(self.io));
+        try self.write_user_catalog(out);
         try put_u64(gpa, out, std.hash.XxHash3.hash(0, out.items));
         return .{ .live = live_sum, .dead = dead_sum };
     }
@@ -3596,6 +3608,65 @@ pub const Engine = struct {
         // Order matters and is the only thing holding these two sections
         // together: sessions were written first, so they are read first.
         if (!r.eof()) self.clock.restore(try r.read_u64());
+        try self.read_user_catalog(&r);
+    }
+
+    /// Authentication state belongs in the checksummed image before the WAL is
+    /// truncated. Appended after the clock so pre-authentication catalogs open
+    /// without a version change; they end before this optional section.
+    fn write_user_catalog(self: *Engine, out: *std.ArrayListUnmanaged(u8)) !void {
+        try self.users.mutex.lock(self.io);
+        defer self.users.mutex.unlock(self.io);
+        assert_msg(self.users.map.count() <= auth_mod.max_users, "user table beyond its bound");
+        try put_u32(self.gpa, out, @intCast(self.users.map.count()));
+        var it = self.users.map.valueIterator();
+        while (it.next()) |user| {
+            assert_msg(
+                user.cred.mechanism == .sha256,
+                "unsupported stored authentication mechanism",
+            );
+            try put_bytes(self.gpa, out, user.db);
+            try put_bytes(self.gpa, out, user.name);
+            try put_u32(self.gpa, out, user.cred.iterations);
+            try put_bytes(self.gpa, out, user.cred.salt_bytes());
+            try put_bytes(self.gpa, out, user.cred.stored());
+            try put_bytes(self.gpa, out, user.cred.server());
+            try put_bytes(self.gpa, out, user.roles);
+        }
+    }
+
+    fn read_user_catalog(self: *Engine, reader: *Reader) !void {
+        if (reader.eof()) return;
+        const count = try reader.read_u32();
+        if (count > auth_mod.max_users) return error.CorruptCatalog;
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            const db_name = try reader.read_bytes();
+            const name = try reader.read_bytes();
+            const iterations = try reader.read_u32();
+            const salt = try reader.read_bytes();
+            const stored = try reader.read_bytes();
+            const server_key = try reader.read_bytes();
+            const roles = try reader.read_bytes();
+            if (iterations == 0 or salt.len == 0 or salt.len > scram_mod.max_salt) {
+                return error.CorruptCatalog;
+            }
+            if (stored.len != scram_mod.max_key or server_key.len != scram_mod.max_key) {
+                return error.CorruptCatalog;
+            }
+            var cred: scram_mod.Credential = .{
+                .mechanism = .sha256,
+                .iterations = iterations,
+                .salt_len = @intCast(salt.len),
+                .key_len = @intCast(stored.len),
+            };
+            @memcpy(cred.salt[0..salt.len], salt);
+            @memcpy(cred.stored_key[0..stored.len], stored);
+            @memcpy(cred.server_key[0..server_key.len], server_key);
+            self.users.add(self.io, db_name, name, cred, roles) catch return error.CorruptCatalog;
+        }
+        if (!reader.eof()) return error.CorruptCatalog;
+        assert_msg(self.users.map.count() == count, "user catalog did not restore every row");
     }
 
     /// The session table, restored from the end of the catalog.
@@ -3809,6 +3880,10 @@ pub const Engine = struct {
     /// Discard everything a failed catalog load put in place, so the caller can
     /// replay the log into a clean engine.
     fn reset_after_failed_catalog(self: *Engine) void {
+        // Do not let a partially decoded authentication section override the
+        // WAL during fallback replay.
+        self.users.deinit();
+        self.users = auth_mod.Table.init(self.gpa);
         var db_it = self.dbs.iterator();
         while (db_it.next()) |db_entry| {
             self.free_db(db_entry.value_ptr);
@@ -4557,7 +4632,13 @@ test "a user survives a reopen, and a drop survives it too" {
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/users.log", .{tmp.sub_path});
     defer std.testing.allocator.free(path);
 
-    const cred = try scram_mod.derive(.sha256, "alice", "secret", "0123456789abcdef0123456789ab", 4096);
+    const cred = try scram_mod.derive(
+        .sha256,
+        "alice",
+        "secret",
+        "0123456789abcdef0123456789ab",
+        4096,
+    );
     {
         var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
         defer engine.deinit();
@@ -4577,6 +4658,68 @@ test "a user survives a reopen, and a drop survives it too" {
         try std.testing.expectEqualSlices(u8, cred.salt_bytes(), back.salt_bytes());
         // And the dropped one stayed dropped.
         try std.testing.expect(engine.users.credential(io, "admin", "bob") == null);
+    }
+}
+
+test "users survive checkpoints compaction and WAL replay after checkpoint" {
+    // Authentication state must be in the checkpoint before its WAL is removed.
+    // Both checkpoint and compact reach that boundary; test the image and the
+    // later WAL separately so a replay-only implementation cannot pass.
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const salt = "0123456789abcdef0123456789ab";
+    const cred = try scram_mod.derive(.sha256, "alice", "secret", salt, 4096);
+    for ([_]bool{ false, true }) |compact| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/users.log", .{tmp.sub_path});
+        defer gpa.free(path);
+        {
+            var engine = try Engine.open_single_fiber(gpa, io, path);
+            defer engine.deinit();
+            try engine.create_user("admin", "alice", cred, "opaque grants");
+            try engine.create_user("app", "bob", cred, &.{});
+            try std.testing.expect(try engine.drop_user("app", "bob"));
+            if (compact) {
+                try engine.compact();
+            } else {
+                try engine.checkpoint();
+            }
+            try std.testing.expect(engine.pager.loaded.seq > 0);
+            try std.testing.expectEqual(
+                @as(u64, storage.file_header_len),
+                try engine.log.file.length(io),
+            );
+        }
+        {
+            var engine = try Engine.open_single_fiber(gpa, io, path);
+            defer engine.deinit();
+            const back = engine.users.credential(io, "admin", "alice") orelse
+                return error.TestUnexpectedResult;
+            try std.testing.expectEqual(engine.pager.loaded.seq, engine.seq);
+            try std.testing.expectEqualSlices(u8, cred.stored(), back.stored());
+            try std.testing.expectEqualSlices(u8, cred.server(), back.server());
+            try std.testing.expectEqualSlices(u8, cred.salt_bytes(), back.salt_bytes());
+            try std.testing.expectEqual(cred.iterations, back.iterations);
+            var rows: std.ArrayListUnmanaged(auth_mod.Table.Row) = .empty;
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            try engine.users.list(io, arena.allocator(), null, &rows);
+            try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+            try std.testing.expectEqualStrings("opaque grants", rows.items[0].roles);
+            try std.testing.expect(engine.users.credential(io, "app", "bob") == null);
+            try engine.create_user("app", "carol", cred, "tail grants");
+            try std.testing.expect(try engine.drop_user("admin", "alice"));
+        }
+        {
+            var engine = try Engine.open_single_fiber(gpa, io, path);
+            defer engine.deinit();
+            try std.testing.expect(engine.users.credential(io, "admin", "alice") == null);
+            try std.testing.expect(engine.users.credential(io, "app", "bob") == null);
+            try std.testing.expect(engine.users.credential(io, "app", "carol") != null);
+        }
     }
 }
 

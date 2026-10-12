@@ -25,6 +25,16 @@ what the bar is and what it contains.
   Zig 0.16 toolchain and optimization mode.
 
 ### Fixed
+- Authentication users and their stored role bytes survive checkpoints and
+  compaction. Previously the checkpoint truncated their only durable WAL
+  records, so a clean restart could lose the entire user table. This prevents
+  future loss; it cannot reconstruct records already discarded by an old binary.
+  Empty collection catalogs now restore their WAL sequence watermark too.
+- The Docker image initializes `/data` for its non-root user, and excludes
+  local database files and caches from the build context. A deployment gate
+  covers fresh volumes and clean/crash recovery.
+- CI retries bounded compiler downloads, caches the pinned toolchain, checks
+  formatting without changing source, and waits for test servers to stop.
 - Collection creation preserves catalog-before-collection lock ordering.
   Upgrading writers retain the exclusive catalog lock until releasing the
   collection, avoiding a deadlock when several clients first write to it.

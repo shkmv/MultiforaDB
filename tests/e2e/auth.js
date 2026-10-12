@@ -129,7 +129,33 @@ async function codeOf(f) {
         ok('and can still read', (await c2.db('t').collection('c').findOne({ _id: 1 }))?._id === 1);
         await c2.close();
     }
-    again.kill('SIGKILL');
+    // A kill-only gate misses authentication state omitted from a checkpoint:
+    // the WAL still exists after SIGKILL, but SIGTERM checkpoints and truncates
+    // it. Wait for the process to exit and check the truncation really happened.
+    const cleanExit = new Promise((resolve) => again.once('exit', resolve));
+    again.kill('SIGTERM');
+    const cleanTimer = setTimeout(() => again.kill('SIGKILL'), 20000);
+    const exitCode = await cleanExit;
+    clearTimeout(cleanTimer);
+    ok('clean shutdown exits successfully', exitCode === 0, `got ${exitCode}`);
+    ok('clean shutdown truncated the user WAL', fs.statSync(path.join(dir, 'auth.log')).size === 16);
+    const third = spawn(BIN, ['--port', String(PORT), '--db', path.join(dir, 'auth.log'), '--auth'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+        let c3;
+        for (let i = 0; i < 60; i++) {
+            try { c3 = await new MongoClient(url('alice:secret'), { serverSelectionTimeoutMS: 500 }).connect(); break; }
+            catch (e) { await sleep(250); }
+        }
+        ok('credentials survived the checkpoint', c3 !== undefined);
+        if (c3) {
+            ok('checkpoint preserved documents too', (await c3.db('t').collection('c').findOne({ _id: 1 }))?._id === 1);
+            await c3.close();
+        }
+    } finally {
+        const stopped = new Promise((resolve) => third.once('exit', resolve));
+        third.kill('SIGKILL');
+        await stopped;
+    }
 
     fs.rmSync(dir, { recursive: true, force: true });
     console.log(`${pass}/${pass + failures.length} checks passed`);
