@@ -117,7 +117,7 @@ const track_dirty = builtin.is_test;
 /// a property of a mapping, and there is no mapping there to protect. Leaving it
 /// nominally on would report `protect_ok = false` forever, which is the same
 /// weaker test build with a misleading name on it.
-const protect_stable = builtin.mode != .ReleaseFast and backing == .mmap;
+const protect_stable = builtin.mode != .fast and backing == .mmap;
 
 pub const page_shift: u6 = 12;
 pub const page_size: usize = 1 << page_shift;
@@ -966,8 +966,8 @@ pub const Pager = struct {
         // Best effort as far as the database is concerned -- losing the check
         // leaves a weaker test build, not wrong data -- but recorded, so a test
         // can tell the difference between a belt that is working and one that is
-        // silently doing nothing. std.posix has no mprotect wrapper in Zig 0.16,
-        // hence the libc call.
+        // silently doing nothing. The system layer provides mprotect without
+        // introducing a libc dependency into the static Linux server.
         self.protect_ok = self.protect_range(first, end, .read_only);
     }
 
@@ -983,26 +983,22 @@ pub const Pager = struct {
     /// Set hardware protection over `[first, end)`, reporting whether it took.
     ///
     /// Behind a `switch` on `backing` rather than an early return so the `.buffer`
-    /// build never analyses the libc call at all: `std.c.mprotect` drags in a
-    /// libc dependency that a freestanding wasm link has no way to satisfy.
+    /// build never analyses the system call at all: a wasm engine has no mapped
+    /// durable image to protect.
     const ProtectMode = enum { read_only, read_write };
 
     fn protect_range(self: *Pager, first: usize, end: usize, mode: ProtectMode) bool {
         switch (backing) {
             .mmap => {
-                const prot: std.c.PROT = switch (mode) {
+                const prot: std.posix.PROT = switch (mode) {
                     .read_only => .{ .READ = true },
                     .read_write => .{ .READ = true, .WRITE = true },
                 };
-                // `map_align` is the alignment `std.c.mprotect` demands, and
-                // annotating it here is what carries it through: an
-                // `*anyopaque` is align 1, so declaring the pointer that way
-                // threw the reservation's alignment away and the call would not
-                // compile. Both callers align `first` to `map_align` before
-                // asking, so the cast is sound rather than hopeful.
+                // Both callers align `first` to `map_align` before asking.
+                // Keep that alignment for libc hosts; Linux takes byte pointers.
                 const base: [*]align(map_align) u8 = @alignCast(self.reserve.ptr + first);
-                const ptr: *align(map_align) anyopaque = @ptrCast(base);
-                return std.c.mprotect(ptr, end - first, prot) == 0;
+                const rc = std.posix.system.mprotect(base, end - first, prot);
+                return std.posix.errno(rc) == .SUCCESS;
             },
             .buffer => return false,
         }
@@ -2262,14 +2258,15 @@ test "a slab run comes off the free list aligned, or not at all" {
     const pg = tp.pg();
     const spp: u32 = pages_per_map_align;
 
-    // A long run deliberately starting one 4 KiB page past a boundary, and a
-    // short one, kept apart so coalescing cannot merge them.
+    // A long run starting one logical page past a boundary, and a short one,
+    // kept apart so coalescing cannot merge them. On a 4 KiB host every logical
+    // page is already aligned; only larger system pages require trimming.
     _ = try pg.alloc_pages(std.mem.alignForward(u32, pg.alloc_tail, spp) - pg.alloc_tail + 1);
     const long = try pg.alloc_pages(400);
     _ = try pg.alloc_pages(1); // separator, never freed
     const short = try pg.alloc_pages(8);
     _ = try pg.alloc_pages(1); // separator, never freed
-    try testing.expect(long % spp != 0);
+    if (spp > 1) try testing.expect(long % spp != 0);
     try pg.publish(.{ .seq = 1 });
     try pg.free_pages(long, 400);
     try pg.free_pages(short, 8);
@@ -2284,9 +2281,8 @@ test "a slab run comes off the free list aligned, or not at all" {
     try testing.expectEqual(@as(u32, 0), run.first % spp);
     try testing.expectEqual(@as(u32, 0), run.pages % spp);
     try testing.expectEqual(@as(u32, 256), run.pages);
-    // It came out of the long run, not the short one, and past its unaligned
-    // first page.
-    try testing.expect(run.first > long);
+    // It came out of the long run, trimmed exactly to the host's alignment.
+    try testing.expectEqual(std.mem.alignForward(u32, long, spp), run.first);
     try testing.expect(run.first < long + 400);
     // Everything not handed out is still on the list.
     try testing.expectEqual(ready_before - 256, pg.free_ready_pages());

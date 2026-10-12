@@ -349,7 +349,7 @@ pub const Retry = struct {
                     .{cmd},
                 );
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.idl_unknown_field),
+                    @backingInt(ErrorCode.idl_unknown_field),
                     "IDLUnknownField",
                     text,
                 );
@@ -362,7 +362,7 @@ pub const Retry = struct {
                         "BSON field '{s}.stmtId' is the wrong type '{s}', expected type 'int'",
                         .{ cmd, v.type_name() },
                     );
-                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                    try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
                     return true;
                 }) orelse {
                     try bad_value(reply, "statement id out of range");
@@ -383,7 +383,7 @@ pub const Retry = struct {
                         "BSON field '{s}.stmtIds' is the wrong type '{s}', expected type 'array'",
                         .{ cmd, v.type_name() },
                     );
-                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                    try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
                     return true;
                 },
             };
@@ -398,7 +398,7 @@ pub const Retry = struct {
                     .{ given.len, count },
                 );
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.invalid_length),
+                    @backingInt(ErrorCode.invalid_length),
                     "InvalidLength",
                     text,
                 );
@@ -412,7 +412,7 @@ pub const Retry = struct {
                         "BSON field '{s}.stmtIds.{d}' is the wrong type '{s}', expected type 'int'",
                         .{ cmd, i, v2.type_name() },
                     );
-                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                    try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
                     return true;
                 }) orelse {
                     try bad_value(reply, "statement id out of range");
@@ -435,7 +435,7 @@ pub const Retry = struct {
         self.table.reserve(ctx.io, self.session, count, bytes) catch |err| switch (err) {
             error.TooManySessions => {
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.too_many_logical_sessions),
+                    @backingInt(ErrorCode.too_many_logical_sessions),
                     "TooManyLogicalSessions",
                     "cannot remember another retryable write on this session",
                 );
@@ -1075,7 +1075,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const cmd = if (command_index.get(name)) |i| &command_table[i] else {
         var buf: [256]u8 = undefined;
         const errmsg = try std.fmt.bufPrint(&buf, "no such command: '{s}'", .{name});
-        return reply.put_error(@intFromEnum(ErrorCode.command_not_found), "CommandNotFound", errmsg);
+        return reply.put_error(@backingInt(ErrorCode.command_not_found), "CommandNotFound", errmsg);
     };
 
     // The envelope, in mongod's order, and all of it before any lock is taken:
@@ -1137,7 +1137,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 "Command {s} requires authentication",
                 .{cmd.name},
             );
-            return reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+            return reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
         }
     }
     // **Collation, refused unless it asks for what this server already does.**
@@ -1255,13 +1255,13 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (ctx.repl_set != null and std.mem.eql(u8, n.db, "local") and std.mem.eql(u8, n.coll, "oplog.rs")) {
             if (cmd.kind == .write) {
                 return reply.put_error(
-                    @intFromEnum(ErrorCode.invalid_namespace),
+                    @backingInt(ErrorCode.invalid_namespace),
                     "InvalidNamespace",
                     "cannot write to local.oplog.rs",
                 );
             }
             return reply.put_error(
-                @intFromEnum(ErrorCode.illegal_operation),
+                @backingInt(ErrorCode.illegal_operation),
                 "IllegalOperation",
                 "local.oplog.rs does not exist on this server: it advertises a replica set but keeps a " ++
                     "write-ahead log rather than an oplog. The namespace is refused rather than read as empty, " ++
@@ -1310,15 +1310,16 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         .exclusive => try ctx.engine.lock_catalog(true),
     }
     var catalog_held = cmd.locks.catalog != .none;
+    var catalog_write = cmd.locks.catalog == .exclusive;
     var coll: ?*Collection = null;
     errdefer {
         if (coll) |c| ctx.engine.unlock_collection(c, cmd.locks.coll == .exclusive);
-        if (catalog_held) ctx.engine.unlock_catalog(cmd.locks.catalog == .exclusive);
+        if (catalog_held) ctx.engine.unlock_catalog(catalog_write);
     }
 
     if (ns) |n| {
         // Write commands may create the collection on first use; the catalog
-        // lock is upgraded to exclusive for that, then restored to shared.
+        // lock stays exclusive until this command releases its collection lock.
         //
         // **Never inside a transaction.** A namespace created here exists
         // whether or not the transaction commits: an aborted transaction that
@@ -1332,7 +1333,13 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // name collections dispatch has never heard of and they must be taken as
         // one ordered set. See `Command.own_coll_locks`.
         if (!cmd.own_coll_locks) {
-            if (try ctx.engine.lock_collection(n.db, n.coll, cmd.locks.coll == .exclusive, create)) |c| {
+            if (try ctx.engine.lock_collection(
+                n.db,
+                n.coll,
+                cmd.locks.coll == .exclusive,
+                create,
+                &catalog_write,
+            )) |c| {
                 coll = c;
             }
         }
@@ -1375,7 +1382,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // while holding a collection lock.
     if (coll) |c| ctx.engine.unlock_collection(c, cmd.locks.coll == .exclusive);
     coll = null;
-    if (catalog_held) ctx.engine.unlock_catalog(cmd.locks.catalog == .exclusive);
+    if (catalog_held) ctx.engine.unlock_catalog(catalog_write);
     catalog_held = false;
     // Here, and only here: no lock is held, so taking the target's is not a
     // second one. See `Context.pending_write`.
@@ -1393,7 +1400,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 .{ pending.db, pending.coll, @errorName(err) },
             );
             reply.pairs.clearRetainingCapacity();
-            try reply.put_error(@intFromEnum(ErrorCode.operation_failed), "OperationFailed", detail);
+            try reply.put_error(@backingInt(ErrorCode.operation_failed), "OperationFailed", detail);
         };
         try ctx.engine.commit();
     }
@@ -1504,7 +1511,7 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
         // NoSuchTransaction rather than a second conflict.
         if (err == error.Interrupted) {
             reply.put_error(
-                @intFromEnum(ErrorCode.interrupted),
+                @backingInt(ErrorCode.interrupted),
                 "Interrupted",
                 "operation was interrupted",
             ) catch {};
@@ -1514,7 +1521,7 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
             // against mongod 8.3.7 -- code 50, `MaxTimeMSExpired`, and this
             // sentence exactly, the same three for find, count and aggregate.
             reply.put_error(
-                @intFromEnum(ErrorCode.max_time_ms_expired),
+                @backingInt(ErrorCode.max_time_ms_expired),
                 "MaxTimeMSExpired",
                 "operation exceeded time limit",
             ) catch {};
@@ -1552,7 +1559,7 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
             // retry this, because retrying is the thing that cannot be done
             // safely. The write happened; only its reply is gone.
             reply.put_error(
-                @intFromEnum(ErrorCode.incomplete_retry_history),
+                @backingInt(ErrorCode.incomplete_retry_history),
                 "Location5637601",
                 "this retryable write was applied and what it answered was not recorded: " ++
                     "its session record was lost to a torn commit, so the statement cannot " ++
@@ -1576,7 +1583,7 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
         } else {
             failed = err;
             reply.put_error(
-                @intFromEnum(ErrorCode.internal_error),
+                @backingInt(ErrorCode.internal_error),
                 "InternalError",
                 "internal error",
             ) catch {};
@@ -1618,7 +1625,7 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
     // features against a server that had just told it there was no set. P0's
     // decision is that the advertisement means something in both directions.
     if (ctx.repl_set == null) {
-        try reply.put_error(@intFromEnum(ErrorCode.illegal_operation), "IllegalOperation", not_a_replica_set_txn);
+        try reply.put_error(@backingInt(ErrorCode.illegal_operation), "IllegalOperation", not_a_replica_set_txn);
         return true;
     }
     const claimed = ctx.engine.sessions.checkout(ctx.io, id, txn, now_ms(ctx)) catch |err| switch (err) {
@@ -1650,7 +1657,7 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
                     .{ txn, uuid, newer },
                 );
             try reply.put_error(
-                @intFromEnum(ErrorCode.transaction_too_old),
+                @backingInt(ErrorCode.transaction_too_old),
                 "TransactionTooOld",
                 text,
             );
@@ -1658,7 +1665,7 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         },
         error.TooManySessions => {
             try reply.put_error(
-                @intFromEnum(ErrorCode.too_many_logical_sessions),
+                @backingInt(ErrorCode.too_many_logical_sessions),
                 "TooManyLogicalSessions",
                 "cannot add session into the cache",
             );
@@ -1759,7 +1766,7 @@ fn take_max_time_ms(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool
                     "Expected an integer: maxTimeMS: {d}",
                     .{d},
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+                try reply.put_error(@backingInt(ErrorCode.failed_to_parse), "FailedToParse", text);
                 return true;
             }
             // Past i64 the conversion itself is undefined, and such a value is
@@ -1777,7 +1784,7 @@ fn take_max_time_ms(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool
                 "BSON field 'maxTimeMS' is the wrong type, expected types '[long, decimal, int, double]'",
                 .{},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
             return true;
         },
     };
@@ -1787,7 +1794,7 @@ fn take_max_time_ms(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool
             "BSON field 'maxTimeMS' value must be >= 0, actual value '{d}'",
             .{ms},
         );
-        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+        try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
         return true;
     }
     if (ms > std.math.maxInt(i32)) {
@@ -1796,7 +1803,7 @@ fn take_max_time_ms(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool
             "BSON field 'maxTimeMS' value must be <= 2147483647, actual value '{d}'",
             .{ms},
         );
-        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+        try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
         return true;
     }
     // Zero is "no limit", not "already expired".
@@ -1855,7 +1862,7 @@ fn refuse_collation_spec(value: bson.Value, reply: *wire.Reply) !bool {
                         "and is given byte comparison is given a different answer than it asked for.",
                     .{locale},
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+                try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
                 return true;
             }
             continue;
@@ -1868,7 +1875,7 @@ fn refuse_collation_spec(value: bson.Value, reply: *wire.Reply) !bool {
                 "than ignored, because every one of them changes the ordering a read answers with.",
             .{pair.key},
         );
-        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+        try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
         return true;
     }
     if (!simple) {
@@ -1928,7 +1935,7 @@ fn transaction_step(
                             .{@errorName(err)},
                         );
                         try reply.put_error(
-                            @intFromEnum(ErrorCode.operation_failed),
+                            @backingInt(ErrorCode.operation_failed),
                             "OperationFailed",
                             text,
                         );
@@ -1967,7 +1974,7 @@ fn transaction_step(
             // mongod's sentence names sharding, which is not the reason here
             // and is the reason there; the code is what a driver reads.
             try reply.put_error(
-                @intFromEnum(ErrorCode.conflicting_operation_in_progress),
+                @backingInt(ErrorCode.conflicting_operation_in_progress),
                 "ConflictingOperationInProgress",
                 "Cannot start a transaction that is already running",
             );
@@ -2027,7 +2034,7 @@ fn transaction_step(
     // view code written for it came back out.
     if (std.mem.eql(u8, cmd.name, "count")) {
         try reply.put_error(
-            @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+            @backingInt(ErrorCode.operation_not_supported_in_transaction),
             "OperationNotSupportedInTransaction",
             "Cannot run 'count' in a multi-document transaction. Please see " ++
                 "http://dochub.mongodb.org/core/transaction-count for a recommended alternative.",
@@ -2064,7 +2071,7 @@ fn not_in_transaction(reply: *wire.Reply, name: []const u8) !bool {
         .{name},
     );
     try reply.put_error(
-        @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+        @backingInt(ErrorCode.operation_not_supported_in_transaction),
         "OperationNotSupportedInTransaction",
         text,
     );
@@ -2145,7 +2152,7 @@ fn txn_committed(reply: *wire.Reply, number: i64) !void {
         .{number},
     );
     return reply.put_error(
-        @intFromEnum(ErrorCode.transaction_committed),
+        @backingInt(ErrorCode.transaction_committed),
         "TransactionCommitted",
         text,
     );
@@ -2167,7 +2174,7 @@ fn put_transient_error(
     name: []const u8,
     message: []const u8,
 ) !void {
-    try reply.put_error(@intFromEnum(code), name, message);
+    try reply.put_error(@backingInt(code), name, message);
     const labels = try reply.arena_alloc().alloc(bson.Value, 1);
     labels[0] = .{ .string = "TransientTransactionError" };
     try reply.put("errorLabels", .{ .array = labels });
@@ -2230,7 +2237,7 @@ fn write_uuid(out: *[36]u8, id: session.Id) void {
 /// first: `ObjectId("7fffffff0000000000000001")`, measured. A driver pairs it
 /// with `setVersion` to spot a primary that has been deposed and is still
 /// answering, so a server that cannot be deposed answers the same one forever.
-const election_id: [12]u8 = .{ 0x7f, 0xff, 0xff, 0xff } ++ .{0} ** 7 ++ .{0x01};
+const election_id: [12]u8 = .{ 0x7f, 0xff, 0xff, 0xff } ++ @as([7]u8, @splat(0)) ++ .{0x01};
 
 fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("isWritablePrimary", .{ .bool = true });
@@ -2436,7 +2443,7 @@ fn wrong_transaction_db(msg: *wire.Message, reply: *wire.Reply) !bool {
         "{s} may only be run against the admin database.",
         .{msg.command_name()},
     );
-    try reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+    try reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
     return true;
 }
 
@@ -2456,7 +2463,7 @@ fn cmd_transaction_control(ctx: *Context, msg: *wire.Message, reply: *wire.Reply
     // client never named one.
     _ = ctx;
     return reply.put_error(
-        @intFromEnum(ErrorCode.command_failed),
+        @backingInt(ErrorCode.command_failed),
         "CommandFailed",
         try std.fmt.allocPrint(
             reply.arena_alloc(),
@@ -2482,7 +2489,7 @@ fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("versionArray", .{ .array = try int_array(reply, &.{ 4, 4, 0, 0 }) });
     try reply.put("openssl", .{ .doc = &.{} });
     try reply.put("loaderFlags", .{ .string = "" });
-    try reply.put("compilerInfo", .{ .string = "zig 0.16.0" });
+    try reply.put("compilerInfo", .{ .string = "zig " ++ builtin.zig_version_string });
     try reply.put("allocator", .{ .string = "system" });
     try reply.put("javascriptEngine", .{ .string = "none" });
     try reply.put("bits", .{ .int32 = 64 });
@@ -2644,7 +2651,7 @@ fn cmd_kill_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (try refuse_outside_admin(msg, reply, "killOp")) return;
     const v = msg.body.get("op") orelse {
         return reply.put_error(
-            @intFromEnum(ErrorCode.no_such_key),
+            @backingInt(ErrorCode.no_such_key),
             "NoSuchKey",
             "Missing expected field \"op\"",
         );
@@ -2661,7 +2668,7 @@ fn cmd_kill_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 "Expected field \"op\" to have numeric type, but found {s}",
                 .{v.type_name()},
             );
-            return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            return reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
         },
     };
     _ = ctx.engine.ops.kill(ctx.io, id);
@@ -2679,7 +2686,7 @@ fn refuse_outside_admin(msg: *wire.Message, reply: *wire.Reply, name: []const u8
         "{s} may only be run against the admin database.",
         .{name},
     );
-    try reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+    try reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
     return true;
 }
 
@@ -2835,22 +2842,22 @@ fn reject_bad_lsid(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !boo
         };
         switch (err) {
             error.LsidNotDocument, error.LsidIdNotBinary, error.LsidIdNotUuid => try reply.put_error(
-                @intFromEnum(ErrorCode.type_mismatch),
+                @backingInt(ErrorCode.type_mismatch),
                 "TypeMismatch",
                 text,
             ),
             error.LsidIdMissing => try reply.put_error(
-                @intFromEnum(ErrorCode.idl_failed_to_parse),
+                @backingInt(ErrorCode.idl_failed_to_parse),
                 "IDLFailedToParse",
                 text,
             ),
             error.LsidUnknownField => try reply.put_error(
-                @intFromEnum(ErrorCode.idl_unknown_field),
+                @backingInt(ErrorCode.idl_unknown_field),
                 "IDLUnknownField",
                 text,
             ),
             error.LsidIdWrongLength => try reply.put_error(
-                @intFromEnum(ErrorCode.invalid_uuid),
+                @backingInt(ErrorCode.invalid_uuid),
                 "InvalidUUID",
                 "uuid must be a 16-byte binary field with UUID (4) subtype",
             ),
@@ -2915,7 +2922,7 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command
             "BSON field '{s}.txnNumber' is the wrong type '{s}', expected type 'long'",
             .{ cmd.name, n.type_name() },
         );
-        try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+        try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
         return true;
     }
     if (msg.body.get("lsid") == null) {
@@ -2943,7 +2950,7 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command
         .{cmd.name},
     );
     try reply.put_error(
-        @intFromEnum(ErrorCode.not_a_retryable_write_command),
+        @backingInt(ErrorCode.not_a_retryable_write_command),
         "NotARetryableWriteCommand",
         text,
     );
@@ -2992,7 +2999,7 @@ fn take_gossiped_time(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bo
     };
     ctx.engine.clock.gossip(ctx.io, t, wall_secs(ctx)) catch {
         try reply.put_error(
-            @intFromEnum(ErrorCode.cluster_time_fails_rate_limiter),
+            @backingInt(ErrorCode.cluster_time_fails_rate_limiter),
             "ClusterTimeFailsRateLimiter",
             "Cache Reader No keys found for HMAC that is valid for time",
         );
@@ -3046,7 +3053,10 @@ pub fn add_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
     if (now == 0) return;
     try reply.put("operationTime", .{ .timestamp = now });
     const sig = try reply.arena_alloc().alloc(bson.Pair, 2);
-    sig[0] = .{ .key = "hash", .value = .{ .binary = .{ .subtype = 0, .data = &(.{0} ** 20) } } };
+    sig[0] = .{ .key = "hash", .value = .{ .binary = .{
+        .subtype = 0,
+        .data = &@as([20]u8, @splat(0)),
+    } } };
     sig[1] = .{ .key = "keyId", .value = .{ .int64 = 0 } };
     const ct = try reply.arena_alloc().alloc(bson.Pair, 2);
     ct[0] = .{ .key = "clusterTime", .value = .{ .timestamp = now } };
@@ -3079,7 +3089,7 @@ fn judge_after_cluster_time(
     // gossiped `$clusterTime` -- the two halves are independent.
     if (ctx.repl_set == null) {
         try reply.put_error(
-            @intFromEnum(ErrorCode.illegal_operation),
+            @backingInt(ErrorCode.illegal_operation),
             "IllegalOperation",
             "Cannot specify afterClusterTime readConcern without replication enabled",
         );
@@ -3239,7 +3249,7 @@ fn reject_bad_read_concern_shape(
                 "BSON field 'readConcern.{s}' is an unknown field.",
                 .{pair.key},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
             return true;
         }
         const name = switch (pair.value) {
@@ -3316,7 +3326,7 @@ fn reject_bad_write_concern(
     // on a replica set is simply untrue.
     if (acknowledgements) |n| {
         if (n > 1) ctx.write_concern_error = .{
-            .code = @intFromEnum(ErrorCode.unsatisfiable_write_concern),
+            .code = @backingInt(ErrorCode.unsatisfiable_write_concern),
             .name = "UnsatisfiableWriteConcern",
             .msg = "Not enough data-bearing nodes",
         };
@@ -3332,7 +3342,7 @@ fn reject_bad_write_concern(
     };
     if (!std.mem.eql(u8, mode, "majority")) {
         ctx.write_concern_error = .{
-            .code = @intFromEnum(ErrorCode.unknown_repl_write_concern),
+            .code = @backingInt(ErrorCode.unknown_repl_write_concern),
             .name = "UnknownReplWriteConcern",
             .msg = try std.fmt.allocPrint(
                 reply.arena_alloc(),
@@ -3394,7 +3404,7 @@ fn reject_bad_write_concern_fields(
                             "expected types '[decimal, int, bool, long, double]'",
                         .{pair.value.type_name()},
                     );
-                    const code = @intFromEnum(ErrorCode.type_mismatch);
+                    const code = @backingInt(ErrorCode.type_mismatch);
                     try reply.put_error(code, "TypeMismatch", text);
                     return true;
                 },
@@ -3405,7 +3415,7 @@ fn reject_bad_write_concern_fields(
             "BSON field 'WriteConcernOptions.{s}' is an unknown field.",
             .{pair.key},
         );
-        try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+        try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
         return true;
     }
     return false;
@@ -3557,7 +3567,7 @@ fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, rep
                 "{s}.{d}' is the wrong type '{s}', expected type 'object'",
                 .{ prefix, i, entry.type_name() },
             );
-            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
             return true;
         },
     };
@@ -3571,7 +3581,7 @@ fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, rep
                 "{s}.{s}' is an unknown field.",
                 .{ prefix, pair.key },
             );
-            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
             return true;
         }
         seen_id = true;
@@ -3583,7 +3593,7 @@ fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, rep
                     "{s}.id' is the wrong type '{s}', expected type 'binData'",
                     .{ prefix, pair.value.type_name() },
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+                try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
                 return true;
             },
         };
@@ -3593,12 +3603,12 @@ fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, rep
                 "{s}.id' is the wrong binData type '{s}', expected type 'UUID'",
                 .{ prefix, subtype_name(bin.subtype) },
             );
-            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
             return true;
         }
         if (bin.data.len != 16) {
             try reply.put_error(
-                @intFromEnum(ErrorCode.invalid_uuid),
+                @backingInt(ErrorCode.invalid_uuid),
                 "InvalidUUID",
                 "uuid must be a 16-byte binary field with UUID (4) subtype",
             );
@@ -3607,7 +3617,7 @@ fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, rep
     }
     if (!seen_id) {
         try reply.put_error(
-            @intFromEnum(ErrorCode.idl_failed_to_parse),
+            @backingInt(ErrorCode.idl_failed_to_parse),
             "IDLFailedToParse",
             "BSON field 'endSessions.endSessionsFromClient.id' is missing but a required field",
         );
@@ -3629,7 +3639,7 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     const db_name = msg.db_name() orelse return invalid_arg(reply, "listDatabases requires $db");
     if (!std.mem.eql(u8, db_name, "admin")) {
         return reply.put_error(
-            @intFromEnum(ErrorCode.unauthorized),
+            @backingInt(ErrorCode.unauthorized),
             "Unauthorized",
             "listDatabases may only be run against the admin database.",
         );
@@ -3652,7 +3662,7 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                     "expected types '[decimal, bool, long, double, int]'",
                 .{v.type_name()},
             );
-            return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            return reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
         },
     };
     if (msg.body.get("authorizedDatabases")) |v| switch (v) {
@@ -3831,7 +3841,7 @@ fn stats_scale(
                 "BSON field '{s}' is the wrong type '{s}', expected types '[long, double, decimal, int]'",
                 .{ field, v.type_name() },
             );
-            try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+            try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
             return null;
         },
     };
@@ -3862,7 +3872,7 @@ fn stats_scale(
                     "BSON field 'scale' value must be >= 1, actual value '{d}'",
                     .{@as(i64, @intFromFloat(truncated))},
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+                try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
                 return null;
             }
             // Saturating, not refusing: measured.
@@ -4026,7 +4036,7 @@ fn coll_stats_stage_doc(
                 "Unable to retrieve {s} in $collStats stage :: caused by :: Collection [{s}] not found.",
             .{ ns, sections.first_name(), ns },
         );
-        try reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", text);
+        try reply.put_error(@backingInt(ErrorCode.namespace_not_found), "NamespaceNotFound", text);
         return null;
     }
     var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
@@ -4097,7 +4107,7 @@ fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections
                 "$collStats must take a nested object but found: $collStats: {s}",
                 .{try rendered_scalar(arena, spec)},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.location_coll_stats_not_object), "Location5447000", text);
+            try reply.put_error(@backingInt(ErrorCode.location_coll_stats_not_object), "Location5447000", text);
             return null;
         },
     };
@@ -4132,7 +4142,7 @@ fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections
                             "BSON field 'scale' value must be >= 1, actual value '{d}'",
                             .{@as(i64, @intFromFloat(truncated))},
                         );
-                        try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+                        try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
                         return null;
                     }
                     const max_scale: f64 = std.math.maxInt(i32);
@@ -4165,7 +4175,7 @@ fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections
                 .{pair.key},
             );
             // BadValue, which is the code every other A6 refusal here carries.
-            try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+            try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
             return null;
         } else {
             const text = try std.fmt.allocPrint(
@@ -4173,7 +4183,7 @@ fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections
                 "BSON field '$collStats.{s}' is an unknown field.",
                 .{pair.key},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
             return null;
         }
     }
@@ -4272,7 +4282,7 @@ fn cmd_rename_collection(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) 
     const on = msg.db_name() orelse return invalid_arg(reply, "renameCollection requires $db");
     if (!std.mem.eql(u8, on, "admin")) {
         return reply.put_error(
-            @intFromEnum(ErrorCode.unauthorized),
+            @backingInt(ErrorCode.unauthorized),
             "Unauthorized",
             "renameCollection may only be run against the admin database.",
         );
@@ -4306,7 +4316,7 @@ fn cmd_rename_collection(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) 
 
     if (std.mem.eql(u8, from, to)) {
         return reply.put_error(
-            @intFromEnum(ErrorCode.illegal_operation),
+            @backingInt(ErrorCode.illegal_operation),
             "IllegalOperation",
             "Can't rename a collection to itself",
         );
@@ -4320,13 +4330,13 @@ fn cmd_rename_collection(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) 
                 .{from},
             );
             return reply.put_error(
-                @intFromEnum(ErrorCode.namespace_not_found),
+                @backingInt(ErrorCode.namespace_not_found),
                 "NamespaceNotFound",
                 text,
             );
         },
         error.TargetExists => return reply.put_error(
-            @intFromEnum(ErrorCode.namespace_exists),
+            @backingInt(ErrorCode.namespace_exists),
             "NamespaceExists",
             "target namespace exists",
         ),
@@ -4343,7 +4353,7 @@ fn invalid_namespace_named(reply: *wire.Reply, which: []const u8, ns: []const u8
         "Invalid {s} namespace: {s}",
         .{ which, ns },
     );
-    return reply.put_error(@intFromEnum(ErrorCode.invalid_namespace), "InvalidNamespace", text);
+    return reply.put_error(@backingInt(ErrorCode.invalid_namespace), "InvalidNamespace", text);
 }
 
 // ---------------------------------------------------------------------------
@@ -4387,7 +4397,7 @@ fn cmd_create_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void 
 
     ctx.engine.create_user(db_name, name, cred, &.{}) catch |err| switch (err) {
         error.UserExists => return reply.put_error(
-            @intFromEnum(ErrorCode.location_user_exists),
+            @backingInt(ErrorCode.location_user_exists),
             "Location51003",
             "User already exists",
         ),
@@ -4404,7 +4414,7 @@ fn cmd_drop_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const gone = ctx.engine.drop_user(db_name, name) catch return bad_value(reply, "the user could not be dropped");
     if (!gone) {
         const text = try std.fmt.allocPrint(reply.arena_alloc(), "User '{s}@{s}' not found", .{ name, db_name });
-        return reply.put_error(@intFromEnum(ErrorCode.user_not_found), "UserNotFound", text);
+        return reply.put_error(@backingInt(ErrorCode.user_not_found), "UserNotFound", text);
     }
     try reply.put_ok();
 }
@@ -4444,7 +4454,7 @@ fn cmd_sasl_start(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             "Received authentication for mechanism {s} which is not enabled",
             .{mech},
         );
-        return reply.put_error(@intFromEnum(ErrorCode.mechanism_unavailable), "MechanismUnavailable", text);
+        return reply.put_error(@backingInt(ErrorCode.mechanism_unavailable), "MechanismUnavailable", text);
     }
     const payload = switch (msg.body.get("payload") orelse bson.Value.null) {
         .binary => |b| b.data,
@@ -4499,7 +4509,7 @@ fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
         // A continue naming a conversation that never started is a protocol
         // mistake rather than a failed proof, and mongod separates the two.
         return reply.put_error(
-            @intFromEnum(ErrorCode.protocol_error),
+            @backingInt(ErrorCode.protocol_error),
             "ProtocolError",
             "No SASL session state found",
         );
@@ -4524,7 +4534,7 @@ fn cmd_logout(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
 /// which half to change.
 fn authentication_failed(reply: *wire.Reply) !void {
     return reply.put_error(
-        @intFromEnum(ErrorCode.authentication_failed),
+        @backingInt(ErrorCode.authentication_failed),
         "AuthenticationFailed",
         "Authentication failed.",
     );
@@ -4541,7 +4551,7 @@ fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // should become stricter inside one.
         if (ctx.engine.get_collection(db_name, coll_name) != null) {
             return reply.put_error(
-                @intFromEnum(ErrorCode.namespace_exists),
+                @backingInt(ErrorCode.namespace_exists),
                 "NamespaceExists",
                 "Collection already exists.",
             );
@@ -4572,7 +4582,7 @@ fn cmd_drop(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // for it. Same rule, same sentences -- see `own_collection_name`.
     const coll_name = try own_collection_name(reply, msg, "drop", db_name) orelse return;
     if (!try ctx.engine.drop_collection(db_name, coll_name)) {
-        return reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
+        return reply.put_error(@backingInt(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
     }
     try reply.put_ok();
 }
@@ -4628,7 +4638,7 @@ fn index_spec_refusal(reply: *wire.Reply, spec: []const bson.Pair, because: []co
     try text.appendSlice(arena, " :: caused by :: ");
     try text.appendSlice(arena, because);
     return reply.put_error(
-        @intFromEnum(ErrorCode.cannot_create_index),
+        @backingInt(ErrorCode.cannot_create_index),
         "CannotCreateIndex",
         text.items,
     );
@@ -4723,7 +4733,7 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                 // than quietly ignoring the expiry.
                 if (bson.get_pair(spec, "expireAfterSeconds") != null) {
                     return reply.put_error(
-                        @intFromEnum(ErrorCode.invalid_index_specification_option),
+                        @backingInt(ErrorCode.invalid_index_specification_option),
                         "InvalidIndexSpecificationOption",
                         "the field 'expireAfterSeconds' is not valid for an _id " ++
                             "index specification",
@@ -4765,7 +4775,7 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
             // another predicate can be checked against -- which is what a
             // future implication test needs. `$ne` and `$regex` do not.
             error.PartialFilterUnsupported => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
+                @backingInt(ErrorCode.cannot_create_index),
                 "CannotCreateIndex",
                 "unsupported expression in partialFilterExpression",
             ),
@@ -4775,48 +4785,48 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                 .{unknown_plugin_name(key_pairs)},
             )),
             error.TwoHashedComponents => return reply.put_error(
-                @intFromEnum(ErrorCode.hashed_two_components),
+                @backingInt(ErrorCode.hashed_two_components),
                 "Location31303",
                 "A maximum of one index field is allowed to be hashed",
             ),
             error.UniqueHashed => return reply.put_error(
-                @intFromEnum(ErrorCode.hashed_unique),
+                @backingInt(ErrorCode.hashed_unique),
                 "Location16764",
                 "Currently hashed indexes cannot guarantee uniqueness. Use a regular index.",
             ),
             error.PartialFilterNotDocument => return reply.put_error(
-                @intFromEnum(ErrorCode.type_mismatch),
+                @backingInt(ErrorCode.type_mismatch),
                 "TypeMismatch",
                 "partialFilterExpression must be a document",
             ),
             error.PartialAndSparse => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
+                @backingInt(ErrorCode.cannot_create_index),
                 "CannotCreateIndex",
                 "cannot mix sparse and partialFilterExpression: a sparse index is a partial " ++
                     "one whose filter is {<path>: {$exists: true}}, and a document satisfying " ++
                     "one and not the other has no defined answer",
             ),
             error.TtlOnCompoundIndex => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
+                @backingInt(ErrorCode.cannot_create_index),
                 "CannotCreateIndex",
                 "TTL indexes are single-field indexes, compound indexes do not support TTL",
             ),
             error.InvalidExpireAfterSeconds => return reply.put_error(
-                @intFromEnum(ErrorCode.cannot_create_index),
+                @backingInt(ErrorCode.cannot_create_index),
                 "CannotCreateIndex",
                 "TTL index 'expireAfterSeconds' option must be a whole number " ++
                     "between 0 and 2147483647",
             ),
-            error.IndexOptionsConflict => return reply.put_error(@intFromEnum(ErrorCode.index_options_conflict), "IndexOptionsConflict", "index already exists with a different specification"),
+            error.IndexOptionsConflict => return reply.put_error(@backingInt(ErrorCode.index_options_conflict), "IndexOptionsConflict", "index already exists with a different specification"),
             error.IndexKeySpecsConflict => return reply.put_error(
-                @intFromEnum(ErrorCode.index_key_specs_conflict),
+                @backingInt(ErrorCode.index_key_specs_conflict),
                 "IndexKeySpecsConflict",
                 "an index with the same name exists over a different set of documents",
             ),
             error.DuplicateKeyIndex => {
                 const ix_name = if (name == .string) name.string else "index";
                 const msg_text = try e11000_message(reply, db_name, coll_name, ix_name, try render_spec_key(reply, key_pairs));
-                return reply.put_error(@intFromEnum(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
+                return reply.put_error(@backingInt(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
             },
             error.ParallelArrays => return bad_value(reply, "cannot index parallel arrays"),
             // Reachable here as well as on insert: a collection can already
@@ -4844,7 +4854,7 @@ fn cmd_list_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
     const db_name = msg.db_name() orelse return invalid_arg(reply, "listIndexes requires $db");
     const coll_name = str_arg(msg.body.get("listIndexes")) orelse return bad_value(reply, "listIndexes requires a collection name");
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse
-        return reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
+        return reply.put_error(@backingInt(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
 
     const batch_size = (try aggregate_batch_size(reply, msg) orelse return).value;
     // The _id_ index first, then the secondaries.
@@ -4882,7 +4892,7 @@ fn cmd_drop_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
     const db_name = msg.db_name() orelse return invalid_arg(reply, "dropIndexes requires $db");
     const coll_name = str_arg(msg.body.get("dropIndexes")) orelse return bad_value(reply, "dropIndexes requires a collection name");
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse
-        return reply.put_error(@intFromEnum(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
+        return reply.put_error(@backingInt(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
     const n_indexes_was: i32 = @intCast(coll.indexes.items.len + 1);
 
     const arg = msg.body.get("index") orelse return bad_value(reply, "dropIndexes requires index");
@@ -4898,7 +4908,7 @@ fn cmd_drop_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
             return invalid_arg(reply, "cannot drop the _id index");
         }
         if (!try ctx.engine.drop_index(db_name, coll_name, arg.string)) {
-            return reply.put_error(@intFromEnum(ErrorCode.index_not_found), "IndexNotFound", "index not found with name");
+            return reply.put_error(@backingInt(ErrorCode.index_not_found), "IndexNotFound", "index not found with name");
         }
     } else if (arg == .doc) {
         // A key document: drop the index with a matching key pattern.
@@ -4908,7 +4918,7 @@ fn cmd_drop_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
             else => return bad_value(reply, "dropIndexes index must be a name, key document, or '*'"),
         };
         const target = index.find_by_key_pattern(coll.indexes.items, key_pairs) orelse
-            return reply.put_error(@intFromEnum(ErrorCode.index_not_found), "IndexNotFound", "index not found with key pattern");
+            return reply.put_error(@backingInt(ErrorCode.index_not_found), "IndexNotFound", "index not found with key pattern");
         _ = try ctx.engine.drop_index(db_name, coll_name, target.name);
     } else {
         return bad_value(reply, "dropIndexes index must be a name, key document, or '*'");
@@ -5099,7 +5109,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (try txn_duplicate_id(ctx, claim, db_name, coll_name, id)) {
                 const e = try reply.arena_alloc().alloc(bson.Pair, 5);
                 e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
-                e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
+                e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.duplicate_key) } };
                 e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, doc) } };
                 put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, doc));
                 try write_errors.append(reply.arena_alloc(), .{ .doc = e });
@@ -5129,7 +5139,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
                     const e = try reply.arena_alloc().alloc(bson.Pair, 5);
                     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
-                    e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
+                    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.duplicate_key) } };
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, doc) } };
                     put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, doc));
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
@@ -6535,7 +6545,7 @@ fn shape_events(
             const projected: struct { items: []const bson.Pair } = .{ .items = built.items[0].pairs };
             if (bson.get_pair(projected.items, "_id") == null) {
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.change_stream_fatal_error),
+                    @backingInt(ErrorCode.change_stream_fatal_error),
                     "ChangeStreamFatalError",
                     "Encountered an event whose _id field, which contains the resume token, was " ++
                         "modified by the pipeline. Modifying the _id field of an event makes it " ++
@@ -6574,7 +6584,7 @@ fn change_values(reply: *wire.Reply, docs: []const []const u8) ![]bson.Value {
 /// empties it, which the README says.
 fn history_lost(reply: *wire.Reply) !void {
     return reply.put_error(
-        @intFromEnum(ErrorCode.change_stream_history_lost),
+        @backingInt(ErrorCode.change_stream_history_lost),
         "ChangeStreamHistoryLost",
         "Resume of change stream was not possible, as the resume point may no longer be in the oplog.",
     );
@@ -6645,7 +6655,7 @@ fn change_stream_spec(ctx: *Context, reply: *wire.Reply, spec: bson.Value) !?Cha
                     "different document than the event describes.",
                 .{mode},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", text);
+            try reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
             return null;
         } else if (std.mem.eql(u8, pair.key, "allChangesForCluster") or
             std.mem.eql(u8, pair.key, "showExpandedEvents"))
@@ -6660,7 +6670,7 @@ fn change_stream_spec(ctx: *Context, reply: *wire.Reply, spec: bson.Value) !?Cha
                 "BSON field '$changeStream.{s}' is an unknown field.",
                 .{pair.key},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
             return null;
         }
     }
@@ -6696,7 +6706,7 @@ fn run_change_stream(
         };
         if (stage.len != 1) {
             return reply.put_error(
-                @intFromEnum(ErrorCode.location_stage_needs_one_field),
+                @backingInt(ErrorCode.location_stage_needs_one_field),
                 "Location40323",
                 "A pipeline stage specification object must contain exactly one field.",
             );
@@ -6719,7 +6729,7 @@ fn run_change_stream(
                 .{name},
             );
             return reply.put_error(
-                @intFromEnum(ErrorCode.location_unrecognized_stage),
+                @backingInt(ErrorCode.location_unrecognized_stage),
                 "Location40324",
                 text,
             );
@@ -6907,7 +6917,7 @@ fn project_doc(
 /// the corpus does not assert and no probe here can produce.
 fn refuse_let(msg: *wire.Message, reply: *wire.Reply, sentence: []const u8) !bool {
     if (msg.body.get("let") == null) return false;
-    try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", sentence);
+    try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", sentence);
     return true;
 }
 
@@ -7155,7 +7165,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
                     const e = try reply.arena_alloc().alloc(bson.Pair, 5);
                     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
-                    e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.duplicate_key) } };
+                    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.duplicate_key) } };
                     e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, copy) } };
                     put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, copy));
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
@@ -7315,7 +7325,7 @@ fn retry_refusal(reply: *wire.Reply, at: usize, what: []const u8) !bson.Value {
     const arena = reply.arena_alloc();
     const e = try arena.alloc(bson.Pair, 3);
     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(at) } };
-    e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.invalid_options) } };
+    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.invalid_options) } };
     e[2] = .{ .key = "errmsg", .value = .{ .string = try std.fmt.allocPrint(
         arena,
         "Cannot use (or request) retryable writes with {s}",
@@ -7605,7 +7615,7 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         return bad_value(reply, "distinct requires a collection name");
 
     const key_value = msg.body.get("key") orelse return reply.put_error(
-        @intFromEnum(ErrorCode.idl_failed_to_parse),
+        @backingInt(ErrorCode.idl_failed_to_parse),
         "IDLFailedToParse",
         "BSON field 'distinctCommandRequest.key' is missing but a required field",
     );
@@ -7696,7 +7706,7 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             total += sink.items.len;
             if (total > max_distinct_bytes) {
                 return reply.put_error(
-                    @intFromEnum(ErrorCode.distinct_too_big),
+                    @backingInt(ErrorCode.distinct_too_big),
                     "Location17217",
                     try std.fmt.allocPrint(
                         arena,
@@ -7735,7 +7745,7 @@ fn distinct_wrong_type(
         "BSON field 'distinctCommandRequest.{s}' is the wrong type '{s}', expected type '{s}'",
         .{ field, got.type_name(), want },
     );
-    return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+    return reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
 }
 
 const BucketAuto = struct {
@@ -7956,7 +7966,7 @@ fn union_target(reply: *wire.Reply, spec: bson.Value) !?struct { coll: []const u
                 .string => |x| x,
                 else => {
                     try reply.put_error(
-                        @intFromEnum(ErrorCode.type_mismatch),
+                        @backingInt(ErrorCode.type_mismatch),
                         "TypeMismatch",
                         try std.fmt.allocPrint(
                             reply.arena_alloc(),
@@ -7970,7 +7980,7 @@ fn union_target(reply: *wire.Reply, spec: bson.Value) !?struct { coll: []const u
             const pipeline = switch (bson.get_pair(d, "pipeline") orelse bson.Value{ .array = &.{} }) {
                 .array => |a| a,
                 else => {
-                    try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", "A pipeline must be an array of objects");
+                    try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", "A pipeline must be an array of objects");
                     return null;
                 },
             };
@@ -8285,7 +8295,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     {
         if (ctx.txn != null) {
             return reply.put_error(
-                @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+                @backingInt(ErrorCode.operation_not_supported_in_transaction),
                 "OperationNotSupportedInTransaction",
                 "Stage not supported inside of a multi-document transaction: $changeStream",
             );
@@ -8377,7 +8387,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // number while the transaction held unapplied writes would be wrong in
         // the direction nobody checks.
         return reply.put_error(
-            @intFromEnum(ErrorCode.operation_not_supported_in_transaction),
+            @backingInt(ErrorCode.operation_not_supported_in_transaction),
             "OperationNotSupportedInTransaction",
             "Stage not supported inside of a multi-document transaction: $collStats",
         );
@@ -8673,7 +8683,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     "the $lookup stage specification must be an object, but found {s}",
                     .{stage[0].value.type_name()},
                 );
-                return reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+                return reply.put_error(@backingInt(ErrorCode.failed_to_parse), "FailedToParse", text);
             };
             const arena = reply.arena_alloc();
             var materialized: std.ArrayListUnmanaged(*const bson.Document) = .empty;
@@ -8709,7 +8719,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     .{try rendered_scalar(reply.arena_alloc(), stage[0].value)},
                 );
                 return reply.put_error(
-                    @intFromEnum(ErrorCode.location_facet_spec),
+                    @backingInt(ErrorCode.location_facet_spec),
                     "Location40169",
                     text,
                 );
@@ -8734,7 +8744,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                             .{ facet.key, v.type_name() },
                         );
                         return reply.put_error(
-                            @intFromEnum(ErrorCode.location_facet_not_array),
+                            @backingInt(ErrorCode.location_facet_not_array),
                             "Location40170",
                             text,
                         );
@@ -8830,7 +8840,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     "{s} can only be the final stage in the pipeline",
                     .{stage_name},
                 );
-                return reply.put_error(@intFromEnum(ErrorCode.location_write_stage_not_last), "Location40601", detail);
+                return reply.put_error(@backingInt(ErrorCode.location_write_stage_not_last), "Location40601", detail);
             }
             const target = (try write_stage_target(reply, db_name, stage[0].value, is_out)) orelse return;
             const arena = reply.arena_alloc();
@@ -8864,7 +8874,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             // "unrecognized stage" the else arm would otherwise send for a stage
             // this server does implement.
             return reply.put_error(
-                @intFromEnum(ErrorCode.location_stage_must_be_first),
+                @backingInt(ErrorCode.location_stage_must_be_first),
                 "Location40602",
                 "$collStats is only valid as the first stage in a pipeline",
             );
@@ -8874,7 +8884,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             // `InvalidPipelineOperator` (that is 168). mongod reports numeric
             // Location codes under a `Location<n>` name -- verified by asking a
             // real mongod for an unknown stage.
-            const code = @intFromEnum(ErrorCode.location_unrecognized_stage);
+            const code = @backingInt(ErrorCode.location_unrecognized_stage);
             return reply.put_error(code, "Location40324", msg_text);
         }
     }
@@ -8993,7 +9003,7 @@ fn refuse_mixed_projection(reply: *wire.Reply, flags: []const bson.Pair) !bool {
                         if (want) "inclusion" else "exclusion",
                     },
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.location_project_mixed), "Location31254", detail);
+                try reply.put_error(@backingInt(ErrorCode.location_project_mixed), "Location31254", detail);
                 return true;
             }
         } else include = flag;
@@ -9035,7 +9045,7 @@ fn write_stage_target(
         const d = doc_arg(v) orelse {
             // mongod's IDL parser answers for the whole stage document.
             try reply.put_error(
-                @intFromEnum(ErrorCode.idl_failed_to_parse),
+                @backingInt(ErrorCode.idl_failed_to_parse),
                 "IDLFailedToParse",
                 "BSON field '$merge.into' is missing but a required field",
             );
@@ -9049,12 +9059,12 @@ fn write_stage_target(
                     "whenMatched/whenNotMatched behaviour is implemented",
                 .{p.key},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", detail);
+            try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", detail);
             return null;
         }
         spec = bson.get_pair(d, "into") orelse {
             try reply.put_error(
-                @intFromEnum(ErrorCode.idl_failed_to_parse),
+                @backingInt(ErrorCode.idl_failed_to_parse),
                 "IDLFailedToParse",
                 "BSON field '$merge.into' is missing but a required field",
             );
@@ -9734,7 +9744,7 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
                     } };
                 }
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.location_17276),
+                    @backingInt(ErrorCode.location_17276),
                     "Location17276",
                     try std.fmt.allocPrint(
                         reply.arena_alloc(),
@@ -9774,7 +9784,7 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
                     "an expression specification must contain exactly one field, the name of the expression",
                     .{},
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.location_two_expression_operators), "Location15983", detail);
+                try reply.put_error(@backingInt(ErrorCode.location_two_expression_operators), "Location15983", detail);
                 return null;
             }
             const kind = op_kind(d[0].key) orelse {
@@ -9783,7 +9793,7 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
                     "Unrecognized expression '{s}'",
                     .{d[0].key},
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.invalid_pipeline_operator), "InvalidPipelineOperator", detail);
+                try reply.put_error(@backingInt(ErrorCode.invalid_pipeline_operator), "InvalidPipelineOperator", detail);
                 return null;
             };
             return compile_operator(reply, arena, kind, d[0].key, d[0].value, what, scope);
@@ -9816,7 +9826,7 @@ fn compile_operator(
         for (names, 0..) |field, i| {
             const sub = bson.get_pair(spec.doc, field) orelse {
                 const detail = try std.fmt.allocPrint(reply.arena_alloc(), "Missing '{s}' parameter to $cond", .{field});
-                try reply.put_error(@intFromEnum(ErrorCode.location_wrong_operand_count), "Location16020", detail);
+                try reply.put_error(@backingInt(ErrorCode.location_wrong_operand_count), "Location16020", detail);
                 return null;
             };
             args[i] = (try compile_expr(reply, arena, sub, what, scope)) orelse return null;
@@ -9832,7 +9842,7 @@ fn compile_operator(
     if (op_takes_document(kind)) {
         const d = doc_arg(spec) orelse {
             const detail = try std.fmt.allocPrint(reply.arena_alloc(), "{s} only supports an object as an argument, found {s}", .{ name, spec.type_name() });
-            try reply.put_error(@intFromEnum(ErrorCode.location_wrong_operand_count), "Location16020", detail);
+            try reply.put_error(@backingInt(ErrorCode.location_wrong_operand_count), "Location16020", detail);
             return null;
         };
         const fields: []const []const u8 = switch (kind) {
@@ -9905,7 +9915,7 @@ fn compile_operator(
             "$ifNull needs at least two arguments, had: {d}",
             .{args.len},
         );
-        try reply.put_error(@intFromEnum(ErrorCode.location_1257300), "Location1257300", detail);
+        try reply.put_error(@backingInt(ErrorCode.location_1257300), "Location1257300", detail);
         return null;
     }
     if (op_arity_span(kind)) |span| {
@@ -9926,7 +9936,7 @@ fn compile_operator(
                 "Expression {s} takes exactly {d} arguments. {d} were passed in.",
                 .{ name, want, args.len },
             );
-            try reply.put_error(@intFromEnum(ErrorCode.location_wrong_operand_count), "Location16020", detail);
+            try reply.put_error(@backingInt(ErrorCode.location_wrong_operand_count), "Location16020", detail);
             return null;
         }
     }
@@ -10489,7 +10499,7 @@ fn compile_project(
     if (try flatten_project(reply, arena, pp, "", &flags, &computed)) return null;
     if (flags.items.len == 0 and computed.items.len == 0) {
         try reply.put_error(
-            @intFromEnum(ErrorCode.location_project_empty),
+            @backingInt(ErrorCode.location_project_empty),
             "Location51272",
             "Invalid $project :: caused by :: projection specification must have at least one field",
         );
@@ -10811,7 +10821,7 @@ fn unwind_spec(reply: *wire.Reply, v: bson.Value) !?UnwindSpec {
             "path option to $unwind stage should be prefixed with a '$': {s}",
             .{str},
         );
-        try reply.put_error(@intFromEnum(ErrorCode.location_unwind_bad_path), "Location28818", detail);
+        try reply.put_error(@backingInt(ErrorCode.location_unwind_bad_path), "Location28818", detail);
         return null;
     }
     var spec: UnwindSpec = .{ .path = str[1..] };
@@ -10855,7 +10865,7 @@ fn report_eval(ctx: *Context, reply: *wire.Reply, err: EvalError) !void {
 fn report_eval_error_diag(reply: *wire.Reply, err: EvalError, diag: ?*const ExprDiag) !void {
     if (err == error.ExprRefused) {
         const d = diag orelse return reply.put_error(
-            @intFromEnum(ErrorCode.bad_value),
+            @backingInt(ErrorCode.bad_value),
             "BadValue",
             "an expression refused this document",
         );
@@ -10864,22 +10874,22 @@ fn report_eval_error_diag(reply: *wire.Reply, err: EvalError, diag: ?*const Expr
     }
     switch (err) {
         error.DivideByZero => try reply.put_error(
-            @intFromEnum(ErrorCode.location_divide_by_zero),
+            @backingInt(ErrorCode.location_divide_by_zero),
             "Location4848401",
             "can't $divide by zero",
         ),
         error.SwitchNoDefault => try reply.put_error(
-            @intFromEnum(ErrorCode.location_switch_no_default),
+            @backingInt(ErrorCode.location_switch_no_default),
             "Location40069",
             "$switch could not find a matching branch for an input, and no default was specified.",
         ),
         error.ReplaceRootNotDocument => try reply.put_error(
-            @intFromEnum(ErrorCode.location_replace_root_not_document),
+            @backingInt(ErrorCode.location_replace_root_not_document),
             "Location40228",
             "$replaceRoot requires a document as its newRoot",
         ),
         error.NonNumericArithmetic => try reply.put_error(
-            @intFromEnum(ErrorCode.location_non_numeric_arithmetic),
+            @backingInt(ErrorCode.location_non_numeric_arithmetic),
             "Location7157723",
             "only numbers are allowed in an $add or $subtract expression",
         ),
@@ -13719,7 +13729,7 @@ fn run_lookup(
                     "$lookup 'from' field must be a string, but found {s}",
                     .{pair.value.type_name()},
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", text);
+                try reply.put_error(@backingInt(ErrorCode.failed_to_parse), "FailedToParse", text);
                 return null;
             };
         } else if (std.mem.eql(u8, which, "localField")) {
@@ -13745,7 +13755,7 @@ fn run_lookup(
                 "BSON field '$lookup.{s}' is an unknown field.",
                 .{which},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
+            try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", text);
             return null;
         }
     }
@@ -13754,7 +13764,7 @@ fn run_lookup(
     // sentence.
     const from_name = from orelse {
         try reply.put_error(
-            @intFromEnum(ErrorCode.failed_to_parse),
+            @backingInt(ErrorCode.failed_to_parse),
             "FailedToParse",
             "must specify 'pipeline' when 'from' is empty",
         );
@@ -13766,7 +13776,7 @@ fn run_lookup(
     };
     if ((local == null) != (foreign == null)) {
         try reply.put_error(
-            @intFromEnum(ErrorCode.failed_to_parse),
+            @backingInt(ErrorCode.failed_to_parse),
             "FailedToParse",
             "$lookup requires both or neither of 'localField' and 'foreignField' to be specified",
         );
@@ -13947,7 +13957,7 @@ fn run_facet_pipeline(
                 .{name},
             );
             try reply.put_error(
-                @intFromEnum(ErrorCode.location_not_allowed_in_facet),
+                @backingInt(ErrorCode.location_not_allowed_in_facet),
                 "Location40600",
                 text,
             );
@@ -13959,7 +13969,7 @@ fn run_facet_pipeline(
                 .{name},
             );
             try reply.put_error(
-                @intFromEnum(ErrorCode.location_unrecognized_stage),
+                @backingInt(ErrorCode.location_unrecognized_stage),
                 "Location40324",
                 text,
             );
@@ -13979,7 +13989,7 @@ fn run_group(
     const arena = reply.arena_alloc();
     const id_expr = bson.get_pair(group_pairs, "_id") orelse {
         try reply.put_error(
-            @intFromEnum(ErrorCode.location_group_needs_id),
+            @backingInt(ErrorCode.location_group_needs_id),
             "Location15955",
             "a group specification must include an _id",
         );
@@ -14001,7 +14011,7 @@ fn run_group(
                     "The field '{s}' must be an accumulator object",
                     .{p.key},
                 );
-                try reply.put_error(@intFromEnum(ErrorCode.location_accumulator_not_object), "Location40234", detail);
+                try reply.put_error(@backingInt(ErrorCode.location_accumulator_not_object), "Location40234", detail);
                 return null;
             },
         };
@@ -14011,7 +14021,7 @@ fn run_group(
                 "The field '{s}' must specify one accumulator",
                 .{p.key},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.location_one_accumulator), "Location40238", detail);
+            try reply.put_error(@backingInt(ErrorCode.location_one_accumulator), "Location40238", detail);
             return null;
         }
         const kind = acc_kind(spec[0].key) orelse {
@@ -14023,7 +14033,7 @@ fn run_group(
                 "unknown group operator '{s}'",
                 .{spec[0].key},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.location_unknown_group_operator), "Location15952", detail);
+            try reply.put_error(@backingInt(ErrorCode.location_unknown_group_operator), "Location15952", detail);
             return null;
         };
         // `$count` takes `{}` and nothing else, so it never reaches the
@@ -14219,7 +14229,7 @@ fn cursor_id_arg(v: ?bson.Value) ?i64 {
 
 fn cursor_not_found(reply: *wire.Reply, id: i64) !void {
     const text = try std.fmt.allocPrint(reply.arena_alloc(), "cursor id {d} not found", .{id});
-    return reply.put_error(@intFromEnum(ErrorCode.cursor_not_found), "CursorNotFound", text);
+    return reply.put_error(@backingInt(ErrorCode.cursor_not_found), "CursorNotFound", text);
 }
 
 fn query_plan_killed(reply: *wire.Reply, why: []const u8) !void {
@@ -14228,7 +14238,7 @@ fn query_plan_killed(reply: *wire.Reply, why: []const u8) !void {
         "query plan killed :: caused by :: {s}",
         .{why},
     );
-    const code = @intFromEnum(ErrorCode.query_plan_killed);
+    const code = @backingInt(ErrorCode.query_plan_killed);
     return reply.put_error(code, "QueryPlanKilled", text);
 }
 
@@ -14275,7 +14285,7 @@ fn cursor_query(reply: *wire.Reply, c: *const cursor.Cursor) !struct {
 fn parse_get_more(reply: *wire.Reply, msg: *wire.Message) !?struct { id: i64, batch_size: ?u32 } {
     const id = cursor_id_arg(msg.body.get("getMore")) orelse {
         const text = "BSON field 'getMore.getMore' is the wrong type";
-        try reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+        try reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
         return null;
     };
     var batch_size: ?u32 = null;
@@ -14314,7 +14324,7 @@ fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*curs
                         " a different namespace",
                     .{ ns.db, ns.coll },
                 );
-            try reply.put_error(@intFromEnum(ErrorCode.unauthorized), "Unauthorized", text);
+            try reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
             return null;
         },
         error.CursorInUse => {
@@ -14323,7 +14333,7 @@ fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*curs
                 "cursor id {d} is already in use",
                 .{id},
             );
-            try reply.put_error(@intFromEnum(ErrorCode.cursor_in_use), "CursorInUse", text);
+            try reply.put_error(@backingInt(ErrorCode.cursor_in_use), "CursorInUse", text);
             return null;
         },
         error.Canceled => return err,
@@ -14652,7 +14662,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             );
             if (!std.mem.eql(u8, diag.segment, "$expr")) return bad_value(reply, msg);
             return reply.put_error(
-                @intFromEnum(ErrorCode.query_feature_not_allowed),
+                @backingInt(ErrorCode.query_feature_not_allowed),
                 "QueryFeatureNotAllowed",
                 msg,
             );
@@ -14680,7 +14690,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "Error parsing array filter :: caused by :: too many nested logical operators",
         ),
         error.NotNumericField => return reply.put_error(
-            @intFromEnum(ErrorCode.type_mismatch),
+            @backingInt(ErrorCode.type_mismatch),
             "TypeMismatch",
             try std.fmt.allocPrint(
                 arena,
@@ -14690,7 +14700,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             ),
         ),
         error.NotNumericOperand => return reply.put_error(
-            @intFromEnum(ErrorCode.type_mismatch),
+            @backingInt(ErrorCode.type_mismatch),
             "TypeMismatch",
             try std.fmt.allocPrint(
                 arena,
@@ -14704,7 +14714,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             .{ diag.segment, diag.path },
         )),
         error.NotAnArrayPathElement => return reply.put_error(
-            @intFromEnum(ErrorCode.type_mismatch),
+            @backingInt(ErrorCode.type_mismatch),
             "TypeMismatch",
             try std.fmt.allocPrint(
                 arena,
@@ -14730,7 +14740,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
         // `$push` and `$addToSet` disagree about the code for the identical
         // mistake: 2 and 14. Measured on both, and not derivable from either.
         error.BadEach => if (std.mem.eql(u8, diag.segment, "$addToSet")) return reply.put_error(
-            @intFromEnum(ErrorCode.type_mismatch),
+            @backingInt(ErrorCode.type_mismatch),
             "TypeMismatch",
             "The argument to $each in $addToSet must be an array",
         ) else return bad_value(reply, "The argument to $each in $push must be an array"),
@@ -14788,7 +14798,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             .{diag.segment},
         )),
         error.ConflictingUpdate => return reply.put_error(
-            @intFromEnum(ErrorCode.conflicting_update_operators),
+            @backingInt(ErrorCode.conflicting_update_operators),
             "ConflictingUpdateOperators",
             try std.fmt.allocPrint(
                 arena,
@@ -14801,7 +14811,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
         // number rather than leaving a client to guess which field was too
         // many.
         error.TooManyUpdatePaths => return reply.put_error(
-            @intFromEnum(ErrorCode.bad_value),
+            @backingInt(ErrorCode.bad_value),
             "BadValue",
             try std.fmt.allocPrint(
                 arena,
@@ -14864,7 +14874,7 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             return bad_value(reply, text.items);
         },
         error.PathNotViable => return reply.put_error(
-            @intFromEnum(ErrorCode.path_not_viable),
+            @backingInt(ErrorCode.path_not_viable),
             "PathNotViable",
             if (diag.element) |elem| blk: {
                 var text: std.ArrayListUnmanaged(u8) = .empty;
@@ -14939,7 +14949,7 @@ const collection_stages = [_][]const u8{
 fn db_level_refusal(reply: *wire.Reply, stages: []const bson.Value) !void {
     if (stages.len == 0) {
         return reply.put_error(
-            @intFromEnum(ErrorCode.invalid_namespace),
+            @backingInt(ErrorCode.invalid_namespace),
             "InvalidNamespace",
             "{aggregate: 1} is not valid for an empty pipeline.",
         );
@@ -14956,7 +14966,7 @@ fn db_level_refusal(reply: *wire.Reply, stages: []const bson.Value) !void {
                 .{stage_name},
             );
             return reply.put_error(
-                @intFromEnum(ErrorCode.invalid_namespace),
+                @backingInt(ErrorCode.invalid_namespace),
                 "InvalidNamespace",
                 text,
             );
@@ -14972,13 +14982,13 @@ fn db_level_refusal(reply: *wire.Reply, stages: []const bson.Value) !void {
             .{stage_name},
         );
         return reply.put_error(
-            @intFromEnum(ErrorCode.location_unrecognized_stage),
+            @backingInt(ErrorCode.location_unrecognized_stage),
             "Location40324",
             text,
         );
     }
     return reply.put_error(
-        @intFromEnum(ErrorCode.location_stage_needs_one_field),
+        @backingInt(ErrorCode.location_stage_needs_one_field),
         "Location40323",
         "A pipeline stage specification object must contain exactly one field.",
     );
@@ -15006,7 +15016,7 @@ fn missing_required_field(
         .{ command, field },
     );
     return reply.put_error(
-        @intFromEnum(ErrorCode.idl_failed_to_parse),
+        @backingInt(ErrorCode.idl_failed_to_parse),
         "IDLFailedToParse",
         text,
     );
@@ -15025,7 +15035,7 @@ fn own_collection_name(
             "Collection name has invalid type {s}",
             .{v.type_name()},
         );
-        try reply.put_error(@intFromEnum(ErrorCode.invalid_namespace), "InvalidNamespace", text);
+        try reply.put_error(@backingInt(ErrorCode.invalid_namespace), "InvalidNamespace", text);
         return null;
     };
     if (s.len == 0) {
@@ -15040,7 +15050,7 @@ fn own_collection_name(
 /// namespace resolution in `dispatch`.
 fn empty_collection_name(reply: *wire.Reply) !void {
     return reply.put_error(
-        @intFromEnum(ErrorCode.invalid_namespace),
+        @backingInt(ErrorCode.invalid_namespace),
         "InvalidNamespace",
         "Collection names cannot be empty",
     );
@@ -15054,7 +15064,7 @@ fn invalid_namespace_for(reply: *wire.Reply, db_name: []const u8) !void {
         "Invalid namespace specified: {s}",
         .{db_name},
     );
-    return reply.put_error(@intFromEnum(ErrorCode.invalid_namespace), "InvalidNamespace", text);
+    return reply.put_error(@backingInt(ErrorCode.invalid_namespace), "InvalidNamespace", text);
 }
 
 fn wrong_type(
@@ -15077,7 +15087,7 @@ fn wrong_type_dynamic(
         "BSON field '{s}' is the wrong type '{s}', expected type '{s}'",
         .{ field, got.type_name(), want },
     );
-    return reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", text);
+    return reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
 }
 
 /// The stages an update may be written out of. Every one rewrites a single
@@ -15115,7 +15125,7 @@ fn apply_update_pipeline(
         };
         if (spec.len != 1) {
             try reply.put_error(
-                @intFromEnum(ErrorCode.location_stage_needs_one_field),
+                @backingInt(ErrorCode.location_stage_needs_one_field),
                 "Location40323",
                 "A pipeline stage specification object must contain exactly one field.",
             );
@@ -15125,13 +15135,13 @@ fn apply_update_pipeline(
         if (!contains_name(&update_pipeline_stages, name)) {
             if (is_known_pipeline_stage(name)) {
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.invalid_options),
+                    @backingInt(ErrorCode.invalid_options),
                     "InvalidOptions",
                     try std.fmt.allocPrint(arena, "{s} is not allowed to be used within an update", .{name}),
                 );
             } else {
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.location_unrecognized_stage),
+                    @backingInt(ErrorCode.location_unrecognized_stage),
                     "Location40324",
                     try std.fmt.allocPrint(arena, "Unrecognized pipeline stage name: '{s}'", .{name}),
                 );
@@ -15157,7 +15167,7 @@ fn apply_update_pipeline(
         if (current.get("_id")) |now| {
             if (bson.compare(id, now) != .eq) {
                 try reply.put_error(
-                    @intFromEnum(ErrorCode.immutable_field),
+                    @backingInt(ErrorCode.immutable_field),
                     "ImmutableField",
                     "After applying the update, the (immutable) field '_id' was found to have been altered",
                 );
@@ -15396,7 +15406,7 @@ fn doc_matches(ctx: *Context, filter: []const bson.Pair, bytes: []const u8) !boo
 /// `errmsg` back off the reply, so the two shapes cannot drift apart: there is
 /// one place that knows what a bad update says.
 fn take_write_error(reply: *wire.Reply, mark: usize, statement: usize) !bson.Value {
-    var code: i32 = @intFromEnum(ErrorCode.bad_value);
+    var code: i32 = @backingInt(ErrorCode.bad_value);
     var errmsg: []const u8 = "";
     for (reply.pairs.items[mark..]) |p| {
         if (std.mem.eql(u8, p.key, "code") and p.value == .int32) code = p.value.int32;
@@ -15419,7 +15429,7 @@ fn filter_refusal(reply: *wire.Reply, diag: query.FilterDiagnostic) !void {
     const msg = try filter_message(reply.arena_alloc(), diag);
     return switch (diag.kind.code()) {
         9 => failed_to_parse(reply, msg),
-        14 => reply.put_error(@intFromEnum(ErrorCode.type_mismatch), "TypeMismatch", msg),
+        14 => reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", msg),
         else => bad_value(reply, msg),
     };
 }
@@ -15629,11 +15639,11 @@ fn batch_arg(
 }
 
 fn invalid_arg(reply: *wire.Reply, msg: []const u8) !void {
-    return reply.put_error(@intFromEnum(ErrorCode.invalid_options), "InvalidOptions", msg);
+    return reply.put_error(@backingInt(ErrorCode.invalid_options), "InvalidOptions", msg);
 }
 
 fn bad_value(reply: *wire.Reply, msg: []const u8) !void {
-    return reply.put_error(@intFromEnum(ErrorCode.bad_value), "BadValue", msg);
+    return reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", msg);
 }
 
 /// What a hashed index answers for a document holding an array at its path.
@@ -15645,7 +15655,7 @@ const hashed_array_message = "hashed indexes do not currently support array valu
 /// into existence at all. Measured, `codeName` included.
 fn hashed_array_error(reply: *wire.Reply) !void {
     return reply.put_error(
-        @intFromEnum(ErrorCode.hashed_array_value),
+        @backingInt(ErrorCode.hashed_array_value),
         "Location16766",
         hashed_array_message,
     );
@@ -15656,13 +15666,13 @@ fn hashed_array_error(reply: *wire.Reply) !void {
 fn hashed_array_write_error(reply: *wire.Reply, i: usize) !bson.Value {
     const e = try reply.arena_alloc().alloc(bson.Pair, 3);
     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
-    e[1] = .{ .key = "code", .value = .{ .int32 = @intFromEnum(ErrorCode.hashed_array_value) } };
+    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.hashed_array_value) } };
     e[2] = .{ .key = "errmsg", .value = .{ .string = hashed_array_message } };
     return .{ .doc = e };
 }
 
 fn failed_to_parse(reply: *wire.Reply, msg: []const u8) !void {
-    return reply.put_error(@intFromEnum(ErrorCode.failed_to_parse), "FailedToParse", msg);
+    return reply.put_error(@backingInt(ErrorCode.failed_to_parse), "FailedToParse", msg);
 }
 
 /// The E11000 text, shared by the top-level error reply and the per-document
@@ -15797,7 +15807,7 @@ fn duplicate_key_error(
     doc: *const bson.Document,
 ) !void {
     const msg_text = try duplicate_key_message(ctx, reply, db_name, coll_name, doc);
-    try reply.put_error(@intFromEnum(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
+    try reply.put_error(@backingInt(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
     // A command error carries the same two fields a writeError does -- measured
     // on `findAndModify`, which has no writeErrors array to put them in.
     const dup = try dup_key_fields(ctx, reply, db_name, coll_name, doc);
@@ -15930,7 +15940,7 @@ test "the first-user exception is loopback-only" {
     remote.auth_required = true;
     remote.client_is_loopback = false;
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.unauthorized)),
+        @as(?i32, @backingInt(ErrorCode.unauthorized)),
         try run_for_code_db(&remote, "createUser", .{ .string = "u" }, &.{
             .{ .key = "pwd", .value = .{ .string = "p" } },
             .{ .key = "roles", .value = .{ .array = &.{} } },
@@ -15961,7 +15971,7 @@ test "the first-user exception is loopback-only" {
     local_again.auth_required = true;
     local_again.client_is_loopback = true;
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.unauthorized)),
+        @as(?i32, @backingInt(ErrorCode.unauthorized)),
         try run_for_code_db(&local_again, "createUser", .{ .string = "v" }, &.{
             .{ .key = "pwd", .value = .{ .string = "p" } },
             .{ .key = "roles", .value = .{ .array = &.{} } },
@@ -16734,7 +16744,10 @@ test "the advertisement means the same thing in both directions" {
     var ctx = tdb.ctx(io);
 
     const lsid_pair = bson.Pair{ .key = "lsid", .value = .{ .doc = &.{
-        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &(.{7} ** 16) } } },
+        .{ .key = "id", .value = .{ .binary = .{
+            .subtype = 4,
+            .data = &@as([16]u8, @splat(7)),
+        } } },
     } } };
 
     // --- as a replica set, which is what the binary starts as ---
@@ -16928,9 +16941,9 @@ test "maxTimeMS is judged exactly as mongod judges it" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const c_bad_value = @intFromEnum(ErrorCode.bad_value);
-    const c_type_mismatch = @intFromEnum(ErrorCode.type_mismatch);
-    const c_failed_to_parse = @intFromEnum(ErrorCode.failed_to_parse);
+    const c_bad_value = @backingInt(ErrorCode.bad_value);
+    const c_type_mismatch = @backingInt(ErrorCode.type_mismatch);
+    const c_failed_to_parse = @backingInt(ErrorCode.failed_to_parse);
 
     const cases = [_]struct { v: bson.Value, want: ?i32 }{
         // Refused, and each with its own code -- three different ones, which is
@@ -17348,7 +17361,7 @@ test "a well-formed session id changes nothing and is not echoed" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const uuid = [_]u8{0x5A} ** 16;
+    const uuid = @as([16]u8, @splat(0x5A));
     const lsid = bson.Value{ .doc = &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     } };
@@ -17381,7 +17394,7 @@ test "a malformed session id is refused without leaking a lock" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const uuid = [_]u8{0x7C} ** 16;
+    const uuid = @as([16]u8, @splat(0x7C));
     const good = bson.Value{ .binary = .{ .subtype = 4, .data = &uuid } };
     // Every code here was measured against mongod 8.3.7, not recalled.
     const cases = [_]struct { code: i32, lsid: bson.Value }{
@@ -17435,7 +17448,7 @@ test "a transaction's write is invisible until it commits, and gone if it aborts
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const uuid = [_]u8{0x3E} ** 16;
+    const uuid = @as([16]u8, @splat(0x3E));
     const lsid = bson.Value{ .doc = &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     } };
@@ -17592,7 +17605,10 @@ test "a gossiped clock is taken, and refused only past the drift bound" {
     const wall = wall_secs(&ctx);
 
     var sig = [_]bson.Pair{
-        .{ .key = "hash", .value = .{ .binary = .{ .subtype = 0, .data = &(.{0} ** 20) } } },
+        .{ .key = "hash", .value = .{ .binary = .{
+            .subtype = 0,
+            .data = &@as([20]u8, @splat(0)),
+        } } },
         .{ .key = "keyId", .value = .{ .int64 = 0 } },
     };
     var ahead = [_]bson.Pair{
@@ -17761,7 +17777,7 @@ test "a transaction reads its own writes, and a read that moved is a conflict" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "v", .value = .{ .int32 = 0 } } } },
     });
 
-    const uuid = [_]u8{0x7A} ** 16;
+    const uuid = @as([16]u8, @splat(0x7A));
     const lsid = bson.Value{ .doc = &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     } };
@@ -17881,7 +17897,7 @@ test "an update and a delete inside a transaction go through its own view" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 2 } }, .{ .key = "v", .value = .{ .int32 = 0 } } } },
     });
 
-    const uuid = [_]u8{0x9B} ** 16;
+    const uuid = @as([16]u8, @splat(0x9B));
     const lsid = bson.Value{ .doc = &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     } };
@@ -18012,7 +18028,7 @@ test "committing and aborting judge what they were handed, in mongod's order" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const uuid = [_]u8{0x5C} ** 16;
+    const uuid = @as([16]u8, @splat(0x5C));
     const lsid = bson.Value{ .doc = &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     } };
@@ -18075,7 +18091,10 @@ test "committing and aborting judge what they were handed, in mongod's order" {
         })).?);
         try testing.expectEqual(@as(i32, 207), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{
             .{ .key = "lsid", .value = .{ .doc = &.{
-                .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &[_]u8{0} ** 8 } } },
+                .{ .key = "id", .value = .{ .binary = .{
+                    .subtype = 4,
+                    .data = &@as([8]u8, @splat(0)),
+                } } },
             } } },
         })).?);
         try testing.expectEqual(@as(i32, 40415), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{
@@ -18099,7 +18118,7 @@ test "endSessions judges the array it is handed" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const uuid = [_]u8{0x6B} ** 16;
+    const uuid = @as([16]u8, @splat(0x6B));
     const good = bson.Value{ .binary = .{ .subtype = 4, .data = &uuid } };
     const one = bson.Value{ .doc = &.{.{ .key = "id", .value = good }} };
 
@@ -18108,7 +18127,10 @@ test "endSessions judges the array it is handed" {
     // `uid` rides along once authentication is on, exactly as it does in lsid.
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "endSessions", .{ .array = &.{.{ .doc = &.{
         .{ .key = "id", .value = good },
-        .{ .key = "uid", .value = .{ .binary = .{ .subtype = 0, .data = &[_]u8{0} ** 32 } } },
+        .{ .key = "uid", .value = .{ .binary = .{
+            .subtype = 0,
+            .data = &@as([32]u8, @splat(0)),
+        } } },
     } }} }, &.{}));
 
     try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "endSessions", .{ .string = "nope" }, &.{})).?);
@@ -18174,7 +18196,7 @@ test "startSession hands out a session id, and refreshSessions judges one" {
 
     // refreshSessions judges its list exactly as endSessions judges its own,
     // and the field paths differ only by the command's name.
-    const uuid = [_]u8{0x77} ** 16;
+    const uuid = @as([16]u8, @splat(0x77));
     const good = bson.Value{ .binary = .{ .subtype = 4, .data = &uuid } };
     const one = bson.Value{ .doc = &.{.{ .key = "id", .value = good }} };
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "refreshSessions", .{ .array = &.{} }, &.{}));
@@ -18387,7 +18409,7 @@ test "a write concern is judged by shape, then by the command, then by the deplo
     // below, because every dispatch clears this and `count` is a dispatch.
     try testing.expect(ctx.write_concern_error != null);
     try testing.expectEqual(
-        @as(i32, @intFromEnum(ErrorCode.unsatisfiable_write_concern)),
+        @as(i32, @backingInt(ErrorCode.unsatisfiable_write_concern)),
         ctx.write_concern_error.?.code,
     );
     // Written, not refused. Mutation: put the old `bad_value` back in
@@ -18398,7 +18420,7 @@ test "a write concern is judged by shape, then by the command, then by the deplo
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "nope" } }} } },
     }));
     try testing.expectEqual(
-        @as(i32, @intFromEnum(ErrorCode.unknown_repl_write_concern)),
+        @as(i32, @backingInt(ErrorCode.unknown_repl_write_concern)),
         ctx.write_concern_error.?.code,
     );
 
@@ -19265,7 +19287,7 @@ test "drop does not unlock the collection it just freed" {
     try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "arr"));
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "drop", .{ .string = "arr" }, &.{}));
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.namespace_not_found)),
+        @as(?i32, @backingInt(ErrorCode.namespace_not_found)),
         try run_for_code(&ctx, "drop", .{ .string = "arr" }, &.{}),
     );
 }
@@ -20091,7 +20113,7 @@ test "a command with no collection name errors and holds no lock" {
         // pipeline mongod's sentence blames the pipeline rather than the type of
         // the value -- which is the sentence this now sends.
         try testing.expectEqual(
-            @as(i32, @intFromEnum(ErrorCode.invalid_namespace)),
+            @as(i32, @backingInt(ErrorCode.invalid_namespace)),
             bson.get_pair(reply.pairs.items, "code").?.int32,
         );
         try testing.expectEqualStrings(
@@ -20124,8 +20146,8 @@ test "a transaction reads the world it began in, after another commits" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const uuid_a = [_]u8{0xC1} ** 16;
-    const uuid_b = [_]u8{0xD2} ** 16;
+    const uuid_a = @as([16]u8, @splat(0xC1));
+    const uuid_b = @as([16]u8, @splat(0xD2));
     const a = [_]bson.Pair{
         .{ .key = "lsid", .value = .{ .doc = &.{
             .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid_a } } },
@@ -20214,8 +20236,8 @@ test "two transactions writing one document conflict at the write" {
     // Static, not built in a helper: an lsid's bytes are pointed at by the
     // message, so a local array would be a dangling pointer the moment the
     // helper returned -- which it was, and the test crashed rather than failed.
-    const uuid_a = [_]u8{0xA1} ** 16;
-    const uuid_b = [_]u8{0xB2} ** 16;
+    const uuid_a = @as([16]u8, @splat(0xA1));
+    const uuid_b = @as([16]u8, @splat(0xB2));
     const a = [_]bson.Pair{
         .{ .key = "lsid", .value = .{ .doc = &.{
             .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid_a } } },
@@ -20253,13 +20275,13 @@ test "two transactions writing one document conflict at the write" {
     };
     try testing.expectEqual(@as(?i32, null), try Run.code(&ctx, "insert", .{ .string = "c" }, &(a ++ open_insert)));
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.write_conflict)),
+        @as(?i32, @backingInt(ErrorCode.write_conflict)),
         try Run.code(&ctx, "insert", .{ .string = "c" }, &(b ++ open_insert)),
     );
     // ...and B is over: its next command says so, which is what makes a driver
     // retry the transaction instead of writing into a corpse.
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.no_such_transaction)),
+        @as(?i32, @backingInt(ErrorCode.no_such_transaction)),
         try Run.code(&ctx, "insert", .{ .string = "c" }, &(b ++ [_]bson.Pair{
             .{ .key = "documents", .value = .{ .array = &doc } },
         })),
@@ -20294,7 +20316,7 @@ test "a multi-update inside a transaction survives the buffer growing under it" 
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    const uuid = [_]u8{0x5C} ** 16;
+    const uuid = @as([16]u8, @splat(0x5C));
     const lsid = bson.Value{ .doc = &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     } };
@@ -20487,13 +20509,13 @@ test "dbStats reports the counters, and a delete moves the right one" {
 
     // The scale argument is judged, not accepted and ignored.
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.bad_value)),
+        @as(?i32, @backingInt(ErrorCode.bad_value)),
         try run_for_code(&ctx, "dbStats", .{ .int32 = 1 }, &.{
             .{ .key = "scale", .value = .{ .int32 = 0 } },
         }),
     );
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.type_mismatch)),
+        @as(?i32, @backingInt(ErrorCode.type_mismatch)),
         try run_for_code(&ctx, "dbStats", .{ .int32 = 1 }, &.{
             .{ .key = "scale", .value = .{ .string = "x" } },
         }),
@@ -20766,7 +20788,7 @@ test "$lookup joins by element, and $facet runs its pipelines over one window" {
         var reply = try Agg.batch(&ctx, "orders", &nested);
         defer reply.deinit();
         try testing.expectEqual(
-            @as(i32, @intFromEnum(ErrorCode.location_not_allowed_in_facet)),
+            @as(i32, @backingInt(ErrorCode.location_not_allowed_in_facet)),
             bson.get_pair(reply.pairs.items, "code").?.int32,
         );
     }
@@ -20900,7 +20922,7 @@ test "the $collStats stage answers what the command does, and differs where mong
         defer reply.deinit();
         try dispatch(&ctx, &msg, &reply);
         try testing.expectEqual(
-            @as(i32, @intFromEnum(ErrorCode.location_stage_must_be_first)),
+            @as(i32, @backingInt(ErrorCode.location_stage_must_be_first)),
             bson.get_pair(reply.pairs.items, "code").?.int32,
         );
     }
@@ -20918,7 +20940,7 @@ test "the $collStats stage answers what the command does, and differs where mong
         } }, &.{});
         defer counted.deinit();
         try testing.expectEqual(
-            @as(i32, @intFromEnum(ErrorCode.namespace_not_found)),
+            @as(i32, @backingInt(ErrorCode.namespace_not_found)),
             bson.get_pair(counted.pairs.items, "code").?.int32,
         );
 
@@ -20938,7 +20960,7 @@ test "the $collStats stage answers what the command does, and differs where mong
         } }, &.{});
         defer unknown.deinit();
         try testing.expectEqual(
-            @as(i32, @intFromEnum(ErrorCode.idl_unknown_field)),
+            @as(i32, @backingInt(ErrorCode.idl_unknown_field)),
             bson.get_pair(unknown.pairs.items, "code").?.int32,
         );
 
@@ -20947,7 +20969,7 @@ test "the $collStats stage answers what the command does, and differs where mong
         } }, &.{});
         defer latency.deinit();
         try testing.expectEqual(
-            @as(i32, @intFromEnum(ErrorCode.bad_value)),
+            @as(i32, @backingInt(ErrorCode.bad_value)),
             bson.get_pair(latency.pairs.items, "code").?.int32,
         );
     }
@@ -21065,7 +21087,7 @@ test "listDatabases honours the options it used to accept and ignore" {
 
     // And it runs only on `admin`.
     try testing.expectEqual(
-        @as(?i32, @intFromEnum(ErrorCode.unauthorized)),
+        @as(?i32, @backingInt(ErrorCode.unauthorized)),
         try run_for_code(&ctx, "listDatabases", .{ .int32 = 1 }, &.{}),
     );
 }
@@ -21174,7 +21196,7 @@ test "a collection name that is not a name is refused, and creates nothing" {
         try dispatch(&ctx, &msg, &reply);
         try testing.expectEqual(@as(f64, 0.0), bson.get_pair(reply.pairs.items, "ok").?.double);
         try testing.expectEqual(
-            @as(i32, @intFromEnum(c.code)),
+            @as(i32, @backingInt(c.code)),
             bson.get_pair(reply.pairs.items, "code").?.int32,
         );
         try testing.expectEqualStrings(c.text, bson.get_pair(reply.pairs.items, "errmsg").?.string);
@@ -21560,12 +21582,12 @@ test "a rebuild kills an offsets cursor and spares a streaming one" {
     // The offsets name bytes that have moved, so continuing would be a wrong
     // answer; QueryPlanKilled says so instead.
     try testing.expectEqual(
-        @intFromEnum(ErrorCode.query_plan_killed),
+        @backingInt(ErrorCode.query_plan_killed),
         try dispatch_get_more(&ctx, "c", narrowed.id),
     );
     // And a second getMore on the killed cursor no longer knows it at all.
     try testing.expectEqual(
-        @intFromEnum(ErrorCode.cursor_not_found),
+        @backingInt(ErrorCode.cursor_not_found),
         try dispatch_get_more(&ctx, "c", narrowed.id),
     );
 
@@ -21810,13 +21832,13 @@ test "a collation is refused wherever it is carried, and 'simple' is not" {
     const no_locale = bson.Value{ .doc = &.{} };
 
     // Top level, on a command that takes one.
-    const bad_value_code: i32 = @intFromEnum(ErrorCode.bad_value);
+    const bad_value_code: i32 = @backingInt(ErrorCode.bad_value);
     for ([_]struct { spec: bson.Value, code: ?i32 }{
         .{ .spec = simple, .code = null },
         .{ .spec = en_us, .code = bad_value_code },
         .{ .spec = strength, .code = bad_value_code },
         .{ .spec = no_locale, .code = bad_value_code },
-        .{ .spec = .{ .int32 = 5 }, .code = @intFromEnum(ErrorCode.type_mismatch) },
+        .{ .spec = .{ .int32 = 5 }, .code = @backingInt(ErrorCode.type_mismatch) },
     }) |c| {
         try testing.expectEqual(c.code, try run_for_code(&ctx, "find", .{ .string = "col" }, &.{
             .{ .key = "filter", .value = .{ .doc = &.{} } },

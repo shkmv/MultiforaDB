@@ -1428,9 +1428,11 @@ pub const Engine = struct {
 
     /// With the catalog lock held, resolve the target collection and take
     /// its lock. When the collection is missing and `create` is set, the
-    /// catalog lock is upgraded to exclusive to create it (then restored to
-    /// shared); the collection lock is acquired before the exclusive catalog
-    /// lock is dropped, so a concurrent drop can never free it underneath.
+    /// catalog lock is upgraded to exclusive and stays exclusive until the
+    /// caller releases the collection lock. Restoring shared while holding the
+    /// collection would invert the catalog -> collection order against another
+    /// creator or DDL command. `catalog_write` tracks which lock the caller owns,
+    /// including on an error return.
     /// Returns null when the collection does not exist (and create is off).
     pub fn lock_collection(
         self: *Engine,
@@ -1438,17 +1440,22 @@ pub const Engine = struct {
         coll_name: []const u8,
         write: bool,
         create: bool,
+        catalog_write: *bool,
     ) !?*Collection {
         var coll = self.get_collection(db_name, coll_name);
         if (coll == null and create) {
-            self.catalog_lock.unlockShared(self.io);
-            try self.catalog_lock.lock(self.io);
-            self.catalog_exclusive.store(true, .release);
+            if (!catalog_write.*) {
+                self.catalog_lock.unlockShared(self.io);
+                self.catalog_lock.lock(self.io) catch |err| {
+                    // Dispatch still owns a catalog lock on every error path.
+                    self.catalog_lock.lockSharedUncancelable(self.io);
+                    return err;
+                };
+                self.catalog_exclusive.store(true, .release);
+                catalog_write.* = true;
+            }
             coll = try self.get_or_create_collection(db_name, coll_name);
             try self.lock_one(coll.?, write);
-            self.catalog_exclusive.store(false, .release);
-            self.catalog_lock.unlock(self.io);
-            try self.catalog_lock.lockShared(self.io);
             return coll;
         }
         if (coll) |c| try self.lock_one(c, write);
@@ -3235,7 +3242,7 @@ pub const Engine = struct {
     /// equality. Debug and ReleaseSafe only; an open is not a hot path, but a
     /// full index walk per collection is not free either.
     fn assert_indexes_cover_every_document(self: *Engine) void {
-        if (builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSmall) return;
+        if (builtin.mode == .fast or builtin.mode == .small) return;
         var db_it = self.dbs.iterator();
         while (db_it.next()) |db_entry| {
             var coll_it = db_entry.value_ptr.collections.iterator();
@@ -3421,7 +3428,7 @@ pub const Engine = struct {
                     // Off in ReleaseFast only, the same line `protect_stable`
                     // draws: the check is O(runs x free list) and the builds
                     // that do the checking are the ones that pay for it.
-                    if (builtin.mode != .ReleaseFast) assert_msg(
+                    if (builtin.mode != .fast) assert_msg(
                         !self.pager.owns_freed(r.first, r.pages),
                         "the catalog claims a slab run that is already on the free list",
                     );
@@ -3466,7 +3473,7 @@ pub const Engine = struct {
             // sixth bit in the flags byte below -- hashed belongs to a
             // component, and a compound index may hold one beside range ones.
             const stored = k.stored_kind();
-            try out.append(gpa, @intFromEnum(stored));
+            try out.append(gpa, @backingInt(stored));
             // A fourth value, and the format stays version 1 by the same
             // argument the third used: no file written before this could hold
             // it, and one written after only does when a client asked for a
@@ -3692,8 +3699,8 @@ pub const Engine = struct {
         while (built < nkeys) : (built += 1) {
             const path = try r.read_bytes();
             const kind_byte = try r.read_byte();
-            if (kind_byte > @intFromEnum(index.KeyKind.unusual)) return error.CorruptCatalog;
-            const stored: index.KeyKind = @enumFromInt(kind_byte);
+            if (kind_byte > @backingInt(index.KeyKind.unusual)) return error.CorruptCatalog;
+            const stored: index.KeyKind = @fromBackingInt(@intCast(kind_byte));
             if (stored == .hashed) hashed += 1;
             const direction: f64 = switch (stored) {
                 .descending => -1,
@@ -4401,7 +4408,7 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
     } };
     try engine.insert("d", "c", &v2, &gen);
     const live = engine.last_write_seq;
-    var s = try engine.sessions.checkout(io, [_]u8{0xE1} ** 16, 1, now_ms_for_test(io));
+    var s = try engine.sessions.checkout(io, @as([16]u8, @splat(0xE1)), 1, now_ms_for_test(io));
     s.txn_state = .open;
     s.txn_snapshot = live;
     engine.sessions.checkin(io, s, now_ms_for_test(io));
@@ -6747,6 +6754,27 @@ test "compaction rewrites log and keeps data" {
     engine3.unlock();
 }
 
+test "collection creation keeps the catalog exclusive until the collection is unlocked" {
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open(gpa, io, tmp.path);
+    defer engine.deinit();
+
+    var catalog_write = false;
+    try engine.lock_catalog(false);
+    defer engine.unlock_catalog(catalog_write);
+    const coll = (try engine.lock_collection("app", "new", true, true, &catalog_write)).?;
+    defer engine.unlock_collection(coll, true);
+    // Reacquiring a shared catalog lock while holding the collection can wait
+    // behind another creator that holds the catalog and waits for this lock.
+    try testing.expect(catalog_write);
+    try testing.expect(engine.catalog_exclusive.load(.acquire));
+}
+
 test "a checkpoint runs alongside writers on several collections" {
     // `write_catalog` reads each collection's slab extents, indexes and byte
     // counters while holding only the *shared catalog* lock -- and a writer
@@ -6787,9 +6815,10 @@ test "a checkpoint runs alongside writers on several collections" {
                 var doc = make_doc(alloc, @intCast(i), "user") catch return error.Canceled;
                 defer doc.deinit();
                 {
+                    var catalog_write = false;
                     e.lock_catalog(false) catch return error.Canceled;
-                    defer e.unlock_catalog(false);
-                    const coll = (e.lock_collection("app", name, true, true) catch
+                    defer e.unlock_catalog(catalog_write);
+                    const coll = (e.lock_collection("app", name, true, true, &catalog_write) catch
                         return error.Canceled) orelse return error.Canceled;
                     defer e.unlock_collection(coll, true);
                     e.insert("app", name, &doc, undefined) catch return error.Canceled;
@@ -6879,9 +6908,10 @@ test "checkpoints reclaim under concurrent writers without losing a page" {
                 var doc = make_padded(alloc, @intCast(i), 4000) catch return error.Canceled;
                 defer doc.deinit();
                 {
+                    var catalog_write = false;
                     e.lock_catalog(false) catch return error.Canceled;
-                    defer e.unlock_catalog(false);
-                    const coll = (e.lock_collection("app", "c", true, true) catch
+                    defer e.unlock_catalog(catalog_write);
+                    const coll = (e.lock_collection("app", "c", true, true, &catalog_write) catch
                         return error.Canceled) orelse return error.Canceled;
                     defer e.unlock_collection(coll, true);
                     e.insert("app", "c", &doc, undefined) catch return error.Canceled;
@@ -7089,9 +7119,10 @@ test "concurrent writers compacting: the log survives a reopen" {
             /// so the caller's commit runs holding neither, exactly as the
             /// server's dispatch epilogue does.
             fn insert_locked(e: *Engine, doc: *bson.Document) !void {
+                var catalog_write = false;
                 try e.lock_catalog(false);
-                defer e.unlock_catalog(false);
-                const coll = try e.lock_collection("app", "users", true, true);
+                defer e.unlock_catalog(catalog_write);
+                const coll = try e.lock_collection("app", "users", true, true, &catalog_write);
                 if (coll) |c| {
                     defer e.unlock_collection(c, true);
                     try e.insert("app", "users", doc, undefined);

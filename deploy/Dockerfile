@@ -11,7 +11,7 @@
 # pinned Zig, the runtime is distroless-ish scratch over the static musl binary.
 
 FROM alpine:3.20 AS build
-ARG ZIG_VERSION=0.16.0
+ARG ZIG_VERSION=0.17.0
 ARG TARGETARCH
 RUN apk add --no-cache curl xz
 WORKDIR /src
@@ -30,7 +30,7 @@ RUN case "$TARGETARCH" in \
       amd64) ZTARGET=x86_64-linux-musl ;; \
       arm64) ZTARGET=aarch64-linux-musl ;; \
     esac && \
-    zig build -Dtarget=$ZTARGET -Doptimize=ReleaseFast --prefix /out
+    zig build -Dtarget=$ZTARGET -Doptimize=fast --prefix /out
 
 FROM scratch
 COPY --from=build /out/bin/multiforadb /multiforadb

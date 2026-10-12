@@ -1522,7 +1522,7 @@ test "compare: canonical order" {
     const str = Value{ .string = "a" };
     const obj = Value{ .doc = &.{} };
     const arr = Value{ .array = &.{} };
-    const oid = Value{ .object_id = [_]u8{0} ** 12 };
+    const oid = Value{ .object_id = @as([12]u8, @splat(0)) };
     const btrue = Value{ .bool = true };
     const bfalse = Value{ .bool = false };
     const max = Value{ .max_key = {} };
@@ -1627,9 +1627,9 @@ test "encode_key order matches bson.compare on every pair" {
         .{ .binary = .{ .subtype = 1, .data = "a" } },
         .{ .binary = .{ .subtype = 0, .data = "b" } },
         .{ .binary = .{ .subtype = 0, .data = "aa" } },
-        .{ .object_id = [_]u8{0} ** 12 },
-        .{ .object_id = [_]u8{0} ** 11 ++ [_]u8{1} },
-        .{ .object_id = [_]u8{255} ** 12 },
+        .{ .object_id = @as([12]u8, @splat(0)) },
+        .{ .object_id = @as([11]u8, @splat(0)) ++ [_]u8{1} },
+        .{ .object_id = @as([12]u8, @splat(255)) },
         .{ .bool = false },
         .{ .bool = true },
         .{ .datetime = std.math.minInt(i64) },
@@ -1647,8 +1647,8 @@ test "encode_key order matches bson.compare on every pair" {
         // compare ignores kind, so this must encode equal to the one above.
         .{ .opaque_val = .{ .kind = 2, .data = "a" } },
         .{ .opaque_val = .{ .kind = 1, .data = "ab" } },
-        .{ .decimal128 = [_]u8{0} ** 16 },
-        .{ .decimal128 = [_]u8{255} ** 16 },
+        .{ .decimal128 = @as([16]u8, @splat(0)) },
+        .{ .decimal128 = @as([16]u8, @splat(255)) },
         .max_key,
     };
 

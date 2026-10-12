@@ -242,7 +242,7 @@ pub const Session = struct {
         assert_msg(self.busy, "a transaction write was buffered without checking the session out");
         assert_msg(self.txn_state == .open, "a transaction write was buffered outside an open transaction");
         var head: [11]u8 = undefined;
-        head[0] = @intFromEnum(op);
+        head[0] = @backingInt(op);
         std.mem.writeInt(u16, head[1..3], @intCast(db_name.len), .little);
         std.mem.writeInt(u16, head[3..5], @intCast(coll_name.len), .little);
         std.mem.writeInt(u16, head[5..7], @intCast(id_enc.len), .little);
@@ -347,7 +347,7 @@ pub const Session = struct {
 
         pub fn next(self: *TxnWrites) ?Entry {
             if (self.at + 11 > self.bytes.len) return null;
-            const op: TxnOp = @enumFromInt(self.bytes[self.at]);
+            const op: TxnOp = @fromBackingInt(@intCast(self.bytes[self.at]));
             const db_len = std.mem.readInt(u16, self.bytes[self.at + 1 ..][0..2], .little);
             const coll_len = std.mem.readInt(u16, self.bytes[self.at + 3 ..][0..2], .little);
             const id_len = std.mem.readInt(u16, self.bytes[self.at + 5 ..][0..2], .little);

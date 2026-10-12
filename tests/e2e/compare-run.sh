@@ -64,7 +64,7 @@ kill -9 $MD_PID 2>/dev/null
 echo; echo "### multiforadb (recommended config: --compact-threshold 1g)"
 # Debug is ~10-200x slower (see the README's perf section) — the comparison
 # must use the optimized build.
-zig build -Doptimize=ReleaseFast 2>&1 | grep -c "^error" | grep -q "^0" || { echo "build failed"; exit 1; }
+zig build -Doptimize=fast || { echo "build failed"; exit 1; }
 ./zig-out/bin/multiforadb --port $MFDB_PORT --db "$MFDB_LOG" --compact-threshold 1g >"$MFDB_OUT" 2>&1 &
 MFDB_PID=$!
 wait_ready "mongodb://127.0.0.1:$MFDB_PORT" || { echo "multiforadb never became ready" >&2; exit 1; }

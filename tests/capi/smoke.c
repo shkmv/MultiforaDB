@@ -12,6 +12,9 @@
  * Run: zig build capi-smoke   (or `zig build test`, which depends on it)
  */
 
+/* Expose nanosleep and mkdtemp under strict C11 on POSIX hosts. */
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

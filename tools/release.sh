@@ -182,7 +182,7 @@ for entry in $targets; do
 
     # ReleaseFast is build.zig's default, passed explicitly so a published
     # artifact does not change if that default ever does.
-    zig build -Dtarget="$triple" -Doptimize=ReleaseFast --prefix "$stage/build/$triple" \
+    zig build -Dtarget="$triple" -Doptimize=fast --prefix "$stage/build/$triple" \
         || die "build failed for $triple"
 
     [ -f "$stage/build/$triple/bin/multiforadb" ] \

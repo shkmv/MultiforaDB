@@ -15,7 +15,7 @@
 #   --version X.Y.Z        install an exact version instead of the latest
 #   --prefix DIR           install root (default ~/.multiforadb)
 #   --no-modify-path       never touch a shell rc
-#   --build-from-source    ignore releases; build with a pinned Zig 0.16.0
+#   --build-from-source    ignore releases; build with a pinned Zig 0.17.0
 #   --rollback             activate the version this one replaced
 #   --list                 show installed versions and which is active
 #   --uninstall            remove the prefix
@@ -37,10 +37,8 @@ host=${MULTIFORADB_HOST:-https://git.codelab.vc}
 owner=${MULTIFORADB_OWNER:-dev}
 repo=${MULTIFORADB_REPO:-MultiforaDB}
 
-# AGENTS.md: "Zig 0.16.0 -- pinned. Do not assume a newer Zig is compatible."
-# 0.16 is a breaking release (std.Io, main(init: std.process.Init)), so the
-# source fallback fetches this exact toolchain rather than trusting a system zig.
-zig_version=0.16.0
+# The source fallback reads the archive's compiler pin below. The current
+# checkout declares 0.17.0, matching mise.toml and CI; old tags keep their pin.
 zig_index=https://ziglang.org/download/index.json
 
 prefix=${MULTIFORADB_INSTALL_DIR:-$HOME/.multiforadb}
@@ -482,6 +480,35 @@ install_source() {
     v=$1
     have tar || die "tar is required to build from source"
 
+    # A tag when one is being asked for, the default branch otherwise -- which is
+    # the case that matters today, since no release exists yet.
+    if [ -n "$want_version" ]; then
+        src_ref="v$want_version"
+    else
+        src_ref=main
+    fi
+    step "downloading source $src_ref"
+    download "$host/$owner/$repo/archive/$src_ref.tar.gz" "$tmp/src.tar.gz" \
+        || die "could not download source for $src_ref"
+
+    mkdir -p "$tmp/src"
+    tar xzf "$tmp/src.tar.gz" -C "$tmp/src"
+    src_root=$(find "$tmp/src" -maxdepth 2 -name build.zig.zon -type f | head -1)
+    [ -n "$src_root" ] || die "no build.zig.zon in the source archive"
+    src_root=$(dirname "$src_root")
+
+    # An old tag may require Zig 0.16 even though this installer ships with
+    # the 0.17 checkout. Select the archive's declared compiler before fetching
+    # it, so --build-from-source --version remains usable for earlier releases.
+    source_zig_version=$(sed -n 's/^[[:space:]]*\.minimum_zig_version[[:space:]]*=[[:space:]]*"\([0-9.]*\)".*/\1/p' \
+        "$src_root/build.zig.zon" | head -1)
+    [ -n "$source_zig_version" ] || die "source archive has no minimum_zig_version"
+    zig_version=$source_zig_version
+    case $zig_version in
+        0.16.*) optimize_mode=ReleaseFast ;;
+        *) optimize_mode=fast ;;
+    esac
+
     step "resolving zig $zig_version for $zig_pair"
     download "$zig_index" "$tmp/zig-index.json" \
         || die "could not fetch $zig_index"
@@ -523,25 +550,8 @@ install_source() {
     [ -n "$zig_bin" ] || die "no zig binary inside $zig_tar"
     chmod +x "$zig_bin"
 
-    # A tag when one is being asked for, the default branch otherwise -- which is
-    # the case that matters today, since no release exists yet.
-    if [ -n "$want_version" ]; then
-        src_ref="v$want_version"
-    else
-        src_ref=main
-    fi
-    step "downloading source $src_ref"
-    download "$host/$owner/$repo/archive/$src_ref.tar.gz" "$tmp/src.tar.gz" \
-        || die "could not download source for $src_ref"
-
-    mkdir -p "$tmp/src"
-    tar xzf "$tmp/src.tar.gz" -C "$tmp/src"
-    src_root=$(find "$tmp/src" -maxdepth 2 -name build.zig.zon -type f | head -1)
-    [ -n "$src_root" ] || die "no build.zig.zon in the source archive"
-    src_root=$(dirname "$src_root")
-
-    step "building (ReleaseFast; this takes a few minutes)"
-    ( cd "$src_root" && "$zig_bin" build -Doptimize=ReleaseFast --prefix "$tmp/out" ) \
+    step "building ($optimize_mode; this takes a few minutes)"
+    ( cd "$src_root" && "$zig_bin" build -Doptimize="$optimize_mode" --prefix "$tmp/out" ) \
         || die "the build failed"
     [ -x "$tmp/out/bin/multiforadb" ] || die "the build produced no bin/multiforadb"
 

@@ -1,7 +1,7 @@
 # MultiforaDB
 
 A lightweight, embedded MongoDB-compatible document database written in
-Zig 0.16. Like SQLite, it stores everything in a single file and links into
+Zig 0.17. Like SQLite, it stores everything in a single file and links into
 your process as a C library; unlike SQLite, it speaks the MongoDB wire
 protocol, so real clients — `mongosh`, the Node.js driver, PyMongo — connect
 over TCP and just work.
@@ -220,10 +220,12 @@ one is a symlink swapped by `rename(2)`, so an upgrade is atomic and
 `--rollback` is a link move rather than a re-download.
 
 Without a release to download — or with `--build-from-source` — the installer
-fetches a pinned **Zig 0.16.0** (checksum-verified against
+fetches a pinned **Zig 0.17.0** (checksum-verified against
 `ziglang.org/download/index.json`), fetches the source archive, and builds
-`ReleaseFast`. It pins the toolchain rather than trusting a system `zig` because
-0.16 is a breaking release and this project does not build on 0.15 or earlier.
+`fast`. It pins the toolchain rather than trusting a system `zig`; the checkout
+uses the same version through `mise.toml`.
+When building an older tag, the installer uses that archive's declared Zig
+version and optimization spelling instead.
 
 `install.sh` verifies a download against `SHA256SUMS` published with the
 release. That detects corruption and a truncated transfer; it is **not** a
@@ -235,8 +237,11 @@ Signing is deferred, and named as deferred rather than implied by the checksum.
 For contributors, and the path the rest of this README assumes:
 
 ```sh
+mise install             # install the pinned Zig 0.17.0
+mise exec -- zig version # check the selected toolchain
 zig build                # build the server
 zig build test           # run the unit test suite
+zig build test -Doptimize=safe # run again with runtime safety checks
 
 zig-out/bin/multiforadb --port 27017 --db data.log --compact-threshold 256m
 
@@ -248,6 +253,10 @@ mongosh --port 27017
 > db.users.deleteOne({name: "bob"})
 > db.sessions.createIndex({expireAt: 1}, {expireAfterSeconds: 3600})
 ```
+
+The `zig` commands assume mise is activated in your shell. Otherwise prefix
+them with `mise exec --`. Zig 0.17 spells the optimization modes `fast`,
+`safe`, `small`, and `debug`; this project's default is `fast`.
 
 ### Embedded, without a socket
 

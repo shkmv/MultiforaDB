@@ -16,6 +16,23 @@ features this engine does not implement, and `buildInfo` answers it.
 Work toward v0.1.0, the first version intended to be deployed. PLAN §3 records
 what the bar is and what it contains.
 
+### Changed
+- Migrate to Zig 0.17.0, pinned with mise. Build modes use `fast`, `safe`,
+  `small`, and `debug`; CI, Docker, release builds, and the source installer
+  use the same toolchain. `buildInfo.compilerInfo` reports the compiler that
+  actually built the binary.
+  Source installs read the archive's compiler pin, so older tags retain their
+  Zig 0.16 toolchain and optimization mode.
+
+### Fixed
+- Collection creation preserves catalog-before-collection lock ordering.
+  Upgrading writers retain the exclusive catalog lock until releasing the
+  collection, avoiding a deadlock when several clients first write to it.
+  The concurrent e2e gate now has an operation timeout instead of hanging.
+- Linux's 4 KiB page size no longer makes the slab alignment test fail.
+- The Node WASI adapter translates absolute database paths relative to its
+  preopen, keeping smoke and TCP differential tests working on Zig 0.17.
+
 ### Security
 - **A connection ceiling.** `--max-connections` (default 1024). The server
   spent a thread per connection with no bound at all, so an unauthenticated

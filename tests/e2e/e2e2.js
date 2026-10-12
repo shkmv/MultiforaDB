@@ -16,7 +16,11 @@ async function concurrentClients() {
   const TOTAL = WRITERS * PER;
 
   const clients = await Promise.all(
-    Array.from({ length: WRITERS + READERS }, () => new MongoClient(URL, { serverSelectionTimeoutMS: 5000 }).connect()),
+    // A lock inversion must fail the gate, not leave it waiting forever.
+    Array.from({ length: WRITERS + READERS }, () => new MongoClient(URL, {
+      serverSelectionTimeoutMS: 5000,
+      timeoutMS: 10000,
+    }).connect()),
   );
   await clients[0].db('conc').collection('items').drop().catch(() => {});
 

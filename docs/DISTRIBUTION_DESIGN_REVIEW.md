@@ -221,6 +221,12 @@ unknown.
 
 ## 8. The source fallback, and the bootstrapping case it exposed
 
+Toolchain update, 2026-10-12: the installer now pins Zig **0.17.0**, matching
+`mise.toml`, CI, and Docker, and builds with `-Doptimize=fast`. The account
+below records the original 0.16 implementation and its verification.
+The source archive is fetched first and its compiler pin is read before
+downloading Zig, so older tags still use 0.16 and `ReleaseFast`.
+
 With no release published — the state today — or on `--build-from-source`, the
 installer fetches Zig **0.16.0** from `ziglang.org/download/index.json`, verifies
 it against the `shasum` the index publishes per target, fetches the source

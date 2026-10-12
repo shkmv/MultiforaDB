@@ -16,7 +16,7 @@ on:
   pull_request:
 
 env:
-  ZIG_VERSION: "0.16.0"
+  ZIG_VERSION: "0.17.0"
 
 jobs:
   build-and-test:
@@ -24,9 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Pinned, not taken from a package index: AGENTS.md pins 0.16 and it is a
-      # breaking release -- a system Zig of 0.15 fails in a way that reads as a
-      # source problem rather than a toolchain one.
+      # Keep this pin in step with mise.toml and the source installer.
       - name: Install Zig ${{ env.ZIG_VERSION }}
         run: |
           set -eu
@@ -46,7 +44,7 @@ jobs:
       # The second mode is not redundant: safety checks catch what ReleaseFast
       # lets past, and the discipline in AGENTS.md is both every time.
       - name: Unit tests (ReleaseSafe)
-        run: zig build test -Doptimize=ReleaseSafe
+        run: zig build test -Doptimize=safe
 
       - name: Build the server
         run: zig build

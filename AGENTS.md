@@ -6,7 +6,7 @@ original conversation's context — can work here safely and verifiably.
 ## What this is
 
 MultiforaDB: a lightweight, embedded, MongoDB-compatible document database
-in Zig 0.16. It speaks the MongoDB wire protocol (OP_MSG, maxWireVersion 9)
+in Zig 0.17. It speaks the MongoDB wire protocol (OP_MSG, maxWireVersion 9)
 so real drivers (`mongosh`, Node, PyMongo) connect over TCP. Everything
 lives in a single-file LZ4-block log with an in-memory engine, B+tree
 indexes, and TTL/unique/sparse/compound index support.
@@ -53,7 +53,9 @@ PLAN §6 keeps the list of what is refused and why.
 
 ## Toolchain
 
-- **Zig 0.16.0** — pinned. Do not assume a newer Zig is compatible.
+- **Zig 0.17.0** — pinned in `mise.toml`. Run `mise install` and use
+  `mise exec -- zig ...` if mise's shell activation is not enabled. Do not
+  assume a newer Zig is compatible.
 - **Node + the official `mongodb` driver** (in `tests/e2e/node_modules`)
   for e2e. `npm install` in `tests/e2e` if node_modules is missing.
 
@@ -62,7 +64,7 @@ PLAN §6 keeps the list of what is refused and why.
 ```sh
 zig build                          # builds zig-out/bin/multiforadb (ReleaseFast by default)
 zig build test                     # unit tests + serve.zig's + the C API gate, ReleaseFast
-zig build test -Doptimize=ReleaseSafe   # the same with safety checks on
+zig build test -Doptimize=safe          # the same with safety checks on
 zig-out/bin/multiforadb --port 27017 --db data.log
 
 zig build fmt                      # format src/, tools/ and build.zig in place
@@ -146,7 +148,7 @@ same reason.
 ```sh
 zig build            # rebuild the server first!
 zig build test       # ReleaseFast
-zig build test -Doptimize=ReleaseSafe
+zig build test -Doptimize=safe
 ```
 
 Then, against a server on port 27020 (TTL suites need `--ttl-sweep-secs 1`):
@@ -308,7 +310,7 @@ touching the file dragged ~170 lines of unrelated churn along.
 
 Project-specific rules and deliberate deviations from TigerStyle:
 
-- Zig 0.16 idioms: `std.Io` threaded through everything, unmanaged
+- Zig 0.17 idioms: `std.Io` threaded through everything, unmanaged
   containers, arena-threaded allocators where the code does.
 - House style: user-declared functions use `snake_case`; see existing
   `src/` for the pattern. Keep `src/lib.zig` as the library root and keep

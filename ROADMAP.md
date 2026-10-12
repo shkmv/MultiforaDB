@@ -37,7 +37,7 @@ Verification for every item:
 
 ```sh
 zig build test                       # unit, ReleaseFast
-zig build test -Doptimize=ReleaseSafe # again with safety checks on
+zig build test -Doptimize=safe        # again with safety checks on
 zig build                            # NOTE: `zig build test` does not refresh the binary
 node tests/e2e/e2e6.js               # 72 checks, self-contained, includes kill -9
 ```

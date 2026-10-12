@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { Engine, DB_DIR } from '../src/engine.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
+const db_prefix = new TextEncoder().encode(DB_DIR + '/');
 export const wasm_path = join(here, '..', 'public', 'multiforadb.wasm');
 
 /// Node's WASI behind the two methods `Engine.instantiate` asks a host for.
@@ -29,19 +30,50 @@ class NodeHost {
             version: 'preview1',
             args: ['multiforadb'],
             env: {},
-            // Mounted where the engine will look. Measured, not guessed: uvwasi
-            // resolves an absolute path against the preopen whose prefix matches,
-            // so the mount name and DB_PATH's directory have to be the same string.
+            // The engine uses absolute virtual paths; the imports adapter below
+            // translates them to paths relative to this preopened directory.
             preopens: { [DB_DIR]: dir },
             returnOnExit: true,
         });
     }
 
     imports() {
-        return this.wasi.getImportObject();
+        const imports = this.wasi.getImportObject();
+        const functions = imports.wasi_snapshot_preview1;
+        // Zig 0.17 opens without SYMLINK_FOLLOW. Node's WASI then correctly
+        // refuses absolute paths with NOTCAPABLE. Adapt only the path spelling;
+        // Node's own implementation still enforces rights and performs all I/O.
+        const paths = {
+            path_open: [[0, 2, 3]],
+            path_filestat_get: [[0, 2, 3]],
+            path_filestat_set_times: [[0, 2, 3]],
+            path_create_directory: [[0, 1, 2]],
+            path_unlink_file: [[0, 1, 2]],
+            path_remove_directory: [[0, 1, 2]],
+            path_rename: [[0, 1, 2], [3, 4, 5]],
+        };
+        for (const [name, positions] of Object.entries(paths)) {
+            const original = functions[name];
+            if (!original) continue;
+            functions[name] = (...args) => {
+                for (const [fd, ptr, len] of positions) this.relative_path(args, fd, ptr, len);
+                return original(...args);
+            };
+        }
+        return imports;
+    }
+
+    relative_path(args, fd, ptr, len) {
+        if (args[fd] !== 3) return;
+        const bytes = new Uint8Array(this.instance.exports.memory.buffer, args[ptr], args[len]);
+        if (bytes.length < db_prefix.length) return;
+        if (!db_prefix.every((byte, index) => bytes[index] === byte)) return;
+        args[ptr] += db_prefix.length;
+        args[len] -= db_prefix.length;
     }
 
     attach(instance) {
+        this.instance = instance;
         this.wasi.initialize(instance);
     }
 }

@@ -436,8 +436,9 @@ fn field_matches(
     expected: bson.Value,
     doc: *const bson.Document,
 ) QueryError!bool {
-    var stack_fallback = std.heap.stackFallback(inline_candidates * @sizeOf(bson.Value), gpa);
-    const alloc = stack_fallback.get();
+    var buffer: [inline_candidates * @sizeOf(bson.Value)]u8 align(@alignOf(bson.Value)) = undefined;
+    var stack_fallback = std.heap.BufferFirstAllocator.init(&buffer, gpa);
+    const alloc = stack_fallback.allocator();
 
     var candidates: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer candidates.deinit(alloc);
@@ -2061,7 +2062,7 @@ test "regex hostile input does not crash" {
     try testing.expect(!regex_match(hostile, "", "x"));
     try testing.expect(regex_match("a" ++ "\\" ++ "|b", "", "a|b"));
     // Deeply nested groups must be rejected, not blow the stack.
-    const deep = "(" ** 300 ++ "x" ++ ")" ** 300;
+    const deep = @as([300]u8, @splat('(')) ++ "x" ++ @as([300]u8, @splat(')'));
     try testing.expect(!regex_match(deep, "", "x"));
 }
 

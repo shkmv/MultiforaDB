@@ -22,6 +22,9 @@
  * Run: zig build && zig build capi-diff
  */
 
+/* Expose nanosleep, mkdtemp, and kill under strict C11 on POSIX hosts. */
+#define _POSIX_C_SOURCE 200809L
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>

@@ -1,7 +1,8 @@
 # PLAN — from MVP to a full-fledged embedded MongoDB-compatible database
 
-Status: **design agreed** (decision record below). Next action: **implement
-milestone 0** (mmap + WAL storage foundation). This document is the
+Status: **M0–M9 and the C API completed; phase two and the v0.1.0 release
+bar in progress** (see §3). The toolchain is **Zig 0.17.0**, pinned in
+`mise.toml` following the migration requested on 2026-10-12. This document is the
 single source of truth for the project's direction; every milestone starts
 by re-reading it. It is intentionally self-contained so work can continue
 across sessions/agents without this planning conversation's context.
@@ -681,6 +682,32 @@ item on it is a refusal rather than an empty answer.
 
 **Sequencing, unchanged by this.** P1 → P2 → P3, with P4 last. The answer to P0
 does not schedule P4; it removes the reason to schedule it *first*.
+
+### Toolchain migration — Zig 0.17.0
+
+*Requested 2026-10-12.* The checkout uses mise to select Zig 0.17.0;
+CI, Docker, the source installer, and the package manifest use that version
+too. Earlier design notes and benchmark records retain their original 0.16
+references as historical evidence. The deployment decisions remain unchanged;
+moving the compiler does not by itself implement P1, P2, or P4.
+
+The migration replaces the removed array-repeat operator with `@splat`, uses
+the new enum backing conversions, build argument forwarding, formatter paths,
+and `BufferFirstAllocator`, and spells optimization modes `fast`, `safe`,
+`small`, and `debug`. Raw POSIX operations use the system layer so the Linux
+server remains static and safety builds still protect the stable mmap image.
+The concurrent gate exposed an existing catalog/collection lock inversion:
+`lock_collection` held the collection while reacquiring a shared catalog lock,
+so another creator could hold the catalog and wait for that same collection.
+Creation now keeps the catalog exclusive until the command releases the
+collection, with the actual lock mode returned to dispatch for cleanup. The
+regression test fails when the old downgrade is restored in an isolated mutant.
+The Node WASI host also translates absolute virtual paths relative to its
+preopen; Zig 0.17's opening flags no longer permit the old absolute spelling.
+Verification results are recorded in
+`tests/e2e/results/zig-0.17-migration.txt`; the beta release goal remains
+separate from this compiler migration. Source installation reads the archive's
+compiler pin before downloading Zig, preserving builds of the earlier 0.16 tags.
 
 ### Phase two — what the compatibility work did not build
 

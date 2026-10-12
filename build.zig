@@ -4,8 +4,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // ReleaseFast by default: a Debug server is 10-200x slower (measured in
     // tests/e2e/compare-run.sh). Devs can still opt into Debug or
-    // ReleaseSafe with -Doptimize=Debug / -Doptimize=ReleaseSafe.
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size") orelse .ReleaseFast;
+    // ReleaseSafe with -Doptimize=debug / -Doptimize=safe.
+    const optimize = b.option(
+        std.lang.Optimize,
+        "optimize",
+        "Prioritize performance, safety, or binary size",
+    ) orelse .fast;
 
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
@@ -30,7 +34,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run multiforadb server");
     run_step.dependOn(&run_cmd.step);
 
@@ -51,7 +55,7 @@ pub fn build(b: *std.Build) void {
         // of mode, and outside ReleaseFast the pager also arms its stable-image
         // check -- which is a no-op under buffer backing, so the better
         // assertion messages cost nothing here.
-        .optimize = .ReleaseSmall,
+        .optimize = .small,
         .single_threaded = true,
     });
     const wasm = b.addExecutable(.{
@@ -87,7 +91,7 @@ pub fn build(b: *std.Build) void {
     const serve_mod = b.createModule(.{
         .root_source_file = b.path("tools/serve.zig"),
         .target = target,
-        .optimize = .Debug,
+        .optimize = .debug,
     });
     const serve = b.addExecutable(.{ .name = "serve", .root_module = serve_mod });
 
@@ -95,7 +99,7 @@ pub fn build(b: *std.Build) void {
     serve_run.addArgs(&.{ "--dir", "web", "--open" });
     // Extra arguments reach the server, so `zig build tutorial -- --port 9000`
     // works when 8000 is taken.
-    if (b.args) |args| serve_run.addArgs(args);
+    serve_run.addPassthruArgs();
     // It listens until Ctrl-C, so it has no meaningful stdio to compare against and
     // must not be treated as a failed step when the user stops it.
     serve_run.stdio = .inherit;
@@ -202,7 +206,11 @@ pub fn build(b: *std.Build) void {
     // Wired into `test` rather than a step of its own, because a check that has
     // to be remembered is the situation this replaces. `zig build fmt` (below)
     // is the fix-it counterpart, so the failure comes with its own remedy.
-    const fmt_paths = [_][]const u8{ "src", "tools", "build.zig" };
+    const fmt_paths = [_]std.Build.LazyPath{
+        b.path("src"),
+        b.path("tools"),
+        b.path("build.zig"),
+    };
     const fmt_check = b.addFmt(.{ .paths = &fmt_paths, .check = true });
     test_help.dependOn(&fmt_check.step);
     const fmt_step = b.step("fmt", "Format src/, tools/ and build.zig in place");

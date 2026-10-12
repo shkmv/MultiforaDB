@@ -372,7 +372,7 @@ test "a long namespace is truncated rather than refused" {
     var r = try Registry.init(testing.allocator, t.io(), 2);
     defer r.deinit();
 
-    const long = "d." ++ "n" ** 400;
+    const long = "d." ++ @as([400]u8, @splat('n'));
     const id = r.claim(t.io(), 1, "find", .query, long, "c", 0).?;
     var rows: std.ArrayListUnmanaged(Row) = .empty;
     defer rows.deinit(testing.allocator);

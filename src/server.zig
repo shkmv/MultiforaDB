@@ -412,10 +412,9 @@ fn handshake_monitor(io: std.Io, server: *Server) error{Canceled}!void {
             // the fd is closed and this is EBADF. Nothing to do about it and
             // nothing to report -- the outcome wanted has happened.
             //
-            // `std.c.shutdown` rather than `std.posix.shutdown`, which 0.16
-            // does not have; `std.Io` has no shutdown at all. Third reach for a
-            // raw syscall in this file, same justification as the other two.
-            _ = std.c.shutdown(c.handle, std.c.SHUT.RDWR);
+            // The system layer selects Linux syscalls for the static server
+            // and libc for hosts that link it. There is no std.Io shutdown.
+            _ = std.posix.system.shutdown(c.handle, std.posix.SHUT.RDWR);
             std.log.info("closed conn {d}: silent for {d} ms", .{
                 c.id.load(.monotonic),
                 server.handshake_timeout_ms,
@@ -491,8 +490,8 @@ fn peer_of(stream: std.Io.net.Stream, buf: []u8) struct { desc: []const u8, loop
             // `::1`, and the v4-mapped form `::ffff:127.0.0.0/8` -- a v4 client
             // reaching a dual-stack listener arrives as the latter, so testing
             // only `::1` would deny the exception to an ordinary local client.
-            const is_v6_loopback = std.mem.eql(u8, &b, &[_]u8{0} ** 15 ++ [_]u8{1});
-            const is_v4_mapped_loopback = std.mem.eql(u8, b[0..12], &[_]u8{0} ** 10 ++
+            const is_v6_loopback = std.mem.eql(u8, &b, &@as([15]u8, @splat(0)) ++ [_]u8{1});
+            const is_v4_mapped_loopback = std.mem.eql(u8, b[0..12], &@as([10]u8, @splat(0)) ++
                 [_]u8{ 0xff, 0xff }) and b[12] == 127;
             return .{ .desc = desc, .loopback = is_v6_loopback or is_v4_mapped_loopback };
         },

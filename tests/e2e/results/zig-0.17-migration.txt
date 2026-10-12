@@ -1,0 +1,86 @@
+# Zig 0.17 migration gates, 2026-10-12
+# Baseline commit: 5e227aec018d42a50ef8a3759be7a3c8666660df
+# Host: Linux x86_64
+# Node: v26.11.1
+# Runtime checks were executed on Linux x86_64; foreign targets were cross-compiled.
+
+[build]
+mise exec -- zig version	0.17.0
+mise exec -- zig build	PASS
+mise exec -- zig build test	352 pass / 1 skip / 0 fail (353 core tests)
+mise exec -- zig build test -Doptimize=safe	352 pass / 1 skip / 0 fail
+serve.zig unit tests	2 pass / 0 fail
+capi-smoke	38 checks, CAPI SMOKE OK
+capi-diff	24 commands byte-identical, one cursor id masked
+wasm	PASS, wasm32-wasi small
+zig build fuzz	95 pass; SPILL, SPILL2, STRESS OK
+zig build run -- --version	multiforadb 0.0.2
+
+[matrix]
+x86_64-linux-musl	PASS
+aarch64-linux-musl	PASS
+aarch64-macos	PASS
+x86_64-macos	PASS
+aarch64-macos-safe	PASS
+
+[e2e]
+e2e6	72/72 checks passed; E2E6_OK
+e2e7	88/88 checks passed; E2E7_OK
+auth	23/23 checks passed; AUTH_OK
+limits	65/65 checks passed; LIMITS_OK
+e2e	49/49 checks passed; E2E_OK
+e2e3	16/16 checks passed; E2E3_OK
+e2e4	17/17 checks passed; E2E4_OK
+e2e5	3/3 checks passed; E2E5_OK
+concurrent	2/2 checks passed; E2E2_OK
+retryable	retryable: 22 pass, 0 fail across 1 file(s); RETRYABLE_OK
+crash-a	1/1 checks passed; CRASH_PHASE_A_OK
+crash-b	3/3 checks passed; E2E2_OK
+retryable-crash	CRASH_RETRY_OK
+web-smoke	PASS (exit 0)
+web-shim-test	PASS (exit 0)
+web-wire-diff	WIRE-DIFF OK: 24 commands, every reply byte-identical
+web-lessons-test	LESSONS OK — 19 lessons, starter runs, solution runs, check passes the solution and rejects the starter
+
+[compatibility]
+spec-aggregate	crud+aggregate: 840 pass, 0 fail, 0 skip across 9/9 files (0 files errored)
+spec-positional	crud+aggregate: 69 pass, 0 fail, 0 skip across 3/3 files (0 files errored)
+spec-operators	crud+aggregate: 275 pass, 0 fail, 0 skip across 13/13 files (0 files errored)
+spec-indexes	crud+aggregate: 78 pass, 0 fail, 0 skip across 4/4 files (0 files errored)
+spec-concerns	crud+aggregate: 57 pass, 0 fail, 0 skip across 3/3 files (0 files errored)
+spec-admin	crud+aggregate: 58 pass, 1 fail, 0 skip across 4/4 files (0 files errored)
+spec-change-streams	crud+aggregate: 22 pass, 0 fail, 67 skip across 9/9 files (0 files errored)
+spec-transactions	crud+aggregate: 71 pass, 2 fail, 185 skip across 44/44 files (0 files errored)
+spec-crud	crud+aggregate: 267 pass, 32 fail, 188 skip across 175/175 files (0 files errored)
+scorecard.txt	byte-identical to pre-migration baseline
+
+[mutations]
+slab allocation minimum	original PASS, isolated mutant FAIL
+catalog downgrade with collection held	regression RED before fix, GREEN after; isolated mutant FAIL
+source archive compiler pin	0.16/0.17 install fixtures PASS; forced-0.17 mutant FAIL
+
+[extended_concurrency]
+state	PASS
+repeats	300/300 on one ordinary server (no debugger attached)
+workload	4 writers + 4 readers; 400 acknowledged writes per repeat, 120000 total
+setup	TTL sweep 1 s; e2e2.js copied with only its port changed to 27061
+budgets	10 s per driver operation, 30 s per whole repeat
+reproduce	start a fresh server on 27020 with --ttl-sweep-secs 1, then repeat node tests/e2e/e2e2.js concurrent 300 times
+
+[installer_fixtures]
+legacy source	0.16.0 / ReleaseFast: compiler URL, checksum, build flags and activation PASS
+current source	0.17.0 / fast: compiler URL, checksum, build flags and activation PASS
+method	mocked downloads and compiler, real installer/extraction/checksum/activation in temporary directories
+
+[limits]
+The compatibility failures/skips above are the existing baseline, not passing cases.
+No new performance comparison with mongod was run.
+CI/Docker configuration pins were updated; hosted CI and the Docker image were not executed by this gate.
+The beta release bar remains separate from compiler migration.
+
+[diagnostic_note]
+A separate five-second whole-suite watchdog tripped during diagnostic runs.
+Its stack was collected after the watchdog had killed the client and showed
+idle server workers, so it did not establish an additional lock deadlock.
+The final run above kept clients alive for diagnostics and used the ordinary
+10-second operation budget with a 30-second whole-suite backstop; all 300 passed.

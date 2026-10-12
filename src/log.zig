@@ -30,7 +30,7 @@ const std = @import("std");
 
 /// Everything below this is dropped. Read on every line, written once at
 /// startup, hence atomic rather than plain.
-var min_level: std.atomic.Value(u8) = .init(@intFromEnum(std.log.Level.info));
+var min_level: std.atomic.Value(u8) = .init(@backingInt(std.log.Level.info));
 
 /// The clock, handed over by `main`. Null until then, and a line logged with no
 /// clock is written without a timestamp -- absent rather than zero, because a
@@ -52,11 +52,11 @@ var sink: ?std.posix.fd_t = null;
 pub const Level = std.log.Level;
 
 pub fn set_level(to: Level) void {
-    min_level.store(@intFromEnum(to), .monotonic);
+    min_level.store(@backingInt(to), .monotonic);
 }
 
 pub fn level() Level {
-    return @enumFromInt(min_level.load(.monotonic));
+    return @fromBackingInt(@intCast(min_level.load(.monotonic)));
 }
 
 pub fn set_clock(io: std.Io) void {
@@ -84,7 +84,7 @@ pub fn set_file(io: std.Io, path: []const u8) !void {
 
 pub fn close_file(io: std.Io) void {
     _ = io;
-    if (sink) |fd| _ = std.c.close(fd);
+    if (sink) |fd| _ = std.posix.system.close(fd);
     sink = null;
 }
 
@@ -113,7 +113,7 @@ pub fn log_fn(
     comptime format: []const u8,
     args: anytype,
 ) void {
-    if (@intFromEnum(message_level) > min_level.load(.monotonic)) return;
+    if (@backingInt(message_level) > min_level.load(.monotonic)) return;
 
     var buf: [4096]u8 = undefined;
     var w: usize = 0;
@@ -172,8 +172,8 @@ fn write_out(bytes: []const u8) void {
     if (sink) |fd| {
         var off: usize = 0;
         while (off < bytes.len) {
-            const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
-            if (n <= 0) return;
+            const n = std.posix.system.write(fd, bytes[off..].ptr, bytes.len - off);
+            if (std.posix.errno(n) != .SUCCESS or n == 0) return;
             off += @intCast(n);
         }
         return;

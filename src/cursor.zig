@@ -917,8 +917,8 @@ test "kill_namespace reaps a collection's cursors and leaves the rest" {
 test "a namespace too long for the fixed buffers declines rather than failing" {
     var ts = try TestStore.init(2, default_idle_timeout_ms);
     defer ts.deinit();
-    const long = "c" ** (ns_coll_max + 1);
-    try testing.expectError(error.NameTooLong, ts.open_one(long, 0));
+    const long = @as([ns_coll_max + 1]u8, @splat('c'));
+    try testing.expectError(error.NameTooLong, ts.open_one(&long, 0));
 }
 
 test "batch_target: 101 for a first batch, unbounded for a getMore, honoured when given" {

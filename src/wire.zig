@@ -53,7 +53,7 @@ pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     std.mem.writeInt(i32, out[12..16], original, .little);
     std.mem.writeInt(u32, out[0..4], @intCast(out.len), .little);
 
-    switch (@as(Compressor, @enumFromInt(id))) {
+    switch (@as(Compressor, @fromBackingInt(@intCast(id)))) {
         .noop => {
             if (payload.len != size) return error.InvalidMessage;
             @memcpy(out[16..], payload);
@@ -124,7 +124,7 @@ pub fn compress(gpa: std.mem.Allocator, message: []const u8, id: Compressor) ![]
     std.mem.writeInt(i32, out[12..16], op_code_compressed, .little);
     std.mem.writeInt(i32, out[16..20], original, .little);
     std.mem.writeInt(u32, out[20..24], @intCast(body.len), .little);
-    out[24] = @intFromEnum(id);
+    out[24] = @backingInt(id);
     @memcpy(out[25..], packed_body.items);
     std.mem.writeInt(u32, out[0..4], @intCast(out.len), .little);
     return out;
@@ -606,7 +606,8 @@ pub fn write_reply_query(
     out: *std.ArrayListUnmanaged(u8),
 ) !void {
     const len_pos = try begin_message(gpa, out, request_id, response_to, op_code_reply);
-    var reply_fields: [20]u8 = [_]u8{0} ** 20; // responseFlags | cursorID | startingFrom | numberReturned
+    // responseFlags | cursorID | startingFrom | numberReturned
+    var reply_fields: [20]u8 = @splat(0);
     std.mem.writeInt(i32, reply_fields[16..20], 1, .little); // numberReturned = 1
     try out.appendSlice(gpa, &reply_fields);
     try bson.write_doc(body, gpa, out);
@@ -656,7 +657,7 @@ fn fake_op_msg(gpa: std.mem.Allocator, pairs: []const bson.Pair) !Message {
 }
 
 test "a session id is read out of a command" {
-    const uuid = [_]u8{0xAB} ** 16;
+    const uuid = @as([16]u8, @splat(0xAB));
     var msg = try fake_op_msg(testing.allocator, &.{
         .{ .key = "ping", .value = .{ .int32 = 1 } },
         .{ .key = "lsid", .value = .{ .doc = &.{
@@ -678,12 +679,15 @@ test "a session id carrying a user hash is still a session id" {
     // unknown field would break every command the moment that lands, which is
     // exactly the kind of divergence a measurement against a real server is
     // for -- mongod 8.3.7 answers ok:1 to this.
-    const uuid = [_]u8{0x11} ** 16;
+    const uuid = @as([16]u8, @splat(0x11));
     var msg = try fake_op_msg(testing.allocator, &.{
         .{ .key = "ping", .value = .{ .int32 = 1 } },
         .{ .key = "lsid", .value = .{ .doc = &.{
             .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
-            .{ .key = "uid", .value = .{ .binary = .{ .subtype = 0, .data = &[_]u8{0} ** 32 } } },
+            .{ .key = "uid", .value = .{ .binary = .{
+                .subtype = 0,
+                .data = &@as([32]u8, @splat(0)),
+            } } },
         } } },
     });
     defer msg.deinit();
@@ -691,7 +695,7 @@ test "a session id carrying a user hash is still a session id" {
 }
 
 test "every malformed session id is named" {
-    const uuid = [_]u8{0x22} ** 16;
+    const uuid = @as([16]u8, @splat(0x22));
     const cases = [_]struct { want: anyerror, lsid: bson.Value }{
         .{ .want = error.LsidNotDocument, .lsid = .{ .int32 = 5 } },
         .{ .want = error.LsidIdMissing, .lsid = .{ .doc = &.{} } },
@@ -784,7 +788,7 @@ test "a message survives a compression round trip, and a lie about its size does
     try testing.expectError(error.UnsupportedCompressor, compress(testing.allocator, original, .snappy));
     var wrong = try testing.allocator.dupe(u8, wrapped);
     defer testing.allocator.free(wrong);
-    wrong[24] = @intFromEnum(Compressor.snappy);
+    wrong[24] = @backingInt(Compressor.snappy);
     try testing.expectError(error.UnsupportedCompressor, decompress(testing.allocator, wrong));
 }
 
