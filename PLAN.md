@@ -744,6 +744,15 @@ there — the advertisement stands.*
 | P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator, and the tail has been counted and then closed family by family: **117 of mongod's 154 expression operators and 24 of its 39 stages**, up from 19 and 19 — the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`. §6 records what measuring settled in each, and it was not small: the arithmetic operators had been accumulating in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and **every `$expr` refusal inside a `$match` answered "internal error"**. What is left: `$graphLookup`, `$setWindowFields`, `$redact`, `$documents`, `$densify`/`$fill`, `$geoNear` (which wants geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names a single node has no meaning for | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern — `tests/spec/aggregate/` is **840 cases, 0 fail**, from 70 |
 | P4 | **Replication** | The largest row this plan has ever carried, and it is not a feature but an architecture: an oplog (which this engine does not have — its log is a WAL, and §6's change-stream review already established that a feed cannot be rebuilt from it), secondaries, initial sync, elections, read preference routing, and a write concern that can actually wait for `w: 2`. Everything M4.5 built — the cluster clock, retryable writes, transactions — was shaped for this and currently runs against a set of one | the upstream suites that need `configureFailPoint` and a real topology: 31 of the 35 retryable-write files, the transaction files that step down a primary, and a `--topology replicaset` runner |
 
+**P4 entered preparation on 2026-10-13**, at the human's request after beta.
+The P3 tail remains open. `docs/P4_REPLICATION_DESIGN_REVIEW.md` is a proposal,
+not an approved or implemented protocol. The mixed-mongod versus homogeneous
+cluster scope question is pending. `tests/spec/replication/reference.js` records
+eight groups on three mongod 8.3.9 members, including driver failover and rollback;
+these are reference observations, not MultiforaDB replication passes. The
+durable/apply pause probe remains inconclusive; the majority-survival check is
+fault-injection checked. No production engine/format change has landed for P4.
+
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take
 anyway. P2 before P4, because a replica set multiplies whatever the security

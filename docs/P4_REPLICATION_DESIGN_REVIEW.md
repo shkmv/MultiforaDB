@@ -1,0 +1,163 @@
+# P4 replication: design review
+
+Status: proposal for discussion, 2026-10-13. No production replication code is
+implemented. The beta tag is independent and remains the tested single-node
+release. PLAN D8 and §6 require this review before integration into the engine.
+
+## 1. Scope decision still open
+
+The human requested P4 after publishing beta. The first question is whether the
+set contains only MultiforaDB nodes or must mix them with real `mongod` members.
+The question has been sent; it has not been answered at preparation time.
+
+Recommended initial scope: three static, data-bearing MultiforaDB members,
+MongoDB-driver discovery/read preferences/retries, one writable primary,
+automatic election, majority durability and safe recovery. No arbiters, sharding,
+dynamic membership, mixed mongod membership or multi-primary operation initially.
+Unsupported configuration/commands must be refused. A three-member deployment
+must not be advertised as working before its election and recovery gates pass.
+
+Mixed membership requires MongoDB's internal replication protocol, not just its
+client wire protocol. A private peer protocol would not satisfy that choice.
+The recommendation is not yet an approved scope or consensus implementation.
+
+## 2. What exists and what cannot be reused unchanged
+
+- `storage.zig` stores local redo records, sequenced without a leadership term.
+  Upserts contain resulting documents; they cannot recover insert/update/replace
+  intent or update descriptions. Checkpoint truncates this WAL.
+- `Engine.committed_seq` is local fsync coverage in `Engine.commit`, not quorum
+  commitment. Renaming it to a replicated commit position would be incorrect.
+- `feed.zig` is a bounded in-memory event ring. Its process generation rejects
+  restart tokens. It cannot supply initial sync, retained history or peer repair.
+- `hello` and the replSet commands describe one member. Read concern shortcuts
+  currently rely on that one-node topology; multi-node reads need new judgment.
+- Retry identities, users, grants and DDL already have durable local records.
+  All must participate in replication, together with document mutations.
+- Pager COW/stable-mark rules remain binding. A cluster commit mark is a new
+  coordinate and cannot replace the existing local checkpoint watermark.
+
+## 3. First measurements
+
+`tests/spec/replication/reference.js` drives three disposable mongod 8.3.9 nodes
+and records replies/observations, not MultiforaDB passes. It exercises driver
+discovery, data/index replication, secondary write refusal, acknowledgment errors,
+primary kill, driver reselection, rollback and old-primary rejoin.
+
+Observed: `w: 4` on three nodes returns writeConcernError 100 while applying the
+write locally. With both replication producers stopped, a journaled `w: 1`
+returns success; majority times out with code 64 and leaves its write local.
+After killing that primary, the majority seed survives, both isolated local
+branches are absent, and restarting the old primary reconciles them away.
+
+The apply-pause experiment is deliberately inconclusive about acknowledgment
+before application: confirmed `rsSyncApplyStop` also prevented the tested entry
+from appearing in the followers' oplogs. It returned code 64. Do not interpret
+that as proof that majority must wait for application. MongoDB 8.0 documentation
+describes durable oplog acknowledgment followed by asynchronous application;
+this needs an isolated receive-versus-apply measurement before implementation.
+
+The official driver throws write concern errors even for a reply with `ok: 1`;
+the recorder preserves `error.result` so the applied count is not lost.
+
+## 4. Durable logical history proposal
+
+Keep the local WAL for local crash recovery. Add a versioned, retained logical
+journal containing ordered `(term, position)` entries. Do not duplicate raw WAL
+bytes into a second file and call that an oplog.
+
+Each entry must describe resolved state transitions: stable collection identity,
+namespace/catalog changes, leader-generated IDs/times, resulting document bytes,
+event intent, index options, users/grants and retry response identity. Followers
+must not re-run a filter, update expression or TTL decision against a different
+snapshot. Slab offsets remain local to each engine.
+
+Persist membership identity, current term and vote before replying to election
+requests. Distinguish the received durable prefix, applied prefix and majority
+commit prefix. Heartbeats, journal receipt and slow application must not share a
+lock that turns an apply stall into an election or transport stall.
+
+A transaction is one atomic replicated outcome. Large transactions need bounded
+chunks with an explicit complete/commit marker; a torn sequence of chunks must
+not become a partial transaction. Retry history must be inseparable from its
+mutation outcome. The write/WAL/journal failure protocol needs fault injection,
+including allocation, fsync and cancellation failures before publication.
+
+Format versioning, upgrade/downgrade behavior, retention limits and snapshot
+installation are part of this design, not incidental serialization choices.
+Existing beta files must remain openable; enabling a new clustered format must
+be explicit. A checkpoint cannot discard history still required for replication.
+
+## 5. Elections and rollback: do not choose by convenience
+
+Raft is a candidate for a homogeneous set, not an approved answer. Its durable
+term/vote/log-prefix model is useful, but a conventional committed-only state
+machine does not automatically implement MongoDB's locally visible `w: 1` writes.
+Choosing it still owes a speculative apply/rollback design or an explicit,
+human-approved compatibility restriction. Do not silently strengthen every
+write to majority and call it the same acknowledgment behavior.
+
+Recommended semantics to preserve: `w: 1` may acknowledge locally and later roll
+back; majority-acknowledged entries cannot roll back; loss of voting majority
+prevents a new leader and fences the old leader. `wtimeout` is not an undo.
+Default write concern and support for non-voting members remain measured choices.
+
+Rollback must restore data, indexes, catalog, credentials, grants and retry
+history to one common committed prefix. The current bounded MVCC window is not
+an arbitrary rollback store. Reusing a local checkpoint that contains a losing
+branch would need reconstruction or a separately retained committed snapshot.
+
+Initial sync should start with a consistent logical snapshot plus retained tail,
+including indexes and security/retry metadata. Ordinary live file copying is not
+a snapshot. Installation must be atomic, recoverable after interruption and
+restart when the retained tail no longer covers the snapshot boundary.
+
+## 6. Public behavior and peer security
+
+MongoDB drivers need real member discovery, primary/secondary state, term/election
+changes, stepdown and correct retry labels. Secondary writes must be refused.
+Majority/causal/linearizable reads must be judged against replication state,
+not `clock.read()` or local fsync. Existing C API/standalone behavior stays a
+separate mode; a host cannot accidentally become a networked cluster.
+
+Publish change events from committed logical history, with cluster-stable resume
+identities and retained history across restart/failover. Primary-only TTL
+decisions must enter that history, rather than each member expiring independently.
+Transient cursors/transactions may end at failover with measured errors; durable
+retry history must survive it without executing a completed write again.
+
+Peer identity/authentication must be distinct from application roles. A client,
+even one that can administer users, must not gain an unauthenticated log-apply
+endpoint. Cluster transport needs a reviewed credential and encryption model;
+the release-signing hardware key is not a peer credential. Every buffer, inflight
+entry, lag window, connection and waiting acknowledgment needs a bound.
+
+## 7. Proposed order within P4
+
+1. Agree scope and acknowledgment/rollback semantics; complete the format and
+   failure-protocol review. Expand the reference corpus to transactions, retries,
+   change streams, majority reads, partitions and initial sync.
+2. Implement the retained logical journal with deterministic replay and crash
+   gates, without changing the current single-node advertisement.
+3. Add authenticated peer transfer and snapshot/tail catch-up in an explicitly
+   experimental fixed-primary mode. This is not automatic failover or complete P4.
+4. Add the chosen consensus/election and branch-repair protocol, persistent
+   votes/terms, quorum acknowledgment and leader fencing; validate partitions.
+5. Connect driver topology, concerns, retries, streams and primary-only maintenance.
+   Re-run the upstream topology/failpoint gates and the full existing regressions.
+
+Required invariants: one leader per term; no rollback of committed entries;
+no acknowledgment before the requested durable coverage; no partial transaction;
+idempotent reapplication; snapshot+tail at one boundary; no write by a fenced
+leader; recovery after every persisted-prefix boundary. Each gets a mutation or
+fault injection that demonstrates its gate actually fails.
+
+## Sources
+
+- Repository: PLAN D8/§6, `storage.zig`, `Engine.commit`, `feed.zig`, current
+  concern handlers and the M4.5/M5 design reviews.
+- [MongoDB 8.0 write concern](https://www.mongodb.com/docs/v8.0/reference/write-concern/)
+  and the freshly recorded three-node observations.
+- [MongoDB initial sync](https://www.mongodb.com/docs/manual/core/replica-set-sync/).
+- [Raft authors' extended paper](https://raft.github.io/raft.pdf), a candidate
+  safety model; it is not evidence of an implemented MultiforaDB protocol.

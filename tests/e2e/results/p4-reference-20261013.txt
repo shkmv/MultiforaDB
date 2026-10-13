@@ -1,0 +1,31 @@
+P4 preparation, 2026-10-13
+No production replication implementation, no P4 compatibility passes claimed.
+Design proposal: docs/P4_REPLICATION_DESIGN_REVIEW.md.
+Scope decision pending: homogeneous MultiforaDB versus mixed mongod membership.
+
+Reference: mongod 8.3.9, Docker image
+sha256:81a1c8842a09589fc8d5f285266f3340bf4abdf66700ba22988f14cc9b2b3118.
+Three loopback members; controlled static membership and fixture-only failpoints.
+Eight observation groups recorded by tests/spec/replication/reference.js;
+generated JSON in tests/spec/replication/reference-20261013.json, not hand-edited.
+
+Driver discovers three members, one primary/two secondaries.
+w3 journaled seed and unique index visible on all members.
+Secondary write: 10107 NotWritablePrimary.
+w4 on three nodes: ok=1, n=1, writeConcernError=100; write visible locally.
+Producer pause: w1,j=true succeeds; majority timeout=64 leaves write locally.
+Primary killed: driver selects replacement, majority seed survives;
+isolated w1 and timed-out writes absent. Old primary rejoin repairs that branch
+and receives the new majority write.
+
+Apply-pause experiment is NOT a durable-before-applied conclusion:
+with confirmed rsSyncApplyStop, the target document/oplog were absent from both
+followers and majority timed out with 64. This fixture did not isolate receipt
+from application. A different probe remains required before acknowledgment design.
+The driver's write concern exceptions preserve their successful command result.
+
+Fault injection in an isolated harness: remove only its majority seed on the
+new primary before checking preservation -> invariant assertion FAIL.
+The clean reference passes the same preservation/branch-repair assertions.
+Docker inspection after clean/mutated runs: zero P4 reference containers/volumes.
+No benchmark or storage/replication-engine change is claimed by this work.
