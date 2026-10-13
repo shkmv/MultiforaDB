@@ -48,6 +48,10 @@ jobs:
       - name: Format
         run: zig fmt --check src tools build.zig
 
+      - name: Installer signature trust
+        timeout-minutes: 2
+        run: python3 tests/installer-signature.py
+
       - name: Unit tests (ReleaseFast)
         timeout-minutes: 30
         run: zig build test -Dtest-verbose=true --summary all

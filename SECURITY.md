@@ -74,6 +74,10 @@ nudge on priority, but they are already recorded — see `README.md`'s
   MULTIFORADB_MINISIGN_PUBKEY='RWQ...' sh install.sh   # or MULTIFORADB_GPG_KEY=<id>
   ```
 
+  For GPG, prefer the full fingerprint of the imported public key. The installer
+  resolves exactly one key and requires that key's signature (a signing subkey
+  is accepted); a valid signature from another key in the keyring is refused.
+
   With no key configured the installer says so and installs anyway on the
   checksum alone — which detects a corrupted transfer and not a compromised
   forge. Getting the public key from somewhere other than the release host is

@@ -17,6 +17,9 @@ Work toward v0.1.0, the first version intended to be deployed. PLAN §3 records
 what the bar is and what it contains.
 
 ### Changed
+- Bind GPG release verification to the configured key's fingerprint; refuse
+  valid signatures from other keys in the local keyring. CI exercises signing
+  subkeys, a foreign signer and manifest tampering in an isolated keyring.
 - Enforce P2 authorization with five built-ins, durable normalized grants,
   `updateUser`, principal-owned cursor/session state and transaction privilege
   rechecks, including empty reads. Legacy empty-role users receive no grants.

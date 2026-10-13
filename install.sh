@@ -374,9 +374,33 @@ update_path() {
 }
 
 
-# Check SHA256SUMS against a detached signature, if both a signature and a key
-# are available. Never fatal for a missing signature -- releases before signing
-# existed have none -- but always fatal for a signature that does not verify.
+# Resolve one configured key, then bind the valid signature to its fingerprint.
+verify_gpg_signature() {
+    _gpg_tmp=$1
+    gpg --batch --with-colons --fingerprint --list-keys "$MULTIFORADB_GPG_KEY" \
+        > "$_gpg_tmp/gpg-keys" 2>/dev/null \
+        || die "configured gpg key is unavailable -- refusing to install"
+    _gpg_fingerprint=$(awk -F: '
+        $1 == "pub" { count++; primary = 1 }
+        $1 == "fpr" && primary { fingerprint = $10; primary = 0 }
+        END { if (count == 1) print fingerprint }
+    ' "$_gpg_tmp/gpg-keys")
+    [ -n "$_gpg_fingerprint" ] \
+        || die "configured gpg key is ambiguous -- use its full fingerprint"
+    gpg --batch --status-fd 1 --verify \
+        "$_gpg_tmp/SHA256SUMS.asc" "$_gpg_tmp/SHA256SUMS" \
+        > "$_gpg_tmp/gpg-status" 2>/dev/null \
+        || die "SHA256SUMS signature does not verify -- refusing to install"
+    awk -v expected="$_gpg_fingerprint" '
+        $1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == expected || $12 == expected) {
+            matched = 1
+        }
+        END { exit !matched }
+    ' "$_gpg_tmp/gpg-status" \
+        || die "SHA256SUMS was signed by a different gpg key -- refusing to install"
+}
+
+# A configured public key requires a signature from that key.
 verify_signature() {
     _base="$1"; _tmp="$2"
     if [ -n "${MULTIFORADB_MINISIGN_PUBKEY:-}" ] && command -v minisign >/dev/null 2>&1; then
@@ -401,8 +425,7 @@ verify_signature() {
             printf '  signature -- refusing to install.\n' >&2
             exit 1
         }
-        gpg --verify "$_tmp/SHA256SUMS.asc" "$_tmp/SHA256SUMS" >/dev/null 2>&1 \
-            || die "SHA256SUMS signature does not verify -- refusing to install"
+        verify_gpg_signature "$_tmp"
         note "signature verified (gpg)"
         return 0
     fi
