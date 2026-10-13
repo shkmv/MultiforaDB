@@ -1,0 +1,20 @@
+# Hosted CI concurrency diagnosis, 2026-10-13
+# Baseline: 82ef312ff05acc865df6d887bbde607638d6fee9
+# Zig 0.17.0 through mise, Linux x86_64.
+
+Gitea run 1894, job 2148: FAILED, unit gate timed out on test 62/354,
+  commands.concurrent insert/find commands on a threaded Io.
+Cause: Group.async runs eagerly when the default CPU-sized pool is full.
+  Readers wait for writers that have not yet been submitted.
+Before: narrow gate restricted to CPU 0 timed out (exit 124 after 12 seconds).
+After: same narrow gate restricted to CPU 0 passed, including all 600 writes.
+Concurrency gates now use Group.concurrent, with async_limit=nothing to expose
+  accidental eager dispatch even on hosts with many available CPUs.
+Readers count writer lifetimes, including failure, rather than acknowledged
+  documents; a failing writer cannot leave the readers spinning forever.
+
+ReleaseFast: 353 passed, 1 architecture skip, 0 failed; 11/11 build steps.
+ReleaseSafe: 353 passed, 1 architecture skip, 0 failed; 11/11 build steps.
+C API lifecycle: PASS in both gates; serve tests cached PASS.
+Changes affect test scheduling only, not server or storage behavior.
+A complete green hosted gate remains owed until the next pushed run finishes.

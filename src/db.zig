@@ -6933,7 +6933,7 @@ test "a checkpoint runs alongside writers on several collections" {
     // loop. Not reliably red -- a data race never is -- but it runs under
     // ReleaseSafe, where the reads it makes are bounds-checked.
     const gpa = testing.allocator;
-    var threaded: std.Io.Threaded = .init(gpa, .{});
+    var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -6985,8 +6985,8 @@ test "a checkpoint runs alongside writers on several collections" {
 
     var group: std.Io.Group = .init;
     defer group.cancel(io);
-    for (colls) |name| group.async(io, Worker.writer, .{ &engine, name, &done, gpa });
-    group.async(io, Worker.checkpointer, .{ &engine, &done });
+    for (colls) |name| try group.concurrent(io, Worker.writer, .{ &engine, name, &done, gpa });
+    try group.concurrent(io, Worker.checkpointer, .{ &engine, &done });
     try group.await(io);
 
     // Every write is still there, and the catalog the checkpoints wrote agrees
@@ -7033,7 +7033,7 @@ test "checkpoints reclaim under concurrent writers without losing a page" {
     // argument, and this is the harness that would catch the argument being
     // wrong. Said plainly rather than left to be assumed.
     const gpa = testing.allocator;
-    var threaded: std.Io.Threaded = .init(gpa, .{});
+    var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -7072,9 +7072,9 @@ test "checkpoints reclaim under concurrent writers without losing a page" {
 
     var group: std.Io.Group = .init;
     defer group.cancel(io);
-    group.async(io, Worker.writer, .{ &engine, &done, gpa });
-    group.async(io, Worker.checkpointer, .{ &engine, &done });
-    group.async(io, Worker.checkpointer, .{ &engine, &done });
+    try group.concurrent(io, Worker.writer, .{ &engine, &done, gpa });
+    try group.concurrent(io, Worker.checkpointer, .{ &engine, &done });
+    try group.concurrent(io, Worker.checkpointer, .{ &engine, &done });
     try group.await(io);
 
     // Checkpoints actually happened, and the last one published cleanly: the
@@ -7099,7 +7099,7 @@ test "concurrent readers and writers on a threaded Io" {
     // shared lock. Proves the RwLock split keeps committed writes visible
     // to concurrent readers and never corrupts the maps.
     const gpa = testing.allocator;
-    var threaded: std.Io.Threaded = .init(gpa, .{});
+    var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -7113,7 +7113,7 @@ test "concurrent readers and writers on a threaded Io" {
     const per_writer: i32 = 200;
     const total: i32 = writers * per_writer;
     var next_id = std.atomic.Value(i32).init(1);
-    var remaining = std.atomic.Value(usize).init(@intCast(total));
+    var remaining = std.atomic.Value(usize).init(writers);
 
     const Worker = struct {
         fn writer(
@@ -7122,6 +7122,7 @@ test "concurrent readers and writers on a threaded Io" {
             pending: *std.atomic.Value(usize),
             alloc: std.mem.Allocator,
         ) error{Canceled}!void {
+            defer _ = pending.fetchSub(1, .release);
             while (true) {
                 const id = id_counter.fetchAdd(1, .monotonic);
                 if (id > total) return;
@@ -7130,7 +7131,6 @@ test "concurrent readers and writers on a threaded Io" {
                 e.lock() catch return error.Canceled;
                 defer e.unlock();
                 e.insert("app", "users", &doc, undefined) catch return error.Canceled;
-                _ = pending.fetchSub(1, .monotonic);
             }
         }
 
@@ -7151,8 +7151,8 @@ test "concurrent readers and writers on a threaded Io" {
 
     var group: std.Io.Group = .init;
     defer group.cancel(io);
-    for (0..readers) |_| group.async(io, Worker.reader, .{ &engine, &remaining });
-    for (0..writers) |_| group.async(io, Worker.writer, .{ &engine, &next_id, &remaining, gpa });
+    for (0..readers) |_| try group.concurrent(io, Worker.reader, .{ &engine, &remaining });
+    for (0..writers) |_| try group.concurrent(io, Worker.writer, .{ &engine, &next_id, &remaining, gpa });
     try group.await(io);
 
     // Every committed write must be visible once all writers finish.
@@ -7236,7 +7236,7 @@ test "concurrent writers compacting: the log survives a reopen" {
     // a regression test for the guard; the deterministic tests above and in
     // storage.zig are what pin those two invariants.
     const gpa = testing.allocator;
-    var threaded: std.Io.Threaded = .init(gpa, .{});
+    var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -7293,7 +7293,7 @@ test "concurrent writers compacting: the log survives a reopen" {
 
         var group: std.Io.Group = .init;
         defer group.cancel(io);
-        for (0..writers) |_| group.async(io, Worker.writer, .{ &engine, &next_id, gpa });
+        for (0..writers) |_| try group.concurrent(io, Worker.writer, .{ &engine, &next_id, gpa });
         try group.await(io);
     }
 

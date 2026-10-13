@@ -2335,7 +2335,7 @@ test "concurrent frees lose no pages while a publish rotates the lists" {
     // evidence when red. Mutation check: drop the lock from `free_pages` and
     // this fails or crashes within a few runs.
     const gpa = testing.allocator;
-    var threaded: std.Io.Threaded = .init(gpa, .{});
+    var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
     var tp = try TmpPager.init(io, 64 << 20);
@@ -2363,9 +2363,9 @@ test "concurrent frees lose no pages while a publish rotates the lists" {
     var group: std.Io.Group = .init;
     defer group.cancel(io);
     for (0..freers) |i| {
-        group.async(io, Worker.freer, .{ tp.pg(), pages[i * per_freer ..][0..per_freer] });
+        try group.concurrent(io, Worker.freer, .{ tp.pg(), pages[i * per_freer ..][0..per_freer] });
     }
-    group.async(io, Worker.publisher, .{ tp.pg(), &seq });
+    try group.concurrent(io, Worker.publisher, .{ tp.pg(), &seq });
     try group.await(io);
 
     // Page identity, not a total: the publisher's own free-list streams are

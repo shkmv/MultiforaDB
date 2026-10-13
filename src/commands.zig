@@ -18469,7 +18469,9 @@ test "concurrent insert/find commands on a threaded Io" {
     // `insert` under the exclusive lock, reader fibers run `count`/`find`
     // under the shared lock. Every committed insert must be visible once all
     // writers finish, and no reader may observe more docs than can exist.
-    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    // Readers depend on workers not yet submitted. Force the eager-async limit
+    // to zero so this gate also exercises hosts with a single available CPU.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
     var gen = bson.ObjectIdGen.init(io);
@@ -18486,7 +18488,7 @@ test "concurrent insert/find commands on a threaded Io" {
     const per_writer: i32 = 150;
     const total: i32 = writers * per_writer;
     var next_id = std.atomic.Value(i32).init(1);
-    var remaining = std.atomic.Value(usize).init(@intCast(total));
+    var remaining = std.atomic.Value(usize).init(writers);
 
     const Worker = struct {
         fn writer(
@@ -18497,6 +18499,7 @@ test "concurrent insert/find commands on a threaded Io" {
             fiber_id: u32,
             total_writes: i32,
         ) error{Canceled}!void {
+            defer _ = pending.fetchSub(1, .release);
             var wgen = bson.ObjectIdGen.init(iow);
             var ctx = test_ctx(iow, eng, &wgen, fiber_id);
             while (true) {
@@ -18510,7 +18513,6 @@ test "concurrent insert/find commands on a threaded Io" {
                 var reply = wire.Reply.init(testing.allocator);
                 defer reply.deinit();
                 dispatch(&ctx, &msg, &reply) catch return error.Canceled;
-                _ = pending.fetchSub(1, .monotonic);
             }
         }
 
@@ -18537,8 +18539,14 @@ test "concurrent insert/find commands on a threaded Io" {
 
     var group: std.Io.Group = .init;
     defer group.cancel(io);
-    for (0..readers) |i| group.async(io, Worker.reader, .{ io, &engine, &remaining, @intCast(i + 1), total });
-    for (0..writers) |i| group.async(io, Worker.writer, .{ io, &engine, &next_id, &remaining, @intCast(i + 1), total });
+    for (0..readers) |i| {
+        try group.concurrent(io, Worker.reader, .{ io, &engine, &remaining, @intCast(i + 1), total });
+    }
+    for (0..writers) |i| {
+        try group.concurrent(io, Worker.writer, .{
+            io, &engine, &next_id, &remaining, @intCast(i + 1), total,
+        });
+    }
     try group.await(io);
 
     var ctx = test_ctx(io, &engine, &gen, 0);
