@@ -1,0 +1,72 @@
+// Self-contained SIGKILL gate for the isolated journal. No network or Docker.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+
+const binary = path.resolve(__dirname, '../../../zig-out/bin/repl-journal-probe');
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'multiforadb-p4-journal-'));
+const children = new Set();
+
+function cleanup() {
+  for (const child of children) child.kill('SIGKILL');
+  fs.rmSync(directory, { recursive: true, force: true });
+}
+process.on('exit', cleanup);
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => process.exit(signal === 'SIGINT' ? 130 : 143));
+}
+
+async function kill_at_marker(mode, filename, marker) {
+  const child = spawn(binary, [mode, filename], { stdio: ['pipe', 'pipe', 'pipe'] });
+  children.add(child);
+  let output = '', errors = '', killed = false;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`timeout waiting for ${marker}: ${output}\n${errors}`));
+    }, 15000);
+    child.on('error', error => { clearTimeout(timer); reject(error); });
+    child.stderr.on('data', data => { errors += data; });
+    child.stdout.on('data', data => {
+      output += data;
+      if (!killed && output.includes(`${marker}\n`)) {
+        killed = true;
+        child.kill('SIGKILL');
+      }
+    });
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer);
+      children.delete(child);
+      if (killed && signal === 'SIGKILL') resolve();
+      else reject(new Error(`fixture exited ${code}/${signal}: ${output}\n${errors}`));
+    });
+  });
+}
+
+function check(filename, count) {
+  const result = spawnSync(binary, ['check', filename], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `checked ${count}\n`);
+}
+
+async function main() {
+  assert.ok(fs.existsSync(binary), 'run: mise exec -- zig build repl-journal-probe');
+  const complete = path.join(directory, 'complete.log');
+  await kill_at_marker('complete', complete, 'durable');
+  check(complete, 2);
+  check(complete, 2);
+  console.log('PASS: fsynced outcome and whole transaction survive SIGKILL/repeated reopen');
+
+  const partial = path.join(directory, 'partial.log');
+  await kill_at_marker('partial', partial, 'partial');
+  assert.equal(fs.statSync(partial).size, 222, 'fixture must stop after the transaction body');
+  check(partial, 1);
+  assert.equal(fs.statSync(partial).size, 149, 'recovery must truncate only the incomplete frame');
+  check(partial, 1);
+  console.log('PASS: SIGKILL before completion footer cannot expose a partial transaction');
+  console.log('P4 JOURNAL CRASH: 2/2; framing only, not engine/quorum replication');
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

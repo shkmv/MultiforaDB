@@ -746,12 +746,19 @@ there — the advertisement stands.*
 
 **P4 entered preparation on 2026-10-13**, at the human's request after beta.
 The P3 tail remains open. `docs/P4_REPLICATION_DESIGN_REVIEW.md` is a proposal,
-not an approved or implemented protocol. The mixed-mongod versus homogeneous
-cluster scope question is pending. `tests/spec/replication/reference.js` records
+not an approved consensus protocol. The human selected **only MultiforaDB
+members** on 2026-10-13; real mongod is a reference, not a peer.
+`tests/spec/replication/reference.js` records
 eight groups on three mongod 8.3.9 members, including driver failover and rollback;
 these are reference observations, not MultiforaDB replication passes. The
 durable/apply pause probe remains inconclusive; the majority-survival check is
-fault-injection checked. No production engine/format change has landed for P4.
+fault-injection checked. The isolated version-one journal framing now lives in
+`src/repl_journal.zig`: bounded buffers/files, identity, ordered term/index,
+checksummed complete outcomes, fsync coverage and torn-tail recovery. Its twelve
+unit tests, two SIGKILL cases and two invariant mutations are the foundation gate,
+not multi-node replication passes. It is not connected to Engine or the wire
+surface; election state, outcome codec, transfer, initial sync and quorum remain
+open. Existing beta database formats are unchanged.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take

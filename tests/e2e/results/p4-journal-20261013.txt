@@ -1,0 +1,56 @@
+P4 journal foundation — 2026-10-13, Linux x86_64
+Scope selected by the human: only MultiforaDB members; MongoDB drivers as clients.
+Toolchain: mise, Zig 0.17.0. Product version remains 0.1.0-beta.1.
+
+Implemented:
+  src/repl_journal.zig, experimental independent version-one framing.
+  Identity-bound header; positive nondecreasing terms; contiguous indexes;
+  chained header/payload/footer checksums; complete opaque outcomes/transactions;
+  bounded initialization buffer and file growth; no hot-path allocation;
+  local fsync coverage; poison-on-write/sync failure; short physical tail recovery.
+  No engine/server integration and no branch truncation/retention API.
+
+Validation:
+  mise exec -- zig build: success (server rebuilt before lifecycle/cursor e2e).
+  mise exec -- zig build test -Dtest-verbose=true --summary all:
+    371 pass / 1 skip / 0 fail; C API smoke and serve tests pass.
+  mise exec -- zig build test -Doptimize=safe -Dtest-verbose=true --summary all:
+    371 pass / 1 skip / 0 fail; C API smoke and serve tests pass.
+  After formatting-only edits, repeated full fast/safe suites: same counts.
+  Final isolated module: zig test src/repl_journal.zig -O ReleaseFast / ReleaseSafe:
+    13/13 in each mode (12 journal tests + the existing assert module test).
+  Every physical cut from offset 64 through EOF (175 cases) exposes only complete
+    frames, truncates to their boundary, permits append, and reopens successfully.
+  Every flipped byte across the two complete frames (174 cases) is refused;
+    complete corruption is not silently discarded, including the final frame.
+  Identity/version/header, independently checksummed chain/order violations,
+    payload/file bounds, allocation/write/fsync failures and partial-write
+    cancellation are covered in the same unit gate.
+  mise exec -- zig build repl-journal-probe:
+    success; test-only native fixture, outside the ordinary install/release.
+  node tests/spec/replication/journal-crash.js:
+    2/2 — SIGKILL after fsync preserves both complete entries across repeated open;
+    SIGKILL after transaction body and before footer preserves only the first entry
+    and truncates 222 bytes to the 149-byte complete prefix. Repeated open agrees.
+    Sandbox spawnSync returned EPERM; rerun on the host passed, including the final
+    rebuilt fixture. This is a process-crash test, not a power-loss simulation.
+  node tests/e2e/e2e6.js: 72/72 (includes compaction, restart and kill -9 recovery).
+  node tests/e2e/e2e7.js: 88/88.
+  zig fmt --check src tools build.zig, node --check journal-crash.js,
+    git diff --check: success.
+  New source functions: journal maximum 46 lines; probe maximum 35 lines.
+    Both new Zig files have no lines exceeding 100 columns.
+
+Invariant mutations (isolated /tmp copies; production source not mutated):
+  Remove payload hash judgment -> complete-frame flipped-byte test fails with
+    TestExpectedError (a damaged payload was incorrectly accepted).
+  Move durable-position publication ahead of fsync -> failed-fsync test fails
+    with TestExpectedEqual: expected index 1, found index 2.
+  Both return nonzero. Allocator leak diagnostics on these intentionally failing
+    assertions are fixture early-exit effects, not failures in the normal gate.
+
+CI now runs the twelve unit cases and the separate SIGKILL fixture automatically.
+No spec scorecard/benchmark baseline change: no public command behavior changed,
+and P4 is not a completed milestone. No new multi-node MultiforaDB passes claimed.
+Next: resolved-outcome codec, persisted election/commit state, reviewed dual-file
+recovery ordering, authenticated transfer, snapshots and consensus/rollback.

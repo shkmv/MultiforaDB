@@ -1,14 +1,15 @@
 # P4 replication: design review
 
-Status: proposal for discussion, 2026-10-13. No production replication code is
-implemented. The beta tag is independent and remains the tested single-node
-release. PLAN D8 and §6 require this review before integration into the engine.
+Status: homogeneous scope agreed and isolated journal framing implemented,
+2026-10-13. Consensus, peer transfer and engine integration remain proposals;
+production replication is not implemented. The beta tag remains the tested
+single-node release. PLAN D8 and §6 require review before engine integration.
 
-## 1. Scope decision still open
+## 1. Scope decision: MultiforaDB members only
 
-The human requested P4 after publishing beta. The first question is whether the
-set contains only MultiforaDB nodes or must mix them with real `mongod` members.
-The question has been sent; it has not been answered at preparation time.
+The human requested P4 after publishing beta and answered on 2026-10-13:
+**only MultiforaDB nodes**. MongoDB compatibility applies to clients, not to
+mixing real `mongod` members into the set.
 
 Recommended initial scope: three static, data-bearing MultiforaDB members,
 MongoDB-driver discovery/read preferences/retries, one writable primary,
@@ -19,7 +20,8 @@ must not be advertised as working before its election and recovery gates pass.
 
 Mixed membership requires MongoDB's internal replication protocol, not just its
 client wire protocol. A private peer protocol would not satisfy that choice.
-The recommendation is not yet an approved scope or consensus implementation.
+The homogeneous scope is approved. The consensus and rollback implementation
+still needs the failure-protocol review described below.
 
 ## 2. What exists and what cannot be reused unchanged
 
@@ -88,6 +90,46 @@ installation are part of this design, not incidental serialization choices.
 Existing beta files must remain openable; enabling a new clustered format must
 be explicit. A checkpoint cannot discard history still required for replication.
 
+### 4.1 First implementation: isolated journal framing
+
+`src/repl_journal.zig` is an independent primitive, not connected to Engine or
+the server. It does not change beta files, hello, write concern or change streams.
+Its version-one format is experimental until the resolved-outcome codec and
+integration protocol land. All integers are little-endian; checksums are XxHash3
+with seed zero (integrity checks, not peer authentication).
+
+- A 64-byte file header binds a nonzero 16-byte cluster identity and 16-byte local
+  member identity, version, payload bound, reserved fields and checksum.
+- Each entry has a checksummed 64-byte header: magic, payload size, outcome kind,
+  index, term, previous-entry checksum, payload checksum and reserved fields.
+  A 16-byte completion footer repeats the header digest and completion magic.
+  Indexes start at one and are contiguous; positive terms never decrease.
+- One opaque outcome or transaction occupies one complete frame. Replay supplies
+  the complete payload only after header, chain, payload and footer validation.
+  This guarantees framing atomicity, not engine-level transaction application.
+  Payloads above the configured bound are refused; chunked transactions are not
+  implemented. The later codec must include mutations and retry results together.
+- One bounded buffer is allocated before opening/creating the file. Appending and
+  scanning allocate nothing. A configured file-size limit refuses growth rather
+  than discarding history. There is no retention or branch-truncation API yet.
+- Appending writes header, payload and footer before advancing the in-memory tail.
+  Only successful fsync advances the local durable position. Any write/sync failure
+  poisons the handle; close does not flush, and retry requires reopen/revalidation.
+- Recovery validates the whole retained prefix before returning a usable handle.
+  A physically short last header/body/footer is truncated at the entry boundary;
+  a fully present invalid checksum, identity, order or version is an error, even at
+  the tail. A short file header is an error, not a fresh database. Recovery fsyncs
+  the validated prefix before reporting local durability. The existing parent
+  directory is synced too; its ancestor directories must already be durable.
+- No local durability coordinate is a quorum commit mark. Persistent election
+  state, committed-prefix protection, authenticated transport, snapshots and
+  speculative rollback remain separate work. In particular no branch may be
+  truncated until its committed-prefix protection is persisted and reviewed.
+
+Before engine integration, define recovery for every point between journal
+append/fsync, local WAL append/fsync, pager publication and driver acknowledgment.
+The primitive alone is insufficient to make those two files one atomic protocol.
+
 ## 5. Elections and rollback: do not choose by convenience
 
 Raft is a candidate for a homogeneous set, not an approved answer. Its durable
@@ -134,11 +176,12 @@ entry, lag window, connection and waiting acknowledgment needs a bound.
 
 ## 7. Proposed order within P4
 
-1. Agree scope and acknowledgment/rollback semantics; complete the format and
-   failure-protocol review. Expand the reference corpus to transactions, retries,
+1. Scope is agreed: MultiforaDB nodes only. Finish acknowledgment/rollback and
+   integration failure-protocol review. Expand the reference to transactions, retries,
    change streams, majority reads, partitions and initial sync.
-2. Implement the retained logical journal with deterministic replay and crash
-   gates, without changing the current single-node advertisement.
+2. Journal framing and its crash gates are implemented in isolation. Next define
+   the resolved-outcome codec, persisted election state and protected commit prefix;
+   connect deterministic engine replay only after its two-file protocol is reviewed.
 3. Add authenticated peer transfer and snapshot/tail catch-up in an explicitly
    experimental fixed-primary mode. This is not automatic failover or complete P4.
 4. Add the chosen consensus/election and branch-repair protocol, persistent
