@@ -102,7 +102,8 @@ def main():
             check(script, version, via)
     check(script, '0.1.0-beta.1', 'tea', signed=False)
     for version in ('1', '1.2', '01.2.3', '1.2.3-beta.0', '1.2.3-beta.01',
-                    '1.2.3-beta', '1.2.3/unsafe', '1.2.3;unsafe'):
+                    '1.2.3-beta', '1.2.3/unsafe', '1.2.3;unsafe',
+                    '1.2.3\nunsafe', '1.2.3\n1.2.4'):
         result = subprocess.run(['sh', str(script), version],
                                 capture_output=True, text=True)
         assert result.returncode != 0 and 'is not X.Y.Z' in result.stderr, result.stderr

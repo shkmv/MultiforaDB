@@ -88,6 +88,11 @@ done
 [ -n "$version" ] || die "usage: tools/release.sh <version> [--dry-run] [--skip-tests]"
 
 # Limit release names to stable versions and numbered beta/rc candidates.
+case $version in
+    *[!0-9a-z.-]*|'')
+        die "version '$version' is not X.Y.Z, X.Y.Z-beta.N or X.Y.Z-rc.N"
+        ;;
+esac
 if ! printf '%s\n' "$version" | grep -Eq \
     '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(beta|rc)\.[1-9][0-9]*)?$'; then
     die "version '$version' is not X.Y.Z, X.Y.Z-beta.N or X.Y.Z-rc.N"
