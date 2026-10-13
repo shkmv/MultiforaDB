@@ -1,0 +1,29 @@
+Published: v0.1.0-beta.1, 2026-10-13
+Gitea release: 146, draft=false, prerelease=true, six assets.
+URL: https://git.codelab.vc/dev/MultiforaDB/releases/tag/v0.1.0-beta.1
+Source: 43cd4f75bf3f7886dcc3c89930f22289505eb8d7
+Signed tag object: f73042c05906b5c81607ba5e0fc0ccce1dd1b761
+Remote tag peeled to the exact source commit; local verify-tag PASS.
+Hosted CI 1935, job 2204: every step completed successfully, including SSH/GPG
+trust, release routing, fast/safe, build, C differential, driver e2e and crash.
+
+Production hardware SSH key fingerprint:
+SHA256:W+5CMY0kQkeS+ViIs4CjWgdBAcvkv2iFT+eXOUxhqE0 (ED25519-SK).
+Manifest signature namespace/principal: multiforadb-release.
+The key is supplied independently; it is not fetched from the release host.
+
+Published SHA256SUMS:
+64d225bc332679bab338f38d2a9506d960a4f18e9ee93c45a58ea5cf883423f4  linux-aarch64
+7a8f22ae0808a6d8ce5f3a5a78762b3d8feee968a772a721199fdf052a861c37  linux-x86_64
+2ee6460bf642dd8dd0c5e7af186a88776824e16ef93e8c4d8a45b596c7418ff2  macos-aarch64
+2cda759b82f6b8d081caa243d7839af6b9d92ea0ebeaf13597e695bbd1746bbf  macos-x86_64
+
+All six files downloaded through authenticated tea API from the Gitea draft.
+Manifest/signature byte-identical to the signed source files; all four archive
+hashes passed. Real installer against downloaded Linux x86_64 archive: SSH
+signature, checksum, version and activation PASS. Temporary prefix and loopback
+test endpoint only; shell PATH, host trust store and user keyring untouched.
+Draft published only after those checks, retaining all six asset IDs (199-204).
+
+Repository stays private. Foreign runtime execution, an installed named system
+service, long-term field operation and multi-node replication are not claimed.

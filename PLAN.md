@@ -7,6 +7,13 @@ single source of truth for the project's direction; every milestone starts
 by re-reading it. It is intentionally self-contained so work can continue
 across sessions/agents without this planning conversation's context.
 
+**v0.1.0-beta.1 was published on 2026-10-13** for controlled embedded/single-node
+testing. Its SSH-signed tag points to `43cd4f7`; hosted CI 1935 passed. Four
+archives, their manifest and hardware SSH signature were downloaded from Gitea,
+verified, and the Linux archive installed in a temporary prefix. This is a
+prerelease in the existing private repository; stable v0.1.0 and P4 replication
+remain open. Evidence: `tests/e2e/results/beta-release-20261013.txt`.
+
 The current engine is documented in [README.md](README.md); the completed
 performance work (B+tree, ordered `_id` index, compressed log, byte
 storage, decomposed locks) is written up in [ROADMAP.md](ROADMAP.md).
@@ -959,13 +966,13 @@ verification was revisited on 2026-10-13:
   recovery. Run 1894 exposed an eager `Group.async` dependency deadlock on the
   unit runner; the concurrency tests now require `Group.concurrent` and test
   with an async pool limit of zero. This closes the hosted-CI verification item.
-- **Signing** has its mechanism: `release.sh` signs and refuses to publish
-  unsigned without `--unsigned`; `install.sh` verifies when a public key is
-  configured and says so plainly when it is not. What it does not have is a
-  key, and it deliberately does not ship one — a public key baked into a script
-  the release host serves proves nothing against a compromised release host, so
-  the key comes from the environment and getting it by another route is the
-  operator's job.
+- **Signing is exercised for beta**: the human selected the existing hardware
+  SSH key. The tag and `SHA256SUMS` are signed, with the manifest bound to the
+  `multiforadb-release` namespace. `install.sh` accepts one independently
+  configured SSH public key and refuses a missing signature/verifier, another
+  signer, another namespace or tampering. Minisign and GPG remain available.
+  A public key served by the release host is not an independent trust anchor;
+  obtaining it by another route remains the operator's job.
 
 - **The repository is now private**, confirmed through authenticated Gitea API
   access. Anonymous repository/release API requests return 404. The installer
