@@ -1,0 +1,28 @@
+Beta candidate preparation: 0.1.0-beta.1, 2026-10-13
+Baseline: 2d10de98739bece07b4dc4ca1e5f5e97bdb29303
+Toolchain: mise Zig 0.17.0. Only server version and release/harness code changed.
+
+Native build and --version: multiforadb 0.1.0-beta.1, PASS.
+Fast/safe: 359 pass, 1 architecture skip, 0 fail; 11/11 build steps each.
+Authorization: 522/522 + 21 standalone observations, PASS.
+Replica security: 27 reference matches + 4 documented stricter outcomes, PASS.
+Grant persistence: 10 checks, PASS. Limits: 65/65, PASS before/after harness fix.
+Source formatting and diff whitespace: PASS.
+
+Release routing gate exercises the actual script with isolated compiler,
+signing and forge doubles (not cryptographic verification): beta/rc/stable,
+both tea/API paths, six attachments, supplied notes, invalid versions, and
+missing signing key preventing tag/push. PASS.
+Mutation: disable prerelease classification -> beta is marked stable -> FAIL.
+
+Hosted CI 1930, job 2199: fast/safe/build/C API differential, lifecycle 72,
+cursors 88 and auth 29 passed. Limits: 64 pass / 1 fail, lost remedy text.
+The startup harness resolved on exit before stderr closed; now it resolves
+on close and reaps timed-out children before cleaning their database files.
+Deterministic startup gate: delayed stderr after parent exit, and timeout/reap:
+2/2 PASS. Mutation close -> exit: FAIL with empty stderr, reproducing the CI symptom.
+Updated workflow runs both release routing and startup regression gates.
+
+No beta tag/release published at this point. Production signing key choice is
+pending; the disposable signing fixture is never a production release key.
+Archive preparation and a fresh hosted CI result remain separate release gates.

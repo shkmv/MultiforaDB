@@ -13,10 +13,14 @@ features this engine does not implement, and `buildInfo` answers it.
 
 ## [Unreleased]
 
-Work toward v0.1.0, the first version intended to be deployed. PLAN §3 records
-what the bar is and what it contains.
+## [0.1.0-beta.1] — 2026-10-13
+
+First beta candidate for controlled embedded and single-node deployments.
+This is a prerelease; PLAN §3 records the deployment bar and remaining checks.
 
 ### Changed
+- Support numbered beta/rc versions in release packaging and mark them as
+  prereleases in Gitea through both tea and the API. Allow supplied release notes.
 - Bind GPG release verification to the configured key's fingerprint; refuse
   valid signatures from other keys in the local keyring. CI exercises signing
   subkeys, a foreign signer and manifest tampering in an isolated keyring.
@@ -33,6 +37,9 @@ what the bar is and what it contains.
   Zig 0.16 toolchain and optimization mode.
 
 ### Fixed
+- Wait for startup-process stdio to close before judging refusal diagnostics;
+  reap timed-out children before cleaning their database files. This fixes a
+  CI race that lost the startup remedy text after a successful refusal.
 - Decode SCRAM username escapes, reject a nonexistent decoy account, and retain
   the principal independently of subsequent authentication exchanges.
 - Prepare user-table memory before WAL publication, publish/drop without a

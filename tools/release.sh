@@ -3,6 +3,7 @@
 # Build MultiforaDB for every shipped target and publish a Gitea release.
 #
 #   tools/release.sh 0.1.0 [--dry-run] [--skip-tests] [--via tea|api]
+#   tools/release.sh 0.1.0-beta.1 --notes-file docs/releases/v0.1.0-beta.1.md
 #
 # Zig cross-compiles the whole matrix from one host with no sysroot and no
 # emulation, and build.zig.zon has no dependencies, so a release is four
@@ -49,12 +50,19 @@ dry_run=0
 skip_tests=0
 sign=yes
 publish_with=auto
+prerelease=false
+notes_file=''
 
 while [ $# -gt 0 ]; do
     case $1 in
         --dry-run) dry_run=1 ;;
         --skip-tests) skip_tests=1 ;;
         --unsigned) sign=no ;;
+        --notes-file)
+            [ $# -ge 2 ] || die "--notes-file needs a path"
+            notes_file=$2
+            shift
+            ;;
         --via)
             [ $# -ge 2 ] || die "--via needs a value (tea or api)"
             publish_with=$2
@@ -79,11 +87,18 @@ done
 
 [ -n "$version" ] || die "usage: tools/release.sh <version> [--dry-run] [--skip-tests]"
 
-# A version is what goes into an asset name, a tag and a URL. Reject anything
-# that would need quoting in any of the three.
+# Limit release names to stable versions and numbered beta/rc candidates.
+if ! printf '%s\n' "$version" | grep -Eq \
+    '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(beta|rc)\.[1-9][0-9]*)?$'; then
+    die "version '$version' is not X.Y.Z, X.Y.Z-beta.N or X.Y.Z-rc.N"
+fi
 case $version in
-    *[!0-9.]*|''|.*|*.) die "version '$version' is not X.Y.Z" ;;
+    *-beta.*|*-rc.*) prerelease=true ;;
 esac
+if [ -n "$notes_file" ]; then
+    [ -f "$notes_file" ] || die "release notes file '$notes_file' is unavailable"
+    notes_file="$(cd "$(dirname "$notes_file")" && pwd)/$(basename "$notes_file")"
+fi
 
 root=$(git rev-parse --show-toplevel) || die "not a git repository"
 cd "$root"
@@ -290,6 +305,9 @@ notes="$stage/RELEASE_NOTES.md"
     fi
     printf 'Windows has no build: the storage layer requires mmap. Use WSL2.\n'
 } > "$notes"
+if [ -n "$notes_file" ]; then
+    cp "$notes_file" "$notes"
+fi
 
 note "creating release v$version"
 
@@ -298,6 +316,9 @@ if [ "$publish_via" = tea ]; then
     # to the tag just pushed and uploads every asset in one call.
     set -- --repo "$owner/$repo" --tag "v$version" --title "v$version" \
         --note-file "$notes"
+    if [ "$prerelease" = true ]; then
+        set -- "$@" --prerelease
+    fi
     for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc; do
         [ -f "$asset" ] || continue
         set -- "$@" --asset "$asset"
@@ -308,11 +329,14 @@ else
     # The body is the only field carrying free text; escape it into one JSON
     # string literal.
     escaped_body=$(sed 's/\\/\\\\/g; s/"/\\"/g' "$notes" | awk '{printf "%s\\n", $0}')
+    request="$stage/RELEASE_REQUEST.json"
+    printf '{"tag_name":"v%s","name":"v%s","body":"%s","draft":false,"prerelease":%s}\n' \
+        "$version" "$version" "$escaped_body" "$prerelease" > "$request"
 
     release_json=$(curl -fsS -X POST "$api/releases" \
         -H "Authorization: token $GITEA_TOKEN" \
         -H 'Content-Type: application/json' \
-        -d "{\"tag_name\":\"v$version\",\"name\":\"v$version\",\"body\":\"$escaped_body\",\"draft\":false,\"prerelease\":false}") \
+        -d "@$request") \
         || die "could not create the release (the tag was pushed; delete it or re-run against the existing release)"
 
     release_id=$(printf '%s' "$release_json" \

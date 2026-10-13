@@ -20,9 +20,11 @@ const os = require('os');
 const net = require('net');
 const { spawn } = require('child_process');
 const { MongoClient } = require(path.join(__dirname, 'node_modules', 'mongodb'));
+const { start_exits } = require('./startup');
 
 const PORT = parseInt(process.env.LIMITS_PORT || '27042', 10);
 const BIN = path.join(__dirname, '..', '..', 'zig-out', 'bin', 'multiforadb');
+const startExits = (args) => start_exits(BIN, args);
 const CAP = 4;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -431,27 +433,6 @@ function open(port) {
     // combination is refused at startup instead. All four cases, because only
     // testing the refusal would pass against a server that refuses to start at
     // all.
-    function startExits(args) {
-        return new Promise((resolve) => {
-            const d = fs.mkdtempSync(path.join(os.tmpdir(), 'limits-start-'));
-            const p = spawn(BIN, ['--db', path.join(d, 's.log'), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-            let out = '';
-            p.stdout.on('data', (b) => { out += b; });
-            p.stderr.on('data', (b) => { out += b; });
-            let done = false;
-            const finish = (code) => {
-                if (done) return;
-                done = true;
-                try { p.kill('SIGKILL'); } catch (_) {}
-                fs.rmSync(d, { recursive: true, force: true });
-                resolve({ code, out });
-            };
-            p.on('exit', (c) => finish(c));
-            // Still alive after a moment means it started.
-            setTimeout(() => finish('running'), 1500);
-        });
-    }
-
     const base = PORT + 200;
     const refused = await startExits(['--port', String(base), '--bind', '0.0.0.0', '--auth']);
     ok('--auth with no users refuses a network bind', refused.code === 1);
