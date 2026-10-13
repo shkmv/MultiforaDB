@@ -64,8 +64,12 @@ async function codeOf(f) {
 
     // The first user may be created on an empty table -- otherwise there is no way
     // to create one and the server is a brick -- and only the first.
+    ok('bootstrap refuses a user without admin privileges', (await codeOf(() =>
+        anon.db('admin').command({ createUser: 'bad_role', pwd: 'secret', roles: [] }))) === 2);
+    ok('unsupported password normalization does not consume bootstrap', (await codeOf(() =>
+        anon.db('admin').command({ createUser: 'bad_password', pwd: '\uff11', roles: ['root'] }))) === 2);
     ok('first createUser allowed', (await codeOf(() =>
-        anon.db('admin').command({ createUser: 'alice', pwd: 'secret', roles: [] }))) === null);
+        anon.db('admin').command({ createUser: 'alice', pwd: 'secret', roles: ['root'] }))) === null);
     ok('second createUser refused', (await codeOf(() =>
         anon.db('admin').command({ createUser: 'carol', pwd: 'x', roles: [] }))) === 13);
     await anon.close();
@@ -79,9 +83,9 @@ async function codeOf(f) {
     ok('usersInfo lists the user', info.users.some((u) => u._id === 'admin.alice'));
     ok('usersInfo hides credentials', info.users.every((u) => u.credentials === undefined));
 
-    // Roles are refused rather than stored and ignored.
-    const roleCode = await codeOf(() => c.db('admin').command({ createUser: 'bob', pwd: 'x', roles: ['root'] }));
-    ok('roles refused', roleCode === 2, `got ${roleCode}`);
+    // Unsupported built-ins remain a refusal, rather than an ignored grant.
+    const roleCode = await codeOf(() => c.db('admin').command({ createUser: 'bob', pwd: 'x', roles: ['readAnyDatabase'] }));
+    ok('unsupported roles refused', roleCode === 31, `got ${roleCode}`);
 
     // An explicit mechanism the server does not offer.
     const mechCode = await codeOf(() => c.db('admin').command({

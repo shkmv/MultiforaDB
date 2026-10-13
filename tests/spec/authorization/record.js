@@ -50,6 +50,7 @@ async function main() {
     const expected = verify
         ? JSON.parse(fs.readFileSync(path.join(__dirname, 'commands.json'))) : null;
     let checked = 0;
+    const failures = [];
     try {
         const build = await admin.db('admin').command({ buildInfo: 1 });
         const hello = await admin.db('admin').command({ hello: 1 });
@@ -62,7 +63,7 @@ async function main() {
             const grants = role === 'none'
                 ? [] : [{ role, db: role === 'root' ? 'admin' : corpus.db }];
             await admin.db('admin').command({ createUser: name, pwd: password, roles: grants });
-            if (role !== 'none') {
+            if (role !== 'none' && !verify) {
                 const info = await admin.db(role === 'root' ? 'admin' : corpus.db).command({
                     rolesInfo: role, showPrivileges: true, showBuiltinRoles: true,
                 });
@@ -81,7 +82,10 @@ async function main() {
                         const saved = expected.cases.find((item) =>
                             item.role === role && item.name === test.name);
                         assert.ok(saved, `missing expectation: ${role} ${test.name}`);
-                        assert.deepEqual(actual, saved.expected, `${role} ${test.name}`);
+                        try { assert.deepEqual(actual, saved.expected); }
+                        catch {
+                            failures.push({ role, name: test.name, expected: saved.expected, actual });
+                        }
                         checked += 1;
                     } else {
                         output.cases.push({ role, ...test, expected: actual });
@@ -92,7 +96,10 @@ async function main() {
         }
         if (verify) {
             assert.equal(checked, expected.cases.length, 'every recorded case must run');
-            console.log(`${checked}/${checked} cases passed\nAUTHORIZATION_OK`);
+            for (const failure of failures) console.error(JSON.stringify(failure));
+            console.log(`${checked - failures.length}/${checked} cases passed`);
+            assert.equal(failures.length, 0, 'authorization matrix mismatches');
+            console.log('AUTHORIZATION_OK');
         } else {
             fs.writeFileSync(
                 path.join(__dirname, 'commands.json'), JSON.stringify(output, null, 2) + '\n',

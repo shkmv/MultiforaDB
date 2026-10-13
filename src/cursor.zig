@@ -33,6 +33,7 @@
 //! can reach either one by keeping a cursor open across maintenance.
 
 const std = @import("std");
+const authz_command = @import("authz_command.zig");
 const bson = @import("bson.zig");
 const index = @import("index.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
@@ -235,6 +236,8 @@ pub const Stream = struct {
 pub const Cursor = struct {
     /// Positive and never 0: `id: 0` is "no cursor" on the wire.
     id: i64,
+    owner: [32]u8 = @splat(0),
+    requirements: []const authz_command.Requirement = &.{},
     ns_db_buf: [ns_db_max]u8 = undefined,
     ns_db_len: u8 = 0,
     ns_coll_buf: [ns_coll_max]u8 = undefined,
@@ -290,6 +293,8 @@ pub const Cursor = struct {
 /// `open` cannot be called with an argument silently in the wrong position.
 pub const OpenSpec = struct {
     ns: Ns,
+    owner: [32]u8 = @splat(0),
+    requirements: []const authz_command.Requirement = &.{},
     layout_epoch: u64,
     filter_bytes: []const u8 = &.{},
     proj_bytes: []const u8 = &.{},
@@ -314,6 +319,7 @@ pub const OpenError = error{
 
 pub const PinError = error{
     CursorNotFound,
+    CursorOwnerMismatch,
     /// The id exists but belongs to another namespace. Distinct from
     /// `CursorNotFound` because mongod answers this with `Unauthorized` (13),
     /// not 43, and leaves the cursor alive -- the request is wrong, not the
@@ -449,6 +455,8 @@ pub const Store = struct {
         errdefer self.gpa.destroy(c);
         c.* = .{
             .id = self.mint(slot),
+            .owner = spec.owner,
+            .requirements = spec.requirements,
             .layout_epoch = spec.layout_epoch,
             .filter_bytes = spec.filter_bytes,
             .proj_bytes = spec.proj_bytes,
@@ -523,6 +531,17 @@ pub const Store = struct {
     /// index while holding the second collection's lock. A mismatch leaves the
     /// cursor alive -- it is the request that is wrong, not the cursor.
     pub fn pin(self: *Store, io: std.Io, id: i64, ns: Ns, now_ms: i64) PinError!*Cursor {
+        return self.pin_owned(io, id, ns, now_ms, null);
+    }
+
+    pub fn pin_owned(
+        self: *Store,
+        io: std.Io,
+        id: i64,
+        ns: Ns,
+        now_ms: i64,
+        owner: ?[32]u8,
+    ) PinError!*Cursor {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         if (id <= 0) return error.CursorNotFound;
@@ -532,6 +551,9 @@ pub const Store = struct {
         // Compare the whole id, not just the slot: this is what makes a
         // recycled slot reject its predecessor's id.
         if (c.id != id) return error.CursorNotFound;
+        if (owner) |uid| {
+            if (!std.mem.eql(u8, &uid, &c.owner)) return error.CursorOwnerMismatch;
+        }
         if (self.expired(c, now_ms)) {
             self.destroy(slot);
             return error.CursorNotFound;
@@ -585,6 +607,10 @@ pub const Store = struct {
     /// the client's intent is satisfied, and the in-flight request frees it on
     /// release. Storage is never freed under a running request.
     pub fn kill(self: *Store, io: std.Io, id: i64, ns: Ns) KillOutcome {
+        return self.kill_owned(io, id, ns, null);
+    }
+
+    pub fn kill_owned(self: *Store, io: std.Io, id: i64, ns: Ns, owner: ?[32]u8) KillOutcome {
         self.mutex.lock(io) catch return .not_found;
         defer self.mutex.unlock(io);
         if (id <= 0) return .not_found;
@@ -592,12 +618,83 @@ pub const Store = struct {
         if (slot >= self.slots.len) return .not_found;
         const c = self.slots[slot] orelse return .not_found;
         if (c.id != id or !c.ns_matches(ns)) return .not_found;
+        if (owner) |uid| {
+            if (!std.mem.eql(u8, &uid, &c.owner)) return .not_found;
+        }
         if (c.pinned) {
             c.kill_requested = true;
             return .killed;
         }
         self.destroy(slot);
         return .killed;
+    }
+
+    /// Validate the entire killCursors batch before marking or freeing any id.
+    pub fn may_kill(self: *Store, io: std.Io, id: i64, owner: [32]u8) bool {
+        self.mutex.lock(io) catch return false;
+        defer self.mutex.unlock(io);
+        if (id <= 0) return true;
+        const slot = slot_of(id);
+        if (slot >= self.slots.len) return true;
+        const c = self.slots[slot] orelse return true;
+        if (c.id != id) return true;
+        return std.mem.eql(u8, &owner, &c.owner);
+    }
+
+    /// Preflight before dispatch checks out a transaction/session. Pin repeats
+    /// the owner check after locking; a recycled id cannot adopt another cursor.
+    pub fn authorized(
+        self: *Store,
+        io: std.Io,
+        id: i64,
+        ns: Ns,
+        owner: [32]u8,
+        grants: *const @import("authz.zig").Grants,
+    ) bool {
+        self.mutex.lock(io) catch return false;
+        defer self.mutex.unlock(io);
+        if (id <= 0) return true;
+        const slot = slot_of(id);
+        if (slot >= self.slots.len) return true;
+        const c = self.slots[slot] orelse return true;
+        if (c.id != id) return true;
+        if (!std.mem.eql(u8, &owner, &c.owner) or !c.ns_matches(ns)) return false;
+        for (c.requirements) |required| {
+            if (!grants.allows(required.action, required.db, required.coll)) return false;
+        }
+        return true;
+    }
+
+    pub fn copy_permissions(
+        self: *Store,
+        io: std.Io,
+        id: i64,
+        out: *[128]@import("authz.zig").Required,
+    ) !usize {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (id <= 0) return 0;
+        const slot = slot_of(id);
+        if (slot >= self.slots.len) return 0;
+        const c = self.slots[slot] orelse return 0;
+        if (c.id != id) return 0;
+        var count: usize = 0;
+        for (c.requirements) |entry| {
+            const required = try @import("authz.zig").Required.init(
+                entry.action,
+                entry.db,
+                entry.coll,
+            );
+            var duplicate = false;
+            for (out[0..count]) |*old| if (old.equal(&required)) {
+                duplicate = true;
+            };
+            if (duplicate) continue;
+            if (count == out.len) return error.PermissionLimit;
+            out[count] = required;
+            count += 1;
+        }
+        return count;
     }
 
     /// Kill every cursor on a namespace. Called when the collection or its
@@ -774,6 +871,32 @@ test "cursor ids are positive, address their slot, and never repeat" {
     for (seen, 0..) |a, i| {
         for (seen[i + 1 ..]) |b| try testing.expect(a != b);
     }
+}
+
+test "cursor ownership rejects another user without extending or consuming it" {
+    var ts = try TestStore.init(2, default_idle_timeout_ms);
+    defer ts.deinit();
+    const ns: Ns = .{ .db = "t", .coll = "c" };
+    const owner: [32]u8 = @splat(1);
+    const other: [32]u8 = @splat(2);
+    const arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const id = try ts.store.open(ts.io(), 0, arena, .{
+        .ns = ns,
+        .owner = owner,
+        .layout_epoch = 0,
+        .source = .{ .buffered = .{ .docs = &.{} } },
+    });
+    try testing.expectError(
+        error.CursorOwnerMismatch,
+        ts.store.pin_owned(ts.io(), id, ns, 1, other),
+    );
+    try testing.expect(!ts.store.may_kill(ts.io(), id, other));
+    try testing.expectEqual(KillOutcome.not_found, ts.store.kill_owned(ts.io(), id, ns, other));
+    const pinned = try ts.store.pin_owned(ts.io(), id, ns, 2, owner);
+    try testing.expectEqual(@as(i64, 2), pinned.last_use_ms);
+    ts.store.release(ts.io(), pinned, 3, false);
+    try testing.expect(ts.store.may_kill(ts.io(), id, owner));
+    try testing.expectEqual(KillOutcome.killed, ts.store.kill_owned(ts.io(), id, ns, owner));
 }
 
 test "a recycled slot rejects the id it used to hold" {

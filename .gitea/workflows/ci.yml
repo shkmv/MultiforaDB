@@ -82,6 +82,9 @@ jobs:
           node tests/e2e/e2e7.js
           node tests/e2e/auth.js
           node tests/e2e/limits.js
+          node tests/spec/authorization/run.js
+          node tests/spec/authorization/run.js --security --replicaset
+          node tests/spec/authorization/persistence.js
 
       # The rest need a server on 27020, which is what the recipes in AGENTS.md
       # say too.

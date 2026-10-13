@@ -14,6 +14,8 @@ const cursor = @import("cursor.zig");
 const op_mod = @import("op.zig");
 const feed_mod = @import("feed.zig");
 const auth_mod = @import("auth.zig");
+const authz = @import("authz.zig");
+const authz_command = @import("authz_command.zig");
 const scram_mod = @import("scram.zig");
 const session = @import("session.zig");
 const clock = @import("clock.zig");
@@ -79,6 +81,9 @@ pub const Context = struct {
     /// authentication is scoped to.
     auth_required: bool = false,
     authenticated: bool = false,
+    principal: ?authz.Principal = null,
+    grants: authz.Grants = .{},
+    permission_msg: ?*const wire.Message = null,
     /// What this connection agreed to compress with in the handshake, if
     /// anything. Per connection, because that is what the negotiation is scoped
     /// to.
@@ -849,6 +854,7 @@ const command_table = [_]Command{
     .{ .name = "saslContinue", .kind = .none, .no_auth = true, .handler = cmd_sasl_continue },
     .{ .name = "logout", .kind = .none, .handler = cmd_logout },
     .{ .name = "createUser", .kind = .write, .handler = cmd_create_user },
+    .{ .name = "updateUser", .kind = .write, .handler = cmd_update_user },
     .{ .name = "dropUser", .kind = .write, .handler = cmd_drop_user },
     .{ .name = "usersInfo", .kind = .read, .handler = cmd_users_info },
     .{ .name = "buildInfo", .kind = .none, .handler = cmd_build_info },
@@ -1070,6 +1076,171 @@ fn op_kind_of(cmd: *const Command) op_mod.Kind {
     return .command;
 }
 
+/// Check before envelope/session checkout and engine locks. Re-read grants for
+/// every command: a pooled connection must not retain privileges after revocation.
+fn authorize_command(
+    ctx: *Context,
+    msg: *wire.Message,
+    reply: *wire.Reply,
+    cmd: *const Command,
+) !bool {
+    if (!ctx.auth_required or cmd.no_auth) return false;
+    if (!ctx.authenticated and std.mem.eql(u8, cmd.name, "createUser") and
+        ctx.client_is_loopback and ctx.engine.users.is_empty(ctx.io)) return false;
+    ctx.grants = .{};
+    const principal = ctx.principal orelse {
+        try unauthorized(reply);
+        return true;
+    };
+    const row = try ctx.engine.users.row(
+        ctx.io,
+        reply.arena_alloc(),
+        principal.db(),
+        principal.name(),
+    );
+    if (row) |user| {
+        if (std.mem.eql(u8, user.cred.stored(), &principal.stored_key)) {
+            ctx.grants = authz.Grants.decode(reply.arena_alloc(), user.roles) catch .{};
+            if (authz_command.allowed(&ctx.grants, msg, cmd.name) and
+                session_user_matches(ctx, msg) and cursor_authorized(ctx, msg, cmd.name))
+            {
+                return false;
+            }
+        }
+    }
+    try unauthorized(reply);
+    return true;
+}
+
+fn cursor_authorized(ctx: *Context, msg: *wire.Message, name: []const u8) bool {
+    const owner = ctx.principal.?.uid();
+    if (std.mem.eql(u8, name, "getMore")) {
+        const id = cursor_id_arg(msg.body.get(name)) orelse return true;
+        const ns: cursor.Ns = .{
+            .db = msg.db_name() orelse "",
+            .coll = str_arg(msg.body.get("collection")) orelse "",
+        };
+        return ctx.engine.cursors.authorized(ctx.io, id, ns, owner, &ctx.grants);
+    }
+    if (std.mem.eql(u8, name, "killCursors") and !ctx.grants.root()) {
+        const ids = msg.body.get("cursors") orelse return true;
+        if (ids != .array) return true;
+        for (ids.array) |value| {
+            const id = cursor_id_arg(value) orelse continue;
+            if (!ctx.engine.cursors.may_kill(ctx.io, id, owner)) return false;
+        }
+    }
+    return true;
+}
+
+fn session_user_matches(ctx: *Context, msg: *wire.Message) bool {
+    const principal = ctx.principal orelse return false;
+    const lsid = msg.body.get("lsid") orelse return true;
+    if (lsid != .doc) return true; // The envelope validator reports malformed ids.
+    const uid = bson.get_pair(lsid.doc, "uid") orelse return true;
+    if (uid != .binary or uid.binary.subtype != 0) return false;
+    const expected = principal.uid();
+    return std.mem.eql(u8, uid.binary.data, &expected);
+}
+
+/// Keep the 16-byte on-disk key while separating equal client UUIDs owned by
+/// different principals. The hash is stable across pooled sockets and restart.
+fn scoped_session_id(ctx: *Context, external_id: session.Id) session.Id {
+    if (!ctx.auth_required) return external_id;
+    const principal = ctx.principal.?;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("multiforadb/authenticated-session/v1");
+    const uid = principal.uid();
+    hash.update(&uid);
+    hash.update(&external_id);
+    const digest = hash.finalResult();
+    return digest[0..16].*;
+}
+
+fn transaction_authorized(ctx: *Context, s: *const session.Session) bool {
+    if (!ctx.auth_required) return true;
+    for (s.txn_permissions[0..s.txn_permission_count]) |*required| {
+        if (!ctx.grants.allows_required(required)) return false;
+    }
+    var writes = s.txn_iter();
+    while (writes.next()) |entry| {
+        const action: authz.Action = switch (entry.op) {
+            .insert => .insert,
+            .replace => .update,
+            .remove => .remove,
+            .create => .create,
+            .create_index => .index,
+        };
+        if (!ctx.grants.allows(action, entry.db, entry.coll)) return false;
+    }
+    var reads = s.read_iter();
+    while (reads.next()) |entry| {
+        if (!ctx.grants.allows(.find, entry.db, entry.coll)) return false;
+    }
+    return true;
+}
+
+fn record_transaction_permissions(
+    ctx: *Context,
+    msg: *wire.Message,
+    reply: *wire.Reply,
+    cmd: *const Command,
+) !bool {
+    if (!ctx.auth_required) return false;
+    const claim = ctx.txn orelse return false;
+    const arena = reply.arena_alloc();
+    if (std.mem.eql(u8, cmd.name, "getMore")) {
+        const id = cursor_id_arg(msg.body.get("getMore")) orelse return false;
+        var required: [128]authz.Required = undefined;
+        const count = ctx.engine.cursors.copy_permissions(ctx.io, id, &required) catch {
+            return transaction_permission_limit(ctx, reply);
+        };
+        for (required[0..count]) |entry| {
+            claim.session.txn_require(entry) catch return transaction_permission_limit(ctx, reply);
+        }
+    } else if (std.mem.eql(u8, cmd.name, "aggregate")) {
+        const required = try authz_command.cursor_requirements(arena, &ctx.grants, msg);
+        for (required) |entry| {
+            const predicate = try authz.Required.init(entry.action, entry.db, entry.coll);
+            claim.session.txn_require(predicate) catch {
+                return transaction_permission_limit(ctx, reply);
+            };
+        }
+    } else {
+        const remove = query.truthy(msg.body.get("remove") orelse .null);
+        const action = if (std.mem.eql(u8, cmd.name, "findAndModify"))
+            (if (remove) authz.Action.remove else .update)
+        else
+            authz_command.action_for(cmd.name) orelse return false;
+        const database = msg.db_name() orelse "";
+        const coll = str_arg(msg.body.get(cmd.name)) orelse "";
+        claim.session.txn_require(try authz.Required.init(action, database, coll)) catch {
+            return transaction_permission_limit(ctx, reply);
+        };
+    }
+    return false;
+}
+
+fn transaction_permission_limit(ctx: *Context, reply: *wire.Reply) !bool {
+    const s = ctx.txn.?.session;
+    s.txn_state = .aborted;
+    ctx.engine.sessions.txn_clear(ctx.io, s);
+    try reply.put_error(
+        292,
+        "ExceededMemoryLimit",
+        "transaction authorization requirements exceed 128 predicates",
+    );
+    return true;
+}
+
+fn unauthorized(reply: *wire.Reply) !void {
+    return reply.put_error(
+        @backingInt(ErrorCode.unauthorized),
+        "Unauthorized",
+        "Not authorized for this operation",
+    );
+}
+
 pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const name = msg.command_name();
     const cmd = if (command_index.get(name)) |i| &command_table[i] else {
@@ -1103,6 +1274,10 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // is what *sets* this, and clearing it further down -- where
     // `pending_write` is cleared, after the checks -- threw away the very flag
     // it had just raised.
+    const user_command = std.mem.eql(u8, cmd.name, "createUser") or
+        std.mem.eql(u8, cmd.name, "updateUser") or std.mem.eql(u8, cmd.name, "dropUser");
+    if (user_command) try ctx.engine.user_command_lock.lock(ctx.io);
+    defer if (user_command) ctx.engine.user_command_lock.unlock(ctx.io);
     ctx.write_concern_error = null;
     // Cleared here and not further down, for the same reason the write-concern
     // error is: the read-concern check below is what *sets* it, and clearing it
@@ -1140,6 +1315,16 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             return reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
         }
     }
+    if (try authorize_command(ctx, msg, reply, cmd)) return;
+    if (authz_command.catalog_refused(msg, cmd.name)) {
+        return reply.put_error(
+            115,
+            "CommandNotSupported",
+            "authentication-catalog collection access and pipelines exceeding 128 branches " ++
+                "are unsupported; use user commands for the authentication catalog",
+        );
+    }
+    ctx.permission_msg = if (ctx.auth_required) msg else null;
     // **Collation, refused unless it asks for what this server already does.**
     // It used to be accepted and ignored on every command: `{locale: "en_US",
     // strength: 2}` answered `ok` and compared bytes, so a client asking for
@@ -1290,7 +1475,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         std.fmt.bufPrint(&op_ns_buf, "{s}.{s}", .{ n.db, n.coll }) catch &op_ns_buf
     else
         msg.db_name() orelse "";
-    ctx.op_id = ctx.engine.ops.claim(
+    ctx.op_id = ctx.engine.ops.claim_owned(
         ctx.io,
         ctx.connection_id,
         cmd.name,
@@ -1298,6 +1483,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         op_ns,
         ctx.client_desc,
         std.Io.Timestamp.now(ctx.io, .real).toMilliseconds(),
+        if (ctx.principal) |principal| principal.uid() else @splat(0),
     ) orelse 0;
     defer {
         ctx.engine.ops.release(ctx.io, ctx.op_id);
@@ -1616,7 +1802,8 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         .int64 => |n| n,
         else => return false,
     };
-    const id = (try msg.lsid()) orelse return false;
+    const external_id = (try msg.lsid()) orelse return false;
+    const id = scoped_session_id(ctx, external_id);
     // **A server that does not call itself a set refuses the whole transaction
     // surface**, which is what a standalone mongod does -- measured, code 20 for
     // a retryable write and for `startTransaction` alike. This sentence has been
@@ -1631,7 +1818,7 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
     const claimed = ctx.engine.sessions.checkout(ctx.io, id, txn, now_ms(ctx)) catch |err| switch (err) {
         error.TransactionTooOld => {
             var uuid: [36]u8 = undefined;
-            write_uuid(&uuid, id);
+            write_uuid(&uuid, external_id);
             // mongod's sentence, with one thing left out on purpose. It names
             // the session as `<uuid> - <uid> -  - `, where the uid is a base64
             // SHA-256 of the credentials that own the session; on a server with
@@ -1675,7 +1862,10 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
     };
     if (in_txn) {
         ctx.txn = .{ .session = claimed, .number = txn };
-        if (!try transaction_step(ctx, msg, reply, cmd)) return false;
+        errdefer end_retry(ctx);
+        if (!try transaction_step(ctx, msg, reply, cmd)) {
+            if (!try record_transaction_permissions(ctx, msg, reply, cmd)) return false;
+        }
         // Dispatch's early `return` is not an error return, so its `errdefer
         // end_retry` does not run -- the same trap the namespace resolution
         // above this carries a paragraph about. A session left claimed is
@@ -1907,6 +2097,12 @@ fn transaction_step(
         switch (s.txn_state) {
             .open => {
                 if (committing) {
+                    if (!transaction_authorized(ctx, s)) {
+                        s.txn_state = .aborted;
+                        ctx.engine.sessions.txn_clear(ctx.io, s);
+                        try unauthorized(reply);
+                        return true;
+                    }
                     apply_transaction(ctx, s) catch |err| {
                         if (err == error.WriteConflict) {
                             // The transaction is dead, which is mongod's answer
@@ -2501,10 +2697,17 @@ fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
 
 fn cmd_get_parameter(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // mongosh probes featureCompatibilityVersion; respond per requested key.
-    const params = doc_arg(msg.body.get("getParameter")) orelse
-        return invalid_arg(reply, "getParameter requires a document");
-    if (bson.get_pair(params, "featureCompatibilityVersion") == null) {
+    if (msg.body.get("featureCompatibilityVersion") == null) {
         return invalid_arg(reply, "no option found to get");
+    }
+    for (msg.body.pairs) |pair| {
+        if (pair.key.len > 0 and pair.key[0] == '$') continue;
+        if (std.mem.eql(u8, pair.key, "getParameter") or
+            std.mem.eql(u8, pair.key, "featureCompatibilityVersion") or
+            std.mem.eql(u8, pair.key, "lsid") or
+            std.mem.eql(u8, pair.key, "maxTimeMS") or
+            std.mem.eql(u8, pair.key, "comment")) continue;
+        return invalid_arg(reply, "only featureCompatibilityVersion is supported");
     }
     const fcv = try reply.arena_alloc().alloc(bson.Pair, 1);
     fcv[0] = .{ .key = "version", .value = .{ .string = "4.4" } };
@@ -2614,6 +2817,10 @@ fn cmd_current_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const at_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
     var inprog: std.ArrayListUnmanaged(bson.Value) = .empty;
     for (rows.items) |row| {
+        if (ctx.auth_required and query.truthy(msg.body.get("$ownOps") orelse .null)) {
+            const owner = ctx.principal.?.uid();
+            if (!std.mem.eql(u8, &owner, &row.owner)) continue;
+        }
         const running_ms: i64 = at_ms -| row.started_ms;
         const ns_copy = try arena.dupe(u8, row.ns());
         const cmd_doc = try arena.alloc(bson.Pair, 1);
@@ -3626,10 +3833,35 @@ fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, rep
     return false;
 }
 
-fn cmd_connection_status(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+fn cmd_connection_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
+    if (!ctx.auth_required) {
+        ctx.grants = .{};
+        if (ctx.principal) |principal| {
+            const row = try ctx.engine.users.row(
+                ctx.io,
+                reply.arena_alloc(),
+                principal.db(),
+                principal.name(),
+            );
+            if (row) |user| {
+                ctx.grants = authz.Grants.decode(reply.arena_alloc(), user.roles) catch .{};
+            }
+        }
+    }
     const auth_info = try reply.arena_alloc().alloc(bson.Pair, 2);
-    auth_info[0] = .{ .key = "authenticatedUsers", .value = .{ .array = &.{} } };
-    auth_info[1] = .{ .key = "authenticatedUserRoles", .value = .{ .array = &.{} } };
+    var users: []const bson.Value = &.{};
+    if (ctx.principal) |principal| {
+        const value = try reply.arena_alloc().alloc(bson.Value, 1);
+        value[0] = .{ .doc = try bson.copy_pairs(reply.arena_alloc(), &.{
+            .{ .key = "user", .value = .{ .string = principal.name() } },
+            .{ .key = "db", .value = .{ .string = principal.db() } },
+        }) };
+        users = value;
+    }
+    auth_info[0] = .{ .key = "authenticatedUsers", .value = .{ .array = users } };
+    auth_info[1] = .{ .key = "authenticatedUserRoles", .value = .{
+        .array = try ctx.grants.values(reply.arena_alloc()),
+    } };
     try reply.put("authInfo", .{ .doc = auth_info });
     try reply.put_ok();
 }
@@ -3693,6 +3925,7 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     var entries: std.ArrayListUnmanaged(bson.Value) = .empty;
     var total: u64 = 0;
     for (names.items) |n| {
+        if (ctx.auth_required and !ctx.grants.database(n)) continue;
         // **`nameOnly` does not merely trim the output -- it changes what the
         // filter can see.** Measured: `{nameOnly: true, filter: {empty: false}}`
         // answers an empty list on mongod, because the entry being matched has
@@ -4360,42 +4593,28 @@ fn invalid_namespace_named(reply: *wire.Reply, which: []const u8, ns: []const u8
 // Authentication
 // ---------------------------------------------------------------------------
 
-/// `createUser`. Roles are **refused rather than stored and ignored**: this
-/// server authenticates and does not authorize, so a client that asks for a
-/// read-only user and is told `ok` has been told something false
-/// (`docs/M7_AUTH_DESIGN_REVIEW.md` §5).
+/// Normalize and persist grants only after all requested privileges are checked.
 fn cmd_create_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "createUser requires $db");
     const name = str_arg(msg.body.get("createUser")) orelse
         return wrong_type_dynamic(reply, "createUser.createUser", msg.body.get("createUser") orelse .null, "string");
     const pwd = str_arg(msg.body.get("pwd")) orelse
         return missing_required_field(reply, "createUser", "pwd");
-    if (msg.body.get("roles")) |roles| {
-        const empty = switch (roles) {
-            .array => |a| a.len == 0,
-            else => false,
-        };
-        if (!empty) {
-            return bad_value(
-                reply,
-                "this server authenticates but does not authorize: roles are refused rather " ++
-                    "than stored and ignored, because a read-only user that can write is a " ++
-                    "worse answer than a refusal. Pass 'roles: []'.",
-            );
-        }
+    if (name.len == 0 or name.len > authz.user_max or db_name.len == 0 or
+        db_name.len > authz.db_max or std.mem.indexOfScalar(u8, name, 0) != null or
+        std.mem.indexOfScalar(u8, db_name, 0) != null)
+    {
+        return bad_value(reply, "user and database names must fit the authentication bounds");
     }
-    // A fresh salt per user, from the same source the ObjectIds come from.
-    var salt: [scram_mod.max_salt]u8 = undefined;
-    ctx.io.random(salt[0..]);
-    const cred = scram_mod.derive(
-        .sha256,
-        name,
-        pwd,
-        salt[0..scram_mod.Mechanism.sha256.salt_len()],
-        scram_mod.Mechanism.sha256.default_iterations(),
-    ) catch return bad_value(reply, "the password could not be salted");
-
-    ctx.engine.create_user(db_name, name, cred, &.{}) catch |err| switch (err) {
+    const requested = msg.body.get("roles") orelse bson.Value{ .array = &.{} };
+    const grants = try parse_grants(reply, requested, db_name) orelse return;
+    if (ctx.auth_required and !ctx.authenticated and !grants.root()) {
+        return bad_value(reply, "the first user must have an explicit root role on admin");
+    }
+    if (try refuse_user_options(msg, reply)) return;
+    const cred = try derive_credential(ctx, reply, name, pwd) orelse return;
+    const roles = try grants.encode(reply.arena_alloc());
+    ctx.engine.create_user(db_name, name, cred, roles) catch |err| switch (err) {
         error.UserExists => return reply.put_error(
             @backingInt(ErrorCode.location_user_exists),
             "Location51003",
@@ -4405,6 +4624,110 @@ fn cmd_create_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void 
         else => return err,
     };
     try reply.put_ok();
+}
+
+fn parse_grants(reply: *wire.Reply, value: bson.Value, db_name: []const u8) !?authz.Grants {
+    return authz.Grants.parse(value, db_name) catch |err| {
+        if (err == error.UnsupportedRole) {
+            try reply.put_error(
+                31,
+                "RoleNotFound",
+                "only read, readWrite, dbAdmin, userAdmin and admin.root are supported",
+            );
+        } else {
+            try bad_value(
+                reply,
+                "roles must be a bounded array of role names or {role, db} grants",
+            );
+        }
+        return null;
+    };
+}
+
+fn derive_credential(
+    ctx: *Context,
+    reply: *wire.Reply,
+    name: []const u8,
+    pwd: []const u8,
+) !?scram_mod.Credential {
+    if (pwd.len == 0) {
+        try bad_value(reply, "password must not be empty");
+        return null;
+    }
+    for (pwd) |byte| {
+        if (byte < 0x20 or byte > 0x7e) {
+            try bad_value(
+                reply,
+                "passwords must use printable ASCII until Unicode SASLprep is implemented",
+            );
+            return null;
+        }
+    }
+    var salt: [scram_mod.max_salt]u8 = undefined;
+    ctx.io.random(&salt);
+    return scram_mod.derive(
+        .sha256,
+        name,
+        pwd,
+        salt[0..scram_mod.Mechanism.sha256.salt_len()],
+        scram_mod.Mechanism.sha256.default_iterations(),
+    ) catch {
+        try bad_value(reply, "the password could not be salted");
+        return null;
+    };
+}
+
+fn refuse_user_options(msg: *wire.Message, reply: *wire.Reply) !bool {
+    for ([_][]const u8{
+        "authenticationRestrictions", "mechanisms", "customData", "digestPassword",
+    }) |field| {
+        if (msg.body.get(field) != null) {
+            try bad_value(
+                reply,
+                "authentication restrictions, custom data and mechanism overrides are unsupported",
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
+fn cmd_update_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const db_name = msg.db_name() orelse return invalid_arg(reply, "updateUser requires $db");
+    const name = str_arg(msg.body.get("updateUser")) orelse {
+        return bad_value(reply, "updateUser requires a user name");
+    };
+    const row = try ctx.engine.users.row(ctx.io, reply.arena_alloc(), db_name, name) orelse {
+        return user_not_found(reply);
+    };
+    if (try refuse_user_options(msg, reply)) return;
+    var cred = row.cred;
+    if (msg.body.get("pwd")) |value| {
+        const pwd = str_arg(value) orelse return bad_value(reply, "pwd must be a string");
+        cred = try derive_credential(ctx, reply, name, pwd) orelse return;
+    }
+    var bytes = row.roles;
+    if (msg.body.get("roles")) |value| {
+        const old: authz.Grants = authz.Grants.decode(reply.arena_alloc(), row.roles) catch .{};
+        if (ctx.auth_required) for (old.entries[0..old.count]) |grant| {
+            if (!ctx.grants.allows(.grant_role, grant.db(), "")) return unauthorized(reply);
+        };
+        const grants = try parse_grants(reply, value, db_name) orelse return;
+        bytes = try grants.encode(reply.arena_alloc());
+    }
+    ctx.engine.update_user(db_name, name, cred, bytes) catch |err| switch (err) {
+        error.UserNotFound => return user_not_found(reply),
+        else => return err,
+    };
+    try reply.put_ok();
+}
+
+fn user_not_found(reply: *wire.Reply) !void {
+    return reply.put_error(
+        @backingInt(ErrorCode.user_not_found),
+        "UserNotFound",
+        "User not found",
+    );
 }
 
 fn cmd_drop_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
@@ -4424,6 +4747,20 @@ fn cmd_drop_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 /// because there is no reason for a wire protocol to carry a stored key.
 fn cmd_users_info(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "usersInfo requires $db");
+    if (int_value(msg.body.get("usersInfo")) != 1) {
+        return reply.put_error(
+            115,
+            "CommandNotSupported",
+            "only database-scoped usersInfo: 1 is supported",
+        );
+    }
+    if (query.truthy(msg.body.get("showPrivileges") orelse .null)) {
+        return reply.put_error(
+            115,
+            "CommandNotSupported",
+            "usersInfo showPrivileges is unsupported",
+        );
+    }
     const arena = reply.arena_alloc();
     var found: std.ArrayListUnmanaged(auth_mod.Table.Row) = .empty;
     try ctx.engine.users.list(ctx.io, arena, db_name, &found);
@@ -4433,7 +4770,8 @@ fn cmd_users_info(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         pairs[0] = .{ .key = "_id", .value = .{ .string = try std.fmt.allocPrint(arena, "{s}.{s}", .{ u.db, u.name }) } };
         pairs[1] = .{ .key = "user", .value = .{ .string = u.name } };
         pairs[2] = .{ .key = "db", .value = .{ .string = u.db } };
-        pairs[3] = .{ .key = "roles", .value = .{ .array = &.{} } };
+        const grants: authz.Grants = authz.Grants.decode(arena, u.roles) catch .{};
+        pairs[3] = .{ .key = "roles", .value = .{ .array = try grants.values(arena) } };
         values[i] = .{ .doc = pairs };
     }
     try reply.put("users", .{ .array = values });
@@ -4446,6 +4784,7 @@ fn cmd_users_info(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 /// nothing, and the proof fails at `saslContinue` like any other wrong proof.
 fn cmd_sasl_start(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "saslStart requires $db");
+    if (db_name.len == 0 or db_name.len > authz.db_max) return authentication_failed(reply);
     const mech = str_arg(msg.body.get("mechanism")) orelse
         return missing_required_field(reply, "saslStart", "mechanism");
     if (!std.mem.eql(u8, mech, "SCRAM-SHA-256")) {
@@ -4464,7 +4803,11 @@ fn cmd_sasl_start(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // The user name is inside the payload, so it is parsed before the table is
     // consulted -- and the table is consulted with a *decoy* on a miss.
     var conv: auth_mod.Conversation = .{ .id = 1 };
-    const probe = auth_mod.peek_user(payload) orelse return authentication_failed(reply);
+    const encoded = auth_mod.peek_user(payload) orelse return authentication_failed(reply);
+    var user_buf: [authz.user_max]u8 = undefined;
+    const probe = auth_mod.decode_user(encoded, &user_buf) catch {
+        return authentication_failed(reply);
+    };
     const cred = ctx.engine.users.credential(ctx.io, db_name, probe) orelse blk: {
         // A credential nothing can prove, derived so that a nonexistent user
         // costs what a real one does -- the timing and the sentence are the only
@@ -4516,6 +4859,19 @@ fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
     }
     var out: [256]u8 = undefined;
     const len = auth_mod.finish(&ctx.conversation, payload, &out) catch return authentication_failed(reply);
+    const current = ctx.engine.users.credential(
+        ctx.io,
+        ctx.conversation.db_name(),
+        ctx.conversation.user_name(),
+    ) orelse return authentication_failed(reply);
+    if (!std.mem.eql(u8, current.stored(), ctx.conversation.cred.stored())) {
+        return authentication_failed(reply);
+    }
+    ctx.principal = authz.Principal.init(
+        ctx.conversation.db_name(),
+        ctx.conversation.user_name(),
+        ctx.conversation.cred.stored(),
+    ) catch return authentication_failed(reply);
     ctx.authenticated = true;
     try reply.put("conversationId", .{ .int32 = ctx.conversation.id });
     try reply.put("done", .{ .bool = true });
@@ -4525,6 +4881,8 @@ fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
 
 fn cmd_logout(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     ctx.authenticated = false;
+    ctx.principal = null;
+    ctx.grants = .{};
     ctx.conversation = .{};
     try reply.put_ok();
 }
@@ -6790,6 +7148,38 @@ fn open_cursor(ctx: *Context, arena: std.heap.ArenaAllocator, spec: cursor.OpenS
     // snapshot is in force must keep it, and there are five places that open
     // one.
     var stamped = spec;
+    if (ctx.auth_required) {
+        stamped.owner = ctx.principal.?.uid();
+        if (ctx.permission_msg) |msg| {
+            if (msg.body.get("aggregate") != null) {
+                stamped.requirements = authz_command.cursor_requirements(
+                    owned.allocator(),
+                    &ctx.grants,
+                    msg,
+                ) catch {
+                    owned.deinit();
+                    return 0;
+                };
+            } else {
+                const required = owned.allocator().alloc(authz_command.Requirement, 1) catch {
+                    owned.deinit();
+                    return 0;
+                };
+                required[0] = .{
+                    .action = .find,
+                    .db = owned.allocator().dupe(u8, stamped.ns.db) catch {
+                        owned.deinit();
+                        return 0;
+                    },
+                    .coll = owned.allocator().dupe(u8, stamped.ns.coll) catch {
+                        owned.deinit();
+                        return 0;
+                    },
+                };
+                stamped.requirements = required;
+            }
+        }
+    }
     if (ctx.read_snapshot) |snap| stamped.snapshot = snap.seq;
     return ctx.engine.cursors.open(ctx.io, now_ms(ctx), owned, stamped) catch |err| switch (err) {
         // A namespace too long for the fixed buffers, a store whose every slot
@@ -9041,7 +9431,7 @@ fn write_stage_target(
     is_out: bool,
 ) !?struct { db: []const u8, coll: []const u8 } {
     var spec = v;
-    if (!is_out) {
+    if (!is_out and v != .string) {
         const d = doc_arg(v) orelse {
             // mongod's IDL parser answers for the whole stage document.
             try reply.put_error(
@@ -14302,7 +14692,9 @@ fn parse_get_more(reply: *wire.Reply, msg: *wire.Message) !?struct { id: i64, ba
 /// cursor's id and another collection's name would otherwise iterate the first
 /// collection's index while holding the second collection's lock.
 fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*cursor.Cursor {
-    return ctx.engine.cursors.pin(ctx.io, id, ns, now_ms(ctx)) catch |err| switch (err) {
+    const owner = if (ctx.auth_required) ctx.principal.?.uid() else null;
+    const result = ctx.engine.cursors.pin_owned(ctx.io, id, ns, now_ms(ctx), owner);
+    const pinned = result catch |err| switch (err) {
         error.CursorNotFound => {
             try cursor_not_found(reply, id);
             return null;
@@ -14327,6 +14719,10 @@ fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*curs
             try reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
             return null;
         },
+        error.CursorOwnerMismatch => {
+            try unauthorized(reply);
+            return null;
+        },
         error.CursorInUse => {
             const text = try std.fmt.allocPrint(
                 reply.arena_alloc(),
@@ -14338,6 +14734,14 @@ fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*curs
         },
         error.Canceled => return err,
     };
+    if (ctx.auth_required) for (pinned.requirements) |requirement| {
+        if (!ctx.grants.allows(requirement.action, requirement.db, requirement.coll)) {
+            ctx.engine.cursors.release(ctx.io, pinned, now_ms(ctx), false);
+            try unauthorized(reply);
+            return null;
+        }
+    };
+    return pinned;
 }
 
 fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
@@ -14483,6 +14887,13 @@ fn cmd_kill_cursors(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
         .array => |a| a,
         else => return bad_value(reply, "cursors must be an array"),
     };
+    if (ctx.auth_required and !ctx.grants.root()) {
+        const owner = ctx.principal.?.uid();
+        for (ids) |value| {
+            const id = cursor_id_arg(value) orelse continue;
+            if (!ctx.engine.cursors.may_kill(ctx.io, id, owner)) return unauthorized(reply);
+        }
+    }
 
     const arena = reply.arena_alloc();
     var killed: std.ArrayListUnmanaged(bson.Value) = .empty;
@@ -14496,7 +14907,8 @@ fn cmd_kill_cursors(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
         // A namespace mismatch reports not-found rather than erroring:
         // killCursors is best-effort by design, and the driver ignores its reply
         // entirely.
-        switch (ctx.engine.cursors.kill(ctx.io, id, ns)) {
+        const owner = if (ctx.auth_required and !ctx.grants.root()) ctx.principal.?.uid() else null;
+        switch (ctx.engine.cursors.kill_owned(ctx.io, id, ns, owner)) {
             .killed => try killed.append(arena, .{ .int64 = id }),
             .not_found => try not_found.append(arena, .{ .int64 = id }),
         }
@@ -15918,6 +16330,92 @@ fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_i
     };
 }
 
+test "authentication catalog queries are refused instead of answered empty" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var t = try TestDb.init(io);
+    defer t.deinit();
+    var ctx = t.ctx(io);
+    try testing.expectEqual(@as(?i32, null), try run_for_code_db(
+        &ctx,
+        "createUser",
+        .{ .string = "alice" },
+        &.{
+            .{ .key = "pwd", .value = .{ .string = "secret" } },
+            .{ .key = "roles", .value = .{ .array = &.{} } },
+        },
+        "admin",
+    ));
+    try testing.expectEqual(@as(usize, 1), ctx.engine.users.count(io));
+    try testing.expectEqual(@as(?i32, 115), try run_for_code_db(
+        &ctx,
+        "find",
+        .{ .string = "system.users" },
+        &.{},
+        "admin",
+    ));
+    const stages = [_]bson.Value{.{ .doc = &.{.{ .key = "$facet", .value = .{
+        .doc = &.{.{ .key = "hidden", .value = .{ .array = &.{.{ .doc = &.{
+            .{ .key = "$lookup", .value = .{ .doc = &.{
+                .{ .key = "from", .value = .{ .string = "system.roles" } },
+                .{ .key = "as", .value = .{ .string = "joined" } },
+            } } },
+        } }} } }},
+    } }} }};
+    try testing.expectEqual(@as(?i32, 115), try run_for_code_db(
+        &ctx,
+        "aggregate",
+        .{ .string = "c" },
+        &.{
+            .{ .key = "pipeline", .value = .{ .array = &stages } },
+            .{ .key = "cursor", .value = .{ .doc = &.{} } },
+        },
+        "admin",
+    ));
+    try testing.expectEqual(@as(?i32, null), try run_for_code_db(
+        &ctx,
+        "usersInfo",
+        .{ .int32 = 1 },
+        &.{},
+        "admin",
+    ));
+}
+
+test "authorization refuses writes before session checkout or catalog effects" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var t = try TestDb.init(io);
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cred = try scram_mod.derive(.sha256, "reader", "secret", "0123456789abcdef", 4096);
+    const grants = try authz.Grants.parse(.{ .array = &.{.{ .string = "read" }} }, "test");
+    try t.engine.create_user("admin", "reader", cred, try grants.encode(arena.allocator()));
+    var ctx = t.ctx(io);
+    ctx.auth_required = true;
+    ctx.authenticated = true;
+    ctx.principal = try authz.Principal.init("admin", "reader", cred.stored());
+    const uuid: [16]u8 = @splat(1);
+    const before = t.engine.seq;
+    const denied = try run_for_code(&ctx, "insert", .{ .string = "new" }, &.{
+        .{ .key = "documents", .value = .{ .array = &.{.{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+        } }} } },
+        .{ .key = "lsid", .value = .{ .doc = &.{
+            .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+        } } },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+    });
+    try testing.expectEqual(@as(?i32, 13), denied);
+    try testing.expectEqual(before, t.engine.seq);
+    try testing.expect(t.engine.get_collection("test", "new") == null);
+    try testing.expectEqual(@as(usize, 0), t.engine.sessions.map.count());
+    const allowed = try run_for_code(&ctx, "find", .{ .string = "new" }, &.{});
+    try testing.expectEqual(@as(?i32, null), allowed);
+}
+
 test "the first-user exception is loopback-only" {
     // **The half that was missing.** `--auth` with an empty user table has to
     // let *someone* create the first account or the server is a brick, and this
@@ -15959,7 +16457,7 @@ test "the first-user exception is loopback-only" {
         @as(?i32, null),
         try run_for_code_db(&local, "createUser", .{ .string = "u" }, &.{
             .{ .key = "pwd", .value = .{ .string = "p" } },
-            .{ .key = "roles", .value = .{ .array = &.{} } },
+            .{ .key = "roles", .value = .{ .array = &.{.{ .string = "root" }} } },
         }, "admin"),
     );
     try testing.expect(!t.engine.users.is_empty(io));
@@ -17241,7 +17739,7 @@ test "getParameter responds for featureCompatibilityVersion" {
     var fcv_doc = try testing.allocator.alloc(bson.Pair, 1);
     defer testing.allocator.free(fcv_doc);
     fcv_doc[0] = .{ .key = "featureCompatibilityVersion", .value = .{ .int32 = 1 } };
-    var msg = try parse_fake_msg("getParameter", .{ .doc = fcv_doc }, &.{});
+    var msg = try parse_fake_msg("getParameter", .{ .int32 = 1 }, fcv_doc);
     defer msg.deinit();
     try dispatch(&ctx, &msg, &reply);
     const fcv = bson.get_pair(reply.pairs.items, "featureCompatibilityVersion").?;
@@ -18503,6 +19001,7 @@ test "concurrent insert/find commands on a threaded Io" {
             var wgen = bson.ObjectIdGen.init(iow);
             var ctx = test_ctx(iow, eng, &wgen, fiber_id);
             while (true) {
+                try iow.checkCancel();
                 const id = id_counter.fetchAdd(1, .monotonic);
                 if (id > total_writes) return;
                 const docs = [_]bson.Value{.{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = id } }} }};
@@ -18526,6 +19025,7 @@ test "concurrent insert/find commands on a threaded Io" {
             var rgen = bson.ObjectIdGen.init(iow);
             var ctx = test_ctx(iow, eng, &rgen, fiber_id);
             while (pending.load(.acquire) > 0) {
+                try iow.checkCancel();
                 var msg = parse_fake_msg("count", .{ .string = "users" }, &.{}) catch return error.Canceled;
                 defer msg.deinit();
                 var reply = wire.Reply.init(testing.allocator);

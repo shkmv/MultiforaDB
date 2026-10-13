@@ -17,6 +17,11 @@ Work toward v0.1.0, the first version intended to be deployed. PLAN §3 records
 what the bar is and what it contains.
 
 ### Changed
+- Enforce P2 authorization with five built-ins, durable normalized grants,
+  `updateUser`, principal-owned cursor/session state and transaction privilege
+  rechecks, including empty reads. Legacy empty-role users receive no grants.
+  The local maintenance migration is in the authorization gate README.
+- Refuse unsupported Unicode password normalization before creating a user.
 - Migrate to Zig 0.17.0, pinned with mise. Build modes use `fast`, `safe`,
   `small`, and `debug`; CI, Docker, release builds, and the source installer
   use the same toolchain. `buildInfo.compilerInfo` reports the compiler that
@@ -25,6 +30,11 @@ what the bar is and what it contains.
   Zig 0.16 toolchain and optimization mode.
 
 ### Fixed
+- Decode SCRAM username escapes, reject a nonexistent decoy account, and retain
+  the principal independently of subsequent authentication exchanges.
+- Prepare user-table memory before WAL publication, publish/drop without a
+  cancellation point, replace users on replay and validate credential bounds.
+- Accept string `$merge` shorthand and the normal top-level getParameter shape.
 - Authentication users and their stored role bytes survive checkpoints and
   compaction. Previously the checkpoint truncated their only durable WAL
   records, so a clean restart could lose the entire user table. This prevents

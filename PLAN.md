@@ -733,7 +733,7 @@ there — the advertisement stands.*
 |---|---|---|---|
 | P0 | **The advertisement, decided** | **Answered: the advertisement stands, and everything it implies that a set of one can deliver is delivered rather than qualified.** See amendment A9 for the reasoning and for what the answer made obligatory — `replSetGetStatus`/`replSetGetConfig` implemented, `local.oplog.rs` refused instead of read as empty, and `--repl-set ""` gating the set-only surface the way a standalone mongod gates it. **The row is closed** | the decision, recorded as amendment A9 with the measurements behind it; the enforcement carried by a mutation-checked test |
 | P1 | **TLS** | **Deferred, with the deployment model documented in its place — see the v0.1.0 row below.** Two claims in this row's original text were wrong and are corrected there: "every credential crosses the wire in clear" (SCRAM sends a proof, not a password; `createUser`'s `pwd` is the one credential that does), and the gate's demand for channel binding (mongod offers no `SCRAM-SHA-256-PLUS` at all, so `src/auth.zig:232-237` refusing `p=` is already parity, not a gap). What remains true and is the reason the row stays open: every document and every query crosses in clear. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, and the same e2e matrix over TLS. The channel-binding clause is **struck**: it asked for a mechanism the reference does not implement |
-| P2 | **Authorization** | M7 built authentication and refused roles rather than storing ones it would not enforce, which was right and leaves the hole: any authenticated client can do anything. Needs a role model (built-in roles first: `read`, `readWrite`, `dbAdmin`, `userAdmin`, `root`), storage beside the user record, and a check in the dispatch — the one place that already sees every command and its namespace | a corpus recorded from mongod: each built-in role against each command, asserting the *code* a refused one answers (13 `Unauthorized`) and that a permitted one is unchanged |
+| P2 | **Authorization — done, 2026-10-13** | Five built-ins, durable normalized grants, updateUser, fail-closed dispatch, pipeline namespaces, principal-owned cursors/sessions and fresh transaction privilege checks including empty reads. Legacy empty grants are not promoted; local maintenance migration is documented. Unsupported roles and auth-catalog collection views are refused | tests/spec/authorization: 522/522 role/command/database outcomes from mongod 8.3.9; 21/21 standalone security observations; replica-set 27 reference matches + 4 intentional stricter revocation outcomes; 10 persistence checks; fast/safe, existing e2e/spec, mutation and A/B evidence in tests/e2e/results/authorization-20261013.txt |
 | P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator, and the tail has been counted and then closed family by family: **117 of mongod's 154 expression operators and 24 of its 39 stages**, up from 19 and 19 — the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`. §6 records what measuring settled in each, and it was not small: the arithmetic operators had been accumulating in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and **every `$expr` refusal inside a `$match` answered "internal error"**. What is left: `$graphLookup`, `$setWindowFields`, `$redact`, `$documents`, `$densify`/`$fill`, `$geoNear` (which wants geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names a single node has no meaning for | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern — `tests/spec/aggregate/` is **840 cases, 0 fail**, from 70 |
 | P4 | **Replication** | The largest row this plan has ever carried, and it is not a feature but an architecture: an oplog (which this engine does not have — its log is a WAL, and §6's change-stream review already established that a feed cannot be rebuilt from it), secondaries, initial sync, elections, read preference routing, and a write concern that can actually wait for `w: 2`. Everything M4.5 built — the cluster clock, retryable writes, transactions — was shaped for this and currently runs against a set of one | the upstream suites that need `configureFailPoint` and a real topology: 31 of the 35 retryable-write files, the transaction files that step down a primary, and a `--topology replicaset` runner |
 
@@ -939,18 +939,26 @@ person running it knows they are in it.
 
 ### What the v0.1.0 row still owes, and why each is not simply unwritten
 
-The operational pieces of the release bar are implemented; **P2 authorization
-is still open**. Deployment verification was revisited on 2026-10-12:
+The operational pieces and **P2 authorization are implemented**. Deployment
+verification was revisited on 2026-10-13:
 
 - **Docker is exercised on Linux x86_64**: 25 checks cover a fresh named volume,
   the non-root writer, clean drain, crash recovery, data and unique indexes.
   `/data` ownership and a build context containing local data/cache files were
   corrected. The systemd unit passes `systemd-analyze verify` with a staged
-  executable; the installed service lifecycle remains unverified. The launchd
-  plist passes `plutil -lint`.
+  executable. A disposable user service using the shipping hardening/limits
+  passed restart/checkpoint, SIGKILL recovery and clean stop; the exact named
+  system-account installation remains unverified. TLS termination through a
+  restricted HAProxy container passed trusted-CA SCRAM/CRUD and rejected an
+  untrusted connection. Stopped-file backup/restore retained data, indexes,
+  credentials and grants. The launchd plist passes `plutil -lint`.
 - **CI has a registered runner**: run 1873 executed commit `6bb1ee5` and failed
   downloading Zig, before running tests. Compiler downloads now have bounded
-  retries and caching; a successful hosted gate is still owed.
+  retries and caching. Run **1908**, commit `b276ade`, completed successfully:
+  fast/safe units, server build, C API differential, driver e2e and crash
+  recovery. Run 1894 exposed an eager `Group.async` dependency deadlock on the
+  unit runner; the concurrency tests now require `Group.concurrent` and test
+  with an async pool limit of zero. This closes the hosted-CI verification item.
 - **Signing** has its mechanism: `release.sh` signs and refuses to publish
   unsigned without `--unsigned`; `install.sh` verifies when a public key is
   configured and says so plainly when it is not. What it does not have is a
@@ -3588,7 +3596,7 @@ refuses and which the correlated form is written in, so this row sits behind the
     exactly what `drop`'s lock bug taught. What is open: whether roles are stored
     in the user's log record (M7's shape, and a format change) or in a catalog
     section, and what `usersInfo` shows of them.
-    **Proposal for human review, 2026-10-12, not yet implemented:**
+    **Design approved and implemented, 2026-10-13:**
     - Start with `read`, `readWrite`, `dbAdmin`, `userAdmin` on a named database
       and `root` on `admin`. Refuse custom roles and unsupported built-ins rather
       than storing a grant that does nothing. `userAdmin` includes the ability
@@ -3630,8 +3638,15 @@ refuses and which the correlated form is written in, so this row sits behind the
       `tests/spec/authorization/commands.json` from **mongod 8.3.9 standalone**.
       8.3.7 refuses to start on this host's kernel (SERVER-121912); 8.3.9 carries
       the corrected startup check. Existing 8.3.7 corpora are unchanged.
-      This measures the reference, not P2 completion: isolation and revocation
-      cases still need to be added, and MultiforaDB still refuses role grants.
+      P2 passes all 522 cases. Security adds 21 standalone and 31 replica-set
+      observations: 27 matches and 4 intentional differences when mongod commits
+      after all/partial revocation but this engine rechecks every predicate,
+      including empty reads, answers 13 and leaves the document absent. Fixed,
+      ephemeral predicates leave WAL/catalog framing unchanged. SCRAM escaping
+      and missing-account rejection are verified. Unicode SASLprep is deferred;
+      new/changed passwords outside printable ASCII are refused. Auth-catalog
+      collection views, arbitrary usersInfo selectors and privilege expansion
+      are explicit refusals.
   - **P3, `$expr`.** It is an expression evaluated *per document* inside a
     filter, and this server has an expression evaluator already — M2.5's. The
     question is whether the two paths share it or the filter grows its own, and

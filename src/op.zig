@@ -90,6 +90,7 @@ pub const Kind = enum {
 pub const Op = struct {
     /// The id a client sees and `killOp` takes. Zero means the slot is free.
     id: i32 = 0,
+    owner: [32]u8 = @splat(0),
     /// Which connection is running it, for `currentOp`'s `connectionId`.
     connection_id: u32 = 0,
     /// The command's name. A slice rather than a copy because every one of
@@ -120,6 +121,7 @@ pub const Op = struct {
 /// so the reply can be built without holding it.
 pub const Row = struct {
     id: i32,
+    owner: [32]u8,
     connection_id: u32,
     command: []const u8,
     kind: Kind,
@@ -188,6 +190,20 @@ pub const Registry = struct {
         client: []const u8,
         now_ms: i64,
     ) ?i32 {
+        return self.claim_owned(io, connection_id, command, kind, ns, client, now_ms, @splat(0));
+    }
+
+    pub fn claim_owned(
+        self: *Registry,
+        io: std.Io,
+        connection_id: u32,
+        command: []const u8,
+        kind: Kind,
+        ns: []const u8,
+        client: []const u8,
+        now_ms: i64,
+        owner: [32]u8,
+    ) ?i32 {
         self.mutex.lock(io) catch return null;
         defer self.mutex.unlock(io);
         for (self.slots, 0..) |*s, i| {
@@ -200,6 +216,7 @@ pub const Registry = struct {
             assert_msg(slot_of(id) == i, "an operation id must address its own slot");
             s.* = .{
                 .id = id,
+                .owner = owner,
                 .connection_id = connection_id,
                 .command = command,
                 .kind = kind,
@@ -272,6 +289,7 @@ pub const Registry = struct {
             if (s.id == 0) continue;
             try out.append(gpa, .{
                 .id = s.id,
+                .owner = s.owner,
                 .connection_id = s.connection_id,
                 .command = s.command,
                 .kind = s.kind,

@@ -43,9 +43,16 @@ nudge on priority, but they are already recorded — see `README.md`'s
   Until it lands, the supported deployment is TLS terminated by a gateway in
   front, with the server on loopback or a private network — the default bind is
   `127.0.0.1` for this reason.
-- **There is no authorization.** Authentication works (`--auth`,
-  SCRAM-SHA-256), but roles are refused rather than stored unenforced, so every
-  authenticated client can do everything. This is the P2 row.
+- **Authorization is limited to five built-in roles.** With `--auth`, `read`,
+  `readWrite`, `dbAdmin`, `userAdmin` are database-scoped and `root` is available
+  on `admin`. Unsupported/custom roles are refused; empty roles grant nothing.
+  Authentication is SCRAM-SHA-256. User/role changes take effect on existing
+  sockets, and pending commits recheck grants. `userAdmin` on `admin` can grant
+  `root`, as in MongoDB; reserve it for administrators.
+- **Unicode password normalization is unsupported.** Creating/changing a password
+  accepts nonempty printable ASCII and refuses other strings before storing a
+  credential. Existing credentials are retained. SCRAM escaping of comma/equal
+  in usernames is supported.
 - **A kill is cooperative, so a few things cannot be interrupted.** `killOp`
   sets a flag the operation notices at its next check. That reaches every loop
   that can run long, but not an operation blocked waiting for a lock, and not
@@ -53,7 +60,8 @@ nudge on priority, but they are already recorded — see `README.md`'s
 - **Authentication is off by default.** With `--auth` set and an empty user
   table, a client may create the first user without authenticating — otherwise
   there would be no way to create one. That exception is restricted to the
-  loopback interface, as mongod's is.
+  loopback interface, as mongod's is. The first user must have an explicit
+  `root` grant on `admin`, so bootstrap cannot leave an unusable empty-role user.
 - **SCRAM credential material is stored unencrypted in both the WAL and the
   checkpoint data file.** The server enforces no permissions on those files.
   Protect the data directory and backups with filesystem permissions.

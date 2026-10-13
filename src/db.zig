@@ -982,6 +982,9 @@ pub const Engine = struct {
     /// Taken before `catalog_lock`, so the order is checkpoint -> catalog ->
     /// collection, the same descent everything else makes.
     checkpoint_lock: std.Io.Mutex = .init,
+    /// Serialize wire user-management authorization, snapshot and replacement.
+    /// Taken before checkpoint_lock; checkpoint never takes this mutex.
+    user_command_lock: std.Io.Mutex = .init,
     /// The checkpoint's own page promise, for the catalog and free-list pages it
     /// writes. Separate from any collection's for the same reason those are
     /// separate from each other.
@@ -2171,8 +2174,19 @@ pub const Engine = struct {
         // A snapshot between them would omit a user while covering its record.
         try self.checkpoint_lock.lock(self.io);
         defer self.checkpoint_lock.unlock(self.io);
-        if (self.users.credential(self.io, db_name, name) != null) return error.UserExists;
-        if (self.users.count(self.io) >= auth_mod.max_users) return error.TooManyUsers;
+        var prepared = try self.users.prepare_add(self.io, db_name, name, cred, roles);
+        errdefer prepared.deinit();
+        try self.append_user_record(db_name, name, cred, roles);
+        self.users.publish_add(self.io, prepared);
+    }
+
+    fn append_user_record(
+        self: *Engine,
+        db_name: []const u8,
+        name: []const u8,
+        cred: scram_mod.Credential,
+        roles: []const u8,
+    ) !void {
         var rec: std.ArrayListUnmanaged(u8) = .empty;
         defer rec.deinit(self.gpa);
         try bson.write_doc(&[_]bson.Pair{
@@ -2183,7 +2197,25 @@ pub const Engine = struct {
             .{ .key = "roles", .value = .{ .binary = .{ .subtype = 0, .data = roles } } },
         }, self.gpa, &rec);
         try self.log_append(.user, db_name, name, rec.items);
-        try self.users.add(self.io, db_name, name, cred, roles);
+    }
+
+    /// Full replacement using the existing user WAL record. Prepare role bytes
+    /// before appending, then replace without allocation while excluding checkpoint.
+    pub fn update_user(
+        self: *Engine,
+        db_name: []const u8,
+        name: []const u8,
+        cred: scram_mod.Credential,
+        roles: []const u8,
+    ) !void {
+        try self.checkpoint_lock.lock(self.io);
+        defer self.checkpoint_lock.unlock(self.io);
+        if (self.users.credential(self.io, db_name, name) == null) return error.UserNotFound;
+        const owned = try self.gpa.dupe(u8, roles);
+        errdefer self.gpa.free(owned);
+        try self.append_user_record(db_name, name, cred, roles);
+        const replaced = self.users.replace_owned(self.io, db_name, name, cred, owned);
+        assert_msg(replaced, "a user vanished while checkpoint_lock excluded user mutation");
     }
 
     /// Drop a user. Logged as a record with an empty document, which is how the
@@ -4271,10 +4303,12 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
                 return;
             }
             var cred: scram_mod.Credential = .{ .mechanism = .sha256, .iterations = 15_000 };
-            cred.iterations = @intCast(switch (bson.get_pair(doc.pairs, "iterations") orelse return) {
+            const iterations = switch (bson.get_pair(doc.pairs, "iterations") orelse return) {
                 .int32 => |v| v,
                 else => return,
-            });
+            };
+            if (iterations <= 0) return;
+            cred.iterations = @intCast(iterations);
             const salt = switch (bson.get_pair(doc.pairs, "salt") orelse return) {
                 .binary => |b| b.data,
                 else => return,
@@ -4291,13 +4325,25 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
                 .binary => |b| b.data,
                 else => &.{},
             };
-            if (salt.len > scram_mod.max_salt or stored.len > scram_mod.max_key) return;
+            if (salt.len == 0 or salt.len > scram_mod.max_salt or
+                stored.len != 32 or server_key.len != 32) return;
             cred.salt_len = @intCast(salt.len);
             @memcpy(cred.salt[0..salt.len], salt);
             cred.key_len = @intCast(stored.len);
             @memcpy(cred.stored_key[0..stored.len], stored);
             @memcpy(cred.server_key[0..server_key.len], server_key);
-            self.users.add(self.io, record.db, record.coll, cred, roles) catch {};
+            if (self.users.credential(self.io, record.db, record.coll) != null) {
+                const owned = try self.gpa.dupe(u8, roles);
+                if (!self.users.replace_owned(self.io, record.db, record.coll, cred, owned)) {
+                    self.gpa.free(owned);
+                }
+            } else {
+                const added = self.users.add(self.io, record.db, record.coll, cred, roles);
+                added catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {},
+                };
+            }
             return;
         },
         storage.record_type_rename => {
@@ -4658,6 +4704,69 @@ test "a user survives a reopen, and a drop survives it too" {
         try std.testing.expectEqualSlices(u8, cred.salt_bytes(), back.salt_bytes());
         // And the dropped one stayed dropped.
         try std.testing.expect(engine.users.credential(io, "admin", "bob") == null);
+    }
+}
+
+test "user creation allocates before its WAL publication" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cred = try scram_mod.derive(.sha256, "alice", "secret", "0123456789abcdef", 4096);
+    for (0..6) |fail_at| {
+        var tmp = try TmpLog.init(gpa);
+        defer tmp.deinit(gpa);
+        var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
+        defer engine.deinit();
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+        engine.users.gpa = failing.allocator();
+        defer engine.users.gpa = gpa;
+        const before = engine.seq;
+        if (engine.create_user("admin", "alice", cred, "role bytes")) |_| {
+            try std.testing.expectEqual(@as(usize, 5), fail_at);
+            try std.testing.expectEqual(before + 1, engine.seq);
+            try std.testing.expect(engine.users.credential(io, "admin", "alice") != null);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(before, engine.seq);
+            try std.testing.expect(engine.users.is_empty(io));
+        }
+    }
+}
+
+test "user replacement survives WAL replay checkpoint and compaction" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const original = try scram_mod.derive(.sha256, "alice", "secret", "0123456789abcdef", 4096);
+    var changed = original;
+    changed.stored_key[0] ^= 1;
+    for (0..3) |mode| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/roles.log", .{tmp.sub_path});
+        defer gpa.free(path);
+        {
+            var engine = try Engine.open_single_fiber(gpa, io, path);
+            defer engine.deinit();
+            try engine.create_user("admin", "alice", original, "original grants");
+            try engine.checkpoint();
+            try engine.update_user("admin", "alice", changed, "changed grants");
+            try engine.commit();
+            if (mode == 1) try engine.checkpoint();
+            if (mode == 2) try engine.compact();
+        }
+        {
+            var engine = try Engine.open_single_fiber(gpa, io, path);
+            defer engine.deinit();
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const row = try engine.users.row(io, arena.allocator(), "admin", "alice") orelse
+                return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("changed grants", row.roles);
+            try std.testing.expectEqualSlices(u8, changed.stored(), row.cred.stored());
+        }
     }
 }
 
@@ -6975,6 +7084,7 @@ test "a checkpoint runs alongside writers on several collections" {
 
         fn checkpointer(e: *Engine, left: *std.atomic.Value(usize)) error{Canceled}!void {
             while (left.load(.acquire) > 0) {
+                try e.io.checkCancel();
                 // Errors are the point of the retry loop inside `checkpoint`,
                 // not a failure of this test; a checkpoint that gives up under
                 // sustained writes has still not corrupted anything.
@@ -7066,7 +7176,10 @@ test "checkpoints reclaim under concurrent writers without losing a page" {
         }
 
         fn checkpointer(e: *Engine, left: *std.atomic.Value(usize)) error{Canceled}!void {
-            while (left.load(.acquire) > 0) e.checkpoint() catch {};
+            while (left.load(.acquire) > 0) {
+                try e.io.checkCancel();
+                e.checkpoint() catch {};
+            }
         }
     };
 
@@ -7136,6 +7249,7 @@ test "concurrent readers and writers on a threaded Io" {
 
         fn reader(e: *Engine, pending: *std.atomic.Value(usize)) error{Canceled}!void {
             while (pending.load(.acquire) > 0) {
+                try e.io.checkCancel();
                 e.lock_read() catch return error.Canceled;
                 defer e.unlock_read();
                 if (e.get_collection("app", "users")) |coll| {

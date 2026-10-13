@@ -26,8 +26,8 @@ pub const User = struct {
     db: []u8,
     name: []u8,
     cred: scram.Credential,
-    /// The roles as the client asked for them, stored verbatim and **not
-    /// enforced**. See §5 of the review and the refusal in `createUser`.
+    /// Normalized grants as BSON {roles: [{role, db}]}, enforced by authz.zig.
+    /// Pre-P2 records with zero bytes have no grants.
     roles: []u8,
 
     fn deinit(self: *User, gpa: std.mem.Allocator) void {
@@ -67,6 +67,64 @@ pub const Table = struct {
 
     pub const AddError = error{ TooManyUsers, UserExists, OutOfMemory };
 
+    pub const Prepared = struct {
+        key: []u8,
+        user: User,
+        gpa: std.mem.Allocator,
+
+        pub fn deinit(self: *Prepared) void {
+            self.gpa.free(self.key);
+            self.user.deinit(self.gpa);
+        }
+    };
+
+    fn prepare_locked(
+        self: *Table,
+        db: []const u8,
+        name: []const u8,
+        cred: scram.Credential,
+        roles: []const u8,
+    ) AddError!Prepared {
+        if (self.map.count() >= max_users) return error.TooManyUsers;
+        const key = try key_of(self.gpa, db, name);
+        errdefer self.gpa.free(key);
+        if (self.map.contains(key)) return error.UserExists;
+        const owned_db = try self.gpa.dupe(u8, db);
+        errdefer self.gpa.free(owned_db);
+        const owned_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned_name);
+        const owned_roles = try self.gpa.dupe(u8, roles);
+        errdefer self.gpa.free(owned_roles);
+        try self.map.ensureUnusedCapacity(self.gpa, 1);
+        return .{
+            .key = key,
+            .gpa = self.gpa,
+            .user = .{ .db = owned_db, .name = owned_name, .cred = cred, .roles = owned_roles },
+        };
+    }
+
+    /// Prepare under Engine.checkpoint_lock. The caller publishes after WAL;
+    /// publication has no allocation or cancellation point.
+    pub fn prepare_add(
+        self: *Table,
+        io: std.Io,
+        db: []const u8,
+        name: []const u8,
+        cred: scram.Credential,
+        roles: []const u8,
+    ) AddError!Prepared {
+        self.mutex.lock(io) catch return error.OutOfMemory;
+        defer self.mutex.unlock(io);
+        return self.prepare_locked(db, name, cred, roles);
+    }
+
+    pub fn publish_add(self: *Table, io: std.Io, prepared: Prepared) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        assert_msg(!self.map.contains(prepared.key), "prepared user key already published");
+        self.map.putAssumeCapacityNoClobber(prepared.key, prepared.user);
+    }
+
     pub fn add(
         self: *Table,
         io: std.Io,
@@ -77,29 +135,65 @@ pub const Table = struct {
     ) AddError!void {
         self.mutex.lock(io) catch return error.OutOfMemory;
         defer self.mutex.unlock(io);
-        if (self.map.count() >= max_users) return error.TooManyUsers;
-        const key = try key_of(self.gpa, db, name);
-        errdefer self.gpa.free(key);
-        if (self.map.contains(key)) return error.UserExists;
-        var user: User = .{
-            .db = try self.gpa.dupe(u8, db),
-            .name = try self.gpa.dupe(u8, name),
-            .cred = cred,
-            .roles = try self.gpa.dupe(u8, roles),
-        };
-        errdefer user.deinit(self.gpa);
-        try self.map.put(self.gpa, key, user);
+        const prepared = try self.prepare_locked(db, name, cred, roles);
+        self.map.putAssumeCapacityNoClobber(prepared.key, prepared.user);
+    }
+
+    /// Caller holds the leaf mutex. Normal authentication names need no heap
+    /// key; the bounded scan keeps legacy oversized records addressable.
+    fn lookup(self: *Table, db: []const u8, name: []const u8) ?*User {
+        var key: [193]u8 = undefined;
+        if (db.len <= 64 and name.len <= 128) {
+            @memcpy(key[0..db.len], db);
+            key[db.len] = 0;
+            @memcpy(key[db.len + 1 ..][0..name.len], name);
+            const user = self.map.getPtr(key[0 .. db.len + name.len + 1]) orelse return null;
+            if (!std.mem.eql(u8, user.db, db) or !std.mem.eql(u8, user.name, name)) return null;
+            return user;
+        }
+        var users = self.map.valueIterator();
+        while (users.next()) |user| {
+            if (std.mem.eql(u8, user.db, db) and std.mem.eql(u8, user.name, name)) return user;
+        }
+        return null;
     }
 
     pub fn remove(self: *Table, io: std.Io, db: []const u8, name: []const u8) bool {
-        self.mutex.lock(io) catch return false;
+        self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const key = key_of(self.gpa, db, name) catch return false;
-        defer self.gpa.free(key);
-        if (self.map.fetchRemove(key)) |kv| {
-            var user = kv.value;
-            user.deinit(self.gpa);
-            self.gpa.free(kv.key);
+        if (self.lookup(db, name) == null) return false;
+        var entries = self.map.iterator();
+        while (entries.next()) |entry| {
+            const user = entry.value_ptr;
+            if (!std.mem.eql(u8, user.db, db) or !std.mem.eql(u8, user.name, name)) continue;
+            const key = entry.key_ptr.*;
+            var owned = user.*;
+            assert_msg(self.map.remove(key), "a user vanished under its table mutex");
+            owned.deinit(self.gpa);
+            self.gpa.free(key);
+            return true;
+        }
+        unreachable;
+    }
+
+    /// Consumes the prepared roles on success. Called under checkpoint_lock;
+    /// no allocation can fail after the corresponding durable record is appended.
+    pub fn replace_owned(
+        self: *Table,
+        io: std.Io,
+        db: []const u8,
+        name: []const u8,
+        cred: scram.Credential,
+        roles: []u8,
+    ) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var rows = self.map.valueIterator();
+        while (rows.next()) |user| {
+            if (!std.mem.eql(u8, user.db, db) or !std.mem.eql(u8, user.name, name)) continue;
+            self.gpa.free(user.roles);
+            user.roles = roles;
+            user.cred = cred;
             return true;
         }
         return false;
@@ -110,10 +204,27 @@ pub const Table = struct {
     pub fn credential(self: *Table, io: std.Io, db: []const u8, name: []const u8) ?scram.Credential {
         self.mutex.lock(io) catch return null;
         defer self.mutex.unlock(io);
-        const key = key_of(self.gpa, db, name) catch return null;
-        defer self.gpa.free(key);
-        const user = self.map.get(key) orelse return null;
+        const user = self.lookup(db, name) orelse return null;
         return user.cred;
+    }
+
+    /// Request-scoped copy. No table pointer may outlive this leaf mutex.
+    pub fn row(
+        self: *Table,
+        io: std.Io,
+        arena: std.mem.Allocator,
+        db: []const u8,
+        name: []const u8,
+    ) !?Row {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const user = self.lookup(db, name) orelse return null;
+        return .{
+            .db = try arena.dupe(u8, user.db),
+            .name = try arena.dupe(u8, user.name),
+            .cred = user.cred,
+            .roles = try arena.dupe(u8, user.roles),
+        };
     }
 
     pub fn count(self: *Table, io: std.Io) usize {
@@ -127,7 +238,9 @@ pub const Table = struct {
     /// the caller uses this to allow `createUser` on an empty table -- mongod's
     /// localhost exception, narrowed to "there is nobody yet".
     pub fn is_empty(self: *Table, io: std.Io) bool {
-        return self.count(io) == 0;
+        self.mutex.lock(io) catch return false;
+        defer self.mutex.unlock(io);
+        return self.map.count() == 0;
     }
 
     /// One row of `list`, named so a caller can declare the same type rather
@@ -184,7 +297,7 @@ pub const Conversation = struct {
     user: [128]u8 = undefined,
     user_len: u8 = 0,
     /// `n=...,r=...` as the client sent it, needed verbatim for the auth message.
-    client_first: [256]u8 = undefined,
+    client_first: [512]u8 = undefined,
     client_first_len: u16 = 0,
     server_first: [256]u8 = undefined,
     server_first_len: u16 = 0,
@@ -212,6 +325,31 @@ pub fn peek_user(payload: []const u8) ?[]const u8 {
         if (field.len >= 2 and field[0] == 'n' and field[1] == '=') return field[2..];
     }
     return null;
+}
+
+/// SCRAM escapes comma/equal in n=, but table keys and principals are plain
+/// usernames. Preserve the original client-first bytes for the proof itself.
+pub fn decode_user(encoded: []const u8, out: []u8) StartError![]const u8 {
+    var at: usize = 0;
+    var length: usize = 0;
+    while (at < encoded.len) {
+        if (length == out.len) return error.TooLong;
+        if (encoded[at] == '=') {
+            if (at + 3 > encoded.len) return error.BadPayload;
+            const escape = encoded[at .. at + 3];
+            if (std.mem.eql(u8, escape, "=2C")) {
+                out[length] = ',';
+            } else if (std.mem.eql(u8, escape, "=3D")) {
+                out[length] = '=';
+            } else return error.BadPayload;
+            at += 3;
+        } else {
+            out[length] = encoded[at];
+            at += 1;
+        }
+        length += 1;
+    }
+    return out[0..length];
 }
 
 pub const StartError = error{ BadPayload, TooLong };
@@ -250,12 +388,11 @@ pub fn start(
     }
     const u = user orelse return error.BadPayload;
     const cnonce = client_nonce orelse return error.BadPayload;
-    if (u.len > conv.user.len) return error.TooLong;
+    const decoded = try decode_user(u, &conv.user);
 
     @memcpy(conv.client_first[0..bare.len], bare);
     conv.client_first_len = @intCast(bare.len);
-    @memcpy(conv.user[0..u.len], u);
-    conv.user_len = @intCast(u.len);
+    conv.user_len = @intCast(decoded.len);
     conv.cred = cred;
     conv.have_cred = true;
 

@@ -49,6 +49,7 @@
 //! written.
 
 const std = @import("std");
+const authz = @import("authz.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
@@ -205,6 +206,10 @@ pub const Session = struct {
     /// that is too small misses a real one. Slow beats wrong, which is the same
     /// trade `index.zig`'s candidate rule makes.
     txn_reads: std.ArrayListUnmanaged(u8) = .empty,
+    /// Privileges used by a transaction, including reads that matched nothing.
+    /// Fixed and deduplicated: no new long-lived allocation on a read path.
+    txn_permissions: [128]authz.Required = undefined,
+    txn_permission_count: u8 = 0,
     /// Sorted by `stmt_id`, so a lookup is a binary search and the sortedness
     /// itself is an assertion. Usually appended to in order; a client naming its
     /// own `stmtIds` may not.
@@ -376,6 +381,16 @@ pub const Session = struct {
         self.txn_writes.clearRetainingCapacity();
         self.txn_write_count = 0;
         self.txn_reads.clearRetainingCapacity();
+        self.txn_permission_count = 0;
+    }
+
+    pub fn txn_require(self: *Session, required: authz.Required) !void {
+        for (self.txn_permissions[0..self.txn_permission_count]) |*existing| {
+            if (existing.equal(&required)) return;
+        }
+        if (self.txn_permission_count == self.txn_permissions.len) return error.PermissionLimit;
+        self.txn_permissions[self.txn_permission_count] = required;
+        self.txn_permission_count += 1;
     }
 
     /// Where `stmt_id` sits, or where it would be inserted.

@@ -41,8 +41,8 @@ which of them are decisions rather than gaps.
 
 **The beta/v0.1.0 deployment bar remains in progress.** Connection and handshake
 limits, query deadlines, clean shutdown, logging, configuration and measured
-backup procedures are implemented. Authorization is still missing: every
-authenticated user has full access. Transport encryption is provided by a gateway
+backup procedures are implemented. Authorization enforces five built-in roles
+with database-scoped grants. Transport encryption is provided by a gateway
 in the supported deployment model. PLAN §3 records the remaining release gates;
 until they close, use the default loopback bind on a machine you trust.
 `SECURITY.md` has the current limits in one place.
@@ -81,6 +81,11 @@ Two things to know before binding to a network address:
 - **A gateway on loopback makes every client look local.** The loopback check
   above reads the peer address, and behind a proxy that address is the proxy's.
   Until `--bootstrap-user` lands, create users with the gateway bypassed.
+- **Use `directConnection=true` through a gateway to this single node.** Its
+  discovery reply names the backend listener. A gateway with another hostname
+  or port does not rewrite that BSON; direct connection keeps the driver on the
+  TLS endpoint. This was exercised with HAProxy, explicit certificate trust,
+  SCRAM and CRUD, including rejection without certificate trust.
 
 Resource limits worth setting for a real deployment: `--max-connections`
 (default 1024, one thread each), `--handshake-timeout-ms` (default 30000, closes
@@ -563,14 +568,19 @@ and removed.
   fact that it *ran* -- and a retry is told the history is incomplete instead of
   duplicating a write nobody was told about, or inventing a count nobody
   measured.
-- **Authentication works, authorization does not.** `--auth` requires every
-  connection to prove a user with SCRAM-SHA-256 before it may do more than
-  `ping`, `hello` and `isMaster`; `createUser`, `dropUser` and `usersInfo`
-  manage them and they survive a restart. What is **not** implemented is roles:
-  `createUser` refuses any role rather than storing one it will not enforce,
-  because a read-only user that can write is a worse answer than a refusal. Only
-  SCRAM-SHA-256 is offered, since `saslSupportedMechs` answers the mechanisms a
-  user has credentials *for*.
+- **Authentication and authorization.** `--auth` requires SCRAM-SHA-256 and
+  enforces `read`, `readWrite`, `dbAdmin`, `userAdmin` on a database, plus `root`
+  on `admin`. Empty grants have no data or administrative privileges. Unsupported
+  built-ins/custom roles are refused. `createUser`, `updateUser`, `dropUser` and
+  database-scoped `usersInfo: 1` manage durable users and normalized grants.
+  `userAdmin` can grant roles on its database; on `admin` this includes `root`.
+  Cursors and retry/transaction sessions belong to the authenticated principal,
+  so a user's pooled sockets work and other users cannot adopt its state.
+  Grants are rechecked per command and at transaction commit. A revoked pending
+  commit is refused with 13, deliberately stricter than the measured mongod
+  behavior. See [the authorization gate](tests/spec/authorization/README.md).
+  New/changed passwords require nonempty printable ASCII until Unicode SASLprep
+  is implemented; other strings are refused before a credential is stored.
 - **Transactions are optimistic, and snapshot-isolated within a window.** They
   are real — writes are invisible until `commitTransaction` and gone on
   `abortTransaction`, they land together across collections, and a transaction

@@ -1,0 +1,79 @@
+{
+  "baselineCommit": "b276ade",
+  "size": "16m",
+  "docSize": "1k",
+  "runs": [
+    {
+      "label": "baseline",
+      "auth": false,
+      "round": 0,
+      "output": "== baseline ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.70 ms\ttotal 139.6 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t40.2 MB/s\t(39290 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t16.2 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.4 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t2.2 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.8 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t10.5 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t4.5 ms\t20 docs\nfind({}, {proj}).limit(1000)\t16.9 ms\t1000 docs\naggregate $group by k\t15.1 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t1.2 ms\ttotal 57.7 ms\nupdateMany({k: 7}, {$inc})\t2.5 ms\t17 modified\ndeleteOne({_id}) + insertOne\t2.0 ms\nnode client RSS\t105 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "candidate",
+      "auth": false,
+      "round": 0,
+      "output": "== candidate ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.91 ms\ttotal 182.1 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t39.2 MB/s\t(38280 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t13.5 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.8 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t2.2 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.6 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t10.4 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t5.1 ms\t20 docs\nfind({}, {proj}).limit(1000)\t17.3 ms\t1000 docs\naggregate $group by k\t12.5 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.64 ms\ttotal 31.9 ms\nupdateMany({k: 7}, {$inc})\t2.2 ms\t17 modified\ndeleteOne({_id}) + insertOne\t2.0 ms\nnode client RSS\t106 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "candidate",
+      "auth": false,
+      "round": 1,
+      "output": "== candidate ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t1.1 ms\ttotal 219.6 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t37.9 MB/s\t(36984 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t14.6 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.2 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.4 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.1 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.2 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t3.3 ms\t20 docs\nfind({}, {proj}).limit(1000)\t13.0 ms\t1000 docs\naggregate $group by k\t9.7 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.81 ms\ttotal 40.7 ms\nupdateMany({k: 7}, {$inc})\t2.3 ms\t17 modified\ndeleteOne({_id}) + insertOne\t2.5 ms\nnode client RSS\t104 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "baseline",
+      "auth": false,
+      "round": 1,
+      "output": "== baseline ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.74 ms\ttotal 148.9 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t37.0 MB/s\t(36088 docs/s, 0.5 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t14.9 ms\n\n-- reads on full dataset --\ncountDocuments({})\t4.4 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.9 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.5 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t9.6 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t3.2 ms\t20 docs\nfind({}, {proj}).limit(1000)\t12.0 ms\t1000 docs\naggregate $group by k\t8.9 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.48 ms\ttotal 24.0 ms\nupdateMany({k: 7}, {$inc})\t1.6 ms\t17 modified\ndeleteOne({_id}) + insertOne\t1.8 ms\nnode client RSS\t106 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "baseline",
+      "auth": false,
+      "round": 2,
+      "output": "== baseline ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.94 ms\ttotal 187.8 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t37.4 MB/s\t(36571 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t14.1 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.0 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t2.1 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.4 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t7.1 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t3.1 ms\t20 docs\nfind({}, {proj}).limit(1000)\t12.2 ms\t1000 docs\naggregate $group by k\t9.1 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.63 ms\ttotal 31.5 ms\nupdateMany({k: 7}, {$inc})\t1.9 ms\t17 modified\ndeleteOne({_id}) + insertOne\t2.1 ms\nnode client RSS\t105 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "candidate",
+      "auth": false,
+      "round": 2,
+      "output": "== candidate ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.73 ms\ttotal 145.7 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t39.7 MB/s\t(38733 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t14.0 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.0 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.4 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.1 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.4 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t2.9 ms\t20 docs\nfind({}, {proj}).limit(1000)\t12.3 ms\t1000 docs\naggregate $group by k\t8.5 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.40 ms\ttotal 20.0 ms\nupdateMany({k: 7}, {$inc})\t1.6 ms\t17 modified\ndeleteOne({_id}) + insertOne\t1.4 ms\nnode client RSS\t105 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "baseline",
+      "auth": true,
+      "round": 0,
+      "output": "== baseline ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.73 ms\ttotal 145.3 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t37.9 MB/s\t(36984 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t17.4 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.6 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.8 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.1 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.8 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t3.9 ms\t20 docs\nfind({}, {proj}).limit(1000)\t18.9 ms\t1000 docs\naggregate $group by k\t12.1 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.66 ms\ttotal 33.2 ms\nupdateMany({k: 7}, {$inc})\t3.2 ms\t17 modified\ndeleteOne({_id}) + insertOne\t1.5 ms\nnode client RSS\t104 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "candidate",
+      "auth": true,
+      "round": 0,
+      "output": "== candidate ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.83 ms\ttotal 166.8 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t39.4 MB/s\t(38460 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t14.6 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.1 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.4 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.1 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.5 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t3.6 ms\t20 docs\nfind({}, {proj}).limit(1000)\t11.4 ms\t1000 docs\naggregate $group by k\t10.3 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.65 ms\ttotal 32.4 ms\nupdateMany({k: 7}, {$inc})\t1.9 ms\t17 modified\ndeleteOne({_id}) + insertOne\t2.7 ms\nnode client RSS\t105 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "candidate",
+      "auth": true,
+      "round": 1,
+      "output": "== candidate ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.80 ms\ttotal 160.3 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t35.5 MB/s\t(34638 docs/s, 0.5 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t14.0 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.0 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.3 ms\tMISSING\nfindOne({k: 500}) (indexed)\t0.82 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.5 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t3.7 ms\t20 docs\nfind({}, {proj}).limit(1000)\t17.6 ms\t1000 docs\naggregate $group by k\t9.8 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.77 ms\ttotal 38.6 ms\nupdateMany({k: 7}, {$inc})\t4.7 ms\t17 modified\ndeleteOne({_id}) + insertOne\t2.0 ms\nnode client RSS\t105 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "baseline",
+      "auth": true,
+      "round": 1,
+      "output": "== baseline ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.89 ms\ttotal 177.1 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t37.1 MB/s\t(36248 docs/s, 0.5 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t13.8 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.1 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.2 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.0 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.6 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t2.8 ms\t20 docs\nfind({}, {proj}).limit(1000)\t11.1 ms\t1000 docs\naggregate $group by k\t9.8 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.63 ms\ttotal 31.6 ms\nupdateMany({k: 7}, {$inc})\t1.8 ms\t17 modified\ndeleteOne({_id}) + insertOne\t1.7 ms\nnode client RSS\t104 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "baseline",
+      "auth": true,
+      "round": 2,
+      "output": "== baseline ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t0.82 ms\ttotal 164.4 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t37.6 MB/s\t(36735 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t13.6 ms\n\n-- reads on full dataset --\ncountDocuments({})\t2.9 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.3 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.00 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.6 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t2.6 ms\t20 docs\nfind({}, {proj}).limit(1000)\t11.2 ms\t1000 docs\naggregate $group by k\t11.1 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.62 ms\ttotal 31.2 ms\nupdateMany({k: 7}, {$inc})\t2.0 ms\t17 modified\ndeleteOne({_id}) + insertOne\t1.9 ms\nnode client RSS\t105 MB\n\nCOMPARE_OK\n"
+    },
+    {
+      "label": "candidate",
+      "auth": true,
+      "round": 2,
+      "output": "== candidate ==  size 16.8 MB · doc ~1.0 KB · wc j\ndriver handshake + ping\t\n\n-- single-doc writes --\ninsertOne (sequential) ×200\t1.1 ms\ttotal 223.0 ms\ninsertOne round-trip sanity\tok\n\n-- bulk load --\ndocs loaded\t16,384\nbytes loaded\t16.8 MB\nbulk insert throughput\t38.7 MB/s\t(37838 docs/s, 0.4 s)\nserver-side data size\t15.5 MB\tstorage 15.5 MB\ncreateIndex({k: 1})\t13.7 ms\n\n-- reads on full dataset --\ncountDocuments({})\t3.0 ms\t16,384 docs\nfindOne({_id: <ObjectId>})\t1.4 ms\tMISSING\nfindOne({k: 500}) (indexed)\t1.1 ms\thit\nfind({p: {$gte,$lt}}).count() (scan)\t6.6 ms\t6,385 hits\nfind({}).sort({_id:-1}).limit(20)\t3.1 ms\t20 docs\nfind({}, {proj}).limit(1000)\t11.7 ms\t1000 docs\naggregate $group by k\t9.5 ms\t1000 groups\n\n-- writes on full dataset --\nupdateOne({_id}) ×50\t0.59 ms\ttotal 29.5 ms\nupdateMany({k: 7}, {$inc})\t2.0 ms\t17 modified\ndeleteOne({_id}) + insertOne\t1.9 ms\nnode client RSS\t105 MB\n\nCOMPARE_OK\n"
+    }
+  ]
+}

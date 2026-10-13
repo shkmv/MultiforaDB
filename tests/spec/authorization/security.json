@@ -1,0 +1,137 @@
+{
+  "recordedAgainst": "8.3.9",
+  "cases": [
+    {
+      "name": "SCRAM username escapes retain the plain principal",
+      "value": {
+        "ok": true
+      }
+    },
+    {
+      "name": "missing user cannot prove an empty password",
+      "value": 18
+    },
+    {
+      "name": "readonly insert denied",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "denied write left no document",
+      "value": 0
+    },
+    {
+      "name": "empty grants cannot read",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "database list excludes foreign",
+      "value": true
+    },
+    {
+      "name": "other user cannot getMore",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "other user cannot kill cursor",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "same user on another socket gets cursor",
+      "value": {
+        "ok": true
+      }
+    },
+    {
+      "name": "matching explicit session uid",
+      "value": {
+        "ok": true
+      }
+    },
+    {
+      "name": "foreign explicit session uid denied",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "failed second SCRAM proof",
+      "value": {
+        "ok": false,
+        "code": 18
+      }
+    },
+    {
+      "name": "failed conversation preserves original principal",
+      "value": {
+        "ok": true
+      }
+    },
+    {
+      "name": "failed conversation grants no write",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "nested protected lookup denied",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "nested same database union permitted",
+      "value": {
+        "ok": true
+      }
+    },
+    {
+      "name": "statistics privilege cannot continue data cursor",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "revocation affects existing pooled socket",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "revocation affects open cursor",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    },
+    {
+      "name": "explicit regrant takes effect",
+      "value": {
+        "ok": true
+      }
+    },
+    {
+      "name": "dropUser affects authenticated socket",
+      "value": {
+        "ok": false,
+        "code": 13
+      }
+    }
+  ]
+}
