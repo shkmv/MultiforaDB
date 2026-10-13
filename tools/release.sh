@@ -241,13 +241,18 @@ sed 's/^/    /' "$stage/SHA256SUMS"
 # and it stayed a gap. This closes it, with one deliberate property: an unsigned
 # release is now a *choice somebody typed*, not a default nobody noticed.
 #
-# minisign first because a signify-style keypair is one small file and needs no
-# agent, keyring or trust model. gpg is the fallback for a machine that has one
-# already.
+# An explicit SSH key selects SSHSIG with a release-specific namespace.
+# Otherwise prefer minisign, then GPG.
 # ---------------------------------------------------------------------------
 signed_with=none
 if [ "$sign" = "yes" ]; then
-    if [ -n "${MULTIFORADB_MINISIGN_KEY:-}" ] && command -v minisign >/dev/null 2>&1; then
+    if [ -n "${MULTIFORADB_SSH_KEY:-}" ]; then
+        command -v ssh-keygen >/dev/null 2>&1 || die "SSH signing requires ssh-keygen"
+        note "signing SHA256SUMS with SSH key $MULTIFORADB_SSH_KEY"
+        ssh-keygen -Y sign -f "$MULTIFORADB_SSH_KEY" -n multiforadb-release \
+            "$stage/SHA256SUMS" || die "SSH signing failed; nothing is published"
+        signed_with=ssh
+    elif [ -n "${MULTIFORADB_MINISIGN_KEY:-}" ] && command -v minisign >/dev/null 2>&1; then
         note "signing SHA256SUMS with minisign"
         minisign -Sm "$stage/SHA256SUMS" -s "$MULTIFORADB_MINISIGN_KEY" \
             || die "minisign failed; nothing is published unsigned unless you pass --unsigned"
@@ -264,6 +269,7 @@ if [ "$sign" = "yes" ]; then
         printf '  download and nothing else. To sign, set one of:\n' >&2
         printf '    MULTIFORADB_MINISIGN_KEY=/path/to/minisign.key   (with minisign installed)\n' >&2
         printf '    MULTIFORADB_GPG_KEY=<key id or email>            (with gpg installed)\n' >&2
+        printf '    MULTIFORADB_SSH_KEY=/path/to/signing.key.pub    (with ssh-keygen/agent)\n' >&2
         printf '  Or pass --unsigned to publish without a signature on purpose.\n' >&2
         exit 1
     fi
@@ -324,7 +330,8 @@ if [ "$publish_via" = tea ]; then
     if [ "$prerelease" = true ]; then
         set -- "$@" --prerelease
     fi
-    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc; do
+    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" \
+        "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc "$stage"/SHA256SUMS.sig; do
         [ -f "$asset" ] || continue
         set -- "$@" --asset "$asset"
     done
@@ -350,7 +357,8 @@ else
     [ -n "$release_id" ] || die "could not read the release id out of Gitea's reply"
     note "release id $release_id"
 
-    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc; do
+    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" \
+        "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc "$stage"/SHA256SUMS.sig; do
         [ -f "$asset" ] || continue
         base=$(basename "$asset")
         note "uploading $base"

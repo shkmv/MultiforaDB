@@ -374,6 +374,25 @@ update_path() {
 }
 
 
+# Bind SSHSIG to one independently supplied public key and the release namespace.
+verify_ssh_signature() {
+    _ssh_tmp=$1
+    command -v ssh-keygen >/dev/null 2>&1 || die "SSH verification requires ssh-keygen"
+    [ -f "$MULTIFORADB_SSH_PUBKEY" ] || die "configured SSH public key is unavailable"
+    awk '
+        NF { count++; if (NF < 2 || $1 !~ /^(ssh-|sk-|ecdsa-)/) bad = 1; key = $1 " " $2 }
+        END {
+            if (count != 1 || bad) exit 1
+            print "multiforadb-release namespaces=\"multiforadb-release\" " key
+        }
+    ' "$MULTIFORADB_SSH_PUBKEY" > "$_ssh_tmp/ssh-allowed-signers" \
+        || die "configure exactly one OpenSSH public key -- refusing to install"
+    ssh-keygen -Y verify -f "$_ssh_tmp/ssh-allowed-signers" -I multiforadb-release \
+        -n multiforadb-release -s "$_ssh_tmp/SHA256SUMS.sig" \
+        < "$_ssh_tmp/SHA256SUMS" >/dev/null 2>&1 \
+        || die "SHA256SUMS SSH signature does not verify -- refusing to install"
+}
+
 # Resolve one configured key, then bind the valid signature to its fingerprint.
 verify_gpg_signature() {
     _gpg_tmp=$1
@@ -403,6 +422,14 @@ verify_gpg_signature() {
 # A configured public key requires a signature from that key.
 verify_signature() {
     _base="$1"; _tmp="$2"
+    if [ -n "${MULTIFORADB_SSH_PUBKEY:-}" ]; then
+        command -v ssh-keygen >/dev/null 2>&1 || die "SSH verification requires ssh-keygen"
+        download "$_base/SHA256SUMS.sig" "$_tmp/SHA256SUMS.sig" 2>/dev/null \
+            || die "configured SSH key requires SHA256SUMS.sig -- refusing to install"
+        verify_ssh_signature "$_tmp"
+        note "signature verified (ssh)"
+        return 0
+    fi
     if [ -n "${MULTIFORADB_MINISIGN_PUBKEY:-}" ] && command -v minisign >/dev/null 2>&1; then
         download "$_base/SHA256SUMS.minisig" "$_tmp/SHA256SUMS.minisig" 2>/dev/null || {
             printf 'multiforadb: a public key is configured but this release publishes no\n' >&2

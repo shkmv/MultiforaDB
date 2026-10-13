@@ -19,6 +19,8 @@ def main():
         keyring = root / "keyring"
         keyring.mkdir(mode=0o700)
         env = dict(os.environ, GNUPGHOME=str(keyring))
+        env.pop("MULTIFORADB_SSH_PUBKEY", None)
+        env.pop("MULTIFORADB_MINISIGN_PUBKEY", None)
         try:
             for name in ("expected", "other"):
                 run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",

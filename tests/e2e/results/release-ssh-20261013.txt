@@ -1,0 +1,18 @@
+SSH release signing verification, 2026-10-13
+Baseline: bdd2c5d0f2f529db7860a1f7141499ca36d0eb4b (CI 1934 success).
+Engine source and server version unchanged: 0.1.0-beta.1, mise Zig 0.17.0.
+
+Actual SSHSIG verification with disposable Ed25519 keys: 7/7 checks.
+Accepted: selected key, release namespace, unchanged manifest.
+Refused: another key, git namespace, altered manifest, missing signature,
+multiple public keys, missing ssh-keygen (no checksum-only fallback).
+Mutation skip ssh-keygen verification: FAIL, foreign signer accepted.
+Existing GPG verifier: 3/3 checks pass, including signing subkey and tampering.
+
+Release routing uses isolated tool doubles, not a cryptographic substitute:
+stable/beta/rc on tea/API; SSH signature attached on both routes; signing failure
+and missing key stop before tag/push; malformed names (including newlines) refused.
+The actual hardware key and post-upload verification are publication-time gates.
+Selected hardware public-key fingerprint:
+SHA256:W+5CMY0kQkeS+ViIs4CjWgdBAcvkv2iFT+eXOUxhqE0 (ED25519-SK).
+Namespace and verification principal: multiforadb-release.

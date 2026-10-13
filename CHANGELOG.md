@@ -19,6 +19,9 @@ First beta candidate for controlled embedded and single-node deployments.
 This is a prerelease; PLAN §3 records the deployment bar and remaining checks.
 
 ### Changed
+- Sign release manifests with an explicitly selected SSH key, including a
+  hardware key through the agent. Installer verification pins one independently
+  supplied OpenSSH public key and the `multiforadb-release` namespace.
 - Support numbered beta/rc versions in release packaging and mark them as
   prereleases in Gitea through both tea and the API. Allow supplied release notes.
 - Bind GPG release verification to the configured key's fingerprint; refuse

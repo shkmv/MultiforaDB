@@ -244,7 +244,10 @@ version and optimization spelling instead.
 `install.sh` verifies a download against `SHA256SUMS` published with the
 release. That detects corruption and a truncated transfer; it is **not** a
 signature, because the checksums are served by the same host as the tarballs.
-Signing is deferred, and named as deferred rather than implied by the checksum.
+Release manifests can be signed with SSH, minisign or GPG. Configure an
+independently obtained public key to require signature verification; see
+[SECURITY.md](SECURITY.md). For SSH, set `MULTIFORADB_SSH_PUBKEY` to one OpenSSH
+public-key file. A configured SSH key never falls back to checksums alone.
 
 ## Build from a checkout
 

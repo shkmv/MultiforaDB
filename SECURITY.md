@@ -66,8 +66,8 @@ nudge on priority, but they are already recorded — see `README.md`'s
   checkpoint data file.** The server enforces no permissions on those files.
   Protect the data directory and backups with filesystem permissions.
 - **Release signing is available but only as strong as the key you have.**
-  `tools/release.sh` signs `SHA256SUMS` (minisign preferred, gpg as a
-  fallback) and now *refuses* to publish unsigned unless `--unsigned` is
+  `tools/release.sh` signs `SHA256SUMS` (SSH when explicitly selected;
+  otherwise minisign or GPG) and *refuses* to publish unsigned unless `--unsigned` is
   passed. `install.sh` verifies when a public key is configured:
 
   ```sh
@@ -77,6 +77,19 @@ nudge on priority, but they are already recorded — see `README.md`'s
   For GPG, prefer the full fingerprint of the imported public key. The installer
   resolves exactly one key and requires that key's signature (a signing subkey
   is accepted); a valid signature from another key in the keyring is refused.
+
+  SSH signing uses `MULTIFORADB_SSH_KEY=/path/to/signing.key.pub` with an agent
+  or a private-key path. Verification uses an independently obtained OpenSSH
+  public-key file:
+
+  ```sh
+  MULTIFORADB_SSH_PUBKEY=/path/to/release-key.pub sh install.sh --version 0.1.0-beta.1
+  ```
+
+  The detached file is `SHA256SUMS.sig`, with namespace `multiforadb-release`.
+  The installer accepts exactly the configured key and namespace. A missing
+  signature or verifier, another key, a changed manifest or a `git` signature
+  is refused. Keep the public key separate from the release host's trust path.
 
   With no key configured the installer says so and installs anyway on the
   checksum alone — which detects a corrupted transfer and not a compromised
