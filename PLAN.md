@@ -762,8 +762,8 @@ not multi-node replication passes. On 2026-10-14 `src/repl_outcome.zig` added a
 versioned resolved-outcome codec: twelve mutation kinds, stable UUIDs, per-operation
 times, post-images/update descriptions, catalog/security changes and complete
 retry/transaction results. Thirteen codec tests and four combined SIGKILL cases
-guard its validation and atomic framing. Both layers remain isolated from Engine
-and the wire surface; UUID persistence, outcome capture/application, dual-file
+guard its validation and atomic framing. These layers remain isolated from
+the wire surface; outcome capture/application, dual-file
 recovery, transfer, initial sync and quorum remain open. `src/repl_state.zig` now
 persists term/vote and a nominated commit anchor through atomic 128-byte snapshot
 replacement: eleven unit tests, three more SIGKILL cases (seven combined), and two
@@ -780,7 +780,8 @@ and coupling layers: `tests/e2e/results/p4-state-20261014.txt` and
 Existing beta database formats are unchanged.
 `docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md` now proposes the concrete Engine protocol:
 one atomic outcome redo unit, a checkpoint-bound applied anchor, pinned committed
-base and staged branch repair. It awaits human review before Engine integration.
+base and staged branch repair. The human approved this direction on 2026-10-14
+("да, делай"); Engine integration now proceeds under that protocol.
 New recovery observations are in `tests/spec/replication/recovery-reference-20261014.json`;
 they are reference measurements, not MultiforaDB multi-node passes.
 The expanded snapshot/stream reference is in
@@ -790,6 +791,19 @@ but answers 217 for the older retry result and 286 for the older stream token.
 Snapshot migration must preserve incomplete history safely rather than reexecute
 it or silently return an empty stream. Initial sync/history retention and index
 build commit quorum remain implementation work.
+
+The first Engine integration now persists collection UUIDs in an explicitly opened
+experimental materialization (WAL/catalog v2), bound to cluster/member/generation
+and the pager's generation UUID. Eight unit tests and three Engine SIGKILL cases
+cover WAL-only restore, durable checkpoint before WAL truncation, post-truncation
+restore, rename/recreate and physical rebuild. Combined crash gate: thirteen cases.
+The CLI/C API retain v1; no follower serving mode is enabled. Full outcome redo,
+applied-anchor binding, strict history/index restoration, committed rollback roots
+and journal-driven recovery remain open.
+Evidence: `tests/e2e/results/p4-engine-identity-20261014.txt`, including invariant
+mutations and same-harness standalone A/B against `2fc45b2`. The benchmark now
+requires a loaded ObjectId hit and real changes; historical miss/no-op rows are
+not treated as equivalent to these measurements. No new phase8 baseline is claimed.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take

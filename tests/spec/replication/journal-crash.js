@@ -22,7 +22,7 @@ async function kill_at_marker(mode, filename, marker) {
   const child = spawn(binary, [mode, filename], { stdio: ['pipe', 'pipe', 'pipe'] });
   children.add(child);
   let output = '', errors = '', killed = false;
-  await new Promise((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`timeout waiting for ${marker}: ${output}\n${errors}`));
@@ -39,7 +39,7 @@ async function kill_at_marker(mode, filename, marker) {
     child.on('exit', (code, signal) => {
       clearTimeout(timer);
       children.delete(child);
-      if (killed && signal === 'SIGKILL') resolve();
+      if (killed && signal === 'SIGKILL') resolve(output);
       else reject(new Error(`fixture exited ${code}/${signal}: ${output}\n${errors}`));
     });
   });
@@ -118,6 +118,27 @@ async function main() {
     }
     console.log(`PASS: suffix SIGKILL ${stage}; exact committed prefix survives and is protected`);
   }
-  console.log('P4 JOURNAL CRASH: 10/10; storage/codec only, not engine/quorum replication');
+  for (const [stage, marker, truncated] of [
+    ['wal', 'durable', false],
+    ['before-truncate', 'before-truncate', false],
+    ['checkpoint', 'durable', true],
+  ]) {
+    const filename = path.join(directory, `engine-${stage}`);
+    const output = await kill_at_marker(`engine-${stage}`, filename, marker);
+    const expected = output.split('\n').find(line => /^engine [0-9a-f]{32}$/.test(line));
+    assert.ok(expected, `missing independent pre-crash UUID: ${output}`);
+    assert.equal(fs.statSync(filename).size === 80, truncated,
+      'the fixture must reach the selected WAL/checkpoint boundary');
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const result = spawnSync(binary, ['engine-check', filename], {
+        encoding: 'utf8', timeout: 15000,
+      });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, `${expected}\n`);
+    }
+    console.log(`PASS: Engine identity SIGKILL ${stage}; UUID, rename and document survive`);
+  }
+  console.log('P4 CRASH: 13/13; includes Engine identity, not atomic outcomes/quorum replication');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

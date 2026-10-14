@@ -86,6 +86,24 @@ Evidence: `tests/e2e/results/p4-ledger-20261014.txt`.
 Local durability does not prove majority commitment. No consensus protocol, Engine
 outcome capture/application, speculative Engine rollback or peer transport is enabled.
 
+## Engine identity foundation
+
+The approved recovery direction is in `docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`.
+`Engine.open_materialized` explicitly opts into WAL/catalog v2 with persistent
+cluster/member/generation and collection UUIDs. The default server/C API remain
+on standalone v1. Eight unit tests cover format isolation, every identity field,
+WAL-only rename/recreate, checkpoint/compaction, missing namespace identity,
+duplicate UUIDs, foreign catalog generation and a missing/foreign data file.
+
+The same crash harness above now has **thirteen cases**: the three added cases
+kill the real Engine after WAL fsync, after checkpoint durability before WAL
+truncation, and after checkpoint/truncation. Each compares its pre-crash UUID
+against two independent reopens and checks the renamed namespace/document.
+These prove the identity slice only; full atomic outcomes/applied anchors and
+strict replicated recovery remain open. The new format is not a deployment mode.
+Evidence: `tests/e2e/results/p4-engine-identity-20261014.txt`, with five Engine
+mutations and the same corrected standalone benchmark on both versions.
+
 ## MongoDB behavioral reference
 
 The recorder now includes five recovery/history groups (thirteen combined): exact

@@ -1,9 +1,11 @@
-# P4 Engine recovery and rollback: review proposal
+# P4 Engine recovery and rollback: approved direction
 
-Status: proposal for human review, 2026-10-14. No Engine integration is enabled.
+Status: direction approved by the human on 2026-10-14 ("да, делай").
+Engine integration is in progress; no replicated serving mode is enabled.
 Scope remains MultiforaDB members only. This refines §4–5 of
 `P4_REPLICATION_DESIGN_REVIEW.md`; it does not select a consensus protocol.
-PLAN D8 and AGENTS.md require the failure protocol to be reviewed before integration.
+This approval authorizes the Engine integration below. Consensus, peer credentials,
+large-outcome chunking and deployment eligibility still require their own gates/reviews.
 
 ## 1. Evidence that constrains the design
 
@@ -227,7 +229,7 @@ commit behavior, multi-client throughput, 20–30 GB working set/reopen, churn a
 pinned-page growth during commit lag. Keep the existing phase8 baseline. Neither
 passing small tests nor a fixed-primary experiment establishes beta replication.
 
-Review needed before Engine implementation:
+Recovery direction approved for Engine implementation:
 
 - Journal authority, one complete Engine redo unit and an applied anchor embedded
   in the checkpoint; explicit opt-in clustered storage version.
@@ -242,3 +244,32 @@ Consensus, peer credentials/encryption, transaction chunking and cluster-stable
 change-stream retention remain separate review items. Approval of this recovery
 direction alone does not approve a particular Raft implementation or a public
 multi-node release.
+
+## 7. First Engine integration: persistent identity
+
+`Engine.open_materialized` is an explicit experimental library entry point. No CLI
+flag or C API path enables it. It currently integrates identity into the existing
+Engine write/replay/checkpoint paths; it does not yet apply journal outcomes.
+
+- WAL v2 has an 80-byte header: the original 16-byte prefix (version byte 2),
+  cluster/member/generation UUIDs at 16/32/48, eight reserved zero bytes at 64,
+  and XxHash3 of bytes 0..72 at 72. Record/block framing remains the existing codec.
+- Pager header UUID is the supplied Engine-generation UUID. Opening an existing
+  materialization requires an existing nonempty `.data`; a fresh WAL refuses an
+  existing `.data`. A half-created pair needs explicit recovery/initialization,
+  rather than being adopted as an empty synchronized member.
+- Collection identity is a typed WAL record (10), with exactly
+  `{uuid: Binary(subtype 4, 16 bytes)}`. It precedes collection publication/data;
+  name/map/index allocations precede its append. Replaying data/index records
+  requires a previously restored identity; replay never generates one.
+- Checkpoint catalog v2 prefixes the existing fields with the complete 48-byte
+  materialization identity and stores 16 UUID bytes after each collection name.
+  Rename preserves UUID; drop/recreate changes it; slab rebuild preserves it.
+  Foreign/corrupt catalogs are refused rather than replaced with empty state.
+- Default standalone WAL/catalog v1 bytes remain unchanged. Both open paths
+  refuse the other mode; legacy files are never upgraded implicitly.
+
+This is the identity prerequisite, not the complete strict recovery protocol.
+Atomic redo/applied anchors, strict restoration of every session/index effect,
+damaged-watermark eligibility, pinned rollback roots, generation installation and
+directory durability still owe the gates above before any replicated serving mode.

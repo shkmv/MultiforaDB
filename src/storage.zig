@@ -45,6 +45,7 @@
 
 const std = @import("std");
 const bson = @import("bson.zig");
+const materialization = @import("materialization.zig");
 
 pub const record_type_upsert: u8 = 1;
 pub const record_type_delete: u8 = 2;
@@ -70,6 +71,8 @@ pub const record_type_rename: u8 = 8;
 /// credential a client could reach with an ordinary `update` is a larger surface
 /// than authentication needs (`docs/M7_AUTH_DESIGN_REVIEW.md` §3).
 pub const record_type_user: u8 = 9;
+/// Experimental format only: namespace creation with a persistent collection UUID.
+pub const record_type_collection_identity: u8 = 10;
 
 pub const header_len: usize = 24; // per-record: len + hash + seq + type + flags + reserved
 
@@ -118,6 +121,7 @@ pub const StmtKey = extern struct {
 };
 pub const block_header_len: usize = 16; // block: total + hash + codec + reserved
 pub const file_header_len: usize = 16; // magic + version + codec + block_target
+pub const materialized_header_len: usize = 80;
 
 const file_magic: u32 = 0x4D4C4F47; // "MLOG"
 const file_version: u8 = 1;
@@ -175,6 +179,9 @@ pub const Log = struct {
     /// on-disk size shrinks with compression and would under-trigger).
     data_bytes: u64 = 0,
     codec: u8,
+    identity: ?materialization.Identity = null,
+    header_bytes: usize = file_header_len,
+    header_created: bool = false,
     // Reused record-framing buffer. Appends are single-writer (the engine's
     // exclusive lock), so one buffer avoids a realloc cycle per record.
     scratch: std.ArrayListUnmanaged(u8),
@@ -196,7 +203,18 @@ pub const Log = struct {
 
     /// Open the log at `path`, keeping whatever is already there for `replay`.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
-        return open_mode(gpa, io, path, .keep);
+        return open_mode(gpa, io, path, .keep, null);
+    }
+
+    /// Explicit opt-in. Refuses legacy files and a different cluster/member/generation.
+    pub fn open_materialized(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: materialization.Identity,
+    ) !Log {
+        try identity.validate();
+        return open_mode(gpa, io, path, .keep, identity);
     }
 
     /// Open `path` as a brand-new empty log, discarding anything already there.
@@ -208,10 +226,16 @@ pub const Log = struct {
     /// once the rename publishes the file as the database, resurrecting
     /// documents that were deleted.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
-        return open_mode(gpa, io, path, .truncate);
+        return open_mode(gpa, io, path, .truncate, null);
     }
 
-    fn open_mode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, mode: OpenMode) !Log {
+    fn open_mode(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        mode: OpenMode,
+        identity: ?materialization.Identity,
+    ) !Log {
         // Resolve to an absolute path so compaction can rename the file
         // without depending on the caller's working directory.
         const abs_path = blk: {
@@ -241,6 +265,8 @@ pub const Log = struct {
             .end_pos = file_header_len,
             .log_bytes = 0,
             .codec = codec_lz4,
+            .identity = identity,
+            .header_bytes = if (identity != null) materialized_header_len else file_header_len,
             .scratch = .empty,
             .block = .empty,
             .compressed = .empty,
@@ -255,22 +281,44 @@ pub const Log = struct {
         self.lz4_table = try gpa.alloc(u32, lz4_table_size);
         errdefer gpa.free(self.lz4_table);
 
-        // Read or write the file header. A fresh file gets one; an existing
-        // file must carry a valid one (a torn header on a never-opened db is
-        // unrecoverable and reported as invalid).
-        var hdr: [file_header_len]u8 = undefined;
-        const n = file.readPositionalAll(io, &hdr, 0) catch return error.InvalidLog;
+        try self.open_header();
+        return self;
+    }
+
+    fn open_header(self: *Log) !void {
+        var hdr: [materialized_header_len]u8 = @splat(0);
+        const n = try self.file.readPositionalAll(self.io, hdr[0..self.header_bytes], 0);
         if (n == 0) {
-            write_file_header(&hdr, codec_lz4);
-            try file.writePositionalAll(io, &hdr, 0);
+            self.header_created = true;
+            write_file_header(hdr[0..file_header_len], codec_lz4);
+            if (self.identity) |identity| {
+                hdr[4] = 2;
+                const bytes = identity.encode();
+                @memcpy(hdr[16..64], &bytes);
+                std.mem.writeInt(u64, hdr[72..80], record_hash(hdr[0..72]), .little);
+            }
+            try self.file.writePositionalAll(self.io, hdr[0..self.header_bytes], 0);
+            if (self.identity != null) try self.file.sync(self.io);
         } else {
-            if (n < file_header_len) return error.InvalidLog;
+            if (n < self.header_bytes) return error.InvalidLog;
             if (std.mem.readInt(u32, hdr[0..4], .little) != file_magic) return error.InvalidLog;
-            if (hdr[4] != file_version) return error.InvalidLog;
+            if (hdr[4] != @as(u8, if (self.identity != null) 2 else file_version)) {
+                return error.MaterializationFormatMismatch;
+            }
+            if (self.identity) |identity| {
+                if (record_hash(hdr[0..72]) != std.mem.readInt(u64, hdr[72..80], .little) or
+                    !std.mem.allEqual(u8, hdr[6..8], 0) or
+                    !std.mem.allEqual(u8, hdr[64..72], 0) or
+                    std.mem.readInt(u64, hdr[8..16], .little) != block_target)
+                {
+                    return error.InvalidLog;
+                }
+                if (!identity.matches(hdr[16..64])) return error.MaterializationIdentityMismatch;
+            }
             self.codec = hdr[5];
             if (self.codec != codec_raw and self.codec != codec_lz4) return error.InvalidLog;
         }
-        return self;
+        self.end_pos = self.header_bytes;
     }
 
     pub fn close(self: *Log) void {
@@ -297,7 +345,7 @@ pub const Log = struct {
     pub fn replay(self: *Log, ctx: *anyopaque, callback: ReplayFn, from_seq: u64) !void {
         var decomp: std.ArrayListUnmanaged(u8) = .empty;
         defer decomp.deinit(self.gpa);
-        var pos: u64 = file_header_len;
+        var pos: u64 = self.header_bytes;
 
         while (true) {
             var hdr: [block_header_len]u8 = undefined;
@@ -430,6 +478,17 @@ pub const Log = struct {
         stmt_key: ?StmtKey,
     ) !void {
         try self.append_keyed(record_type_upsert, db, coll, doc, seq, stmt_key);
+    }
+
+    pub fn append_collection_identity(
+        self: *Log,
+        db: []const u8,
+        coll: []const u8,
+        doc: []const u8,
+        seq: u64,
+    ) !void {
+        if (self.identity == null) return error.MaterializationFormatMismatch;
+        try self.append(record_type_collection_identity, db, coll, doc, seq);
     }
 
     pub fn append_delete(
@@ -621,9 +680,9 @@ pub const Log = struct {
     /// be work the next open throws away.
     pub fn truncate_to_header(self: *Log) !void {
         self.block.clearRetainingCapacity();
-        try self.file.setLength(self.io, file_header_len);
+        try self.file.setLength(self.io, self.header_bytes);
         try self.file.sync(self.io);
-        self.end_pos = file_header_len;
+        self.end_pos = self.header_bytes;
         self.log_bytes = 0;
         self.data_bytes = 0;
     }

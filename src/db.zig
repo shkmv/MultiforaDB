@@ -30,6 +30,7 @@ const feed_mod = @import("feed.zig");
 const versions_mod = @import("versions.zig");
 const auth_mod = @import("auth.zig");
 const scram_mod = @import("scram.zig");
+const materialization = @import("materialization.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -60,6 +61,7 @@ const LogKind = enum {
     drop_database,
     rename,
     user,
+    collection_identity,
 };
 
 /// Dead bytes in one `map_align` window. The window is the unit of reclamation
@@ -143,6 +145,9 @@ fn offset_in_range(pinned: []const u64, from: u64, to: u64) bool {
 }
 
 pub const Collection = struct {
+    /// Persistent only in the explicit experimental materialization format.
+    /// Rename and slab rebuild preserve it; dropping/recreating changes it.
+    uuid: ?[16]u8 = null,
     /// Documents live as canonical BSON bytes in the data file, in extents this
     /// collection owns; the map holds each document's offset. Those are
     /// *absolute file offsets* now, which is what makes doc_bytes a single add
@@ -936,6 +941,8 @@ pub const Engine = struct {
     /// checkpoint, and a credential that vanishes on a restart locks everyone
     /// out.
     users: auth_mod.Table = undefined,
+    /// Loading must never create a new identity or append a WAL record.
+    restoring: bool = true,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -1019,7 +1026,30 @@ pub const Engine = struct {
     }
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Engine {
-        var log = try storage.Log.open(gpa, io, path);
+        return open_internal(gpa, io, path, null);
+    }
+
+    /// Experimental identity foundation, not a follower-ready Engine or server mode.
+    /// The CLI/C API continue to use `open` and the legacy standalone format.
+    pub fn open_materialized(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: materialization.Identity,
+    ) !Engine {
+        return open_internal(gpa, io, path, identity);
+    }
+
+    fn open_internal(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: ?materialization.Identity,
+    ) !Engine {
+        var log = if (identity) |value|
+            try storage.Log.open_materialized(gpa, io, path, value)
+        else
+            try storage.Log.open(gpa, io, path);
         errdefer log.close();
 
         // The data file sits beside the log and is *kept*: a valid watermark in
@@ -1029,7 +1059,10 @@ pub const Engine = struct {
 
         const pager_box = try gpa.create(pgr.Pager);
         errdefer gpa.destroy(pager_box);
-        pager_box.* = try pgr.Pager.open(gpa, io, data_path, .{});
+        if (identity != null) try validate_materialized_data(io, data_path, log.header_created);
+        pager_box.* = try pgr.Pager.open(gpa, io, data_path, .{
+            .uuid = if (identity) |value| std.mem.readInt(u128, &value.generation, .little) else 0,
+        });
 
         // **Everything below builds the maps holding no lock, and that is
         // correct rather than sloppy**: `engine` is a local and nothing else can
@@ -1065,6 +1098,7 @@ pub const Engine = struct {
             }),
         };
         errdefer {
+            engine.discard_catalog_allocations();
             engine.users.deinit();
             engine.doc_versions.deinit();
             engine.feed.deinit();
@@ -1082,6 +1116,9 @@ pub const Engine = struct {
         if (engine.pager.loaded.generation != 0) {
             var catalog_loaded = true;
             engine.read_catalog() catch |err| {
+                // A materialization with truncated WAL cannot safely fall back
+                // to an empty catalog or silently adopt another generation.
+                if (identity != null) return err;
                 // The image is unusable but the log is not. Warn, drop
                 // everything loaded, and fall back to a full replay -- the
                 // database must always open.
@@ -1121,6 +1158,7 @@ pub const Engine = struct {
         // Everything replayed is durable by definition -- it was read back off
         // the log -- so the commit watermark starts level with the sequence.
         engine.committed_seq = engine.seq;
+        engine.restoring = false;
         engine.catalog_exclusive.store(false, .release);
         // **The clock starts at the wall clock, not at zero.**
         //
@@ -1707,6 +1745,12 @@ pub const Engine = struct {
             .drop_collection, .drop_database => try self.log.append_drop(db, coll, doc, self.seq),
             .rename => try self.log.append_rename(db, coll, doc, self.seq),
             .user => try self.log.append_user(db, coll, doc, self.seq),
+            .collection_identity => try self.log.append_collection_identity(
+                db,
+                coll,
+                doc,
+                self.seq,
+            ),
         }
     }
 
@@ -2661,8 +2705,72 @@ pub const Engine = struct {
         self.layout_epoch_seq += 1;
         new_coll.* = try Collection.init(self.gpa, self.pager, self.layout_epoch_seq);
         errdefer new_coll.id_index.deinit(self.gpa);
-        try db.collections.put(self.gpa, coll_key, new_coll);
+        try db.collections.ensureUnusedCapacity(self.gpa, 1);
+        if (self.log.identity != null and !self.restoring) {
+            try self.assign_collection_identity(db_name, coll_name, new_coll);
+        }
+        // No allocation or other fallible work after the identity WAL append.
+        db.collections.putAssumeCapacity(coll_key, new_coll);
         return new_coll;
+    }
+
+    fn assign_collection_identity(
+        self: *Engine,
+        db_name: []const u8,
+        coll_name: []const u8,
+        coll: *Collection,
+    ) !void {
+        var uuid: [16]u8 = undefined;
+        self.io.random(&uuid);
+        if (!materialization.uuid_valid(uuid)) return error.InvalidCollectionIdentity;
+        try self.check_collection_identity(uuid);
+        // BSON {uuid: Binary(subtype UUID, 16 bytes)}; fixed-width, no allocation.
+        var bytes: [32]u8 = @splat(0);
+        std.mem.writeInt(u32, bytes[0..4], bytes.len, .little);
+        bytes[4] = 5;
+        @memcpy(bytes[5..10], "uuid\x00");
+        std.mem.writeInt(u32, bytes[10..14], 16, .little);
+        bytes[14] = 4;
+        @memcpy(bytes[15..31], &uuid);
+        try self.log_append(.collection_identity, db_name, coll_name, &bytes);
+        coll.uuid = uuid;
+    }
+
+    fn check_collection_identity(self: *Engine, uuid: [16]u8) !void {
+        var db_it = self.dbs.valueIterator();
+        while (db_it.next()) |database| {
+            var coll_it = database.collections.valueIterator();
+            while (coll_it.next()) |collection| {
+                if (collection.*.uuid) |existing| {
+                    if (std.mem.eql(u8, &uuid, &existing)) return error.DuplicateCollectionIdentity;
+                }
+            }
+        }
+    }
+
+    fn restore_collection_identity(
+        self: *Engine,
+        record: storage.Record,
+        doc: *const bson.Document,
+    ) !void {
+        if (self.log.identity == null or record.stmt_key != null or
+            record.db.len == 0 or record.coll.len == 0 or doc.pairs.len != 1)
+        {
+            return error.InvalidCollectionIdentity;
+        }
+        const binary = switch (doc.get("uuid") orelse return error.InvalidCollectionIdentity) {
+            .binary => |value| value,
+            else => return error.InvalidCollectionIdentity,
+        };
+        if (binary.subtype != 4 or binary.data.len != 16) return error.InvalidCollectionIdentity;
+        const uuid: [16]u8 = binary.data[0..16].*;
+        if (!materialization.uuid_valid(uuid)) return error.InvalidCollectionIdentity;
+        try self.check_collection_identity(uuid);
+        if (self.get_collection(record.db, record.coll) != null) {
+            return error.DuplicateCollectionIdentity;
+        }
+        const coll = try self.get_or_create_collection(record.db, record.coll);
+        coll.uuid = uuid;
     }
 
     /// Deep-copy a document into engine-owned storage, prepending a
@@ -3404,6 +3512,51 @@ pub const Engine = struct {
     const catalog_magic: u32 = 0x4D464354; // "MFCT"
     const catalog_version: u32 = 1;
 
+    fn write_catalog_identity(self: *Engine, out: *std.ArrayListUnmanaged(u8)) !void {
+        try put_u32(self.gpa, out, if (self.log.identity != null) 2 else catalog_version);
+        if (self.log.identity) |identity| {
+            const bytes = identity.encode();
+            try out.appendSlice(self.gpa, &bytes);
+        }
+    }
+
+    fn read_catalog_identity(self: *Engine, reader: *Reader) !void {
+        const version = try reader.read_u32();
+        if (version != @as(u32, if (self.log.identity != null) 2 else catalog_version)) {
+            return error.MaterializationFormatMismatch;
+        }
+        if (self.log.identity) |identity| {
+            if (!identity.matches(try reader.take(materialization.Identity.encoded_len))) {
+                return error.MaterializationIdentityMismatch;
+            }
+        }
+    }
+
+    /// Failed restore may leave partial counters/catalogs. Free heap ownership
+    /// without using live-drop accounting or publishing any checkpoint.
+    fn discard_catalog_allocations(self: *Engine) void {
+        var db_it = self.dbs.iterator();
+        while (db_it.next()) |database| {
+            var coll_it = database.value_ptr.collections.iterator();
+            while (coll_it.next()) |collection| {
+                const coll = collection.value_ptr.*;
+                coll.id_index.deinit(self.gpa);
+                for (coll.indexes.items) |ix| {
+                    ix.deinit(self.gpa);
+                    self.gpa.destroy(ix);
+                }
+                coll.indexes.deinit(self.gpa);
+                coll.free_runs(self.gpa);
+                coll.slab_runs.deinit(self.gpa);
+                self.gpa.destroy(coll);
+                self.gpa.free(collection.key_ptr.*);
+            }
+            database.value_ptr.collections.deinit(self.gpa);
+            self.gpa.free(database.key_ptr.*);
+        }
+        self.dbs.clearRetainingCapacity();
+    }
+
     /// What a catalog walk observed, for the caller to check the engine's own
     /// running totals against.
     const CatalogSums = struct { live: u64, dead: u64 };
@@ -3425,7 +3578,7 @@ pub const Engine = struct {
         var live_sum: u64 = 0;
         var dead_sum: u64 = 0;
         try put_u32(gpa, out, catalog_magic);
-        try put_u32(gpa, out, catalog_version);
+        try self.write_catalog_identity(out);
         try put_u64(gpa, out, self.counters().live_docs);
         try put_u32(gpa, out, @intCast(self.dbs.count()));
         var db_it = self.dbs.iterator();
@@ -3445,6 +3598,10 @@ pub const Engine = struct {
                 try coll.lock.lockShared(self.io);
                 defer coll.lock.unlockShared(self.io);
                 try put_bytes(gpa, out, ce.key_ptr.*);
+                if (self.log.identity != null) {
+                    const uuid = coll.uuid orelse return error.InvalidCollectionIdentity;
+                    try out.appendSlice(gpa, &uuid);
+                }
                 try put_u64(gpa, out, coll.slab_tail);
                 try put_u64(gpa, out, coll.slab_end);
                 try put_u64(gpa, out, coll.slab_used);
@@ -3573,7 +3730,7 @@ pub const Engine = struct {
         }
         var r: Reader = .{ .b = body };
         if (try r.read_u32() != catalog_magic) return error.CorruptCatalog;
-        if (try r.read_u32() != catalog_version) return error.CorruptCatalog;
+        try self.read_catalog_identity(&r);
         self.live_docs = try r.read_u64();
         const ndbs = try r.read_u32();
         var d: u32 = 0;
@@ -3584,6 +3741,12 @@ pub const Engine = struct {
             while (c < ncolls) : (c += 1) {
                 const coll_name = try r.read_bytes();
                 const coll = try self.get_or_create_collection(db_name, coll_name);
+                if (self.log.identity != null) {
+                    const uuid: [16]u8 = (try r.take(16))[0..16].*;
+                    if (!materialization.uuid_valid(uuid)) return error.InvalidCollectionIdentity;
+                    try self.check_collection_identity(uuid);
+                    coll.uuid = uuid;
+                }
                 coll.slab_tail = try r.read_u64();
                 coll.slab_end = try r.read_u64();
                 coll.slab_used = try r.read_u64();
@@ -4208,6 +4371,12 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         self.gpa.destroy(doc);
     }
 
+    if (self.log.identity != null) self.seq = @max(self.seq, record.seq);
+    if (record.type == storage.record_type_collection_identity) {
+        try self.restore_collection_identity(record, doc);
+        return;
+    }
+
     // **The statement key, before anything else this record does.** It says a
     // retryable statement ran, and it is on the write record itself precisely so
     // that it cannot be separated from the write by a torn commit: the session
@@ -4246,13 +4415,15 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         return;
     }
 
-    const coll = self.get_or_create_collection(record.db, record.coll) catch return;
+    const coll_optional = try replay_collection(self, record);
+    if (coll_optional == null and self.log.identity == null) return;
 
     // Index records carry no _id — handle them before the lookup. Replay
     // registers indexes empty; Engine.open builds them from the live docs
     // after replay completes.
     switch (record.type) {
         storage.record_type_index_create => {
+            const coll = coll_optional orelse return error.InvalidCollectionIdentity;
             const registered = self.register_index_from_spec(coll, doc) catch |err| {
                 std.log.warn("index create record failed to apply: {s}", .{
                     @errorName(err),
@@ -4368,6 +4539,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             return;
         },
         storage.record_type_index_drop => {
+            const coll = coll_optional orelse return error.InvalidCollectionIdentity;
             const name_value = doc.get("name") orelse return;
             const name = switch (name_value) {
                 .string => |s| s,
@@ -4378,6 +4550,8 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         },
         else => {},
     }
+
+    const coll = coll_optional orelse return error.InvalidCollectionIdentity;
 
     const id_value = doc.get("_id") orelse {
         std.log.warn("log record without _id, skipping", .{});
@@ -4434,6 +4608,46 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         },
         storage.record_type_delete => self.evict_doc(coll, id_enc),
         else => {},
+    }
+}
+
+/// Existing materializations never initialize a missing data file implicitly.
+fn validate_materialized_data(io: std.Io, path: []const u8, fresh: bool) !void {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (fresh) return;
+            return error.MissingMaterializationData;
+        },
+        else => return err,
+    };
+    defer file.close(io);
+    if (fresh) return error.MaterializationDataExists;
+    if (try file.length(io) == 0) return error.MissingMaterializationData;
+}
+
+/// Data/index records require earlier namespace identity in the explicit format.
+/// User/drop/rename records must not create phantom collections during replay.
+fn replay_collection(self: *Engine, record: storage.Record) !?*Collection {
+    if (self.log.identity == null) {
+        return self.get_or_create_collection(record.db, record.coll) catch null;
+    }
+    switch (record.type) {
+        storage.record_type_user,
+        storage.record_type_drop_collection,
+        storage.record_type_drop_database,
+        storage.record_type_rename,
+        => return null,
+        storage.record_type_upsert,
+        storage.record_type_delete,
+        storage.record_type_index_create,
+        storage.record_type_index_drop,
+        => {
+            const coll = self.get_collection(record.db, record.coll) orelse
+                return error.InvalidCollectionIdentity;
+            if (coll.uuid == null) return error.InvalidCollectionIdentity;
+            return coll;
+        },
+        else => return error.InvalidLog,
     }
 }
 

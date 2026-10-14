@@ -1,0 +1,204 @@
+P4 first Engine integration: persistent materialization/collection identity
+Date: 2026-10-14. Parent: 2fc45b20c720af5d3978e772f6fd2e5654c56fdc.
+Scope: only MultiforaDB members; explicit experimental library format, no topology.
+
+Approved direction:
+  The human approved docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md with "да, делай".
+  Consensus, peer credentials, transaction chunking and deployment remain separate gates.
+
+Implementation:
+  Engine.open_materialized opts into WAL/catalog v2, with nonzero cluster/member/
+    Engine-generation identity. WAL's 80-byte header is checksummed; the pager
+    header binds its existing UUID field to this Engine generation. Default
+    Engine.open, CLI and C API preserve standalone v1 bytes and never upgrade them.
+  Namespace UUID record (type 10) precedes collection publication/data; key/index/map
+    allocation happens before the append. Replay never generates a collection UUID.
+  Catalog v2 binds the same identity and stores each collection UUID. Rename and
+    physical slab rebuild preserve it; drop/recreate changes it. Existing materialized
+    opens refuse missing/empty data and foreign pager/catalog generations. A corrupt
+    catalog does not fall back to an empty image. Failed partial restore frees heap
+    ownership without depending on valid live-drop counters.
+
+Validation:
+  Rebuilt server first through mise, Zig 0.17.0.
+  Eight identity tests in the full fast and safe gates:
+    format isolation and exact legacy header bytes; every header identity field and
+    checksum; WAL-only empty/renamed/recreated namespaces; checkpoint truncation and
+    physical rebuild; data with missing namespace identity; foreign checkpoint
+    generation; duplicate UUID after partial restore; missing/foreign pager data.
+  Full fast and safe: 416 pass / 1 skip / 0 fail, 11/11 build steps (C smoke included).
+  C API differential: 24 byte-identical command replies, one cursor-id mask.
+  e2e.js 49/49; concurrent 2/2; indexes 16/16; TTL 17/17; lock gate 3/3;
+    crash-a 1/1 then own-server SIGKILL/restart and crash-b 3/3.
+  e2e6 72/72 including compaction, graceful restart and SIGKILL; e2e7 88/88.
+  Expanded journal-crash.js: 13/13, with original ten cases retained.
+    Added Engine SIGKILL after WAL fsync, after durable checkpoint before WAL ftruncate,
+    and after completed checkpoint/truncation. Pre-crash UUID matches two reopens;
+    renamed namespace and document survive. Process crashes, not power-loss simulation.
+  Formatting/diff whitespace clean; no added function >70 lines or new source line >100.
+
+Invariant mutations (isolated /tmp copies; production sources were never mutated):
+  Replace restored WAL UUID -> namespace replay identity comparison fails.
+  Replace checkpoint UUID -> checkpoint/compaction identity comparison fails.
+  Remove WAL identity match -> wrong cluster/member is unexpectedly accepted; test fails.
+  Remove checkpoint identity match -> foreign generation is unexpectedly accepted; test fails.
+  Remove missing-data check -> empty database is unexpectedly accepted; test fails.
+  All five compile and fail at runtime as intended. During mutation development,
+    std.testing.expectError tried to format the entire unexpected Engine value and
+    faulted; the fixture now deinitializes unexpected success and fails directly.
+  Benchmark guard mutations: invented ObjectId fails the lookup check; repeated
+    $set of one value fails the requirement that every updateOne actually modifies.
+
+Benchmark method and limits:
+  The original compare.js loaded random ObjectIds but looked up a fabricated hex
+    ObjectId. Its ObjectId lookup returned MISSING and updates matched zero documents
+    on both binaries. Those rows were not valid hit/write performance evidence.
+  Fixed the common harness to retain an actual loaded midpoint ObjectId, require its
+    lookup/delete to succeed, and require all 50 updateOne operations to modify it.
+    --index-repeats now supports a bounded median over repeated builds (default 1).
+    Prior historical results are not rewritten or claimed equivalent to these writes.
+  Same corrected compare.js on both: 1 GiB, 16 KiB documents, 65,536 documents,
+    journaled w:1, --compact-threshold 1g, --repl-set "", ReleaseFast Zig 0.17.0.
+    Fresh files per run, order A1 B1 B2 A2; createIndex median of 20 builds per run.
+    A is an isolated build of parent 2fc45b2; B is the identity implementation.
+  Bulk MB/s: A1 83.5, A2 84.1; B1 84.8, B2 84.3.
+  createIndex medians ms: A1 65.5, A2 62.1; B1 63.9, B2 59.5.
+  ObjectId lookup hits: all four. Every measured ObjectId update/delete changed data.
+  No detected standalone regression on this fixture; no performance improvement,
+    new phase8 baseline, multi-client/20-30 GB gate or clustered throughput claimed.
+  An earlier four-run attempt exceeded temporary storage while saving its final
+    report. Subsequent runs removed each stopped server's own data before the next.
+
+Open work:
+  This is the identity prerequisite, not full strict Engine/journal recovery.
+  Atomic complete outcome redo plus exact applied anchor and retry/transaction reply;
+    strict restoration of every index/session effect; damaged-watermark eligibility;
+    committed rollback-base pins, staged generation install/directory durability;
+    journal-driven repair, peer transfer, initial sync and elections remain open.
+  P4 stays open. No new MongoDB spec pass or multi-node beta eligibility is claimed.
+
+Raw same-harness A/B reports follow.
+
+== baseline-2fc45b2 ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping	
+
+-- single-doc writes --
+insertOne (sequential) ×200	0.60 ms	total 120.5 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	83.5 MB/s	(5099 docs/s, 12.9 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	65.5 ms	20 builds; range 56.9 ms..73.7 ms
+
+-- reads on full dataset --
+countDocuments({})	6.8 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.7 ms	hit
+findOne({k: 500}) (indexed)	0.91 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	28.2 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.8 ms	20 docs
+find({}, {proj}).limit(1000)	11.5 ms	1000 docs
+aggregate $group by k	24.4 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	1.4 ms	total 72.4 ms
+updateMany({k: 7}, {$inc})	18.0 ms	66 modified
+deleteOne({_id}) + insertOne	2.8 ms
+node client RSS	179 MB
+
+COMPARE_OK
+
+== candidate-identity ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping	
+
+-- single-doc writes --
+insertOne (sequential) ×200	0.50 ms	total 99.2 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	84.8 MB/s	(5177 docs/s, 12.7 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	63.9 ms	20 builds; range 58.6 ms..66.6 ms
+
+-- reads on full dataset --
+countDocuments({})	6.9 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.5 ms	hit
+findOne({k: 500}) (indexed)	0.77 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	23.9 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.9 ms	20 docs
+find({}, {proj}).limit(1000)	11.0 ms	1000 docs
+aggregate $group by k	19.7 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	1.0 ms	total 52.4 ms
+updateMany({k: 7}, {$inc})	15.8 ms	66 modified
+deleteOne({_id}) + insertOne	2.6 ms
+node client RSS	163 MB
+
+COMPARE_OK
+
+== candidate-identity ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping	
+
+-- single-doc writes --
+insertOne (sequential) ×200	0.51 ms	total 101.5 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	84.3 MB/s	(5144 docs/s, 12.7 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	59.5 ms	20 builds; range 57.7 ms..69.9 ms
+
+-- reads on full dataset --
+countDocuments({})	6.4 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.4 ms	hit
+findOne({k: 500}) (indexed)	0.70 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	23.4 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.7 ms	20 docs
+find({}, {proj}).limit(1000)	10.7 ms	1000 docs
+aggregate $group by k	19.4 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	0.87 ms	total 43.3 ms
+updateMany({k: 7}, {$inc})	18.0 ms	66 modified
+deleteOne({_id}) + insertOne	2.5 ms
+node client RSS	148 MB
+
+COMPARE_OK
+
+== baseline-2fc45b2 ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping	
+
+-- single-doc writes --
+insertOne (sequential) ×200	0.44 ms	total 88.3 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	84.1 MB/s	(5131 docs/s, 12.8 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	62.1 ms	20 builds; range 59.3 ms..68.7 ms
+
+-- reads on full dataset --
+countDocuments({})	6.5 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.7 ms	hit
+findOne({k: 500}) (indexed)	0.80 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	23.7 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.9 ms	20 docs
+find({}, {proj}).limit(1000)	11.8 ms	1000 docs
+aggregate $group by k	19.1 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	0.96 ms	total 48.1 ms
+updateMany({k: 7}, {$inc})	18.1 ms	66 modified
+deleteOne({_id}) + insertOne	2.7 ms
+node client RSS	147 MB
+
+COMPARE_OK

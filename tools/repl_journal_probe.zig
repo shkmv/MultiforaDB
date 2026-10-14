@@ -21,6 +21,10 @@ pub fn main(init: std.process.Init) !void {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
+    if (std.mem.startsWith(u8, mode, "engine-")) {
+        try engine_probe(init.gpa, io, mode[7..], path);
+        return;
+    }
     if (std.mem.startsWith(u8, mode, "ledger-")) {
         try ledger_probe(init.gpa, io, mode[7..], path);
         return;
@@ -69,6 +73,49 @@ fn write_opaque(journal: *repl.Journal, partial: bool) !void {
     }
     try journal.append(.{ .index = 2, .term = 3 }, .transaction, "whole-txn");
     try journal.sync();
+}
+
+fn engine_probe(gpa: std.mem.Allocator, io: std.Io, mode: []const u8, path: []const u8) !void {
+    var engine = try core.db.Engine.open_materialized(gpa, io, path, .{
+        .cluster = identity.cluster,
+        .member = identity.member,
+        .generation = @splat(3),
+    });
+    defer engine.deinit();
+    engine.single_fiber = true;
+    if (std.mem.eql(u8, mode, "check")) {
+        const coll = engine.get_collection("d", "moved") orelse return error.CollectionMissing;
+        if (engine.get_collection("d", "c") != null or coll.doc_count != 1) {
+            return error.NamespaceMismatch;
+        }
+        const uuid = coll.uuid orelse return error.CollectionIdentityMissing;
+        try print_engine_identity(gpa, io, uuid);
+        return;
+    }
+    if (!std.mem.eql(u8, mode, "wal") and !std.mem.eql(u8, mode, "checkpoint") and
+        !std.mem.eql(u8, mode, "before-truncate")) return error.InvalidMode;
+    var doc = try core.bson.Document.parse(gpa, post);
+    defer doc.deinit();
+    var gen = core.bson.ObjectIdGen.init(io);
+    try engine.insert("d", "c", &doc, &gen);
+    try engine.rename_collection("d", "c", "d", "moved", false);
+    const uuid = engine.get_collection("d", "moved").?.uuid.?;
+    try engine.commit();
+    try print_engine_identity(gpa, io, uuid);
+    var vtable = io.vtable.*;
+    if (std.mem.eql(u8, mode, "before-truncate")) {
+        vtable.fileSetLength = pause_suffix_truncate;
+        engine.log.io = .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+    if (!std.mem.eql(u8, mode, "wal")) try engine.checkpoint();
+    try std.Io.File.writeStreamingAll(.stdout(), io, "durable\n");
+    try wait_for_kill(io);
+}
+
+fn print_engine_identity(gpa: std.mem.Allocator, io: std.Io, uuid: [16]u8) !void {
+    const message = try std.fmt.allocPrint(gpa, "engine {x}\n", .{&uuid});
+    defer gpa.free(message);
+    try std.Io.File.writeStreamingAll(.stdout(), io, message);
 }
 
 fn write_codec(journal: *repl.Journal, partial: bool) !void {
