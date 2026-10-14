@@ -142,7 +142,10 @@ pub fn open(kind: journal.Kind, bytes: []const u8, scratch: []u8) Error!View {
     if (!std.mem.eql(u8, header[0..8], magic)) return error.InvalidOutcome;
     if (get(u16, header, 8) != version) return error.UnsupportedOutcomeVersion;
     if (header[10] != @backingInt(kind) or get(u32, header, 12) != bytes.len or
-        !zero(header[40..64])) return error.InvalidOutcome;
+        !zero(header[40..64]))
+    {
+        return error.InvalidOutcome;
+    }
     const mode = std.enums.fromInt(HistoryMode, header[11]) orelse return error.InvalidOutcome;
     const nops = get(u32, header, 16);
     const nstmts = get(u32, header, 20);
@@ -416,7 +419,10 @@ fn validate_document_change(op: Operation, allocator: std.mem.Allocator) Error!v
         const description = try document(allocator, op.detail);
         if (description.len != 3 or try unique_field(description, "updatedFields") != .doc or
             try unique_field(description, "removedFields") != .array or
-            try unique_field(description, "truncatedArrays") != .array) return error.InvalidOutcome;
+            try unique_field(description, "truncatedArrays") != .array)
+        {
+            return error.InvalidOutcome;
+        }
         for ((try unique_field(description, "removedFields")).array) |value| {
             if (value != .string) return error.InvalidOutcome;
         }
@@ -442,7 +448,10 @@ fn validate_user(allocator: std.mem.Allocator, bytes: []const u8) Error!void {
     const salt = try binary(credential, "salt");
     if (salt.len == 0 or salt.len > scram.max_salt) return error.InvalidOutcome;
     if ((try binary(credential, "storedKey")).len != scram.max_key or
-        (try binary(credential, "serverKey")).len != scram.max_key) return error.InvalidOutcome;
+        (try binary(credential, "serverKey")).len != scram.max_key)
+    {
+        return error.InvalidOutcome;
+    }
     const roles = try binary(credential, "roles");
     if (roles.len == 0) return; // Legacy empty grants stay empty, never root.
     const role_doc = try document(allocator, roles);

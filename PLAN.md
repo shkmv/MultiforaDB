@@ -762,7 +762,13 @@ times, post-images/update descriptions, catalog/security changes and complete
 retry/transaction results. Thirteen codec tests and four combined SIGKILL cases
 guard its validation and atomic framing. Both layers remain isolated from Engine
 and the wire surface; UUID persistence, outcome capture/application, dual-file
-recovery, election state, transfer, initial sync and quorum remain open.
+recovery, transfer, initial sync and quorum remain open. `src/repl_state.zig` now
+persists term/vote and a nominated commit anchor through atomic 128-byte snapshot
+replacement: eleven unit tests, three more SIGKILL cases (seven combined), and two
+mutations guard vote uniqueness and fsync-before-publication. This is storage only;
+elections, actual journal/quorum proof, protected truncation and engine integration
+remain open. The codec commit `061e2a7` is SSH-signed, pushed and fully green in
+CI 1946. Evidence for the state layer: `tests/e2e/results/p4-state-20261014.txt`.
 Existing beta database formats are unchanged.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization

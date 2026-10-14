@@ -1,0 +1,63 @@
+P4 persistent state storage — 2026-10-14, Linux x86_64, mise Zig 0.17.0
+Product remains 0.1.0-beta.1. No Engine, peer or consensus integration.
+
+Codec publication completed first:
+  061e2a7e13f277188b2e7017867dd9f3808afb72: hardware ED25519-SK git signature verified.
+  Pushed main over SSH; hosted CI 1946 / job 2223 completed successfully on that SHA.
+  Every step was green, including fast/safe units, C differential, journal/codec
+    SIGKILL cases, authorization/self-contained e2e, server e2e and crash recovery.
+
+Implemented:
+  src/repl_state.zig: a 128-byte versioned, identity-bound, checksummed snapshot.
+  Persists current term, vote UUID, generation and nominated commit index/term/hash.
+  Explicit create uses non-replacing atomic rename. Open never recreates a missing
+    voter and never falls back to the temporary sibling.
+  Write temporary -> fsync file -> atomic rename -> fsync directory -> publish memory.
+  Installation errors poison the handle. A post-rename failure is an uncertain
+    disk result, never successful publication; reopen validates and syncs the main file.
+  Monotone terms/commit anchors; changing or clearing an existing vote in the same
+    term is refused. Same-index commit term/hash changes are refused.
+  Same-state saves do not rewrite; generation exhaustion is explicit.
+
+Validation:
+  mise exec -- zig build, mise exec -- zig build repl-journal-probe: success.
+  Eleven state tests: independent binary layout, reopen/one vote per term,
+    monotone immutable commit anchors, create preserving an existing voter,
+    bounded file and no store-allocator calls after initialization, all 128 short
+    prefixes and 128 one-byte corruptions, identity/version/semantic checks,
+    file-sync/rename/directory-sync failures, allocation failure and exhaustion.
+  100 changed states keep the main file at 128 bytes and leave no temporary file.
+  Fully valid uninstalled temporary state is ignored; it cannot rescue corrupt main.
+  Full final suites in fast and safe: 395 pass / 1 skip / 0 fail, 11/11 build steps.
+    Includes the eleven state tests, C API smoke and serve tests.
+  node tests/spec/replication/journal-crash.js: 7/7.
+    Original four journal/codec cases remain green.
+    SIGKILL after fully installed state: term 2, vote 4, commit (10,1,123) restored.
+    SIGKILL after temporary fsync but before rename: old term 1/vote 3 restored;
+      a complete temporary file is not adopted.
+    SIGKILL after rename but before directory fsync: this live process reopens the
+      complete new state and syncs it; no pre-crash durability success was claimed.
+    Each repeats reopen and attempts/refuses a conflicting vote in the same term.
+  node tests/e2e/e2e6.js: 72/72; node tests/e2e/e2e7.js: 88/88.
+  zig fmt --check src tools build.zig and git diff --check: success.
+  Functions <=70 lines, new state functions max 30, probe max 44, lines <=100.
+    Multiline if statements in the new state/probe and preceding codec now use braces.
+
+Invariant mutations in isolated /tmp copies:
+  Disable same-term vote protection -> reopen-vote test fails:
+    expected error.AlreadyVoted, found void (TestExpectedError, exit 1).
+  Publish snapshot before directory fsync -> injected-failure test fails:
+    expected current_term 1, found 2 (TestExpectedEqual, exit 1).
+  Leak diagnostics on the deliberately failing early-exit fixture are not failures
+    of the normal suite. Production source was not mutated.
+
+Limits and next work:
+  These are storage and process-crash gates, not power-loss simulation or elections.
+  A nominated anchor is not automatically an existing journal entry or a quorum
+    decision. Membership, exact journal/durable coverage and quorum proof belong
+    to the future coordinator. Protected branch truncation is not implemented.
+  File/directory fsync latency and coalescing need measurement before integration.
+  No UUID catalog persistence, captured/applied engine outcomes, initial sync,
+    peer authentication/transport, leader fencing or speculative branch rollback.
+  Existing beta formats/public command behavior unchanged; no new spec scorecard or
+    benchmark baseline claimed. P4 and the ongoing replication objective remain open.

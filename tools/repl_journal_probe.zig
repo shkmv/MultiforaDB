@@ -3,6 +3,7 @@ const std = @import("std");
 const core = @import("mongo");
 const repl = core.repl_journal;
 const outcome = core.repl_outcome;
+const election = core.repl_state;
 
 const identity: repl.Identity = .{ .cluster = @splat(1), .member = @splat(2) };
 const options: repl.Options = .{ .payload_bytes_max = 4096, .file_bytes_max = 65536 };
@@ -19,6 +20,10 @@ pub fn main(init: std.process.Init) !void {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
+    if (std.mem.startsWith(u8, mode, "state-")) {
+        try state_probe(init.gpa, io, mode[6..], path);
+        return;
+    }
     var journal = try repl.Journal.open(init.gpa, io, path, identity, options);
     defer journal.close();
     if (std.mem.eql(u8, mode, "check-codec")) {
@@ -113,6 +118,79 @@ fn check_codec(gpa: std.mem.Allocator, journal: *repl.Journal) !void {
     try std.Io.File.writeStreamingAll(.stdout(), journal.io, message);
 }
 
+fn state_probe(gpa: std.mem.Allocator, io: std.Io, mode: []const u8, path: []const u8) !void {
+    if (std.mem.eql(u8, mode, "check")) {
+        var store = try election.Store.open(gpa, io, path, identity);
+        defer store.close();
+        const snapshot = try store.snapshot();
+        var conflicting = snapshot.state;
+        conflicting.voted_for = @splat(5);
+        if (store.save(conflicting)) |_| {
+            return error.DoubleVote;
+        } else |err| {
+            if (err != error.AlreadyVoted) return err;
+        }
+        const message = try std.fmt.allocPrint(gpa, "state {d} {d} {d} {d} {d}\n", .{
+            snapshot.generation,
+            snapshot.state.current_term,
+            snapshot.state.voted_for[0],
+            snapshot.state.committed.position.index,
+            snapshot.state.committed.checksum,
+        });
+        defer gpa.free(message);
+        try std.Io.File.writeStreamingAll(.stdout(), io, message);
+        return;
+    }
+    if (!std.mem.eql(u8, mode, "complete") and !std.mem.eql(u8, mode, "before") and
+        !std.mem.eql(u8, mode, "after"))
+    {
+        return error.InvalidMode;
+    }
+    var store = try election.Store.create(gpa, io, path, identity);
+    defer store.close();
+    defer store.io = io;
+    try store.save(.{ .current_term = 1, .voted_for = @splat(3) });
+    var vtable = io.vtable.*;
+    if (std.mem.eql(u8, mode, "before")) vtable.dirRename = pause_state_rename;
+    if (std.mem.eql(u8, mode, "after")) vtable.fileSync = pause_state_directory_sync;
+    store.io = .{ .userdata = io.userdata, .vtable = &vtable };
+    try store.save(.{
+        .current_term = 2,
+        .voted_for = @splat(4),
+        .committed = .{ .position = .{ .index = 10, .term = 1 }, .checksum = 123 },
+    });
+    try std.Io.File.writeStreamingAll(.stdout(), io, "durable\n");
+    try wait_for_kill(io);
+}
+
+fn pause_state_rename(
+    userdata: ?*anyopaque,
+    _: std.Io.Dir,
+    _: []const u8,
+    _: std.Io.Dir,
+    _: []const u8,
+) std.Io.Dir.RenameError!void {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    const io = threaded.io();
+    const marker = "before-rename\n";
+    std.Io.File.writeStreamingAll(.stdout(), io, marker) catch return error.Unexpected;
+    wait_for_kill(io) catch return error.Canceled;
+    unreachable;
+}
+
+fn pause_state_directory_sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    const io = threaded.io();
+    const stat = file.stat(io) catch return error.InputOutput;
+    if (stat.kind == .directory) {
+        const marker = "after-rename\n";
+        std.Io.File.writeStreamingAll(.stdout(), io, marker) catch return error.InputOutput;
+        wait_for_kill(io) catch return error.Canceled;
+        unreachable;
+    }
+    return file.sync(io);
+}
+
 fn wait_for_kill(io: std.Io) !void {
     var byte: [1]u8 = undefined;
     _ = try std.Io.File.stdin().readStreaming(io, &.{&byte});
@@ -179,7 +257,10 @@ const CodecCheck = struct {
         const action: outcome.Action = if (self.count == 1) .insert else .replace;
         if (op.action != action or !std.mem.eql(u8, op.key, key) or
             !std.mem.eql(u8, op.post_image, post) or op.cluster_time != self.count + 1 or
-            op.wall_ms != 1232 + @as(i64, @intCast(self.count))) return error.OutcomeMismatch;
+            op.wall_ms != 1232 + @as(i64, @intCast(self.count)))
+        {
+            return error.OutcomeMismatch;
+        }
         if (self.count == 1) {
             if (view.history != null or view.statement_count != 0) return error.HistoryMismatch;
             return;

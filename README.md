@@ -24,7 +24,7 @@ mongod's 154 expression operators and 24 of its 39 stages, up from 19 and 19.
 **P1 (TLS) is deferred with its deployment model documented instead** — see
 "How to deploy it" below — P2 (authorization) is implemented and measured,
 and P4 (replication) has started for **MultiforaDB members only**: an isolated
-journal foundation, resolved-outcome codec and three-node mongod reference
+journal foundation, resolved-outcome codec, persistent state storage and three-node mongod reference
 measurements are in place.
 Production replication is not implemented. The milestones
 themselves: the

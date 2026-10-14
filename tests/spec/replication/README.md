@@ -39,7 +39,26 @@ elections, quorum, rollback or peer replication. Evidence is recorded in
 `tests/e2e/results/p4-journal-20261013.txt` and
 `tests/e2e/results/p4-codec-20261014.txt`. The journal payload remains generic;
 the optional codec now interprets it. No Engine application or branch-truncation/
-retention API exists. Persisted election/commit state and dual-file recovery come next.
+retention API exists. Journal/commit binding and dual-file recovery come next.
+
+## Persistent state storage gate
+
+`src/repl_state.zig` has eleven unit tests for term/vote durability, monotone commit
+anchors, immutable repeated state, identity/version/integrity checks, explicit
+non-replacing initialization, bounded 128-byte storage, generation exhaustion and
+installation failures. It installs a new snapshot via file fsync, atomic rename
+and directory fsync; an error poisons the handle and cannot publish success.
+The temporary sibling is never a recovery fallback.
+
+The crash harness above now runs **seven cases**: its existing four journal/codec
+cases plus state SIGKILL before rename, after rename and after full durability.
+Repeated reopen also attempts and refuses a second vote in the same term. Two
+mutations disable that refusal or publish before directory fsync; both go red.
+Evidence: `tests/e2e/results/p4-state-20261014.txt`.
+
+This persists a **nominated** commit anchor. It does not prove that the entry exists,
+that a quorum acknowledged it, or that a candidate may lead. Those checks, protected
+truncation, the consensus protocol and engine integration remain open.
 
 ## MongoDB behavioral reference
 

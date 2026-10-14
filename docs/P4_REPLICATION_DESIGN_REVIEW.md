@@ -1,7 +1,8 @@
 # P4 replication: design review
 
-Status: homogeneous scope agreed; isolated journal framing and resolved-outcome
-codec implemented, 2026-10-14. Consensus, peer transfer and engine integration remain proposals;
+Status: homogeneous scope agreed; isolated journal framing, resolved-outcome codec
+and persistent state storage implemented, 2026-10-14. Consensus, peer transfer and
+engine integration remain proposals;
 production replication is not implemented. The beta tag remains the tested
 single-node release. PLAN D8 and §6 require review before engine integration.
 
@@ -179,6 +180,54 @@ Stable UUID persistence, selecting/capturing outcomes on the write path, retry
 commit restoration, dual-file crash ordering and all-or-nothing engine replay are
 still integration work. The codec must not be treated as an implemented follower.
 
+### 4.3 Persistent election/commit state (isolated storage implementation)
+
+`src/repl_state.zig` stores current term, vote and a nominated committed-prefix
+anchor independently of the data journal. It does not run elections or infer
+quorum from local fsync. The consensus caller still owes proof that an anchor
+names the exact locally durable journal entry and was committed by the set.
+
+Use a constant 128-byte checksummed snapshot, bound to cluster/member identities,
+with version, generation, term, voted-for UUID (zero means no vote), committed
+index/term/checksum, and reserved zero bytes. All integers are little-endian.
+An append-only metadata log would grow with every commit-position update; it is
+not needed when a complete replacement is this small.
+
+The installation protocol is: write the reserved temporary sibling, fsync it,
+atomically rename it over the authoritative file, fsync the parent directory,
+then publish the new in-memory state and return success. Creation uses a
+non-replacing atomic install, so it cannot reset an existing voter. Opening is
+separate from creation: a missing file is never silently recreated. Ancestor
+directories must already be durable, and ownership remains single-process.
+The temporary sibling is never authoritative on recovery, even if complete.
+
+Transitions must reject decreasing terms, changing or clearing an existing vote
+in the same term, decreasing commit indexes or changing the term/checksum of an
+already recorded commit index. A higher term may clear or select a new vote.
+Commit terms are positive for nonzero indexes, nondecreasing across advancing
+indexes, and no greater than current term. A zero commit index has zero term/hash.
+The persisted generation increases only on a changed state; exact repetition
+does not rewrite the file. Generation exhaustion is an explicit refusal.
+
+Any installation I/O error poisons the handle. Do not acknowledge a vote/commit
+or continue voting after a failed sync/rename; reopen first. A failure after
+rename has an uncertain result: reopen may see old or new state, both complete.
+Validate and sync the authoritative file and directory before using it. Invalid
+complete snapshots fail closed; never fall back to a temporary file or an older
+snapshot and thereby forget a possibly acknowledged vote. This failure blocks
+cluster eligibility; it does not change the existing standalone database format.
+
+Gates: immutable output on invalid transitions, one vote per term after reopen,
+protected commit anchors, exact identities/format, bounded file size over repeated
+updates, every installation failure boundary, and SIGKILL before/after rename.
+Mutation-check vote replacement and publication before directory fsync. These are
+storage gates, not election/majority passes or proof of power-loss recovery.
+Eleven unit tests, three added SIGKILL cases and two invariant mutations now
+exercise these boundaries. The file remains 128 bytes over 100 saved changes;
+allocation failure is armed after initialization to guard hot-path allocation.
+Each changed snapshot uses file and directory fsync. Coalescing and its latency
+must be measured before putting this primitive on the replication commit path.
+
 ## 5. Elections and rollback: do not choose by convenience
 
 Raft is a candidate for a homogeneous set, not an approved answer. Its durable
@@ -228,8 +277,9 @@ entry, lag window, connection and waiting acknowledgment needs a bound.
 1. Scope is agreed: MultiforaDB nodes only. Finish acknowledgment/rollback and
    integration failure-protocol review. Expand the reference to transactions, retries,
    change streams, majority reads, partitions and initial sync.
-2. Journal framing and resolved-outcome codec are implemented in isolation.
-   Next define persisted election state and the protected commit prefix;
+2. Journal framing, resolved-outcome codec and state storage are implemented in
+   isolation. Next bind nominated commit anchors to actual durable journal entries
+   and define protected branch truncation and the engine recovery protocol;
    connect deterministic engine replay only after its two-file protocol is reviewed.
 3. Add authenticated peer transfer and snapshot/tail catch-up in an explicitly
    experimental fixed-primary mode. This is not automatic failover or complete P4.

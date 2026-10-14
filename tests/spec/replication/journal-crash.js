@@ -53,6 +53,14 @@ function check(filename, count, codec = false) {
   assert.equal(result.stdout, codec ? `codec ${count} ${count === 2 ? 1 : 0}\n` : `checked ${count}\n`);
 }
 
+function check_state(filename, expected) {
+  const result = spawnSync(binary, ['state-check', filename], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `state ${expected}\n`);
+  assert.equal(fs.statSync(filename).size, 128, 'state snapshots must remain bounded');
+}
+
 async function main() {
   assert.ok(fs.existsSync(binary), 'run: mise exec -- zig build repl-journal-probe');
   const complete = path.join(directory, 'complete.log');
@@ -81,6 +89,17 @@ async function main() {
   assert.equal(fs.statSync(codec_partial).size, 325, 'mutation and retry history must both disappear');
   check(codec_partial, 1, true);
   console.log('PASS: a torn resolved frame cannot split its mutation from retry history');
-  console.log('P4 JOURNAL CRASH: 4/4; framing/codec only, not engine/quorum replication');
+  for (const [stage, marker, expected] of [
+    ['complete', 'durable', '2 2 4 10 123'],
+    ['before', 'before-rename', '1 1 3 0 0'],
+    ['after', 'after-rename', '2 2 4 10 123'],
+  ]) {
+    const filename = path.join(directory, `state-${stage}`);
+    await kill_at_marker(`state-${stage}`, filename, marker);
+    check_state(filename, expected);
+    check_state(filename, expected);
+    console.log(`PASS: state SIGKILL ${stage}; complete vote/anchor preserved, double vote refused`);
+  }
+  console.log('P4 JOURNAL CRASH: 7/7; storage/codec only, not engine/quorum replication');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
