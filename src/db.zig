@@ -31,6 +31,10 @@ const versions_mod = @import("versions.zig");
 const auth_mod = @import("auth.zig");
 const scram_mod = @import("scram.zig");
 const materialization = @import("materialization.zig");
+const repl_journal = @import("repl_journal.zig");
+const repl_ledger = @import("repl_ledger.zig");
+const repl_redo = @import("repl_redo.zig");
+const repl_recovery = @import("repl_recovery.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -943,6 +947,9 @@ pub const Engine = struct {
     users: auth_mod.Table = undefined,
     /// Loading must never create a new identity or append a WAL record.
     restoring: bool = true,
+    replaying_outcome: bool = false,
+    applied: repl_journal.Anchor = .{},
+    recovery_context: ?*repl_recovery.Context = null,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -1026,7 +1033,7 @@ pub const Engine = struct {
     }
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Engine {
-        return open_internal(gpa, io, path, null);
+        return open_internal(gpa, io, path, null, null);
     }
 
     /// Experimental identity foundation, not a follower-ready Engine or server mode.
@@ -1037,7 +1044,32 @@ pub const Engine = struct {
         path: []const u8,
         identity: materialization.Identity,
     ) !Engine {
-        return open_internal(gpa, io, path, identity);
+        return open_internal(gpa, io, path, identity, null);
+    }
+
+    /// Experimental, single-owner startup recovery. The ledger must be opened
+    /// first and remain unchanged until this returns. No live writes are enabled.
+    pub fn open_recovery(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: materialization.Identity,
+        ledger: *repl_ledger.Ledger,
+    ) !Engine {
+        return open_recovery_options(gpa, io, path, identity, ledger, .{});
+    }
+
+    pub fn open_recovery_options(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: materialization.Identity,
+        ledger: *repl_ledger.Ledger,
+        options: repl_recovery.Options,
+    ) !Engine {
+        var recovery = try repl_recovery.Context.init(gpa, ledger, identity, options);
+        defer recovery.deinit(gpa);
+        return open_internal(gpa, io, path, identity, &recovery);
     }
 
     fn open_internal(
@@ -1045,12 +1077,16 @@ pub const Engine = struct {
         io: std.Io,
         path: []const u8,
         identity: ?materialization.Identity,
+        recovery: ?*repl_recovery.Context,
     ) !Engine {
-        var log = if (identity) |value|
+        var log = if (recovery != null)
+            try storage.Log.open_recovery(gpa, io, path, identity.?)
+        else if (identity) |value|
             try storage.Log.open_materialized(gpa, io, path, value)
         else
             try storage.Log.open(gpa, io, path);
-        errdefer log.close();
+        var log_owned = true;
+        errdefer if (log_owned) log.close();
 
         // The data file sits beside the log and is *kept*: a valid watermark in
         // it means most of the log never has to be replayed.
@@ -1063,6 +1099,12 @@ pub const Engine = struct {
         pager_box.* = try pgr.Pager.open(gpa, io, data_path, .{
             .uuid = if (identity) |value| std.mem.readInt(u128, &value.generation, .little) else 0,
         });
+        var initializing = true;
+        errdefer if (initializing) pager_box.deinit();
+        var cursors = try default_cursor_store(gpa, io);
+        errdefer if (initializing) cursors.deinit();
+        var operations = try op.Registry.init(gpa, io, op.default_capacity);
+        errdefer if (initializing) operations.deinit();
 
         // **Everything below builds the maps holding no lock, and that is
         // correct rather than sloppy**: `engine` is a local and nothing else can
@@ -1075,15 +1117,23 @@ pub const Engine = struct {
             .catalog_exclusive = std.atomic.Value(bool).init(true),
             .gpa = gpa,
             .io = io,
+            .recovery_context = recovery,
             .rwlock = .init,
             .log = log,
             .pager = pager_box,
             .dbs = .empty,
             .seq = 0,
             .compact_threshold = 16 * 1024 * 1024,
-            .cursors = try default_cursor_store(gpa, io),
-            .ops = try op.Registry.init(gpa, io, op.default_capacity),
-            .sessions = session.Table.init(gpa, session.default_capacity, session.default_budget_bytes),
+            .cursors = cursors,
+            .ops = operations,
+            .sessions = session.Table.init(
+                gpa,
+                if (recovery) |ctx| ctx.options.session_capacity else session.default_capacity,
+                if (recovery) |ctx|
+                    ctx.options.session_budget_bytes
+                else
+                    session.default_budget_bytes,
+            ),
             // The generation is drawn once per open and stamped into every
             // resume token, so a token from a previous run is recognisably not
             // resumable rather than accidentally valid: the feed's seq space
@@ -1097,6 +1147,8 @@ pub const Engine = struct {
                 break :blk std.mem.readInt(u32, &bytes, .big);
             }),
         };
+        initializing = false;
+        log_owned = false;
         errdefer {
             engine.discard_catalog_allocations();
             engine.users.deinit();
@@ -1107,6 +1159,7 @@ pub const Engine = struct {
             engine.sessions.deinit();
             engine.pager.deinit();
             engine.dbs.deinit(gpa);
+            engine.log.close();
         }
 
         // A checkpoint, if the data file has one, decides where replay starts.
@@ -1149,11 +1202,23 @@ pub const Engine = struct {
             }
         }
 
-        try engine.log.replay(&engine, apply_record, replay_from);
+        if (recovery) |context| {
+            try context.validate_applied(engine.applied);
+            context.watermark_seq = replay_from;
+            engine.replay_maintains_indexes = true;
+            try engine.log.replay_recovery(
+                &engine,
+                apply_record,
+                repl_recovery.Context.replay,
+                replay_from,
+            );
+            try context.finish(&engine);
+            engine.recovery_context = null;
+        } else try engine.log.replay(&engine, apply_record, replay_from);
         // Replay registers empty indexes; build them from the live docs
         // once replay completes (order-independent). A checkpointed open finds
         // them already populated, and the guard in rebuild_index skips them.
-        try engine.build_all_indexes();
+        if (recovery == null) try engine.build_all_indexes();
         engine.assert_indexes_cover_every_document();
         // Everything replayed is durable by definition -- it was read back off
         // the log -- so the commit watermark starts level with the sequence.
@@ -1175,7 +1240,7 @@ pub const Engine = struct {
         // up to a year out. `tick` is what makes seeding safe: a wall second
         // that is earlier than the stored one takes the next ordinal instead of
         // the earlier second, so this can only ever move the clock forward.
-        _ = engine.clock.tick(engine.io, wall_secs(engine.io));
+        if (recovery == null) _ = engine.clock.tick(engine.io, wall_secs(engine.io));
         return engine;
     }
 
@@ -1697,6 +1762,8 @@ pub const Engine = struct {
         coll: []const u8,
         doc: []const u8,
     ) !void {
+        try self.require_mutation_mode();
+        if (self.replaying_outcome) return;
         _ = self.pending_appends.fetchAdd(1, .acq_rel);
         defer {
             // The increment above pairs with this decrement on every return
@@ -1938,6 +2005,7 @@ pub const Engine = struct {
         /// an insert that failed on a duplicate `_id`.
         mode: feed_mod.Verb,
     ) !Written {
+        try self.require_mutation_mode();
         const coll = try self.get_or_create_collection(db_name, coll_name);
         const doc_bytes = try self.serialize_with_id(doc, oid_gen);
         defer self.gpa.free(doc_bytes);
@@ -2067,6 +2135,7 @@ pub const Engine = struct {
         self.release_write_reservations(coll);
         self.note_compact();
         self.note_checkpoint();
+        if (self.replaying_outcome) return .modified;
         // Published *after* the write is visible and while the collection lock
         // is still held, so an event can never describe a write a concurrent
         // reader cannot yet see, and two writers cannot interleave their events
@@ -2136,6 +2205,7 @@ pub const Engine = struct {
         coll_name: []const u8,
         id_enc: []const u8,
     ) !bool {
+        try self.require_mutation_mode();
         return self.remove(db_name, coll_name, id_enc);
     }
 
@@ -2163,6 +2233,10 @@ pub const Engine = struct {
         // exactly the `{_id: ...}` the log record carries, which is also the
         // event's `documentKey`.
         const removed_off = off;
+        if (self.replaying_outcome) {
+            self.evict_doc(coll, id_enc);
+            return true;
+        }
         self.last_write_seq = self.feed.publish(self.io, .{
             .verb = .delete,
             .db = db_name,
@@ -2214,6 +2288,7 @@ pub const Engine = struct {
         cred: scram_mod.Credential,
         roles: []const u8,
     ) !void {
+        try self.require_mutation_mode();
         // Exclude checkpoint through both the WAL append and the table update.
         // A snapshot between them would omit a user while covering its record.
         try self.checkpoint_lock.lock(self.io);
@@ -2252,6 +2327,7 @@ pub const Engine = struct {
         cred: scram_mod.Credential,
         roles: []const u8,
     ) !void {
+        try self.require_mutation_mode();
         try self.checkpoint_lock.lock(self.io);
         defer self.checkpoint_lock.unlock(self.io);
         if (self.users.credential(self.io, db_name, name) == null) return error.UserNotFound;
@@ -2265,6 +2341,7 @@ pub const Engine = struct {
     /// Drop a user. Logged as a record with an empty document, which is how the
     /// drops already spell "this is gone" -- replay reads the absence of keys.
     pub fn drop_user(self: *Engine, db_name: []const u8, name: []const u8) !bool {
+        try self.require_mutation_mode();
         try self.checkpoint_lock.lock(self.io);
         defer self.checkpoint_lock.unlock(self.io);
         if (self.users.credential(self.io, db_name, name) == null) return false;
@@ -2294,6 +2371,7 @@ pub const Engine = struct {
         to_coll: []const u8,
         drop_target: bool,
     ) !void {
+        try self.require_mutation_mode();
         const src = self.dbs.getPtr(from_db) orelse return error.SourceMissing;
         if (!src.collections.contains(from_coll)) return error.SourceMissing;
         if (self.get_collection(to_db, to_coll) != null) {
@@ -2318,6 +2396,7 @@ pub const Engine = struct {
         // snapshot of anything.
         _ = self.cursors.kill_namespace(self.io, from_db, from_coll);
         self.doc_versions.forget_namespace(self.io, from_db, from_coll);
+        if (self.replaying_outcome) return;
 
         const ct = self.clock.read(self.io);
         const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
@@ -2384,6 +2463,7 @@ pub const Engine = struct {
     }
 
     pub fn drop_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) !bool {
+        try self.require_mutation_mode();
         // This frees a `*Collection` that any other fiber may be holding a
         // pointer to, and it takes no lock of its own -- the catalog lock held
         // exclusively is what makes that safe, and it is the caller's to hold.
@@ -2403,6 +2483,7 @@ pub const Engine = struct {
         const removed = db.collections.fetchRemove(coll_name) orelse return false;
         self.free_collection(removed.value);
         self.gpa.free(removed.key);
+        if (self.replaying_outcome) return true;
         // **Two events, and the second one closes every stream on this
         // namespace.** `drop` carries an `ns` and no `documentKey`;
         // `invalidate` carries neither. Measured -- nothing about the two
@@ -2456,6 +2537,7 @@ pub const Engine = struct {
     }
 
     pub fn drop_database(self: *Engine, db_name: []const u8) !bool {
+        try self.require_mutation_mode();
         if (!self.dbs.contains(db_name)) return false;
         try self.log_append(.drop_database, db_name, "", &empty_doc);
         var removed = self.dbs.fetchRemove(db_name) orelse return false;
@@ -2476,6 +2558,7 @@ pub const Engine = struct {
         coll_name: []const u8,
         spec_doc: *const bson.Document,
     ) !*index.Index {
+        try self.require_mutation_mode();
         const coll = try self.get_or_create_collection(db_name, coll_name);
         const parsed = try index.parse_spec(self.gpa, self.pager, spec_doc);
         // Boxed before anything is built into it, so publishing is a pointer
@@ -2543,6 +2626,7 @@ pub const Engine = struct {
         coll_name: []const u8,
         index_name: []const u8,
     ) !bool {
+        try self.require_mutation_mode();
         const db = self.dbs.get(db_name) orelse return false;
         const coll = db.collections.get(coll_name) orelse return false;
         if (coll.find_index(index_name) == null) return false;
@@ -2679,11 +2763,19 @@ pub const Engine = struct {
 
     // -- internals -----------------------------------------------------------
 
+    fn require_mutation_mode(self: *const Engine) !void {
+        if (self.log.redo_enabled and !(self.restoring and self.replaying_outcome)) {
+            return error.UnjournaledMutation;
+        }
+    }
+
     pub fn get_or_create_collection(
         self: *Engine,
         db_name: []const u8,
         coll_name: []const u8,
     ) !*Collection {
+        if (self.log.redo_enabled and !self.restoring and
+            self.get_collection(db_name, coll_name) == null) return error.UnjournaledMutation;
         const db = self.dbs.getPtr(db_name) orelse {
             // Creating, so the same rule `drop_collection` states: the maps may
             // only be mutated by a fiber holding the catalog exclusively. A
@@ -2733,6 +2825,22 @@ pub const Engine = struct {
         bytes[14] = 4;
         @memcpy(bytes[15..31], &uuid);
         try self.log_append(.collection_identity, db_name, coll_name, &bytes);
+        coll.uuid = uuid;
+    }
+
+    pub fn restore_resolved_collection(
+        self: *Engine,
+        db_name: []const u8,
+        coll_name: []const u8,
+        uuid: [16]u8,
+    ) !void {
+        if (!self.restoring or !self.replaying_outcome) return error.RecoveryOnly;
+        if (!materialization.uuid_valid(uuid)) return error.InvalidCollectionIdentity;
+        if (self.get_collection(db_name, coll_name) != null) {
+            return error.ReplicationCollectionExists;
+        }
+        try self.check_collection_identity(uuid);
+        const coll = try self.get_or_create_collection(db_name, coll_name);
         coll.uuid = uuid;
     }
 
@@ -3513,16 +3621,21 @@ pub const Engine = struct {
     const catalog_version: u32 = 1;
 
     fn write_catalog_identity(self: *Engine, out: *std.ArrayListUnmanaged(u8)) !void {
-        try put_u32(self.gpa, out, if (self.log.identity != null) 2 else catalog_version);
+        try put_u32(self.gpa, out, self.materialization_catalog_version());
         if (self.log.identity) |identity| {
             const bytes = identity.encode();
+            try out.appendSlice(self.gpa, &bytes);
+        }
+        if (self.log.redo_enabled) {
+            var bytes: [24]u8 = undefined;
+            repl_redo.write_anchor(&bytes, self.applied);
             try out.appendSlice(self.gpa, &bytes);
         }
     }
 
     fn read_catalog_identity(self: *Engine, reader: *Reader) !void {
         const version = try reader.read_u32();
-        if (version != @as(u32, if (self.log.identity != null) 2 else catalog_version)) {
+        if (version != self.materialization_catalog_version()) {
             return error.MaterializationFormatMismatch;
         }
         if (self.log.identity) |identity| {
@@ -3530,6 +3643,18 @@ pub const Engine = struct {
                 return error.MaterializationIdentityMismatch;
             }
         }
+        if (self.log.redo_enabled) {
+            self.applied = repl_redo.read_anchor((try reader.take(24))[0..24]);
+        }
+    }
+
+    fn materialization_catalog_version(self: *const Engine) u32 {
+        return if (self.log.redo_enabled)
+            3
+        else if (self.log.identity != null)
+            2
+        else
+            catalog_version;
     }
 
     /// Failed restore may leave partial counters/catalogs. Free heap ownership
@@ -3875,6 +4000,9 @@ pub const Engine = struct {
     fn read_session_catalog(self: *Engine, r: *Reader) !void {
         if (r.eof()) return;
         const nsessions = try r.read_u32();
+        if (self.log.redo_enabled and nsessions > self.sessions.capacity) {
+            return error.CorruptCatalog;
+        }
         var i: u32 = 0;
         while (i < nsessions) : (i += 1) {
             const id_bytes = try r.take(@typeInfo(session.Id).array.len);
@@ -3882,7 +4010,11 @@ pub const Engine = struct {
             @memcpy(&id, id_bytes);
             const txn: i64 = @bitCast(try r.read_u64());
             const last_use_ms: i64 = @bitCast(try r.read_u64());
+            const commit_reply = if (self.log.redo_enabled) try r.read_bytes() else &.{};
             const nstmts = try r.read_u32();
+            if (self.log.redo_enabled and nstmts > @import("repl_outcome.zig").count_max) {
+                return error.CorruptCatalog;
+            }
             var stmts = try self.gpa.alloc(session.Session.Recorded, nstmts);
             defer self.gpa.free(stmts);
             var j: u32 = 0;
@@ -3895,8 +4027,17 @@ pub const Engine = struct {
                         .doc = try r.read_bytes(),
                     },
                 };
+                if (self.log.redo_enabled) {
+                    const flag = try r.read_byte();
+                    if (flag > 1) return error.CorruptCatalog;
+                    stmts[j].outcome.incomplete = flag == 1;
+                    if (stmts[j].outcome.n_modified > stmts[j].outcome.n) {
+                        return error.CorruptCatalog;
+                    }
+                }
             }
             self.sessions.restore(self.io, id, txn, last_use_ms, stmts) catch |err| {
+                if (self.log.redo_enabled) return err;
                 // Same one-way consequence as everywhere else in this feature:
                 // a session that could not be restored means a retry of it runs
                 // again, which is the thirty-minute cliff arriving early. Never
@@ -3907,6 +4048,10 @@ pub const Engine = struct {
                     .{@errorName(err)},
                 );
             };
+            if (commit_reply.len != 0) {
+                try validate_commit_reply(self.gpa, commit_reply);
+                try self.sessions.restore_committed(self.io, id, txn, last_use_ms, commit_reply);
+            }
         }
     }
 
@@ -3933,6 +4078,12 @@ pub const Engine = struct {
             try out.appendSlice(gpa, &sess.id);
             try put_u64(gpa, out, @bitCast(sess.txn_number));
             try put_u64(gpa, out, @bitCast(sess.last_use_ms));
+            if (self.log.redo_enabled) {
+                if ((sess.txn_state == .committed) != (sess.txn_reply_len != 0)) {
+                    return error.InvalidCommitReply;
+                }
+                try put_bytes(gpa, out, sess.commit_reply());
+            }
             try put_u32(gpa, out, @intCast(sess.count()));
             for (0..sess.count()) |i| {
                 const st = sess.at(i);
@@ -3940,6 +4091,7 @@ pub const Engine = struct {
                 try put_u32(gpa, out, st.outcome.n);
                 try put_u32(gpa, out, st.outcome.n_modified);
                 try put_bytes(gpa, out, st.outcome.doc);
+                if (self.log.redo_enabled) try out.append(gpa, @intFromBool(st.outcome.incomplete));
             }
         }
     }
@@ -4360,6 +4512,16 @@ fn serialize_doc(gpa: std.mem.Allocator, doc: *const bson.Document) ![]u8 {
     errdefer out.deinit(gpa);
     try doc.to_bytes(gpa, &out);
     return out.toOwnedSlice(gpa);
+}
+
+fn validate_commit_reply(gpa: std.mem.Allocator, bytes: []const u8) !void {
+    if (bytes.len < 5 or std.mem.readInt(u32, bytes[0..4], .little) != bytes.len) {
+        return error.InvalidCommitReply;
+    }
+    var document = try bson.Document.parse(gpa, bytes);
+    defer document.deinit();
+    const ok = document.get("ok") orelse return error.InvalidCommitReply;
+    if (!ok.is_number() or ok.as_f128() != 1) return error.InvalidCommitReply;
 }
 
 fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) anyerror!void {

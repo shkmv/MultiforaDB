@@ -85,7 +85,7 @@ jobs:
       - name: Replication journal crash fixture
         run: |
           set -eu
-          zig build repl-journal-probe
+          zig build repl-journal-probe repl-recovery-probe
           node tests/spec/replication/journal-crash.js
 
       # The self-contained suites, which spawn their own servers.

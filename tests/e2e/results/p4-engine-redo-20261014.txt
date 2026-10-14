@@ -1,0 +1,357 @@
+P4 journal-bound whole-outcome Engine startup recovery
+Date: 2026-10-14. Parent: 06f6de296a4a5847c2876d6a73c416524b956683.
+Scope: MultiforaDB members only. Explicit experimental library entry point.
+
+Implementation:
+  Engine.open_recovery opens experimental WAL/catalog v3, retaining the complete
+    cluster/member/generation identity and collection UUIDs. Legacy standalone v1
+    and the identity-only v2 remain isolated and are never upgraded implicitly.
+  Type-11 raw WAL record = one complete resolved outcome, exact journal anchor and
+    generation. The 64-byte MFREDO01 envelope is specified in the recovery review §8.
+    An oversized transaction/outcome stays one checksummed WAL record.
+  The checkpoint catalog contains applied anchor, data/index roots, UUIDs, users,
+    clock, retry statements and exact committed transaction replies together.
+    Incomplete statement flags survive checkpoint; capacity/budget failures propagate.
+  Recovery validates checkpoint A against J, validates even checkpoint-covered redo,
+    compares kind/payload bytes with the authoritative journal, adopts complete WAL
+    only after trimming a torn suffix and fsync, and writes/fsyncs one missing redo unit before private application.
+    Exact duplicate anchors are validated no-ops; new application is contiguous.
+  All twelve actions restore resolved effects. No update/filter/TTL decision is rerun,
+    no collection UUID is regenerated and no change-stream events are manufactured.
+    User changes restore stored SCRAM keys. Conflicting repeated statement replies,
+    missing/foreign namespace identities and unsupported collection/index options
+    are refused. The entire supported payload is preflighted before redo persistence.
+  A serving handle is not returned until the captured durable journal prefix and
+    history are restored and journal/state generation is rechecked. On a fallible
+    private apply error, allocations are released and a subsequent open retries the
+    complete durable outcome. Ordinary live mutations in v3 are refused.
+  Fixed a pre-existing LZ4 replay counter narrowed to u16 by @min: k is now usize.
+    Expansion is bounded before allocation. A repeated four-byte pattern forces a
+    match longer than 64 KiB, guarding the bug in the standalone path too.
+
+Validation (mise, pinned Zig 0.17.0):
+  Full ReleaseFast and ReleaseSafe: 434 pass / 1 skip / 0 fail; 11/11 build steps.
+    Includes fifteen recovery tests, two envelope tests and a bounded-LZ4 test.
+    Whole two-collection transaction and earlier retry image 8 survive while current
+    image is 100; exact commit reply, applied anchor and clock survive WAL/checkpoint.
+    Also: all twelve actions, strict capacity failure/reopen, exact duplicate anchor,
+    A ahead of journal, same index/different branch, mismatched payload, no-change
+    outcomes, live mutation refusal, undurable tail, covered foreign generation,
+    late unsupported index option, conflicting saved reply, oversized whole record
+    with 300 KB post-image + equally large retry reply and standalone long-match replay.
+  C API smoke is included; differential: 24 byte-identical command replies,
+    one cursor-id mask.
+  e2e.js 49/49; concurrent 2/2; indexes 16/16; TTL 17/17; locks 3/3;
+    crash-a 1/1, owned-server SIGKILL/restart, crash-b 3/3.
+  e2e6 72/72 (compaction, graceful restart, SIGKILL); e2e7 88/88.
+  Combined journal-crash gate 16/16, retaining the original thirteen cases.
+    New SIGKILL boundaries: halfway through the second (transaction) redo block;
+    after its full fsync before application; after checkpoint/truncation.
+    Each performs two independent reopens and checks both collections, current 100,
+    saved reply image 8, exact commit reply and applied index 4.
+    These are process-crash tests; they do not simulate power loss.
+  Formatting, 100-column limit for new source and new named functions <=70 lines pass.
+
+Mutation checks in isolated /tmp copies; ordinary implementation passes the same gates:
+  Disable exact journal anchor equality -> different-branch recovery fails.
+  Disable kind/payload comparison -> matching-anchor foreign payload gate fails.
+  Swallow session restoration errors -> strict capacity gate fails.
+  Disable generation comparison -> checkpoint-covered foreign-generation gate fails.
+  Persist before supported-option preflight -> late unsupported-option gate fails.
+  Omit committed reply restoration -> whole-transaction/history gate fails.
+  Ignore conflicting duplicate statement replies -> conflict gate fails.
+  Drop incomplete flag from Session.at -> checkpoint/history gate fails.
+  Retain a longer torn WAL tail -> shorter catch-up/repeated-open gate fails.
+  Remove both LZ4 match expansion bounds -> allocation-bound gate fails.
+  Restore inferred narrow counter -> standalone long-match Debug test panics with
+    integer overflow at storage.lz4_decompress k += 1. Initial homogeneous 'x' input
+    did not reproduce it: compressor requires a back-reference of at least four
+    bytes. The final test uses periodic 'abcd' and the mutation goes red.
+  Disable redo output alias checks -> Safe test panics on @memcpy aliasing.
+  Ignore reserved envelope bytes -> header/framing gate fails.
+  Thirteen mutations fail at runtime, not compilation. Ordinary implementation
+    passes the guarded tests in the full Fast/Safe gates.
+
+Limits and next work:
+  This proves atomic visibility at startup: private application can allocate/fail.
+  It does not implement live outcome capture/preallocation/infallible publication,
+    acknowledgments, pinned rollback base, staged generations, directory durability,
+    initial sync, peer credentials/transport, elections or majority commitment.
+  Branch mismatches stop opening; automatic branch repair remains open.
+  No CLI/C API replicated serving mode is enabled. Beta tag/version are unchanged.
+  MongoDB spec scorecard is unchanged: these are internal recovery gates.
+
+Same-harness standalone A/B against parent 06f6de2 follows below.
+
+Benchmark setup:
+  Same corrected tests/e2e/compare.js harness and official Node driver on both builds.
+  1 GiB requested, 65,536 documents, 16 KiB/document, journaled write concern,
+    --repl-set "", --compact-threshold 1g, twenty real index builds per run.
+  Parent built from git archive 06f6de2; candidate built from the working source.
+  Order A1 B1 B2 A2, then B3 A3 A4 B4. Fresh owned databases removed after each run.
+  Database files were on workspace Btrfs for every successful run. The first /tmp
+    attempt hit EDQUOT and was discarded; its failure is not a benchmark row.
+  Every successful run answers COMPARE_OK, a loaded ObjectId hit, 66 actual
+    updateMany modifications, 1000 groups, and twenty documents in the sorted read.
+  Index medians: parent 60.4..65.4 ms; candidate 61.0..63.3 ms.
+  Durable bulk timing is variable: first round parent 68.7/71.8 MB/s versus
+    candidate 54.6/42.7 MB/s; reversed round parent 77.6/75.1 versus candidate
+    77.8/76.9. The initial slowdown did not reproduce. The cause of that spread
+    was not isolated, so this is not a throughput improvement or a full phase8
+    parity claim. This measures the standalone path, not replicated startup speed.
+
+A1
+== baseline-06f6de2 ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	2.2 ms	total 442.4 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	68.7 MB/s	(4195 docs/s, 15.6 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	62.0 ms	20 builds; range 58.6 ms..203.5 ms
+
+-- reads on full dataset --
+countDocuments({})	15.9 ms	65,536 docs
+findOne({_id: <ObjectId>})	4.6 ms	hit
+findOne({k: 500}) (indexed)	3.1 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	43.7 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	13.3 ms	20 docs
+find({}, {proj}).limit(1000)	26.0 ms	1000 docs
+aggregate $group by k	47.7 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	8.6 ms	total 428.2 ms
+updateMany({k: 7}, {$inc})	129.6 ms	66 modified
+deleteOne({_id}) + insertOne	25.3 ms
+node client RSS	203 MB
+
+COMPARE_OK
+
+B1
+== candidate-redo ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	6.6 ms	total 1.31 s
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	54.6 MB/s	(3335 docs/s, 19.6 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	61.0 ms	20 builds; range 56.3 ms..74.5 ms
+
+-- reads on full dataset --
+countDocuments({})	6.8 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.5 ms	hit
+findOne({k: 500}) (indexed)	0.93 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	28.1 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.5 ms	20 docs
+find({}, {proj}).limit(1000)	11.3 ms	1000 docs
+aggregate $group by k	21.6 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	3.1 ms	total 154.8 ms
+updateMany({k: 7}, {$inc})	20.7 ms	66 modified
+deleteOne({_id}) + insertOne	5.5 ms
+node client RSS	171 MB
+
+COMPARE_OK
+
+B2
+== candidate-redo ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	2.1 ms	total 419.8 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	42.7 MB/s	(2607 docs/s, 25.1 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	63.3 ms	20 builds; range 59.8 ms..98.0 ms
+
+-- reads on full dataset --
+countDocuments({})	14.1 ms	65,536 docs
+findOne({_id: <ObjectId>})	2.7 ms	hit
+findOne({k: 500}) (indexed)	1.5 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	27.8 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	5.3 ms	20 docs
+find({}, {proj}).limit(1000)	13.2 ms	1000 docs
+aggregate $group by k	19.6 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	3.1 ms	total 157.3 ms
+updateMany({k: 7}, {$inc})	19.3 ms	66 modified
+deleteOne({_id}) + insertOne	6.4 ms
+node client RSS	132 MB
+
+COMPARE_OK
+
+A2
+== baseline-06f6de2 ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	2.8 ms	total 554.1 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	71.8 MB/s	(4382 docs/s, 15.0 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	62.8 ms	20 builds; range 57.7 ms..87.0 ms
+
+-- reads on full dataset --
+countDocuments({})	6.6 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.7 ms	hit
+findOne({k: 500}) (indexed)	0.95 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	23.6 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	5.0 ms	20 docs
+find({}, {proj}).limit(1000)	11.3 ms	1000 docs
+aggregate $group by k	18.9 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	3.1 ms	total 153.0 ms
+updateMany({k: 7}, {$inc})	20.9 ms	66 modified
+deleteOne({_id}) + insertOne	10.0 ms
+node client RSS	203 MB
+
+COMPARE_OK
+
+B3
+== candidate-redo ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	1.9 ms	total 370.9 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	77.8 MB/s	(4747 docs/s, 13.8 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	62.7 ms	20 builds; range 57.4 ms..92.3 ms
+
+-- reads on full dataset --
+countDocuments({})	6.8 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.7 ms	hit
+findOne({k: 500}) (indexed)	0.90 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	24.8 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.9 ms	20 docs
+find({}, {proj}).limit(1000)	10.9 ms	1000 docs
+aggregate $group by k	21.5 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	3.3 ms	total 162.5 ms
+updateMany({k: 7}, {$inc})	21.3 ms	66 modified
+deleteOne({_id}) + insertOne	7.0 ms
+node client RSS	203 MB
+
+COMPARE_OK
+
+A3
+== baseline-06f6de2 ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	2.3 ms	total 455.4 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	77.6 MB/s	(4734 docs/s, 13.8 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	60.4 ms	20 builds; range 58.3 ms..79.6 ms
+
+-- reads on full dataset --
+countDocuments({})	7.1 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.7 ms	hit
+findOne({k: 500}) (indexed)	0.93 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	28.3 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.9 ms	20 docs
+find({}, {proj}).limit(1000)	11.2 ms	1000 docs
+aggregate $group by k	21.7 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	2.0 ms	total 99.2 ms
+updateMany({k: 7}, {$inc})	21.2 ms	66 modified
+deleteOne({_id}) + insertOne	6.8 ms
+node client RSS	139 MB
+
+COMPARE_OK
+
+A4
+== baseline-06f6de2 ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	5.3 ms	total 1.05 s
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	75.1 MB/s	(4586 docs/s, 14.3 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	65.4 ms	20 builds; range 58.4 ms..96.5 ms
+
+-- reads on full dataset --
+countDocuments({})	7.7 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.6 ms	hit
+findOne({k: 500}) (indexed)	0.96 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	27.3 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	6.1 ms	20 docs
+find({}, {proj}).limit(1000)	13.1 ms	1000 docs
+aggregate $group by k	21.7 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	2.2 ms	total 111.5 ms
+updateMany({k: 7}, {$inc})	18.8 ms	66 modified
+deleteOne({_id}) + insertOne	7.1 ms
+node client RSS	189 MB
+
+COMPARE_OK
+
+B4
+== candidate-redo ==  size 1.07 GB · doc ~16.4 KB · wc j
+driver handshake + ping
+
+-- single-doc writes --
+insertOne (sequential) ×200	2.2 ms	total 440.1 ms
+insertOne round-trip sanity	ok
+
+-- bulk load --
+docs loaded	65,536
+bytes loaded	1.07 GB
+bulk insert throughput	76.9 MB/s	(4695 docs/s, 14.0 s)
+server-side data size	1.07 GB	storage 1.07 GB
+createIndex({k: 1})	61.8 ms	20 builds; range 57.6 ms..89.0 ms
+
+-- reads on full dataset --
+countDocuments({})	7.4 ms	65,536 docs
+findOne({_id: <ObjectId>})	1.6 ms	hit
+findOne({k: 500}) (indexed)	0.94 ms	hit
+find({p: {$gte,$lt}}).count() (scan)	28.6 ms	26,000 hits
+find({}).sort({_id:-1}).limit(20)	4.7 ms	20 docs
+find({}, {proj}).limit(1000)	11.6 ms	1000 docs
+aggregate $group by k	21.2 ms	1000 groups
+
+-- writes on full dataset --
+updateOne({_id}) ×50	2.8 ms	total 138.9 ms
+updateMany({k: 7}, {$inc})	23.0 ms	66 modified
+deleteOne({_id}) + insertOne	7.3 ms
+node client RSS	131 MB
+
+COMPARE_OK

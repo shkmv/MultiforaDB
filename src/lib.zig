@@ -25,6 +25,8 @@ pub const repl_outcome = @import("repl_outcome.zig");
 pub const repl_state = @import("repl_state.zig");
 pub const repl_ledger = @import("repl_ledger.zig");
 pub const materialization = @import("materialization.zig");
+pub const repl_redo = @import("repl_redo.zig");
+pub const repl_recovery = @import("repl_recovery.zig");
 
 test {
     _ = @import("assert.zig");
@@ -52,4 +54,6 @@ test {
     _ = @import("repl_state.zig");
     _ = @import("repl_ledger.zig");
     _ = @import("materialization_test.zig");
+    _ = @import("repl_recovery_test.zig");
+    _ = @import("repl_redo_test.zig");
 }

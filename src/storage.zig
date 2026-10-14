@@ -73,6 +73,7 @@ pub const record_type_rename: u8 = 8;
 pub const record_type_user: u8 = 9;
 /// Experimental format only: namespace creation with a persistent collection UUID.
 pub const record_type_collection_identity: u8 = 10;
+pub const record_type_redo: u8 = 11;
 
 pub const header_len: usize = 24; // per-record: len + hash + seq + type + flags + reserved
 
@@ -166,6 +167,11 @@ pub const Error = error{
 /// Callback receives transient slices and a heap-allocated, freshly parsed
 /// document. The callback takes ownership of the document (must deinit).
 pub const ReplayFn = *const fn (ctx: *anyopaque, record: Record, doc: *bson.Document) anyerror!void;
+pub const RawReplayFn = *const fn (
+    ctx: *anyopaque,
+    record: Record,
+    bytes: []const u8,
+) anyerror!void;
 
 pub const Log = struct {
     gpa: std.mem.Allocator,
@@ -182,6 +188,7 @@ pub const Log = struct {
     identity: ?materialization.Identity = null,
     header_bytes: usize = file_header_len,
     header_created: bool = false,
+    redo_enabled: bool = false,
     // Reused record-framing buffer. Appends are single-writer (the engine's
     // exclusive lock), so one buffer avoids a realloc cycle per record.
     scratch: std.ArrayListUnmanaged(u8),
@@ -203,7 +210,7 @@ pub const Log = struct {
 
     /// Open the log at `path`, keeping whatever is already there for `replay`.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
-        return open_mode(gpa, io, path, .keep, null);
+        return open_mode(gpa, io, path, .keep, null, false);
     }
 
     /// Explicit opt-in. Refuses legacy files and a different cluster/member/generation.
@@ -214,7 +221,17 @@ pub const Log = struct {
         identity: materialization.Identity,
     ) !Log {
         try identity.validate();
-        return open_mode(gpa, io, path, .keep, identity);
+        return open_mode(gpa, io, path, .keep, identity, false);
+    }
+
+    pub fn open_recovery(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: materialization.Identity,
+    ) !Log {
+        try identity.validate();
+        return open_mode(gpa, io, path, .keep, identity, true);
     }
 
     /// Open `path` as a brand-new empty log, discarding anything already there.
@@ -226,7 +243,7 @@ pub const Log = struct {
     /// once the rename publishes the file as the database, resurrecting
     /// documents that were deleted.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
-        return open_mode(gpa, io, path, .truncate, null);
+        return open_mode(gpa, io, path, .truncate, null, false);
     }
 
     fn open_mode(
@@ -235,6 +252,7 @@ pub const Log = struct {
         path: []const u8,
         mode: OpenMode,
         identity: ?materialization.Identity,
+        redo_enabled: bool,
     ) !Log {
         // Resolve to an absolute path so compaction can rename the file
         // without depending on the caller's working directory.
@@ -266,6 +284,7 @@ pub const Log = struct {
             .log_bytes = 0,
             .codec = codec_lz4,
             .identity = identity,
+            .redo_enabled = redo_enabled,
             .header_bytes = if (identity != null) materialized_header_len else file_header_len,
             .scratch = .empty,
             .block = .empty,
@@ -292,7 +311,7 @@ pub const Log = struct {
             self.header_created = true;
             write_file_header(hdr[0..file_header_len], codec_lz4);
             if (self.identity) |identity| {
-                hdr[4] = 2;
+                hdr[4] = self.format_version();
                 const bytes = identity.encode();
                 @memcpy(hdr[16..64], &bytes);
                 std.mem.writeInt(u64, hdr[72..80], record_hash(hdr[0..72]), .little);
@@ -302,7 +321,7 @@ pub const Log = struct {
         } else {
             if (n < self.header_bytes) return error.InvalidLog;
             if (std.mem.readInt(u32, hdr[0..4], .little) != file_magic) return error.InvalidLog;
-            if (hdr[4] != @as(u8, if (self.identity != null) 2 else file_version)) {
+            if (hdr[4] != self.format_version()) {
                 return error.MaterializationFormatMismatch;
             }
             if (self.identity) |identity| {
@@ -319,6 +338,10 @@ pub const Log = struct {
             if (self.codec != codec_raw and self.codec != codec_lz4) return error.InvalidLog;
         }
         self.end_pos = self.header_bytes;
+    }
+
+    fn format_version(self: *const Log) u8 {
+        return if (self.redo_enabled) 3 else if (self.identity != null) 2 else file_version;
     }
 
     pub fn close(self: *Log) void {
@@ -343,66 +366,105 @@ pub const Log = struct {
     /// records the data file already contains; making opens fast is the job of
     /// truncating the log once a checkpoint covers it.
     pub fn replay(self: *Log, ctx: *anyopaque, callback: ReplayFn, from_seq: u64) !void {
+        return self.replay_internal(ctx, callback, null, from_seq);
+    }
+
+    pub fn replay_recovery(
+        self: *Log,
+        ctx: *anyopaque,
+        callback: ReplayFn,
+        raw_callback: RawReplayFn,
+        from_seq: u64,
+    ) !void {
+        return self.replay_internal(ctx, callback, raw_callback, from_seq);
+    }
+
+    fn replay_internal(
+        self: *Log,
+        ctx: *anyopaque,
+        callback: ReplayFn,
+        raw_callback: ?RawReplayFn,
+        from_seq: u64,
+    ) !void {
         var decomp: std.ArrayListUnmanaged(u8) = .empty;
         defer decomp.deinit(self.gpa);
         var pos: u64 = self.header_bytes;
 
-        while (true) {
-            var hdr: [block_header_len]u8 = undefined;
-            const n = self.file.readPositionalAll(self.io, &hdr, pos) catch |err| {
-                std.log.warn("log read error at {d}: {s}", .{
-                    pos,
-                    @errorName(err),
-                });
-                return error.InvalidLog;
-            };
-            if (n == 0) return; // clean end
-            if (n < block_header_len) return; // torn tail: partial block header
-            const total: u32 = std.mem.readInt(u32, hdr[0..4], .little);
-            if (total < block_header_len or total - block_header_len > max_block_payload) {
-                std.log.warn("corrupt block length {d} at {d}", .{ total, pos });
-                return; // torn tail: impossible length, nothing to validate
-            }
-            const payload_len: usize = total - block_header_len;
-            const payload = try self.gpa.alloc(u8, payload_len);
-            defer self.gpa.free(payload);
-            const payload_read = self.file.readPositionalAll(self.io, payload, pos + block_header_len) catch return error.InvalidLog;
-            if (payload_read < payload_len) return; // torn tail: crash mid-append
-
-            const hash_stored: u64 = std.mem.readInt(u64, hdr[4..12], .little);
-            const hash_actual = record_hash(payload);
-            if (hash_stored != hash_actual) {
-                // A mismatch in the final block is a torn append (the block
-                // was partially flushed); a mismatch before more bytes
-                // follow is interior corruption. The block header hash
-                // covers the stored bytes, so the decompressor below only
-                // runs on input already proven intact.
-                const file_len = self.file.length(self.io) catch return error.InvalidLog;
-                if (pos + total >= file_len) return;
-                return error.InvalidLog;
-            }
-
-            const codec = hdr[12];
-            decomp.clearRetainingCapacity();
-            switch (codec) {
-                codec_raw => try decomp.appendSlice(self.gpa, payload),
-                codec_lz4 => try lz4_decompress(self.gpa, payload, &decomp),
-                else => {
-                    std.log.warn("unknown block codec {d} at {d}", .{
-                        codec,
-                        pos,
-                    });
-                    return error.InvalidLog;
-                },
-            }
-
+        while (try self.read_block(pos, &decomp)) |total| {
             var idx: usize = 0;
             while (idx < decomp.items.len) {
-                idx += try self.parse_record(decomp.items[idx..], pos + idx, ctx, callback, from_seq);
+                idx += try self.parse_record(
+                    decomp.items[idx..],
+                    pos + idx,
+                    ctx,
+                    callback,
+                    raw_callback,
+                    from_seq,
+                );
             }
             pos += total;
             self.end_pos = pos;
         }
+    }
+
+    fn read_block(
+        self: *Log,
+        pos: u64,
+        decomp: *std.ArrayListUnmanaged(u8),
+    ) !?u32 {
+        var hdr: [block_header_len]u8 = undefined;
+        const n = self.file.readPositionalAll(self.io, &hdr, pos) catch |err| {
+            std.log.warn("log read error at {d}: {s}", .{
+                pos,
+                @errorName(err),
+            });
+            return error.InvalidLog;
+        };
+        if (n == 0) return null; // clean end
+        if (n < block_header_len) return null; // torn tail: partial block header
+        const total: u32 = std.mem.readInt(u32, hdr[0..4], .little);
+        if (total < block_header_len or total - block_header_len > max_block_payload) {
+            std.log.warn("corrupt block length {d} at {d}", .{ total, pos });
+            return null; // torn tail: impossible length, nothing to validate
+        }
+        const payload_len: usize = total - block_header_len;
+        const payload = try self.gpa.alloc(u8, payload_len);
+        defer self.gpa.free(payload);
+        const payload_read = self.file.readPositionalAll(
+            self.io,
+            payload,
+            pos + block_header_len,
+        ) catch return error.InvalidLog;
+        if (payload_read < payload_len) return null; // torn tail: crash mid-append
+
+        const hash_stored: u64 = std.mem.readInt(u64, hdr[4..12], .little);
+        const hash_actual = record_hash(payload);
+        if (hash_stored != hash_actual) {
+            // A mismatch in the final block is a torn append (the block
+            // was partially flushed); a mismatch before more bytes
+            // follow is interior corruption. The block header hash
+            // covers the stored bytes, so the decompressor below only
+            // runs on input already proven intact.
+            const file_len = self.file.length(self.io) catch return error.InvalidLog;
+            if (pos + total >= file_len) return null;
+            return error.InvalidLog;
+        }
+
+        const codec = hdr[12];
+        decomp.clearRetainingCapacity();
+        switch (codec) {
+            codec_raw => try decomp.appendSlice(self.gpa, payload),
+            codec_lz4 => try lz4_decompress(self.gpa, payload, decomp),
+            else => {
+                std.log.warn("unknown block codec {d} at {d}", .{
+                    codec,
+                    pos,
+                });
+                return error.InvalidLog;
+            },
+        }
+
+        return total;
     }
 
     /// Parse one record from `bytes` (a block's decompressed record region)
@@ -415,6 +477,7 @@ pub const Log = struct {
         pos: u64,
         ctx: *anyopaque,
         callback: ReplayFn,
+        raw_callback: ?RawReplayFn,
         from_seq: u64,
     ) !usize {
         if (bytes.len < 4) return error.InvalidLog;
@@ -424,7 +487,9 @@ pub const Log = struct {
             return error.InvalidLog;
         }
         const payload_len: usize = total - 4;
-        if (payload_len > max_record_payload) {
+        const redo = self.redo_enabled and total > header_len and bytes.len >= header_len and
+            bytes[20] == record_type_redo;
+        if (payload_len > max_record_payload + @as(usize, if (redo) 128 else 0)) {
             std.log.warn("record too large at {d}", .{pos});
             return error.InvalidLog;
         }
@@ -434,39 +499,78 @@ pub const Log = struct {
         const hash_actual = record_hash(payload[8..]);
         if (hash_stored != hash_actual) return error.InvalidLog;
 
+        try self.deliver_record(payload, pos, ctx, callback, raw_callback, from_seq);
+        return total;
+    }
+
+    fn deliver_record(
+        self: *Log,
+        payload: []const u8,
+        pos: u64,
+        ctx: *anyopaque,
+        callback: ReplayFn,
+        raw_callback: ?RawReplayFn,
+        from_seq: u64,
+    ) !void {
         var idx: usize = header_len - 4;
         const seq: u64 = std.mem.readInt(u64, payload[8..16], .little);
+        if (!self.redo_enabled and seq <= from_seq) return;
         // Below the checkpoint: the data file already holds its effect. Skipped
         // before the BSON parse, which is the expensive part.
-        if (seq <= from_seq) return total;
         const rtype = payload[16];
         const flags = payload[17];
         const db = read_cstring(payload, &idx) orelse return error.InvalidLog;
         const coll = read_cstring(payload, &idx) orelse return error.InvalidLog;
-        if (idx > payload_len) return error.InvalidLog;
-        var doc_end = payload_len;
+        if (idx > payload.len) return error.InvalidLog;
+        var doc_end = payload.len;
         var stmt_key: ?StmtKey = null;
         if (flags & record_flag_stmt_key != 0) {
             if (doc_end < idx + StmtKey.encoded_len) return error.InvalidLog;
             doc_end -= StmtKey.encoded_len;
-            stmt_key = StmtKey.read(payload[doc_end..payload_len]);
+            stmt_key = StmtKey.read(payload[doc_end..payload.len]);
         }
         const doc_bytes = payload[idx..doc_end];
 
-        const doc = try self.gpa.create(bson.Document);
-        doc.* = bson.Document.parse(self.gpa, doc_bytes) catch {
-            self.gpa.destroy(doc);
-            std.log.warn("unparseable doc in log at {d}", .{pos});
-            return error.InvalidLog;
-        };
-        try callback(ctx, .{
+        const record: Record = .{
             .stmt_key = stmt_key,
             .seq = seq,
             .type = rtype,
             .db = db,
             .coll = coll,
-        }, doc);
-        return total;
+        };
+        if (rtype == record_type_redo) {
+            if (!self.redo_enabled or flags != 0 or seq == 0 or db.len != 0 or coll.len != 0 or
+                !std.mem.allEqual(u8, payload[18..20], 0)) return error.InvalidLog;
+            const raw = raw_callback orelse return error.InvalidLog;
+            // Covered records still require exact generation/journal validation.
+            try raw(ctx, record, doc_bytes);
+            return;
+        }
+        if (self.redo_enabled) return error.UnjournaledRecord;
+        if (seq <= from_seq) return;
+        try self.deliver_document(ctx, record, doc_bytes, pos, callback);
+    }
+
+    fn deliver_document(
+        self: *Log,
+        ctx: *anyopaque,
+        record: Record,
+        bytes: []const u8,
+        pos: u64,
+        callback: ReplayFn,
+    ) !void {
+        const doc = try self.gpa.create(bson.Document);
+        doc.* = bson.Document.parse(self.gpa, bytes) catch {
+            self.gpa.destroy(doc);
+            std.log.warn("unparseable doc in log at {d}", .{pos});
+            return error.InvalidLog;
+        };
+        try callback(ctx, record, doc);
+    }
+
+    pub fn append_redo(self: *Log, bytes: []const u8, seq: u64) !void {
+        if (!self.redo_enabled) return error.MaterializationFormatMismatch;
+        try self.append(record_type_redo, "", "", bytes, seq);
     }
 
     pub fn append_upsert(
@@ -834,6 +938,7 @@ fn lz4_decompress(
     out: *std.ArrayListUnmanaged(u8),
 ) error{ CorruptLz4, OutOfMemory }!void {
     var ip: usize = 0;
+    const start = out.items.len;
     while (ip < src.len) {
         const token = src[ip];
         ip += 1;
@@ -843,11 +948,13 @@ fn lz4_decompress(
                 if (ip >= src.len) return error.CorruptLz4;
                 const b = src[ip];
                 ip += 1;
+                if (b > max_block_payload - lit_len) return error.CorruptLz4;
                 lit_len += b;
                 if (b != 255) break;
             }
         }
         if (ip + lit_len > src.len) return error.CorruptLz4;
+        if (lit_len > max_block_payload - (out.items.len - start)) return error.CorruptLz4;
         try out.appendSlice(gpa, src[ip .. ip + lit_len]);
         ip += lit_len;
         if (ip >= src.len) break; // trailing literals only
@@ -861,11 +968,13 @@ fn lz4_decompress(
                 if (ip >= src.len) return error.CorruptLz4;
                 const b = src[ip];
                 ip += 1;
+                if (b > max_block_payload - match_len - lz4_min_match) return error.CorruptLz4;
                 match_len += b;
                 if (b != 255) break;
             }
         }
         match_len += lz4_min_match;
+        if (match_len > max_block_payload - (out.items.len - start)) return error.CorruptLz4;
         const base = out.items.len - offset;
         // Grow once, then copy in place: the source cannot alias the
         // destination's old buffer across a realloc. The non-overlapping
@@ -874,7 +983,8 @@ fn lz4_decompress(
         const region = try out.addManyAsSlice(gpa, match_len);
         const non_overlap = @min(match_len, offset);
         @memcpy(region[0..non_overlap], out.items[base .. base + non_overlap]);
-        var k = non_overlap;
+        // @min(usize, u16) may infer u16. A match can extend far beyond 64 KiB.
+        var k: usize = non_overlap;
         while (k < match_len) : (k += 1) {
             region[k] = out.items[base + k];
         }
@@ -886,6 +996,20 @@ fn lz4_decompress(
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "lz4 rejects expansion beyond one bounded block before allocating the match" {
+    const gpa = testing.allocator;
+    const extensions = max_block_payload / 255 + 2;
+    const input = try gpa.alloc(u8, 4 + extensions + 1);
+    defer gpa.free(input);
+    @memcpy(input[0..4], &[_]u8{ 0x1f, 'x', 1, 0 });
+    @memset(input[4 .. input.len - 1], 255);
+    input[input.len - 1] = 0;
+    var output: std.ArrayListUnmanaged(u8) = .empty;
+    defer output.deinit(gpa);
+    try testing.expectError(error.CorruptLz4, lz4_decompress(gpa, input, &output));
+    try testing.expectEqualSlices(u8, "x", output.items);
+}
 
 /// Throwaway log file in the test temp dir, shared by the storage and
 /// engine test suites.

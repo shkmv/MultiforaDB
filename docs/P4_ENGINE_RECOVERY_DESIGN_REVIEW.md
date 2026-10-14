@@ -248,8 +248,9 @@ multi-node release.
 ## 7. First Engine integration: persistent identity
 
 `Engine.open_materialized` is an explicit experimental library entry point. No CLI
-flag or C API path enables it. It currently integrates identity into the existing
-Engine write/replay/checkpoint paths; it does not yet apply journal outcomes.
+flag or C API path enables it. It integrates identity into the existing
+Engine write/replay/checkpoint paths. Journal recovery uses the separate v3 entry
+point in §8.
 
 - WAL v2 has an 80-byte header: the original 16-byte prefix (version byte 2),
   cluster/member/generation UUIDs at 16/32/48, eight reserved zero bytes at 64,
@@ -273,3 +274,71 @@ This is the identity prerequisite, not the complete strict recovery protocol.
 Atomic redo/applied anchors, strict restoration of every session/index effect,
 damaged-watermark eligibility, pinned rollback roots, generation installation and
 directory durability still owe the gates above before any replicated serving mode.
+
+## 8. Journal-bound startup recovery
+
+`Engine.open_recovery` is an explicit, single-owner library prototype. Its ledger
+must already be opened and remain unchanged during construction. A ledger with
+an undurable tail is refused. This entry point creates/opens WAL/catalog v3 and
+refuses v1/v2 rather than migrating them. The server and C API keep v1.
+
+WAL v3 keeps the identity-bound 80-byte header from v2, with version byte 3.
+Record type 11 is raw binary, never BSON. One record contains one complete resolved
+outcome, including all transaction operations and saved replies. The existing
+block checksum, compression, length bounds and fsync cover the entire record.
+Oversized outcomes stay one record rather than splitting into document records.
+
+The 64-byte redo envelope is little-endian:
+
+| Bytes | Meaning |
+|---|---|
+| 0..8 | `MFREDO01` |
+| 8..10 | Envelope version 1, u16 |
+| 10 | Journal kind: outcome 1 or transaction 2 |
+| 11..16 | Reserved zero bytes |
+| 16..32 | Engine generation UUID |
+| 32..56 | Applied index, term and journal checksum, three u64s |
+| 56..60 | Complete payload length, u32 |
+| 60..64 | Reserved zero bytes |
+| 64..end | Resolved-outcome payload |
+
+Catalog v3 prefixes the existing catalog with its version, the 48-byte identity
+and 24-byte applied anchor. Collections retain their UUIDs. Each session row adds
+a length-prefixed exact committed reply; each recorded statement adds an incomplete
+flag. These fields share the existing catalog checksum, root publication and data
+fsync with documents, indexes, users and the cluster clock. The applied anchor is
+not persisted in a second state file.
+
+Opening validates the checkpoint anchor against an actual journal entry, then
+validates every complete redo against its generation and the journal's exact kind
+and payload bytes. Checkpoint-covered redo is still validated. Exact repeated
+applied anchors are no-ops; new application must be the next contiguous index.
+Gaps, a checkpoint ahead of the journal, a different branch at the same index,
+different payload bytes and conflicting saved statement results are errors.
+
+The torn WAL suffix is truncated and surviving complete records are fsynced before
+adoption, so a shorter replacement cannot leave old bytes behind it. For each durable journal
+entry still missing from the Engine, validate the entire codec and supported options,
+append one redo record, fsync, apply privately and advance the in-memory anchor.
+All twelve action kinds restore resolved effects. Indexes and UUIDs are checked
+strictly; user restoration uses stored SCRAM credentials. Session capacity/budget
+errors propagate. The original filters, updates, randomness and TTL decisions are
+not reexecuted. Startup does not manufacture change-stream events or resume tokens.
+The constructor verifies that the journal/state generation stayed unchanged and
+returns only when applied index equals the captured locally durable prefix.
+
+The atomic boundary here is visibility of the returned Engine. Private application
+can allocate and fail; failure destroys the handle, and reopening reconstructs the
+whole durable outcome. Ordinary live mutation is refused in v3. This does not yet
+provide the live preallocation/infallible publication protocol from §3, acknowledgments,
+rollback to a pinned base, staged generation installation, initial sync or consensus.
+Branch mismatches are refused; automatic repair remains to be implemented.
+
+The crash gate kills the real recovery Engine halfway through the transaction's
+WAL block, after its fsync before application, and after checkpoint/truncation.
+Two independent reopens assert both collections, a newer current document alongside
+its earlier retry reply, exact commit reply and applied anchor. Large repeated BSON
+also exposed an existing LZ4 match counter narrowing to u16; it is now usize and
+decompression is bounded before allocating an expanded match. Standalone replay is
+covered by the same regression test. Evidence and limitations:
+`tests/e2e/results/p4-engine-redo-20261014.txt`.

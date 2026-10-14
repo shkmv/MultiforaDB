@@ -805,6 +805,25 @@ mutations and same-harness standalone A/B against `2fc45b2`. The benchmark now
 requires a loaded ObjectId hit and real changes; historical miss/no-op rows are
 not treated as equivalent to these measurements. No new phase8 baseline is claimed.
 
+The next integration slice is `Engine.open_recovery`: journal-bound startup recovery
+in an explicitly opened experimental WAL/catalog v3. Each redo record carries one
+complete outcome, its exact journal anchor and generation. All twelve action kinds
+apply their resolved effects; retry results and committed transaction replies are
+restored strictly. The applied anchor is part of the same checkpoint catalog as
+documents, indexes, UUIDs, users and history. A handle is returned only after the
+entire locally durable journal prefix is recovered. Unsupported catalog options,
+conflicting history, foreign generations and missing/mismatched journal anchors
+prevent opening. Ordinary live mutations in this mode are refused.
+Three additional SIGKILL boundaries cover a torn transaction redo, its completed
+WAL fsync before private application, and checkpoint/truncation; the combined gate
+has sixteen cases. This is startup visibility atomicity: application may allocate
+and fail while the Engine is private. Preallocation and infallible publication on
+a running node, pinned rollback roots, staged generations, directory durability,
+outcome capture, transport and consensus remain open. Default server/C API v1 and
+the earlier identity-only v2 are unchanged. No multi-node pass or quorum claim is
+made. Evidence: `tests/e2e/results/p4-engine-redo-20261014.txt`; format and scope are
+specified in `docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md` §8.
+
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take
 anyway. P2 before P4, because a replica set multiplies whatever the security

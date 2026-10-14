@@ -6,6 +6,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
 const binary = path.resolve(__dirname, '../../../zig-out/bin/repl-journal-probe');
+const recovery_binary = path.resolve(__dirname, '../../../zig-out/bin/repl-recovery-probe');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'multiforadb-p4-journal-'));
 const children = new Set();
 
@@ -18,8 +19,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => process.exit(signal === 'SIGINT' ? 130 : 143));
 }
 
-async function kill_at_marker(mode, filename, marker) {
-  const child = spawn(binary, [mode, filename], { stdio: ['pipe', 'pipe', 'pipe'] });
+async function kill_at_marker(mode, filename, marker, executable = binary) {
+  const child = spawn(executable, [mode, filename], { stdio: ['pipe', 'pipe', 'pipe'] });
   children.add(child);
   let output = '', errors = '', killed = false;
   return await new Promise((resolve, reject) => {
@@ -139,6 +140,28 @@ async function main() {
     }
     console.log(`PASS: Engine identity SIGKILL ${stage}; UUID, rename and document survive`);
   }
-  console.log('P4 CRASH: 13/13; includes Engine identity, not atomic outcomes/quorum replication');
+  assert.ok(fs.existsSync(recovery_binary), 'run: mise exec -- zig build repl-recovery-probe');
+  for (const [stage, marker] of [
+    ['partial-redo', 'redo-partial'],
+    ['after-redo', 'redo-durable'],
+    ['checkpoint', 'checkpoint-durable'],
+  ]) {
+    const dirname = path.join(directory, `recovery-${stage}`);
+    fs.mkdirSync(dirname);
+    await kill_at_marker(stage, dirname, marker, recovery_binary);
+    if (stage === 'checkpoint') {
+      assert.equal(fs.statSync(path.join(dirname, 'engine.log')).size, 80);
+    }
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const result = spawnSync(recovery_binary, ['check', dirname], {
+        encoding: 'utf8', timeout: 15000,
+      });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, 'recovered 4 100 7 8 committed\n');
+    }
+    console.log(`PASS: recovery SIGKILL ${stage}; whole transaction, exact history and anchor restored`);
+  }
+  console.log('P4 CRASH: 16/16; includes atomic startup redo, not live publication/quorum replication');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

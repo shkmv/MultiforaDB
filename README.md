@@ -26,8 +26,10 @@ mongod's 154 expression operators and 24 of its 39 stages, up from 19 and 19.
 and P4 (replication) has started for **MultiforaDB members only**: an isolated
 journal foundation, resolved-outcome codec, persistent state storage, exact local
 commit binding, protected suffix removal and three-node mongod reference measurements
-are in place. Engine integration has begun with persistent collection UUIDs in an
-explicit experimental storage format; full journal outcome application remains open.
+are in place. An explicit experimental Engine entry point now restores complete
+journal outcomes, exact retry/transaction replies and checkpoint-bound applied
+anchors before returning a handle. Live outcome preparation/publication, rollback,
+peer transfer and elections remain open.
 Production replication is not implemented. The milestones
 themselves: the
 mmap + WAL foundation (gate results in

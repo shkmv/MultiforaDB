@@ -215,6 +215,9 @@ pub const Session = struct {
     /// own `stmtIds` may not.
     statements: std.ArrayListUnmanaged(Statement) = .empty,
     docs: std.ArrayListUnmanaged(u8) = .empty,
+    /// Exact committed reply, owned in `docs` and charged by its existing budget.
+    txn_reply_off: u32 = 0,
+    txn_reply_len: u32 = 0,
     /// What this session is charged against the table's budget: the capacity of
     /// both lists, not their length, because capacity is what is actually held.
     charged: u64 = 0,
@@ -438,12 +441,15 @@ pub const Session = struct {
             .n = st.n,
             .n_modified = st.n_modified,
             .doc = self.docs.items[st.doc_off..][0..st.doc_len],
+            .incomplete = st.incomplete,
         } };
     }
 
     /// Forget everything recorded, which is what a higher transaction number
     /// does. Capacity is kept, so the charge against the budget does not move.
     fn forget(self: *Session) void {
+        self.txn_reply_off = 0;
+        self.txn_reply_len = 0;
         self.statements.clearRetainingCapacity();
         self.docs.clearRetainingCapacity();
         self.txn_clear();
@@ -452,6 +458,10 @@ pub const Session = struct {
         // which the number comparison in `checkout` already answers -- so the
         // state simply goes, rather than being remembered as abandoned.
         self.txn_state = .none;
+    }
+
+    pub fn commit_reply(self: *const Session) []const u8 {
+        return self.docs.items[self.txn_reply_off..][0..self.txn_reply_len];
     }
 };
 
@@ -984,6 +994,39 @@ pub const Table = struct {
         }
         try self.take_room(s, 1, 0);
         self.note_ran(s, stmt_id);
+    }
+
+    /// Strict recovery of a complete transaction result. Allocation can fail
+    /// while the Engine is private; a failed row must prevent opening it.
+    pub fn restore_committed(
+        self: *Table,
+        io: std.Io,
+        id: Id,
+        txn: i64,
+        last_use_ms: i64,
+        reply: []const u8,
+    ) !void {
+        if (reply.len == 0) return error.InvalidCommitReply;
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const s = try self.entry(id, txn, last_use_ms);
+        assert_msg(!s.busy, "a committed reply was restored over a checked-out session");
+        if (txn < s.txn_number) return error.StaleReplicationHistory;
+        if (txn > s.txn_number) {
+            s.forget();
+            s.txn_number = txn;
+        }
+        if (s.txn_reply_len != 0) {
+            if (!std.mem.eql(u8, s.commit_reply(), reply)) return error.ConflictingCommitReply;
+        } else {
+            try self.take_room(s, 0, reply.len);
+            s.txn_reply_off = @intCast(s.docs.items.len);
+            s.txn_reply_len = @intCast(reply.len);
+            s.docs.appendSliceAssumeCapacity(reply);
+        }
+        s.txn_state = .committed;
+        s.last_use_ms = @max(s.last_use_ms, last_use_ms);
+        assert(s.footprint() == s.charged);
     }
 
     /// Every live session, for a checkpoint to write out. Caller holds the

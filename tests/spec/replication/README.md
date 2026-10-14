@@ -24,7 +24,7 @@ remove final-statement validation or transaction-history enforcement; both gates
 must fail. This is an internal format gate, not MongoDB command parity.
 
 ```sh
-mise exec -- zig build repl-journal-probe
+mise exec -- zig build repl-journal-probe repl-recovery-probe
 node tests/spec/replication/journal-crash.js
 ```
 
@@ -38,7 +38,8 @@ process-crash recovery; it does not simulate power loss or prove engine atomicit
 elections, quorum, rollback or peer replication. Evidence is recorded in
 `tests/e2e/results/p4-journal-20261013.txt` and
 `tests/e2e/results/p4-codec-20261014.txt`. The journal payload remains generic;
-the optional codec now interprets it. No Engine application or retention API exists.
+the optional codec now interprets it. Startup Engine application is described below;
+no retention API exists.
 
 ## Persistent state storage gate
 
@@ -83,7 +84,7 @@ tests, not power-loss simulation. Anchor matching, the truncation floor and the
 durability prerequisite are mutation-checked in isolated copies.
 Evidence: `tests/e2e/results/p4-ledger-20261014.txt`.
 
-Local durability does not prove majority commitment. No consensus protocol, Engine
+Local durability does not prove majority commitment. No consensus protocol, live
 outcome capture/application, speculative Engine rollback or peer transport is enabled.
 
 ## Engine identity foundation
@@ -103,6 +104,29 @@ These prove the identity slice only; full atomic outcomes/applied anchors and
 strict replicated recovery remain open. The new format is not a deployment mode.
 Evidence: `tests/e2e/results/p4-engine-identity-20261014.txt`, with five Engine
 mutations and the same corrected standalone benchmark on both versions.
+
+## Whole-outcome startup recovery
+
+`Engine.open_recovery` explicitly opts into journal-bound WAL/catalog v3. It restores
+all twelve resolved action kinds, exact retry results, committed transaction replies
+and an applied anchor in the same checkpoint catalog. It returns only after the
+complete locally durable journal prefix is applied. This is a private, fallible
+startup path; ordinary live mutations are refused. No serving mode enables it.
+
+The combined crash harness now has **sixteen cases**. The three recovery cases
+kill a partial transaction redo block, its completed WAL fsync before application,
+and a completed checkpoint/truncation. Each reopens twice and verifies both
+collections, current value 100, earlier retry image 8, exact committed reply and
+applied index 4. These are process-crash observations, not simulated power loss.
+Unit tests also cover branch/payload/generation mismatches, history capacity and
+conflicts, complete no-change outcomes, unsupported late options and one oversized
+redo record containing a 300 KB post-image plus its equally large reply. The LZ4
+regression test additionally exercises the ordinary standalone WAL.
+
+Live preparation/publication, pinned rollback roots, generation installation,
+peer transfer and consensus remain open. Evidence, mutation checks and same-harness
+A/B: `tests/e2e/results/p4-engine-redo-20261014.txt`. No MongoDB compatibility score
+is added by these internal tests.
 
 ## MongoDB behavioral reference
 
