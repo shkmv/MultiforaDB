@@ -25,7 +25,7 @@ Current source, not an assumption about its architecture:
 - `versions.zig` protects a bounded transaction snapshot horizon. It is not a
   durable undo log for documents, indexes, namespaces, users and retry outcomes.
 
-The extended three-mongod 8.3.9 reference records thirteen observation groups.
+The extended three-mongod 8.3.9 reference now records twenty observation groups.
 Five new groups in `tests/spec/replication/recovery-reference-20261014.json` show:
 
 1. After failover, a majority retry returns its old post-image `1` and counts,
@@ -49,6 +49,30 @@ The separate receive-versus-apply pause experiment remains inconclusive. MongoDB
 majority writes; this design therefore keeps receipt/application independent.
 [MongoDB write concern](https://www.mongodb.com/docs/v8.3/reference/write-concern/)
 and [transaction durability](https://github.com/mongodb/mongo/blob/master/src/mongo/db/repl/README.md).
+
+The snapshot/stream expansion is recorded in
+`tests/spec/replication/snapshot-stream-reference-20261014.json`. Existing-member
+failover preserves a majority change-stream token and returns the same new event
+through the live cursor and explicit `resumeAfter`; a losing `w: 1` event is absent.
+An empty member is paused after confirmed cloning, receives concurrent data,
+index and grant changes, catches up, and is promoted. It preserves collection UUID,
+indexes, credentials, new roles and committed transaction state. However, the old
+retry identity returns `IncompleteTransactionHistory` (217), leaving current value
+100 unchanged, and the old stream token returns `ChangeStreamHistoryLost` (286).
+
+Consequences for the proposal: snapshot migration must distinguish a completed
+statement whose response is no longer reconstructable from a statement that never
+ran. Preserve that incomplete marker; refuse a retry rather than execute it again.
+Retained full outcomes still supply exact replies. A snapshot cannot manufacture
+old journal/change events from current documents. Advertise/validate the retained
+history boundary and explicitly refuse an unavailable token. The current live
+codec's refusal of incomplete outcomes does not solve snapshot migration.
+
+The tail index uses explicit `commitQuorum: "majority"`: default `votingMembers`
+waits for every data-bearing voter, including the paused initial-sync member.
+Index build commit quorum and write concern are distinct. Clustered DDL needs a
+separate judged quorum, not an ignored option or an always-default reply.
+[MongoDB createIndexes](https://www.mongodb.com/docs/manual/reference/method/db.collection.createindexes/).
 
 ## 2. Coordinates and authority
 

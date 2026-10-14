@@ -6,6 +6,8 @@ const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { MongoClient } = require('../../e2e/node_modules/mongodb');
 const recovery = require('./recovery-reference');
+const streams = require('./streams-reference');
+const initial_sync = require('./initial-sync-reference');
 
 const exec_file = promisify(execFile);
 const port_base = Number(process.env.P4_PORT_BASE || 27310);
@@ -13,7 +15,9 @@ assert(Number.isInteger(port_base) && port_base > 1024 && port_base < 65533);
 const prefix = `multiforadb-p4-ref-${process.pid}-${Date.now()}`;
 const fault = process.argv[2] || '';
 assert(process.argv.length <= 3 && ['', '--inject-retry-reexecution',
-    '--inject-partial-transaction', '--inject-stale-rollback-history'].includes(fault));
+    '--inject-partial-transaction', '--inject-stale-rollback-history',
+    '--inject-resume-replay', '--inject-initialsync-index-loss',
+    '--inject-initialsync-reexecution'].includes(fault));
 const report = process.env.P4_REPORT || `/tmp/${prefix}.json`;
 const ctx = {
     image: process.env.P4_MONGO_IMAGE || 'mongo:8.3.9',
@@ -21,7 +25,7 @@ const ctx = {
     ports: [0, 1, 2].map((index) => port_base + index),
     names: [0, 1, 2].map((index) => `${prefix}-${index}`),
     volumes: [0, 1, 2].map((index) => `${prefix}-data-${index}`),
-    clients: [], observations: [], interrupted: false, fault,
+    clients: [], observations: [], interrupted: false, fault, open_streams: new Set(),
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 process.once('SIGINT', () => { ctx.interrupted = true; });
@@ -53,13 +57,13 @@ async function until(label, fn, timeout_ms = 30000) {
     throw new Error(`${label} timed out: ${last?.message || 'condition not met'}`);
 }
 
-async function launch(index) {
+async function launch(index, parameters = []) {
     await docker(['run', '-d', '--rm', '--name', ctx.names[index], '--network', 'host',
         '--memory', '768m', '--cpus', '1', '-v', `${ctx.volumes[index]}:/data/db`,
         ctx.image, 'mongod', '--port', String(ctx.ports[index]), '--bind_ip', '127.0.0.1',
         '--replSet', ctx.set, '--oplogSize', '128', '--wiredTigerCacheSizeGB', '0.25',
         '--setParameter', 'enableTestCommands=1',
-        '--setParameter', 'diagnosticDataCollectionEnabled=false']);
+        '--setParameter', 'diagnosticDataCollectionEnabled=false', ...parameters]);
 }
 
 async function connect(index) {
@@ -199,6 +203,7 @@ async function rollback_gate(leader) {
     const followers = [0, 1, 2].filter((index) => index !== leader.index);
     for (const index of followers) await failpoint(index, 'stopReplProducer', true);
     await recovery.isolated(ctx, leader, observe);
+    await streams.isolated(ctx, leader, observe);
     const db = leader.client.db('p4_reference');
     const local = await db.command({ insert: 'items', documents: [{ _id: 'w1-branch', value: 6 }],
         writeConcern: { w: 1, j: true } });
@@ -225,6 +230,7 @@ async function rollback_gate(leader) {
     assert(!failed_over.timeoutBranchPresent);
     observe('failover', failed_over);
     await recovery.after_failover(ctx, next, observe);
+    await streams.after_failover(ctx, next, observe, until);
     await data.insertOne({ _id: 'after-election', value: 8 },
         { writeConcern: { w: 'majority', j: true, wtimeout: 5000 } });
     await ctx.clients[leader.index].close();
@@ -247,9 +253,11 @@ async function rollback_gate(leader) {
     assert(!rejoined.w1BranchPresent && !rejoined.timeoutBranchPresent);
     observe('old-primary-rejoin', rejoined);
     await recovery.after_rejoin(ctx, leader.index, observe);
+    return { next, old_index: leader.index };
 }
 
 async function cleanup() {
+    await Promise.allSettled([...ctx.open_streams].map(stream => stream.close()));
     if (ctx.cluster) await ctx.cluster.close();
     await Promise.allSettled(ctx.clients.map((client) => client.close()));
     for (const name of ctx.names) await docker(['rm', '-f', name]).catch(() => {});
@@ -263,7 +271,20 @@ async function cleanup() {
         await data_gate(leader);
         await applied_gate(leader);
         await recovery.prepare(ctx, leader, observe);
-        await rollback_gate(leader);
+        await streams.prepare(ctx, leader, observe, until);
+        const { next, old_index } = await rollback_gate(leader);
+        await initial_sync.run(ctx, next, old_index, observe,
+            { docker, launch, connect, until });
         console.log(`P4_REFERENCE_OK: ${ctx.observations.length} observations, ${report}`);
+    } catch (error) {
+        if (ctx.initial_sync_target !== undefined) {
+            const logs = await docker(['logs', '--tail', '20',
+                ctx.names[ctx.initial_sync_target]]).catch(() => '');
+            for (const line of logs.split('\n')) {
+                try { console.error('initial-sync diagnostic:', JSON.parse(line).msg); }
+                catch (_) { /* Only messages, never command/credential attributes. */ }
+            }
+        }
+        throw error;
     } finally { await cleanup(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

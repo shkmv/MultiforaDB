@@ -7,7 +7,7 @@ engine integration remain proposals;
 production replication is not implemented. The beta tag remains the tested
 single-node release. PLAN D8 and §6 require review before engine integration.
 The concrete recovery/rollback proposal is in `P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`;
-it is backed by thirteen reference observation groups and still awaits human review.
+it is backed by twenty reference observation groups and still awaits human review.
 
 ## 1. Scope decision: MultiforaDB members only
 
@@ -65,6 +65,17 @@ this needs an isolated receive-versus-apply measurement before implementation.
 
 The official driver throws write concern errors even for a reply with `ok: 1`;
 the recorder preserves `error.result` so the applied count is not lost.
+
+The expanded reference adds stream resumption and a freshly emptied member's
+initial sync, paused after data cloning while the source changes data, an index
+and user grants. After catch-up and promotion, UUIDs, both indexes, the tail
+document and updated roles/credentials survive. Committed transactions still
+recognize repeated commits. Older retry history answers 217 without reexecuting;
+an older stream token answers 286 (`ChangeStreamHistoryLost`). An existing member
+after failover does preserve that retry image and stream token. These are separate
+recovery cases: snapshot migration needs explicit incomplete-history markers and
+bounded resumability rather than an unconditional historical-reply promise.
+Evidence: `tests/spec/replication/snapshot-stream-reference-20261014.json`.
 
 ## 4. Durable logical history proposal
 

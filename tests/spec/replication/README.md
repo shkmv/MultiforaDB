@@ -96,12 +96,15 @@ helper preserves session/transaction identities that the driver would overwrite.
 The result is `recovery-reference-20261014.json`; the Engine protocol it constrains
 is proposed in `../../../docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`.
 
-Three fixture-only fault modes must exit nonzero, then clean up their own cluster:
+Six fixture-only fault modes must exit nonzero, then clean up their own cluster:
 
 ```sh
 node tests/spec/replication/reference.js --inject-retry-reexecution
 node tests/spec/replication/reference.js --inject-partial-transaction
 node tests/spec/replication/reference.js --inject-stale-rollback-history
+node tests/spec/replication/reference.js --inject-resume-replay
+node tests/spec/replication/reference.js --inject-initialsync-index-loss
+node tests/spec/replication/reference.js --inject-initialsync-reexecution
 ```
 
 They deliberately lose the majority retry identity, delete half a majority
@@ -124,9 +127,24 @@ printed/recorded invocation prefix, never other databases.
 
 Test commands and unauthenticated loopback listeners are fixture-only settings.
 The recorder controls failpoints and kills only its own reference primary.
-Generated JSON is recorded from real replies and never hand-edited. Eight
-observation groups cover topology, data/indexes, secondary write errors,
-unsatisfiable acknowledgment, controlled pauses, failover and branch repair.
+Generated JSON is recorded from real replies and never hand-edited. Twenty groups
+now cover those original eight groups, five recovery/history groups, three stream
+groups and four initial-sync groups. `snapshot-stream-reference-20261014.json`
+records the complete run. The fixture empties only its own former primary's volume,
+confirms `initialSyncHangAfterDataCloning`, then writes a document, creates a sparse
+index and updates a grant on the source. Index build commit quorum is explicitly
+majority, so it can complete while that third member is paused. The synced member
+reaches SECONDARY before being stepped up and checked.
+
+UUID/indexes/data/grants and working SCRAM credentials survive snapshot plus tail.
+The fixture runs without authorization enforcement; credential success/failure
+and stored grants are checked, not role enforcement on the newly synced node.
+Committed transaction repeats succeed; an old retry returns 217 without changing
+the live value. An old token on the freshly synced member returns 286. This differs
+from existing-member failover, where both live cursor and saved token resume with
+the same event, no duplicate seed and no losing-branch event. The new fault modes
+deliberately replay the seed, remove the unique index or reexecute the old retry.
+They verify the recorder; they are not MultiforaDB replication passes.
 
 The apply-pause group does **not** prove durable-before-applied semantics:
 `rsSyncApplyStop` also prevented oplog receipt in this experiment. It is retained
@@ -134,6 +152,6 @@ as an observed limitation of the fixture, not a compatibility conclusion.
 Expected write concern exceptions preserve the driver's `error.result`, because
 `ok: 1` and an applied write can coexist with a write concern error.
 
-Not covered yet: authenticated peers, partitions, initial sync under writes,
-failover transactions/retry history, persistent stream resume, majority reads,
-retention exhaustion and the new engine's crash ordering. P4 remains open.
+Not covered yet: authenticated peer transport, partitions, large/interrupted initial
+sync, journal retention exhaustion and the new engine's crash ordering. The earlier
+cases remain mongod observations; MultiforaDB integration and P4 remain open.

@@ -172,4 +172,4 @@ async function after_rejoin(ctx, old_index, observe) {
         newBranchValue: local.value, losingTransactionDocuments: 0, pendingDocuments: 0 });
 }
 
-module.exports = { prepare, isolated, after_failover, after_rejoin };
+module.exports = { prepare, isolated, after_failover, after_rejoin, raw_reply };

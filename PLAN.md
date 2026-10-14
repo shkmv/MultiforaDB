@@ -749,8 +749,9 @@ The P3 tail remains open. `docs/P4_REPLICATION_DESIGN_REVIEW.md` is a proposal,
 not an approved consensus protocol. The human selected **only MultiforaDB
 members** on 2026-10-13; real mongod is a reference, not a peer.
 `tests/spec/replication/reference.js` records
-thirteen groups on three mongod 8.3.9 members, including driver failover, rollback,
-majority retry/transaction history and losing-branch history replacement;
+twenty groups on three mongod 8.3.9 members, including driver failover, rollback,
+majority retry/transaction history, losing-branch history replacement, stream
+resumption and initial sync with concurrent data/index/grant changes;
 these are reference observations, not MultiforaDB replication passes. The
 durable/apply pause probe remains inconclusive; the majority-survival check is
 fault-injection checked. The isolated version-one journal framing now lives in
@@ -782,6 +783,13 @@ one atomic outcome redo unit, a checkpoint-bound applied anchor, pinned committe
 base and staged branch repair. It awaits human review before Engine integration.
 New recovery observations are in `tests/spec/replication/recovery-reference-20261014.json`;
 they are reference measurements, not MultiforaDB multi-node passes.
+The expanded snapshot/stream reference is in
+`tests/spec/replication/snapshot-stream-reference-20261014.json`: the freshly
+synced node retains UUIDs, indexes, credentials and committed transaction state,
+but answers 217 for the older retry result and 286 for the older stream token.
+Snapshot migration must preserve incomplete history safely rather than reexecute
+it or silently return an empty stream. Initial sync/history retention and index
+build commit quorum remain implementation work.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take

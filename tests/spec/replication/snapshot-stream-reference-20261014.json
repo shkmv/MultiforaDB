@@ -1,0 +1,214 @@
+{
+  "reference": "8.3.9",
+  "resourcePrefix": "multiforadb-p4-ref-2791903-1791970486526",
+  "ports": [
+    27310,
+    27311,
+    27312
+  ],
+  "image": "mongo:8.3.9",
+  "imageId": "sha256:81a1c8842a09589fc8d5f285266f3340bf4abdf66700ba22988f14cc9b2b3118",
+  "fault": "",
+  "observations": [
+    {
+      "name": "topology",
+      "value": {
+        "primary": 1,
+        "secondary": 2,
+        "discoveredHosts": 3
+      }
+    },
+    {
+      "name": "w3-data-and-indexes",
+      "value": [
+        {
+          "value": 1,
+          "uniqueIndex": true
+        },
+        {
+          "value": 1,
+          "uniqueIndex": true
+        },
+        {
+          "value": 1,
+          "uniqueIndex": true
+        }
+      ]
+    },
+    {
+      "name": "secondary-write-refusal",
+      "value": {
+        "code": 10107,
+        "codeName": "NotWritablePrimary"
+      }
+    },
+    {
+      "name": "unsatisfiable-w4",
+      "value": {
+        "ok": 1,
+        "n": 1,
+        "writeConcernError": 100,
+        "locallyVisible": true
+      }
+    },
+    {
+      "name": "majority-durable-versus-applied",
+      "value": {
+        "ok": 1,
+        "writeConcernError": 64,
+        "followers": [
+          {
+            "document": false,
+            "oplog": false
+          },
+          {
+            "document": false,
+            "oplog": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "recovery-seed",
+      "value": {
+        "retryImage": 1,
+        "currentValue": 100,
+        "transactionCommitted": true,
+        "uncommittedVisible": false
+      }
+    },
+    {
+      "name": "change-stream-seed",
+      "value": {
+        "operation": "insert",
+        "document": "stream-seed",
+        "tokenRecorded": true
+      }
+    },
+    {
+      "name": "isolated-retry-and-transaction",
+      "value": {
+        "localRetryImage": 1,
+        "majorityCounter": 0,
+        "w1TransactionDocuments": 2
+      }
+    },
+    {
+      "name": "change-stream-isolated-w1",
+      "value": {
+        "locallyVisible": true,
+        "eventVisible": false
+      }
+    },
+    {
+      "name": "paused-replication-local-writes",
+      "value": {
+        "w1": 1,
+        "timeoutCode": 64,
+        "timeoutWritePresent": true
+      }
+    },
+    {
+      "name": "failover",
+      "value": {
+        "primaryChanged": true,
+        "driverSelectedNewPrimary": true,
+        "majoritySeedPresent": true,
+        "w1BranchPresent": false,
+        "timeoutBranchPresent": false
+      }
+    },
+    {
+      "name": "majority-history-after-failover",
+      "value": {
+        "retryImage": 1,
+        "currentValue": 100,
+        "repeatedCommit": 1,
+        "changedTransactionValue": 100,
+        "pendingCommitCode": 251,
+        "pendingLabels": [
+          "TransientTransactionError"
+        ]
+      }
+    },
+    {
+      "name": "losing-history-after-failover",
+      "value": {
+        "w1TransactionDocuments": 0,
+        "repeatedLosingCommitCode": 251,
+        "rerunImage": 11,
+        "repeatedImage": 11,
+        "currentValue": 11
+      }
+    },
+    {
+      "name": "change-stream-failover-resume",
+      "value": {
+        "liveDocument": "stream-new",
+        "savedTokenDocument": "stream-new",
+        "sameEventToken": true,
+        "losingEvent": false
+      }
+    },
+    {
+      "name": "old-primary-rejoin",
+      "value": {
+        "seedPresent": true,
+        "w1BranchPresent": false,
+        "timeoutBranchPresent": false,
+        "newMajorityWritePresent": true
+      }
+    },
+    {
+      "name": "recovery-old-primary-rejoin",
+      "value": {
+        "majorityRetryValue": 100,
+        "newBranchValue": 11,
+        "losingTransactionDocuments": 0,
+        "pendingDocuments": 0
+      }
+    },
+    {
+      "name": "initial-sync-paused-after-clone",
+      "value": {
+        "barrierConfirmed": true,
+        "freshVolume": true,
+        "concurrentTailWrite": true,
+        "concurrentIndex": true,
+        "concurrentGrant": true
+      }
+    },
+    {
+      "name": "initial-sync-snapshot-and-tail",
+      "value": {
+        "sameCollectionUuid": true,
+        "uniqueIndex": true,
+        "tailIndex": true,
+        "tailDocument": 900,
+        "losingTransactionDocuments": 0,
+        "tailGrant": "readWrite",
+        "correctPasswordAccepted": true,
+        "wrongPasswordCode": 18
+      }
+    },
+    {
+      "name": "initial-sync-history",
+      "value": {
+        "retryOk": 0,
+        "retryCode": 217,
+        "retryCodeName": "IncompleteTransactionHistory",
+        "retryImage": null,
+        "currentValue": 100,
+        "repeatedCommit": 1
+      }
+    },
+    {
+      "name": "initial-sync-old-resume-token",
+      "value": {
+        "resumed": false,
+        "code": 286,
+        "codeName": "ChangeStreamHistoryLost"
+      }
+    }
+  ]
+}
