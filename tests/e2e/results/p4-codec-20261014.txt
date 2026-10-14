@@ -1,0 +1,66 @@
+P4 resolved-outcome codec — 2026-10-14, Linux x86_64
+Toolchain: mise, Zig 0.17.0. Product remains 0.1.0-beta.1; MultiforaDB peers only.
+
+Implemented (isolated from Engine/server):
+  src/repl_outcome.zig, experimental payload version 1.
+  64-byte envelope, 80-byte operation headers, 48-byte history context,
+  24-byte retry statement headers; little-endian, reserved bytes refused.
+  Twelve distinct document/catalog/security actions with stable collection UUIDs.
+  Resolved keys/post-images/update descriptions and per-operation cluster/wall time.
+  Scoped internal session key, txnNumber, last-use time, complete counts/reply images,
+  and committed transaction replies (including read-only completion).
+  Whole-packet preflight before output publication/append or one outcome callback.
+  Caller-owned disjoint buffers; FixedBufferAllocator validation scratch reused per
+  operation/statement, no heap fallback or new recursion. Explicit budget refusal.
+
+Validation:
+  mise exec -- zig build: success before lifecycle/cursor e2e.
+  mise exec -- zig build repl-journal-probe: success, test-only native fixture.
+  mise exec -- zig test src/repl_outcome.zig -O ReleaseFast --test-filter 'outcome ':
+    13/13 codec tests pass; ReleaseSafe with the same filter: 13/13.
+  An independently specified 181-byte binary fixture checks writer and reader,
+    including separate envelope/operation times and signed wall time.
+  All 12 actions round-trip, preserving index/catalog/credential/grant metadata,
+    dropped rename-target identity and exact retry counts/images.
+  Zero-effect retries and read-only transaction completion round-trip.
+  Each of the fixture's 181 incomplete prefixes, trailing data, unknown kinds/
+    versions/history modes, reserved bytes, malformed BSON and mismatched keys fail.
+  Invalid last records cannot invoke an outcome callback. Invalid inputs, output
+    bounds and insufficient scratch leave the output unchanged. Aliases, including
+    later input and typed operation arrays, are rejected before scratch writes.
+  Incomplete/duplicate/unordered retry history, impossible modified counts,
+    unsupported/duplicate grants, oversized salts and future operation times fail.
+  100 operations validate using the same 2048-byte scratch (bounded reuse).
+  node tests/spec/replication/journal-crash.js: 4/4.
+    Original two opaque framing cases remain green.
+    New fsynced resolved replacement + retry result survive SIGKILL/repeated reopen.
+    New kill before footer truncates 663 bytes to the 325-byte complete first frame;
+      both the losing replacement and its retry result disappear, never one alone.
+  mise exec -- zig build test --summary all:
+    384 pass / 1 skip / 0 fail; 11/11 build steps, C API smoke and serve tests pass.
+  mise exec -- zig build test -Doptimize=safe --summary all:
+    384 pass / 1 skip / 0 fail; 11/11 build steps, C API smoke and serve tests pass.
+  node tests/e2e/e2e6.js: 72/72 (compaction, restart and kill -9 recovery included).
+  node tests/e2e/e2e7.js: 88/88.
+  zig fmt --check src tools build.zig, node --check journal-crash.js,
+    git diff --check: success.
+  New codec functions max 52 lines (45 in production); probe max 42.
+    Both new/changed Zig files have no lines exceeding 100 columns.
+
+Invariant mutations (separate /tmp source copies, production source unchanged):
+  Skip final statement validation in open -> callback gate fails:
+    expected error.InvalidOutcome, found void (TestExpectedError, exit 1).
+  Remove transaction-history requirement -> completion gate fails:
+    expected error.InvalidOutcome, found an encoded transaction with no history
+    (TestExpectedError, exit 1). Both were repeated against the final clock-aware format.
+
+Limits / next integration work:
+  This is parsing/framing atomicity and process-crash recovery, not engine atomicity,
+    power-loss simulation, command parity, network transfer or quorum durability.
+  No UUID catalog persistence, leader outcome capture, engine replay adapter,
+    durable transaction restoration, branch retention/truncation or election state.
+  Existing beta files and public commands are unchanged. Spec scorecard and
+    benchmark baseline unchanged; P4 is not a completed milestone.
+  Before activation: resolve namespace/scratch limits, persist commit-prefix
+    protection, and review journal/WAL/pager ordering and rollback recovery.
+  Next: persisted election/commit state, followed by the reviewed integration protocol.

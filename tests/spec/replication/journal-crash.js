@@ -45,11 +45,12 @@ async function kill_at_marker(mode, filename, marker) {
   });
 }
 
-function check(filename, count) {
-  const result = spawnSync(binary, ['check', filename], { encoding: 'utf8', timeout: 15000 });
+function check(filename, count, codec = false) {
+  const mode = codec ? 'check-codec' : 'check';
+  const result = spawnSync(binary, [mode, filename], { encoding: 'utf8', timeout: 15000 });
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, `checked ${count}\n`);
+  assert.equal(result.stdout, codec ? `codec ${count} ${count === 2 ? 1 : 0}\n` : `checked ${count}\n`);
 }
 
 async function main() {
@@ -67,6 +68,19 @@ async function main() {
   assert.equal(fs.statSync(partial).size, 149, 'recovery must truncate only the incomplete frame');
   check(partial, 1);
   console.log('PASS: SIGKILL before completion footer cannot expose a partial transaction');
-  console.log('P4 JOURNAL CRASH: 2/2; framing only, not engine/quorum replication');
+  const codec_complete = path.join(directory, 'codec-complete.log');
+  await kill_at_marker('codec-complete', codec_complete, 'durable');
+  check(codec_complete, 2, true);
+  check(codec_complete, 2, true);
+  console.log('PASS: resolved mutation and exact retry result survive together after fsync');
+
+  const codec_partial = path.join(directory, 'codec-partial.log');
+  await kill_at_marker('codec-partial', codec_partial, 'partial');
+  assert.equal(fs.statSync(codec_partial).size, 663, 'fixture must stop before the retry frame footer');
+  check(codec_partial, 1, true);
+  assert.equal(fs.statSync(codec_partial).size, 325, 'mutation and retry history must both disappear');
+  check(codec_partial, 1, true);
+  console.log('PASS: a torn resolved frame cannot split its mutation from retry history');
+  console.log('P4 JOURNAL CRASH: 4/4; framing/codec only, not engine/quorum replication');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

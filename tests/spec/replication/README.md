@@ -15,6 +15,14 @@ allocation/write/fsync failures and cancellation after a real partial write.
 Two isolated mutations (payload validation removed; durability published before
 fsync) each make the corresponding invariant test fail.
 
+The next layer, `src/repl_outcome.zig`, has thirteen codec tests: an independently
+specified binary fixture, all twelve mutation kinds, separate operation clocks,
+catalog/security metadata, exact retry images/counts, empty transaction completion,
+complete validation before callbacks, malformed/unknown fields, preflight output
+atomicity, buffer aliasing and bounded scratch reuse. New invariant mutations
+remove final-statement validation or transaction-history enforcement; both gates
+must fail. This is an internal format gate, not MongoDB command parity.
+
 ```sh
 mise exec -- zig build repl-journal-probe
 node tests/spec/replication/journal-crash.js
@@ -23,11 +31,15 @@ node tests/spec/replication/journal-crash.js
 The test-only fixture is outside the ordinary install/release build. The harness
 uses a unique temporary directory, no sockets and no Docker. It kills only its
 own child after a durable complete transaction or before its completion footer,
-then verifies repeated reopen. Both cases are in CI. This tests local framing and
+then verifies repeated reopen. Two more cases encode a resolved replacement and
+its exact retry result in one frame, and verify that both survive or both disappear.
+All four cases are in CI. This tests local framing and
 process-crash recovery; it does not simulate power loss or prove engine atomicity,
 elections, quorum, rollback or peer replication. Evidence is recorded in
-`tests/e2e/results/p4-journal-20261013.txt`. The payload is still opaque and no
-branch-truncation/retention API exists; the resolved-outcome codec comes next.
+`tests/e2e/results/p4-journal-20261013.txt` and
+`tests/e2e/results/p4-codec-20261014.txt`. The journal payload remains generic;
+the optional codec now interprets it. No Engine application or branch-truncation/
+retention API exists. Persisted election/commit state and dual-file recovery come next.
 
 ## MongoDB behavioral reference
 

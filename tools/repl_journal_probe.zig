@@ -1,9 +1,14 @@
 //! Test-only process fixture. It is not installed by the ordinary build/release.
 const std = @import("std");
-const repl = @import("journal");
+const core = @import("mongo");
+const repl = core.repl_journal;
+const outcome = core.repl_outcome;
 
 const identity: repl.Identity = .{ .cluster = @splat(1), .member = @splat(2) };
-const options: repl.Options = .{ .payload_bytes_max = 64, .file_bytes_max = 4096 };
+const options: repl.Options = .{ .payload_bytes_max = 4096, .file_bytes_max = 65536 };
+const key = "\x0e\x00\x00\x00\x10_id\x00\x01\x00\x00\x00\x00";
+const post = "\x15\x00\x00\x00\x10_id\x00\x01\x00\x00\x00" ++
+    "\x10v\x00\x07\x00\x00\x00\x00";
 
 pub fn main(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);
@@ -16,6 +21,10 @@ pub fn main(init: std.process.Init) !void {
     const io = threaded.io();
     var journal = try repl.Journal.open(init.gpa, io, path, identity, options);
     defer journal.close();
+    if (std.mem.eql(u8, mode, "check-codec")) {
+        try check_codec(init.gpa, &journal);
+        return;
+    }
     if (std.mem.eql(u8, mode, "check")) {
         var check: Check = .{};
         try journal.replay(&check, Check.apply);
@@ -25,20 +34,83 @@ pub fn main(init: std.process.Init) !void {
         try std.Io.File.writeStreamingAll(.stdout(), io, message);
         return;
     }
-    if (!std.mem.eql(u8, mode, "complete") and !std.mem.eql(u8, mode, "partial")) {
+    const codec = std.mem.startsWith(u8, mode, "codec-");
+    const action = if (codec) mode[6..] else mode;
+    if (!std.mem.eql(u8, action, "complete") and !std.mem.eql(u8, action, "partial")) {
         return error.InvalidMode;
     }
+    const partial = std.mem.eql(u8, action, "partial");
+    if (codec) {
+        try write_codec(&journal, partial);
+    } else try write_opaque(&journal, partial);
+    try std.Io.File.writeStreamingAll(.stdout(), io, "durable\n");
+    try wait_for_kill(io);
+}
+
+fn write_opaque(journal: *repl.Journal, partial: bool) !void {
+    const io = journal.io;
+    defer journal.io = io;
     try journal.append(.{ .index = 1, .term = 2 }, .outcome, "first");
     try journal.sync();
     var vtable = io.vtable.*;
-    if (std.mem.eql(u8, mode, "partial")) {
+    if (partial) {
         vtable.fileWritePositional = pause_footer;
         journal.io = .{ .userdata = io.userdata, .vtable = &vtable };
     }
     try journal.append(.{ .index = 2, .term = 3 }, .transaction, "whole-txn");
     try journal.sync();
-    try std.Io.File.writeStreamingAll(.stdout(), io, "durable\n");
-    try wait_for_kill(io);
+}
+
+fn write_codec(journal: *repl.Journal, partial: bool) !void {
+    const io = journal.io;
+    defer journal.io = io;
+    var output: [4096]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
+    var operation: outcome.Operation = .{
+        .action = .insert,
+        .ns = .{ .db = "d", .coll = "c" },
+        .cluster_time = 2,
+        .wall_ms = 1233,
+        .collection_id = @splat(2),
+        .key = key,
+        .post_image = post,
+    };
+    try outcome.append(journal, .{ .index = 1, .term = 2 }, &output, &scratch, .{
+        .cluster_time = 2,
+        .wall_ms = 1233,
+        .operations = &.{operation},
+    });
+    try journal.sync();
+    operation.action = .replace;
+    operation.cluster_time = 3;
+    operation.wall_ms = 1234;
+    var vtable = io.vtable.*;
+    if (partial) {
+        vtable.fileWritePositional = pause_footer;
+        journal.io = .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+    try outcome.append(journal, .{ .index = 2, .term = 3 }, &output, &scratch, .{
+        .cluster_time = 3,
+        .wall_ms = 1234,
+        .operations = &.{operation},
+        .history = .{
+            .mode = .retry,
+            .session_id = @splat(3),
+            .txn_number = 7,
+            .last_use_ms = 1234,
+        },
+        .statements = &.{.{ .stmt_id = 9, .outcome = .{ .n = 1, .n_modified = 1, .doc = post } }},
+    });
+    try journal.sync();
+}
+
+fn check_codec(gpa: std.mem.Allocator, journal: *repl.Journal) !void {
+    var check: CodecCheck = .{};
+    try journal.replay(&check, CodecCheck.apply);
+    if (check.count != journal.durable.index) return error.DurabilityMismatch;
+    const message = try std.fmt.allocPrint(gpa, "codec {d} {d}\n", .{ check.count, check.history });
+    defer gpa.free(message);
+    try std.Io.File.writeStreamingAll(.stdout(), journal.io, message);
 }
 
 fn wait_for_kill(io: std.Io) !void {
@@ -58,10 +130,9 @@ fn pause_footer(
 ) std.Io.File.WritePositionalError!usize {
     const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
     const io = threaded.io();
-    const first_len = repl.entry_header_len + "first".len + repl.entry_footer_len;
-    const footer_offset = repl.file_header_len + first_len +
-        repl.entry_header_len + "whole-txn".len;
-    if (offset == footer_offset) {
+    if (data.len == 1 and data[0].len == repl.entry_footer_len and
+        std.mem.eql(u8, data[0][8..16], "MFDONE01"))
+    {
         std.Io.File.writeStreamingAll(.stdout(), io, "partial\n") catch return error.InputOutput;
         wait_for_kill(io) catch return error.Canceled;
         unreachable;
@@ -83,5 +154,50 @@ const Check = struct {
         };
         if (!std.mem.eql(u8, entry.payload, expected)) return error.PayloadMismatch;
         if (self.count == 2 and entry.kind != .transaction) return error.KindMismatch;
+    }
+};
+
+const CodecCheck = struct {
+    count: u64 = 0,
+    history: u32 = 0,
+
+    fn apply(context: *anyopaque, entry: repl.Entry) !void {
+        var scratch: [4096]u8 = undefined;
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.count += 1;
+        if (entry.position.index != self.count) return error.IndexMismatch;
+        try outcome.visit(entry, &scratch, self, CodecCheck.check);
+    }
+
+    fn check(context: *anyopaque, view: outcome.View) !void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (view.operation_count != 1 or view.cluster_time != self.count + 1) {
+            return error.OutcomeMismatch;
+        }
+        var operations = view.operations();
+        const op = (try operations.next()).?;
+        const action: outcome.Action = if (self.count == 1) .insert else .replace;
+        if (op.action != action or !std.mem.eql(u8, op.key, key) or
+            !std.mem.eql(u8, op.post_image, post) or op.cluster_time != self.count + 1 or
+            op.wall_ms != 1232 + @as(i64, @intCast(self.count))) return error.OutcomeMismatch;
+        if (self.count == 1) {
+            if (view.history != null or view.statement_count != 0) return error.HistoryMismatch;
+            return;
+        }
+        if (self.count != 2 or view.statement_count != 1) return error.HistoryMismatch;
+        const history = view.history orelse return error.HistoryMismatch;
+        if (history.mode != .retry or history.txn_number != 7 or history.last_use_ms != 1234 or
+            !std.mem.eql(u8, &history.session_id, &@as([16]u8, @splat(3))))
+        {
+            return error.HistoryMismatch;
+        }
+        var statements = view.statements();
+        const statement = (try statements.next()).?;
+        if (statement.stmt_id != 9 or statement.outcome.n != 1 or
+            statement.outcome.n_modified != 1 or !std.mem.eql(u8, statement.outcome.doc, post))
+        {
+            return error.HistoryMismatch;
+        }
+        self.history += 1;
     }
 };

@@ -1,7 +1,7 @@
 # P4 replication: design review
 
-Status: homogeneous scope agreed and isolated journal framing implemented,
-2026-10-13. Consensus, peer transfer and engine integration remain proposals;
+Status: homogeneous scope agreed; isolated journal framing and resolved-outcome
+codec implemented, 2026-10-14. Consensus, peer transfer and engine integration remain proposals;
 production replication is not implemented. The beta tag remains the tested
 single-node release. PLAN D8 and §6 require review before engine integration.
 
@@ -130,6 +130,55 @@ Before engine integration, define recovery for every point between journal
 append/fsync, local WAL append/fsync, pager publication and driver acknowledgment.
 The primitive alone is insufficient to make those two files one atomic protocol.
 
+### 4.2 Resolved-outcome codec (2026-10-14)
+
+The next isolated layer, `src/repl_outcome.zig`, gives the opaque journal payload
+a versioned schema. It remains experimental and does not apply anything to Engine.
+
+- A 64-byte little-endian envelope binds format version, total byte length,
+  journal kind, operation/statement counts, leader cluster time and wall time.
+  Reserved bytes and unknown action/history/version values are refused. The outer
+  journal supplies checksums; the inner codec supplies structural/semantic checks.
+- Operations carry stable collection UUIDs and namespaces, resolved document keys
+  and post-images. Their 80-byte header preserves per-operation cluster/wall time
+  separately from the envelope, so batching cannot erase individual write stamps.
+  Each positive operation time must be at or below the envelope's cluster time.
+  Insert, update, replacement and deletion are separate actions.
+  Update descriptions are preserved; followers never rerun a query or update.
+  These are framing and essential-field checks, not approval of new command/index
+  semantics: the leader's existing command validation is still required.
+  Collection/index creation and deletion, database deletion, rename and user/grant
+  replacement/deletion have distinct actions too. A rename carries the UUID of a
+  target it replaces, or zero; that decision must not be made again on a follower.
+- A history context binds the **already scoped internal session ID**, txnNumber,
+  and leader-generated last-use time. Do not scope that ID a second time on a peer.
+  Retryable statements preserve counts and optional BSON reply images; sorted,
+  unique statement IDs permit bounded linear validation. Incomplete legacy retry
+  outcomes are refused by this live-outcome codec, never invented as zero counts.
+  Snapshot migration of incomplete history is separate work.
+- A transaction must carry its committed reply and context in the same payload,
+  including a read-only transaction with zero operations. A retry that changed
+  nothing may likewise carry a complete statement outcome without a mutation.
+  Plain empty outcomes are refused; consensus barriers need an explicit design.
+- Encoding preflights every operation/history record and required buffer size
+  before changing output or appending bytes. Decoding validates the entire packet
+  before invoking one outcome callback, including its last operation and trailing
+  bytes. This is parsing atomicity; Engine must still make application atomic.
+- Buffers belong to the caller. BSON validation reuses the existing parser with a
+  FixedBufferAllocator over caller-supplied scratch, reset per operation/statement.
+  Insufficient validation scratch is an explicit error, not a heap fallback.
+  This does not add recursion or increase the existing BSON depth limit. Validated
+  views borrow immutable payload bytes and expire when the journal buffer is reused.
+  Scratch, output and input must not overlap.
+- Counts are capped at 100,000, the current advertised write-batch bound; the
+  journal payload byte limit normally binds first. Names use the existing cursor
+  limits (database 64 bytes, collection 192; users 128). These internal bounds must
+  be addressed before enabling replication for any already accepted larger input.
+
+Stable UUID persistence, selecting/capturing outcomes on the write path, retry
+commit restoration, dual-file crash ordering and all-or-nothing engine replay are
+still integration work. The codec must not be treated as an implemented follower.
+
 ## 5. Elections and rollback: do not choose by convenience
 
 Raft is a candidate for a homogeneous set, not an approved answer. Its durable
@@ -179,8 +228,8 @@ entry, lag window, connection and waiting acknowledgment needs a bound.
 1. Scope is agreed: MultiforaDB nodes only. Finish acknowledgment/rollback and
    integration failure-protocol review. Expand the reference to transactions, retries,
    change streams, majority reads, partitions and initial sync.
-2. Journal framing and its crash gates are implemented in isolation. Next define
-   the resolved-outcome codec, persisted election state and protected commit prefix;
+2. Journal framing and resolved-outcome codec are implemented in isolation.
+   Next define persisted election state and the protected commit prefix;
    connect deterministic engine replay only after its two-file protocol is reviewed.
 3. Add authenticated peer transfer and snapshot/tail catch-up in an explicitly
    experimental fixed-primary mode. This is not automatic failover or complete P4.

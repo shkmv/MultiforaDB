@@ -270,8 +270,8 @@ pub fn build(b: *std.Build) void {
 
 fn add_repl_journal_probe(b: *std.Build) void {
     const target = b.resolveTargetQuery(.{});
-    const journal_mod = b.createModule(.{
-        .root_source_file = b.path("src/repl_journal.zig"),
+    const core_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = .fast,
     });
@@ -280,7 +280,7 @@ fn add_repl_journal_probe(b: *std.Build) void {
         .target = target,
         .optimize = .fast,
     });
-    probe_mod.addImport("journal", journal_mod);
+    probe_mod.addImport("mongo", core_mod);
     const probe = b.addExecutable(.{ .name = "repl-journal-probe", .root_module = probe_mod });
     const step = b.step("repl-journal-probe", "Build the test-only replication journal crash fixture");
     step.dependOn(&b.addInstallArtifact(probe, .{}).step);

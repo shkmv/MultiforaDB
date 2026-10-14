@@ -756,9 +756,14 @@ fault-injection checked. The isolated version-one journal framing now lives in
 `src/repl_journal.zig`: bounded buffers/files, identity, ordered term/index,
 checksummed complete outcomes, fsync coverage and torn-tail recovery. Its twelve
 unit tests, two SIGKILL cases and two invariant mutations are the foundation gate,
-not multi-node replication passes. It is not connected to Engine or the wire
-surface; election state, outcome codec, transfer, initial sync and quorum remain
-open. Existing beta database formats are unchanged.
+not multi-node replication passes. On 2026-10-14 `src/repl_outcome.zig` added a
+versioned resolved-outcome codec: twelve mutation kinds, stable UUIDs, per-operation
+times, post-images/update descriptions, catalog/security changes and complete
+retry/transaction results. Thirteen codec tests and four combined SIGKILL cases
+guard its validation and atomic framing. Both layers remain isolated from Engine
+and the wire surface; UUID persistence, outcome capture/application, dual-file
+recovery, election state, transfer, initial sync and quorum remain open.
+Existing beta database formats are unchanged.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take

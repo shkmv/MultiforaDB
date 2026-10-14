@@ -21,6 +21,7 @@ pub const auth = @import("auth.zig");
 pub const session = @import("session.zig");
 pub const pager = @import("pager.zig");
 pub const repl_journal = @import("repl_journal.zig");
+pub const repl_outcome = @import("repl_outcome.zig");
 
 test {
     _ = @import("assert.zig");
@@ -44,4 +45,5 @@ test {
     _ = @import("session.zig");
     _ = @import("pager.zig");
     _ = @import("repl_journal.zig");
+    _ = @import("repl_outcome.zig");
 }
