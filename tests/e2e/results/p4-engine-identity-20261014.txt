@@ -80,7 +80,7 @@ Open work:
 Raw same-harness A/B reports follow.
 
 == baseline-2fc45b2 ==  size 1.07 GB · doc ~16.4 KB · wc j
-driver handshake + ping	
+driver handshake + ping
 
 -- single-doc writes --
 insertOne (sequential) ×200	0.60 ms	total 120.5 ms
@@ -111,7 +111,7 @@ node client RSS	179 MB
 COMPARE_OK
 
 == candidate-identity ==  size 1.07 GB · doc ~16.4 KB · wc j
-driver handshake + ping	
+driver handshake + ping
 
 -- single-doc writes --
 insertOne (sequential) ×200	0.50 ms	total 99.2 ms
@@ -142,7 +142,7 @@ node client RSS	163 MB
 COMPARE_OK
 
 == candidate-identity ==  size 1.07 GB · doc ~16.4 KB · wc j
-driver handshake + ping	
+driver handshake + ping
 
 -- single-doc writes --
 insertOne (sequential) ×200	0.51 ms	total 101.5 ms
@@ -173,7 +173,7 @@ node client RSS	148 MB
 COMPARE_OK
 
 == baseline-2fc45b2 ==  size 1.07 GB · doc ~16.4 KB · wc j
-driver handshake + ping	
+driver handshake + ping
 
 -- single-doc writes --
 insertOne (sequential) ×200	0.44 ms	total 88.3 ms
