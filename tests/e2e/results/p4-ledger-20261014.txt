@@ -1,0 +1,72 @@
+P4 journal/state coupling — 2026-10-14, Linux x86_64, mise Zig 0.17.0
+Product remains 0.1.0-beta.1. MultiforaDB members only; no Engine/peer integration.
+
+Previous state publication:
+  3bfcee4dba06794127dd8bdfb40af7509f82c7f7: hardware SSH signature verified,
+    pushed main over SSH; hosted CI 1951 / job 2233 fully green on that SHA.
+
+Implemented:
+  src/repl_ledger.zig owns fixed replication.journal/replication.state names.
+  Explicit create refuses existing components and the reserved temporary sibling;
+    open never recreates a missing journal or voter. A failed partial initializer
+    requires recovery/inspection rather than a silent reinitialization.
+  Read authoritative state first. Journal recovery checks the exact committed
+    index/term/checksum before any short-tail repair; missing/wrong anchor or a
+    journal term ahead of persisted currentTerm is refused without shortening.
+  Commit nomination selects an actual retained locally fsynced journal entry,
+    persists its anchor, then advances the in-memory protected boundary.
+  Only the unprotected suffix can be removed: validate -> ftruncate -> fsync ->
+    publish tail/durability and trim the derived sparse index.
+  Uncertain storage failures fence the pair until reopen. Invalid nominations
+    and truncation requests leave the healthy pair unchanged.
+  Sparse scan boundaries are preallocated at initialization, derived from validated
+    frames at >=64 KiB intervals, updated without allocation and rebuilt on reopen.
+  Existing journal/state versions and beta database formats are unchanged.
+
+Validation:
+  mise exec -- zig build; mise exec -- zig build repl-journal-probe: success.
+  Five added journal tests: anchor validation before repair, exact durable protection,
+    legal suffix replacement, truncate/sync failure, 10,000-entry sparse lookup and
+    replacement across index boundaries, sparse allocation failure before creation.
+  Eight ledger tests: actual durable commits/protection after restart; losing suffix
+    replacement; wrong/missing committed entry checked before repair; fencing after
+    state installation and suffix-sync failures; missing-component refusal; temporary
+    initialization collision. The direct module suite is 37/37 including dependencies.
+  Full final fast and safe suites: 408 pass / 1 skip / 0 fail; 11/11 build steps.
+    C API smoke and serve tests included. Test warnings deliberately exercise damaged
+    watermarks and checkpoint contention; build exit 0 and summary confirm success.
+  node tests/spec/replication/journal-crash.js: 10/10.
+    Original seven framing/codec/state cases remain green.
+    SIGKILL before suffix ftruncate: tail 2, commit 1 after reopen.
+    SIGKILL after ftruncate before fsync: observed tail 1, commit 1 after reopen.
+    SIGKILL after suffix fsync: tail 1, commit 1 after reopen.
+    Each reopens twice, validates the kept payload and refuses removal below commit.
+    Process crash only: no power-loss durability success claimed for the middle case.
+  node tests/e2e/e2e6.js: 72/72; node tests/e2e/e2e7.js: 88/88.
+  zig fmt --check and git diff --check: success. Added functions <=70 lines;
+    journal maximum 52, ledger maximum 24, probe maximum 44; lines <=100.
+
+Measured A/B on one fixture (same 10,000 entries, 85 bytes/frame, lookup index 10,000):
+  Sparse boundaries enabled: 62,560 bytes / 2,208 positional reads.
+  Only boundaries disabled: 850,000 bytes / 30,000 positional reads.
+  Exact anchor equal. ~13.6x fewer bytes/reads; no latency/throughput claim.
+  Test enforces bounded indexed reads and >10x reduction for this fixed fixture.
+
+Invariant mutations (isolated /tmp source copies only):
+  Remove recovery's exact anchor comparison -> wrong-anchor recovery test accepts
+    the mismatched snapshot and fails TestExpectedError (exit 1).
+  Remove the truncate floor check -> committed-prefix test aborts at the always-on
+    assertion "removed a protected prefix" (test exit 1).
+  Remove the nomination's durable prerequisite -> state is installed too early;
+    protect refuses it and fences the pair. The expected unchanged healthy snapshot
+    fails with LedgerFenced (exit 1). Late refusal is not an acceptable replacement.
+  Deliberately failing early-exit fixtures can report allocator leaks; all normal
+    module/full suites pass. Production sources were not mutated.
+
+Limits and next work:
+  Local durability is not quorum proof, election eligibility or Engine rollback.
+  No leader protocol, peer authentication/transfer, initial sync, UUID catalog,
+    captured/applied outcomes or speculative branch reconstruction is enabled.
+  Engine/journal recovery ordering must be reviewed before integration. Retention
+    and fsync/coalescing latency remain open. No new MongoDB spec pass or workload
+    benchmark baseline claimed. P4 and the ongoing replication objective stay open.

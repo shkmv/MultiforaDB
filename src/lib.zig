@@ -23,6 +23,7 @@ pub const pager = @import("pager.zig");
 pub const repl_journal = @import("repl_journal.zig");
 pub const repl_outcome = @import("repl_outcome.zig");
 pub const repl_state = @import("repl_state.zig");
+pub const repl_ledger = @import("repl_ledger.zig");
 
 test {
     _ = @import("assert.zig");
@@ -48,4 +49,5 @@ test {
     _ = @import("repl_journal.zig");
     _ = @import("repl_outcome.zig");
     _ = @import("repl_state.zig");
+    _ = @import("repl_ledger.zig");
 }

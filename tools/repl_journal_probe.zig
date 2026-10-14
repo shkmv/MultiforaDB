@@ -4,6 +4,7 @@ const core = @import("mongo");
 const repl = core.repl_journal;
 const outcome = core.repl_outcome;
 const election = core.repl_state;
+const ledger_mod = core.repl_ledger;
 
 const identity: repl.Identity = .{ .cluster = @splat(1), .member = @splat(2) };
 const options: repl.Options = .{ .payload_bytes_max = 4096, .file_bytes_max = 65536 };
@@ -20,6 +21,10 @@ pub fn main(init: std.process.Init) !void {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
+    if (std.mem.startsWith(u8, mode, "ledger-")) {
+        try ledger_probe(init.gpa, io, mode[7..], path);
+        return;
+    }
     if (std.mem.startsWith(u8, mode, "state-")) {
         try state_probe(init.gpa, io, mode[6..], path);
         return;
@@ -116,6 +121,73 @@ fn check_codec(gpa: std.mem.Allocator, journal: *repl.Journal) !void {
     const message = try std.fmt.allocPrint(gpa, "codec {d} {d}\n", .{ check.count, check.history });
     defer gpa.free(message);
     try std.Io.File.writeStreamingAll(.stdout(), journal.io, message);
+}
+
+fn ledger_probe(gpa: std.mem.Allocator, io: std.Io, mode: []const u8, path: []const u8) !void {
+    if (std.mem.eql(u8, mode, "check")) {
+        var ledger = try ledger_mod.Ledger.open(gpa, io, path, identity, options);
+        defer ledger.close();
+        const saved = try ledger.snapshot();
+        if (saved.state.committed.position.index != 1 or
+            !std.mem.eql(u8, (try ledger.journal.read(1)).payload, "kept"))
+        {
+            return error.CommitMismatch;
+        }
+        if (ledger.truncate_after(0)) |_| {
+            return error.RemovedCommit;
+        } else |err| {
+            if (err != error.CommittedPrefixProtected) return err;
+        }
+        const message = try std.fmt.allocPrint(gpa, "ledger {d} 1\n", .{
+            ledger.journal.durable.index,
+        });
+        defer gpa.free(message);
+        try std.Io.File.writeStreamingAll(.stdout(), io, message);
+        return;
+    }
+    if (!std.mem.eql(u8, mode, "before") and !std.mem.eql(u8, mode, "after") and
+        !std.mem.eql(u8, mode, "complete"))
+    {
+        return error.InvalidMode;
+    }
+    var ledger = try ledger_mod.Ledger.create(gpa, io, path, identity, options);
+    defer ledger.close();
+    defer ledger.journal.io = io;
+    try ledger.save_term_vote(2, @splat(3));
+    try ledger.append(.{ .index = 1, .term = 1 }, .outcome, "kept");
+    try ledger.sync();
+    try ledger.nominate_commit(1);
+    try ledger.append(.{ .index = 2, .term = 2 }, .transaction, "losing");
+    try ledger.sync();
+    var vtable = io.vtable.*;
+    if (std.mem.eql(u8, mode, "before")) vtable.fileSetLength = pause_suffix_truncate;
+    if (std.mem.eql(u8, mode, "after")) vtable.fileSync = pause_suffix_sync;
+    ledger.journal.io = .{ .userdata = io.userdata, .vtable = &vtable };
+    try ledger.truncate_after(1);
+    try std.Io.File.writeStreamingAll(.stdout(), io, "durable\n");
+    try wait_for_kill(io);
+}
+
+fn pause_suffix_truncate(
+    userdata: ?*anyopaque,
+    _: std.Io.File,
+    _: u64,
+) std.Io.File.SetLengthError!void {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    const io = threaded.io();
+    std.Io.File.writeStreamingAll(.stdout(), io, "before-truncate\n") catch
+        return error.InputOutput;
+    wait_for_kill(io) catch return error.Canceled;
+    unreachable;
+}
+
+fn pause_suffix_sync(userdata: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    const io = threaded.io();
+    std.Io.File.writeStreamingAll(.stdout(), io, "after-truncate\n") catch
+        return error.InputOutput;
+    wait_for_kill(io) catch return error.Canceled;
+    unreachable;
 }
 
 fn state_probe(gpa: std.mem.Allocator, io: std.Io, mode: []const u8, path: []const u8) !void {

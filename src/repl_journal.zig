@@ -13,6 +13,7 @@ pub const file_header_len = 64;
 pub const entry_header_len = 64;
 pub const entry_footer_len = 16;
 pub const payload_bytes_limit = 16 * 1024 * 1024 + 64 * 1024;
+pub const sparse_stride_bytes = 64 * 1024;
 const file_magic = "MFREPL01";
 const entry_magic = "MFENTRY1";
 const footer_magic = "MFDONE01";
@@ -31,6 +32,11 @@ pub const Options = struct {
 pub const Position = struct {
     index: u64 = 0,
     term: u64 = 0,
+};
+
+pub const Anchor = struct {
+    position: Position = .{},
+    checksum: u64 = 0,
 };
 
 pub const Kind = enum(u32) { outcome = 1, transaction = 2 };
@@ -54,6 +60,10 @@ pub const Journal = struct {
     io: std.Io,
     file: std.Io.File,
     buffer: []u8,
+    boundaries: []Scan,
+    boundary_count: usize = 1,
+    identity: Identity,
+    protected: Anchor = .{},
     payload_bytes_max: u32,
     file_bytes_max: u64,
     tail: Scan = .{},
@@ -68,21 +78,65 @@ pub const Journal = struct {
         identity: Identity,
         options: Options,
     ) !Journal {
+        return open_internal(gpa, io, path, identity, options, .{}, .keep, std.math.maxInt(u64));
+    }
+
+    /// Existing files only; verify the saved anchor before any torn-tail repair.
+    pub fn open_protected(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: Identity,
+        options: Options,
+        anchor_value: Anchor,
+        term_limit: u64,
+    ) !Journal {
+        return open_internal(gpa, io, path, identity, options, anchor_value, .existing, term_limit);
+    }
+
+    pub fn create(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: Identity,
+        options: Options,
+    ) !Journal {
+        return open_internal(gpa, io, path, identity, options, .{}, .create, std.math.maxInt(u64));
+    }
+
+    fn open_internal(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: Identity,
+        options: Options,
+        anchor_value: Anchor,
+        mode: OpenMode,
+        term_limit: u64,
+    ) !Journal {
         try validate_options(identity, options);
+        try validate_anchor(anchor_value);
         const buffer = try gpa.alloc(u8, options.payload_bytes_max);
         errdefer gpa.free(buffer);
+        const capacity: usize = @intCast(options.file_bytes_max / sparse_stride_bytes + 2);
+        const boundaries = try gpa.alloc(Scan, capacity);
+        errdefer gpa.free(boundaries);
+        boundaries[0] = .{};
         const parent_path = std.Io.Dir.path.dirname(path) orelse ".";
         // iterate=true gives a real directory fd, rather than Linux O_PATH (not fsyncable).
         var parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{ .iterate = true });
         defer parent.close(io);
         var created = false;
-        const file = try open_file(io, parent, std.Io.Dir.path.basename(path), &created);
+        const file = try open_file(io, parent, std.Io.Dir.path.basename(path), &created, mode);
         errdefer file.close(io);
         var self = Journal{
             .gpa = gpa,
             .io = io,
             .file = file,
             .buffer = buffer,
+            .boundaries = boundaries,
+            .identity = identity,
+            .protected = anchor_value,
             .payload_bytes_max = options.payload_bytes_max,
             .file_bytes_max = options.file_bytes_max,
         };
@@ -92,7 +146,7 @@ pub const Journal = struct {
         }
         const payload_max = try self.validate_file(identity);
         self.payload_bytes_max = payload_max;
-        try self.recover(payload_max);
+        try self.recover(payload_max, term_limit);
         // Sync even on reopen: a previous creator may have failed directory sync.
         const directory_file: std.Io.File = .{
             .handle = parent.handle,
@@ -106,6 +160,7 @@ pub const Journal = struct {
     pub fn close(self: *Journal) void {
         self.file.close(self.io);
         self.gpa.free(self.buffer);
+        self.gpa.free(self.boundaries);
         self.* = undefined;
     }
 
@@ -131,6 +186,7 @@ pub const Journal = struct {
             &footer,
             self.tail.offset + entry_header_len + payload.len,
         );
+        self.record_boundary(self.tail);
         self.tail = .{
             .offset = self.tail.offset + frame_len,
             .position = position,
@@ -146,6 +202,86 @@ pub const Journal = struct {
         try self.file.sync(self.io);
         self.durable = self.tail.position;
         assert_msg(self.durable.index == self.tail.position.index, "fsync must cover the tail");
+    }
+
+    /// Scalar anchor for a real retained entry; zero denotes the empty prefix.
+    pub fn anchor(self: *Journal, index: u64) !Anchor {
+        if (self.poisoned) return error.JournalPoisoned;
+        if (index == 0) return .{};
+        const found = try self.find(index);
+        return .{ .position = found.entry.position, .checksum = found.entry.checksum };
+    }
+
+    /// Borrowed payload, with the same lifetime as replay's payload.
+    pub fn read(self: *Journal, index: u64) !Entry {
+        return (try self.find(index)).entry;
+    }
+
+    pub fn protect(self: *Journal, anchor_value: Anchor) !void {
+        if (self.poisoned) return error.JournalPoisoned;
+        try validate_anchor(anchor_value);
+        if (anchor_value.position.index < self.protected.position.index) {
+            return error.CommittedPrefixProtected;
+        }
+        if (anchor_value.position.index > self.durable.index) return error.AnchorNotDurable;
+        if (!std.meta.eql(try self.anchor(anchor_value.position.index), anchor_value)) {
+            return error.CommittedAnchorMismatch;
+        }
+        self.protected = anchor_value;
+    }
+
+    /// Remove only an unprotected suffix. Success covers the retained prefix with fsync.
+    pub fn truncate_after(self: *Journal, index: u64) !void {
+        if (self.poisoned) return error.JournalPoisoned;
+        if (index < self.protected.position.index) return error.CommittedPrefixProtected;
+        if (index == self.tail.position.index) {
+            if (self.durable.index < index) try self.sync();
+            return;
+        }
+        const retained: Scan = if (index == 0) .{} else (try self.find(index)).after;
+        errdefer self.poisoned = true;
+        try self.file.setLength(self.io, retained.offset);
+        try self.file.sync(self.io);
+        self.tail = retained;
+        self.durable = retained.position;
+        while (self.boundary_count > 1 and
+            self.boundaries[self.boundary_count - 1].offset > retained.offset)
+        {
+            self.boundary_count -= 1;
+        }
+        assert_msg(self.protected.position.index <= index, "removed a protected prefix");
+    }
+
+    const Found = struct { entry: Entry, after: Scan };
+
+    fn find(self: *Journal, index: u64) !Found {
+        if (self.poisoned) return error.JournalPoisoned;
+        if (index == 0 or index > self.tail.position.index) return error.JournalPositionMissing;
+        var low: usize = 0;
+        var high = self.boundary_count;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.boundaries[middle].position.index < index) {
+                low = middle + 1;
+            } else high = middle;
+        }
+        assert_msg(low > 0, "a positive index must follow the genesis boundary");
+        var scan = self.boundaries[low - 1];
+        errdefer self.poisoned = true;
+        while (scan.offset < self.tail.offset) {
+            const entry = try self.read_entry(&scan, self.payload_bytes_max) orelse
+                return error.CorruptJournal;
+            if (entry.position.index == index) return .{ .entry = entry, .after = scan };
+        }
+        return error.CorruptJournal;
+    }
+
+    fn record_boundary(self: *Journal, scan: Scan) void {
+        const previous = self.boundaries[self.boundary_count - 1];
+        if (scan.offset - previous.offset < sparse_stride_bytes) return;
+        assert_msg(self.boundary_count < self.boundaries.len, "sparse journal index overflow");
+        self.boundaries[self.boundary_count] = scan;
+        self.boundary_count += 1;
     }
 
     /// Iterative bounded-memory scan. Callbacks must not reenter/mutate this handle.
@@ -187,13 +323,23 @@ pub const Journal = struct {
         return payload_max;
     }
 
-    fn recover(self: *Journal, payload_max: u32) !void {
+    fn recover(self: *Journal, payload_max: u32, term_limit: u64) !void {
         const file_len = (try self.file.stat(self.io)).size;
         if (file_len > self.file_bytes_max) return error.JournalFull;
         var scan: Scan = .{};
+        var matched = self.protected.position.index == 0;
         while (scan.offset < file_len) {
-            _ = try self.read_entry(&scan, payload_max) orelse break;
+            const before = scan;
+            const entry = try self.read_entry(&scan, payload_max) orelse break;
+            if (entry.position.term > term_limit) return error.JournalTermAheadOfState;
+            self.record_boundary(before);
+            if (entry.position.index == self.protected.position.index) {
+                const actual: Anchor = .{ .position = entry.position, .checksum = entry.checksum };
+                if (!std.meta.eql(actual, self.protected)) return error.CommittedAnchorMismatch;
+                matched = true;
+            }
         }
+        if (!matched) return error.CommittedAnchorMissing;
         if (scan.offset != file_len) try self.file.setLength(self.io, scan.offset);
         self.tail = scan;
         try self.sync();
@@ -262,7 +408,21 @@ fn validate_options(identity: Identity, options: Options) !void {
     }
 }
 
-fn open_file(io: std.Io, parent: std.Io.Dir, name: []const u8, created: *bool) !std.Io.File {
+const OpenMode = enum { keep, existing, create };
+
+fn open_file(
+    io: std.Io,
+    parent: std.Io.Dir,
+    name: []const u8,
+    created: *bool,
+    mode: OpenMode,
+) !std.Io.File {
+    if (mode == .existing) return parent.openFile(io, name, .{ .mode = .read_write });
+    if (mode == .create) {
+        const file = try parent.createFile(io, name, .{ .read = true, .exclusive = true });
+        created.* = true;
+        return file;
+    }
     return parent.openFile(io, name, .{ .mode = .read_write }) catch |err| switch (err) {
         error.FileNotFound => blk: {
             const file = try parent.createFile(io, name, .{ .read = true, .exclusive = true });
@@ -271,6 +431,14 @@ fn open_file(io: std.Io, parent: std.Io.Dir, name: []const u8, created: *bool) !
         },
         else => return err,
     };
+}
+
+fn validate_anchor(anchor_value: Anchor) !void {
+    if (anchor_value.position.index == 0) {
+        if (anchor_value.position.term != 0 or anchor_value.checksum != 0) {
+            return error.InvalidCommittedAnchor;
+        }
+    } else if (anchor_value.position.term == 0) return error.InvalidCommittedAnchor;
 }
 
 fn validate_position(previous: Position, next: Position) !void {
@@ -762,4 +930,227 @@ test "journal options and opening bounds fail before changing existing bytes" {
     const actual = try fixture.read();
     defer testing.allocator.free(actual);
     try testing.expectEqualSlices(u8, image, actual);
+}
+
+test "journal protected recovery validates anchors before repairing a short tail" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const image = try fixture.seed();
+    defer testing.allocator.free(image);
+    var log = try fixture.open();
+    const committed = try log.anchor(2);
+    log.close();
+    const cut = image.len - 3;
+    try fixture.write(image[0..cut]);
+    try testing.expectError(error.CommittedAnchorMissing, Journal.open_protected(
+        testing.allocator,
+        fixture.io,
+        fixture.path,
+        test_identity,
+        test_options,
+        committed,
+        3,
+    ));
+    const unchanged = try fixture.read();
+    defer testing.allocator.free(unchanged);
+    try testing.expectEqualSlices(u8, image[0..cut], unchanged);
+    try fixture.write(image);
+    var wrong = committed;
+    wrong.checksum ^= 1;
+    try testing.expectError(error.CommittedAnchorMismatch, Journal.open_protected(
+        testing.allocator,
+        fixture.io,
+        fixture.path,
+        test_identity,
+        test_options,
+        wrong,
+        3,
+    ));
+    try testing.expectError(error.JournalTermAheadOfState, Journal.open_protected(
+        testing.allocator,
+        fixture.io,
+        fixture.path,
+        test_identity,
+        test_options,
+        .{},
+        2,
+    ));
+}
+
+test "journal protects exact durable anchors and replaces only the losing suffix" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    var log = try fixture.open();
+    try log.append(.{ .index = 1, .term = 1 }, .outcome, "kept");
+    const first = try log.anchor(1);
+    try testing.expectError(error.AnchorNotDurable, log.protect(first));
+    try log.sync();
+    var wrong = first;
+    wrong.position.term = 2;
+    try testing.expectError(error.CommittedAnchorMismatch, log.protect(wrong));
+    try log.protect(first);
+    try log.append(.{ .index = 2, .term = 2 }, .outcome, "losing");
+    try log.sync();
+    try testing.expectError(error.CommittedPrefixProtected, log.truncate_after(0));
+    try testing.expectError(error.CommittedPrefixProtected, log.protect(.{}));
+    try testing.expectError(error.JournalPositionMissing, log.truncate_after(3));
+    try log.truncate_after(1);
+    try testing.expectEqual(@as(u64, 1), log.durable.index);
+    try log.append(.{ .index = 2, .term = 3 }, .transaction, "replacement");
+    try log.sync();
+    log.close();
+    log = try Journal.open_protected(
+        testing.allocator,
+        fixture.io,
+        fixture.path,
+        test_identity,
+        test_options,
+        first,
+        3,
+    );
+    defer log.close();
+    try testing.expectEqualStrings("replacement", (try log.read(2)).payload);
+    try testing.expectError(error.CommittedPrefixProtected, log.truncate_after(0));
+}
+
+fn fail_set_length(_: ?*anyopaque, _: std.Io.File, _: u64) std.Io.File.SetLengthError!void {
+    return error.InputOutput;
+}
+
+test "journal truncate or sync failure poisons without publishing a shortened durable tail" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    for (0..2) |stage| {
+        var fixture = try Fixture.init(threaded.io());
+        defer fixture.deinit();
+        const image = try fixture.seed();
+        defer testing.allocator.free(image);
+        var log = try fixture.open();
+        const first = try log.anchor(1);
+        try log.protect(first);
+        var vtable = fixture.io.vtable.*;
+        if (stage == 0) vtable.fileSetLength = fail_set_length else vtable.fileSync = fail_sync;
+        log.io = .{ .userdata = fixture.io.userdata, .vtable = &vtable };
+        try testing.expectError(error.InputOutput, log.truncate_after(1));
+        try testing.expectEqual(@as(u64, 2), log.durable.index);
+        try testing.expectError(error.JournalPoisoned, log.anchor(1));
+        log.close();
+        log = try Journal.open_protected(
+            testing.allocator,
+            fixture.io,
+            fixture.path,
+            test_identity,
+            test_options,
+            first,
+            3,
+        );
+        try testing.expectEqual(@as(u64, if (stage == 0) 2 else 1), log.durable.index);
+        log.close();
+    }
+}
+
+const ReadCounter = struct {
+    io: std.Io,
+    bytes: usize = 0,
+    calls: usize = 0,
+
+    fn read(
+        userdata: ?*anyopaque,
+        file: std.Io.File,
+        data: []const []u8,
+        offset: u64,
+    ) std.Io.File.ReadPositionalError!usize {
+        const self: *ReadCounter = @ptrCast(@alignCast(userdata.?));
+        const count = try self.io.vtable.fileReadPositional(self.io.userdata, file, data, offset);
+        self.bytes += count;
+        self.calls += 1;
+        return count;
+    }
+};
+
+fn measure_sparse_lookup(log: *Journal) !void {
+    const io = log.io;
+    const boundary_count = log.boundary_count;
+    defer log.io = io;
+    defer log.boundary_count = boundary_count;
+    var counter: ReadCounter = .{ .io = io };
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = ReadCounter.read;
+    log.io = .{ .userdata = &counter, .vtable = &vtable };
+    const indexed = try log.anchor(10000);
+    const indexed_bytes = counter.bytes;
+    const indexed_calls = counter.calls;
+    counter.bytes = 0;
+    counter.calls = 0;
+    log.boundary_count = 1; // A/B: same file and lookup, only sparse boundaries disabled.
+    const linear = try log.anchor(10000);
+    try testing.expectEqualDeep(linear, indexed);
+    try testing.expect(indexed_bytes <= sparse_stride_bytes + entry_header_len + 64 +
+        entry_footer_len);
+    try testing.expect(indexed_bytes * 10 < counter.bytes);
+    std.debug.print("lookup A/B: indexed {d} bytes/{d} reads; linear {d} bytes/{d} reads\n", .{
+        indexed_bytes, indexed_calls, counter.bytes, counter.calls,
+    });
+}
+
+test "journal sparse lookup and suffix replacement cross derived index boundaries" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const options: Options = .{ .payload_bytes_max = 64, .file_bytes_max = 2 * 1024 * 1024 };
+    var log = try Journal.open(testing.allocator, fixture.io, fixture.path, test_identity, options);
+    for (1..10001) |index| try log.append(.{ .index = index, .term = 1 }, .outcome, "value");
+    try log.sync();
+    try testing.expect(log.boundary_count > 10);
+    try measure_sparse_lookup(&log);
+    const protected = try log.anchor(100);
+    try log.protect(protected);
+    for ([_]u64{ 1, 100, 800, 1000, 9000, 10000 }) |index| {
+        const entry = try log.read(index);
+        try testing.expectEqual(index, entry.position.index);
+        try testing.expectEqualStrings("value", entry.payload);
+    }
+    try log.truncate_after(900);
+    try testing.expect(log.boundary_count <= 2);
+    for (901..2001) |index| try log.append(.{ .index = index, .term = 2 }, .outcome, "new");
+    try log.sync();
+    log.close();
+    log = try Journal.open_protected(
+        testing.allocator,
+        fixture.io,
+        fixture.path,
+        test_identity,
+        options,
+        protected,
+        2,
+    );
+    defer log.close();
+    try testing.expectEqualStrings("value", (try log.read(900)).payload);
+    try testing.expectEqualStrings("new", (try log.read(901)).payload);
+    try testing.expectEqualStrings("new", (try log.read(2000)).payload);
+}
+
+test "journal sparse index allocation failure precedes file creation" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, Journal.open(
+        failing.allocator(),
+        fixture.io,
+        fixture.path,
+        test_identity,
+        test_options,
+    ));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(
+        fixture.io,
+        fixture.path,
+        .{},
+    ));
 }

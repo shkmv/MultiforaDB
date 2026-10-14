@@ -33,13 +33,12 @@ uses a unique temporary directory, no sockets and no Docker. It kills only its
 own child after a durable complete transaction or before its completion footer,
 then verifies repeated reopen. Two more cases encode a resolved replacement and
 its exact retry result in one frame, and verify that both survive or both disappear.
-All four cases are in CI. This tests local framing and
+All cases are in CI. This tests local framing and
 process-crash recovery; it does not simulate power loss or prove engine atomicity,
 elections, quorum, rollback or peer replication. Evidence is recorded in
 `tests/e2e/results/p4-journal-20261013.txt` and
 `tests/e2e/results/p4-codec-20261014.txt`. The journal payload remains generic;
-the optional codec now interprets it. No Engine application or branch-truncation/
-retention API exists. Journal/commit binding and dual-file recovery come next.
+the optional codec now interprets it. No Engine application or retention API exists.
 
 ## Persistent state storage gate
 
@@ -50,15 +49,42 @@ installation failures. It installs a new snapshot via file fsync, atomic rename
 and directory fsync; an error poisons the handle and cannot publish success.
 The temporary sibling is never a recovery fallback.
 
-The crash harness above now runs **seven cases**: its existing four journal/codec
-cases plus state SIGKILL before rename, after rename and after full durability.
+The state layer added three cases to the four journal/codec cases: state SIGKILL
+before rename, after rename and after full durability.
 Repeated reopen also attempts and refuses a second vote in the same term. Two
 mutations disable that refusal or publish before directory fsync; both go red.
 Evidence: `tests/e2e/results/p4-state-20261014.txt`.
 
-This persists a **nominated** commit anchor. It does not prove that the entry exists,
-that a quorum acknowledged it, or that a candidate may lead. Those checks, protected
-truncation, the consensus protocol and engine integration remain open.
+The store alone persists a **nominated** commit anchor. Local journal binding is
+provided by the coupling layer below; quorum acknowledgment and candidate eligibility
+still belong to the future consensus layer.
+
+## Journal/state coupling gate
+
+`src/repl_ledger.zig` owns fixed journal/state names in a single-owner directory.
+Explicit initialization refuses existing components and the reserved temporary name;
+open never creates a missing journal or voter. It verifies the saved commit's exact
+index, term and checksum before repairing a short journal tail, and refuses a journal
+term ahead of stored current term. Commit nomination uses an actual locally fsynced
+entry. Errors that leave storage uncertain fence the pair until reopen.
+
+Only a suffix above the saved commit may be removed. Truncation validates the retained
+boundary, shortens the file, fsyncs it, then publishes the new tail. Five added journal
+tests and eight ledger tests guard these rules. The derived sparse index is rebuilt
+on open and updated without allocations on append/truncate. On the same 10,000-entry
+fixture, indexed lookup reads 62,560 bytes in 2,208 reads; disabling only its boundaries
+reads 850,000 bytes in 30,000 reads and yields the same anchor. This measures read
+volume, not throughput or latency.
+
+The combined crash harness now runs **ten cases**. Three suffix cases kill before
+ftruncate, after ftruncate before fsync, and after full fsync, then reopen twice and
+verify the exact committed entry and truncation refusal. These remain process-crash
+tests, not power-loss simulation. Anchor matching, the truncation floor and the
+durability prerequisite are mutation-checked in isolated copies.
+Evidence: `tests/e2e/results/p4-ledger-20261014.txt`.
+
+Local durability does not prove majority commitment. No consensus protocol, Engine
+outcome capture/application, speculative Engine rollback or peer transport is enabled.
 
 ## MongoDB behavioral reference
 

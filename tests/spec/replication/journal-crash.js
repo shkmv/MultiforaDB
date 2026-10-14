@@ -100,6 +100,24 @@ async function main() {
     check_state(filename, expected);
     console.log(`PASS: state SIGKILL ${stage}; complete vote/anchor preserved, double vote refused`);
   }
-  console.log('P4 JOURNAL CRASH: 7/7; storage/codec only, not engine/quorum replication');
+  for (const [stage, marker, count] of [
+    ['before', 'before-truncate', 2],
+    ['after', 'after-truncate', 1],
+    ['complete', 'durable', 1],
+  ]) {
+    const dirname = path.join(directory, `ledger-${stage}`);
+    fs.mkdirSync(dirname);
+    await kill_at_marker(`ledger-${stage}`, dirname, marker);
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const result = spawnSync(binary, ['ledger-check', dirname], {
+        encoding: 'utf8', timeout: 15000,
+      });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, `ledger ${count} 1\n`);
+    }
+    console.log(`PASS: suffix SIGKILL ${stage}; exact committed prefix survives and is protected`);
+  }
+  console.log('P4 JOURNAL CRASH: 10/10; storage/codec only, not engine/quorum replication');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

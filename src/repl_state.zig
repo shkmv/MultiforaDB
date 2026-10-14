@@ -10,10 +10,7 @@ pub const snapshot_len = 128;
 const magic = "MFSTATE1";
 const version = 1;
 
-pub const Anchor = struct {
-    position: journal.Position = .{},
-    checksum: u64 = 0,
-};
+pub const Anchor = journal.Anchor;
 
 pub const State = struct {
     current_term: u64 = 0,

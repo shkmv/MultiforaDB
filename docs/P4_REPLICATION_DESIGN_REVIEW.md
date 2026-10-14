@@ -184,8 +184,8 @@ still integration work. The codec must not be treated as an implemented follower
 
 `src/repl_state.zig` stores current term, vote and a nominated committed-prefix
 anchor independently of the data journal. It does not run elections or infer
-quorum from local fsync. The consensus caller still owes proof that an anchor
-names the exact locally durable journal entry and was committed by the set.
+quorum from local fsync. The coupling layer in §4.4 checks the exact locally
+durable entry; the consensus caller still owes proof that it was committed by the set.
 
 Use a constant 128-byte checksummed snapshot, bound to cluster/member identities,
 with version, generation, term, voted-for UUID (zero means no vote), committed
@@ -227,6 +227,53 @@ exercise these boundaries. The file remains 128 bytes over 100 saved changes;
 allocation failure is armed after initialization to guard hot-path allocation.
 Each changed snapshot uses file and directory fsync. Coalescing and its latency
 must be measured before putting this primitive on the replication commit path.
+
+### 4.4 Journal binding and protected suffix removal
+
+`src/repl_ledger.zig` couples the existing journal and state store, retaining
+their formats and keeping them independent of Engine/consensus. It owns three
+fixed names within a single-owner directory: `replication.journal`,
+`replication.state` and the state store's reserved temporary sibling. Initialization
+is explicit and refuses existing files; opening never creates a missing component.
+
+On open, read the state first and supply its committed index/term/checksum to
+journal recovery. Recovery must find that exact complete entry **before** any
+torn-tail repair. A missing/mismatched committed anchor fails without shortening
+the file. A journal term ahead of the persisted current term also fences the pair.
+This checks local history, not a quorum decision.
+
+To nominate a commit, locate the actual retained entry and verify local fsync
+coverage. Persist its exact index/term/checksum in the state snapshot; then advance
+the journal's in-memory protected boundary. A failure fences the pair until reopen.
+The future consensus layer still supplies the majority proof: local persistence
+does not authorize a majority acknowledgment by itself.
+
+Suffix removal may retain only an existing index at or above the protected
+boundary (zero is the empty prefix). Validate the retained boundary before
+ftruncate, then fsync the shortened journal, then publish its new tail/durable
+position and trim its derived lookup index. An I/O failure poisons the journal;
+reopen validates the same saved commit anchor and accepts only a complete prefix.
+This removes log bytes only, not speculative Engine changes. No public write/read
+behavior is connected until the rollback/application design is implemented.
+
+Lookups must not rescan the entire retained log on every commit. Preallocate a
+derived sparse index at open: a validated scan boundary at intervals of at least
+64 KiB. Binary-search by index, then scan only that interval (plus a possible
+single large frame). It is reconstructed on open, updated without allocation on
+append/truncate, bounded by the configured file-size limit, and not authoritative
+on disk. Measure indexed and linear lookup on the same journal fixture.
+
+Required gates: wrong/missing/nondurable anchors; protection after restart;
+forbidden removal at every committed boundary; legal suffix replacement and
+chained append/reopen; failed ftruncate/fsync; committed damage checked before
+repair; bounded lookup/index memory; initialization collisions; and process kill
+before/after suffix fsync. Mutation-check anchor matching and the removal floor.
+
+Implemented gates: seventeen journal tests (five added), eight coupling tests,
+ten combined SIGKILL cases and three new invariant mutations. The 10,000-entry
+same-file A/B reads 62,560 bytes/2,208 reads with sparse boundaries and
+850,000 bytes/30,000 reads without them, with the same anchor. This is read volume,
+not a throughput estimate. Evidence: `tests/e2e/results/p4-ledger-20261014.txt`.
 
 ## 5. Elections and rollback: do not choose by convenience
 
@@ -277,9 +324,9 @@ entry, lag window, connection and waiting acknowledgment needs a bound.
 1. Scope is agreed: MultiforaDB nodes only. Finish acknowledgment/rollback and
    integration failure-protocol review. Expand the reference to transactions, retries,
    change streams, majority reads, partitions and initial sync.
-2. Journal framing, resolved-outcome codec and state storage are implemented in
-   isolation. Next bind nominated commit anchors to actual durable journal entries
-   and define protected branch truncation and the engine recovery protocol;
+2. Journal framing, resolved-outcome codec, state storage, exact local commit binding
+   and protected branch truncation are implemented in isolation. Define the engine
+   recovery protocol next;
    connect deterministic engine replay only after its two-file protocol is reviewed.
 3. Add authenticated peer transfer and snapshot/tail catch-up in an explicitly
    experimental fixed-primary mode. This is not automatic failover or complete P4.
