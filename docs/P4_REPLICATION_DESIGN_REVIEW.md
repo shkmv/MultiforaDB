@@ -1,10 +1,13 @@
 # P4 replication: design review
 
-Status: homogeneous scope agreed; isolated journal framing, resolved-outcome codec
-and persistent state storage implemented, 2026-10-14. Consensus, peer transfer and
+Status: homogeneous scope agreed; isolated journal framing, resolved-outcome codec,
+persistent state storage and protected journal/state coupling implemented, 2026-10-14.
+Consensus, peer transfer and
 engine integration remain proposals;
 production replication is not implemented. The beta tag remains the tested
 single-node release. PLAN D8 and §6 require review before engine integration.
+The concrete recovery/rollback proposal is in `P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`;
+it is backed by thirteen reference observation groups and still awaits human review.
 
 ## 1. Scope decision: MultiforaDB members only
 
@@ -112,7 +115,8 @@ with seed zero (integrity checks, not peer authentication).
   implemented. The later codec must include mutations and retry results together.
 - One bounded buffer is allocated before opening/creating the file. Appending and
   scanning allocate nothing. A configured file-size limit refuses growth rather
-  than discarding history. There is no retention or branch-truncation API yet.
+  than discarding history. There is no retention API; protected suffix removal is
+  provided by the coupling layer in §4.4.
 - Appending writes header, payload and footer before advancing the in-memory tail.
   Only successful fsync advances the local durable position. Any write/sync failure
   poisons the handle; close does not flush, and retry requires reopen/revalidation.
@@ -122,10 +126,9 @@ with seed zero (integrity checks, not peer authentication).
   the tail. A short file header is an error, not a fresh database. Recovery fsyncs
   the validated prefix before reporting local durability. The existing parent
   directory is synced too; its ancestor directories must already be durable.
-- No local durability coordinate is a quorum commit mark. Persistent election
-  state, committed-prefix protection, authenticated transport, snapshots and
-  speculative rollback remain separate work. In particular no branch may be
-  truncated until its committed-prefix protection is persisted and reviewed.
+- No local durability coordinate is a quorum commit mark. Persistent state and
+  committed-prefix protection are provided by §4.3–4.4; authenticated transport,
+  snapshots and speculative Engine rollback remain separate work.
 
 Before engine integration, define recovery for every point between journal
 append/fsync, local WAL append/fsync, pager publication and driver acknowledgment.

@@ -5,11 +5,15 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
 const { MongoClient } = require('../../e2e/node_modules/mongodb');
+const recovery = require('./recovery-reference');
 
 const exec_file = promisify(execFile);
 const port_base = Number(process.env.P4_PORT_BASE || 27310);
 assert(Number.isInteger(port_base) && port_base > 1024 && port_base < 65533);
 const prefix = `multiforadb-p4-ref-${process.pid}-${Date.now()}`;
+const fault = process.argv[2] || '';
+assert(process.argv.length <= 3 && ['', '--inject-retry-reexecution',
+    '--inject-partial-transaction', '--inject-stale-rollback-history'].includes(fault));
 const report = process.env.P4_REPORT || `/tmp/${prefix}.json`;
 const ctx = {
     image: process.env.P4_MONGO_IMAGE || 'mongo:8.3.9',
@@ -17,7 +21,7 @@ const ctx = {
     ports: [0, 1, 2].map((index) => port_base + index),
     names: [0, 1, 2].map((index) => `${prefix}-${index}`),
     volumes: [0, 1, 2].map((index) => `${prefix}-data-${index}`),
-    clients: [], observations: [], interrupted: false,
+    clients: [], observations: [], interrupted: false, fault,
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 process.once('SIGINT', () => { ctx.interrupted = true; });
@@ -32,7 +36,8 @@ function observe(name, value) {
     fs.mkdirSync(path.dirname(report), { recursive: true });
     fs.writeFileSync(report, JSON.stringify({ reference: ctx.version, resourcePrefix: prefix,
         ports: ctx.ports, image: ctx.image,
-        imageId: ctx.image_id, observations: ctx.observations }, null, 2) + '\n');
+        imageId: ctx.image_id, fault: ctx.fault,
+        observations: ctx.observations }, null, 2) + '\n');
     console.log(`observed ${name}: ${JSON.stringify(value)}`);
 }
 
@@ -193,6 +198,7 @@ async function applied_gate(leader) {
 async function rollback_gate(leader) {
     const followers = [0, 1, 2].filter((index) => index !== leader.index);
     for (const index of followers) await failpoint(index, 'stopReplProducer', true);
+    await recovery.isolated(ctx, leader, observe);
     const db = leader.client.db('p4_reference');
     const local = await db.command({ insert: 'items', documents: [{ _id: 'w1-branch', value: 6 }],
         writeConcern: { w: 1, j: true } });
@@ -218,6 +224,7 @@ async function rollback_gate(leader) {
     assert(failed_over.majoritySeedPresent && !failed_over.w1BranchPresent);
     assert(!failed_over.timeoutBranchPresent);
     observe('failover', failed_over);
+    await recovery.after_failover(ctx, next, observe);
     await data.insertOne({ _id: 'after-election', value: 8 },
         { writeConcern: { w: 'majority', j: true, wtimeout: 5000 } });
     await ctx.clients[leader.index].close();
@@ -239,6 +246,7 @@ async function rollback_gate(leader) {
     assert(rejoined.seedPresent && rejoined.newMajorityWritePresent);
     assert(!rejoined.w1BranchPresent && !rejoined.timeoutBranchPresent);
     observe('old-primary-rejoin', rejoined);
+    await recovery.after_rejoin(ctx, leader.index, observe);
 }
 
 async function cleanup() {
@@ -254,6 +262,7 @@ async function cleanup() {
         const leader = await bootstrap();
         await data_gate(leader);
         await applied_gate(leader);
+        await recovery.prepare(ctx, leader, observe);
         await rollback_gate(leader);
         console.log(`P4_REFERENCE_OK: ${ctx.observations.length} observations, ${report}`);
     } finally { await cleanup(); }

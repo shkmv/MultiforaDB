@@ -88,6 +88,27 @@ outcome capture/application, speculative Engine rollback or peer transport is en
 
 ## MongoDB behavioral reference
 
+The recorder now includes five recovery/history groups (thirteen combined): exact
+majority retry images and commit idempotence after failover, uncommitted-transaction
+refusal, majority reads excluding a local `w: 1` branch, whole transaction rollback,
+retry-history replacement on the new branch and old-primary rejoin. Its raw OP_MSG
+helper preserves session/transaction identities that the driver would overwrite.
+The result is `recovery-reference-20261014.json`; the Engine protocol it constrains
+is proposed in `../../../docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`.
+
+Three fixture-only fault modes must exit nonzero, then clean up their own cluster:
+
+```sh
+node tests/spec/replication/reference.js --inject-retry-reexecution
+node tests/spec/replication/reference.js --inject-partial-transaction
+node tests/spec/replication/reference.js --inject-stale-rollback-history
+```
+
+They deliberately lose the majority retry identity, delete half a majority
+transaction, or seed stale losing-branch retry history before repeating it. The
+normal run must remain green. These checks validate the recorder's assertions;
+they do not test any MultiforaDB follower implementation.
+
 ```sh
 P4_REPORT=/tmp/p4-reference.json node tests/spec/replication/reference.js
 ```

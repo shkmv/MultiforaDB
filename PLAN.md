@@ -749,7 +749,8 @@ The P3 tail remains open. `docs/P4_REPLICATION_DESIGN_REVIEW.md` is a proposal,
 not an approved consensus protocol. The human selected **only MultiforaDB
 members** on 2026-10-13; real mongod is a reference, not a peer.
 `tests/spec/replication/reference.js` records
-eight groups on three mongod 8.3.9 members, including driver failover and rollback;
+thirteen groups on three mongod 8.3.9 members, including driver failover, rollback,
+majority retry/transaction history and losing-branch history replacement;
 these are reference observations, not MultiforaDB replication passes. The
 durable/apply pause probe remains inconclusive; the majority-survival check is
 fault-injection checked. The isolated version-one journal framing now lives in
@@ -776,6 +777,11 @@ proof, Engine application/rollback and peer transfer remain open. The state comm
 and coupling layers: `tests/e2e/results/p4-state-20261014.txt` and
 `tests/e2e/results/p4-ledger-20261014.txt`.
 Existing beta database formats are unchanged.
+`docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md` now proposes the concrete Engine protocol:
+one atomic outcome redo unit, a checkpoint-bound applied anchor, pinned committed
+base and staged branch repair. It awaits human review before Engine integration.
+New recovery observations are in `tests/spec/replication/recovery-reference-20261014.json`;
+they are reference measurements, not MultiforaDB multi-node passes.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take
