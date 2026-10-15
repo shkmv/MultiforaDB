@@ -249,6 +249,7 @@ pub const OpenOptions = struct {
 /// releases its own. The pager keeps the sum, which is all `grow_to` needs.
 pub const Reservation = struct {
     pages: u32 = 0,
+    retirements: u32 = 0,
 };
 
 pub const Pager = struct {
@@ -278,6 +279,7 @@ pub const Pager = struct {
     /// first one's allocation asserts. Which is exactly what happened, on a
     /// 512 MB load, with the tripwire in alloc_node catching it.
     reserved_pages: u32,
+    reserved_retirements: u32 = 0,
     /// Serialises the allocator's bookkeeping: the tail, the reservation total,
     /// the free lists, the unpublished set and file growth. Writers on different
     /// collections hold different collection locks and allocate from this one
@@ -547,6 +549,39 @@ pub const Pager = struct {
         return self.page_mut(copy);
     }
 
+    /// Single-owner prepared publication: both page and retirement room precede WAL fsync.
+    pub fn reserve_cow(self: *Pager, hold: *Reservation, pages: u32) !void {
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        try self.free_pending.ensureUnusedCapacity(self.gpa, self.reserved_retirements + pages);
+        try self.reserve_pages_locked(hold, pages);
+        self.reserved_retirements += pages;
+        hold.retirements += pages;
+    }
+
+    pub fn reserve_publication_tracking(self: *Pager) !void {
+        if (track_dirty) try self.dirty.ensureTotalCapacity(self.gpa, self.mapped_pages);
+    }
+
+    pub fn page_mut_cow_reserved(
+        self: *Pager,
+        slot: *u32,
+        hold: *Reservation,
+    ) *align(page_size) [page_size]u8 {
+        if (self.is_unpublished(slot.*)) return self.page_mut(slot.*);
+        const copy = self.alloc_pages_assume_reserved(hold, 1);
+        @memcpy(self.page_mut(copy), self.page(slot.*));
+        self.alloc_lock.lockUncancelable(self.io);
+        assert(hold.retirements > 0 and self.reserved_retirements > 0);
+        assert(self.free_pending.items.len < self.free_pending.capacity);
+        self.free_pending.appendAssumeCapacity(.{ .first = slot.*, .pages = 1 });
+        hold.retirements -= 1;
+        self.reserved_retirements -= 1;
+        self.alloc_lock.unlock(self.io);
+        slot.* = copy;
+        return self.page_mut(copy);
+    }
+
     /// Whether this page was handed out since the last publish, and so may be
     /// written in place. See the `unpublished` field.
     pub inline fn is_unpublished(self: *const Pager, p: u32) bool {
@@ -714,6 +749,9 @@ pub const Pager = struct {
         );
         self.reserved_pages -= hold.pages;
         hold.pages = 0;
+        assert(self.reserved_retirements >= hold.retirements);
+        self.reserved_retirements -= hold.retirements;
+        hold.retirements = 0;
     }
 
     /// Hand out `n` pages against a previous `reserve_pages`. Infallible.

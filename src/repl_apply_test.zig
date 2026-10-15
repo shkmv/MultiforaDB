@@ -1,0 +1,673 @@
+const std = @import("std");
+const db = @import("db.zig");
+const bson = @import("bson.zig");
+const ledger_mod = @import("repl_ledger.zig");
+const journal = @import("repl_journal.zig");
+const outcome = @import("repl_outcome.zig");
+const apply = @import("repl_apply.zig");
+const fixture = @import("repl_recovery_fixture.zig");
+const materialization = @import("materialization.zig");
+const testing = std.testing;
+const gpa = testing.allocator;
+const identity: materialization.Identity = .{
+    .cluster = @splat(1),
+    .member = @splat(2),
+    .generation = @splat(3),
+};
+
+const Environment = struct {
+    tmp: testing.TmpDir,
+    directory: []u8,
+    path: []u8,
+    io: std.Io,
+    ledger: ledger_mod.Ledger,
+
+    fn init(io: std.Io) !Environment {
+        return init_capacity(io, 4096);
+    }
+
+    fn init_capacity(io: std.Io, capacity: u32) !Environment {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const directory = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        errdefer gpa.free(directory);
+        const path = try std.fmt.allocPrint(gpa, "{s}/engine.log", .{directory});
+        errdefer gpa.free(path);
+        var ledger = try ledger_mod.Ledger.create(gpa, io, directory, .{
+            .cluster = identity.cluster,
+            .member = identity.member,
+        }, .{ .payload_bytes_max = capacity, .file_bytes_max = 4 * 1024 * 1024 });
+        errdefer ledger.close();
+        try fixture.seed(&ledger, 1);
+        return .{ .tmp = tmp, .directory = directory, .path = path, .io = io, .ledger = ledger };
+    }
+
+    fn deinit(self: *Environment) void {
+        self.ledger.close();
+        gpa.free(self.path);
+        gpa.free(self.directory);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *Environment, allocator: std.mem.Allocator) !db.Engine {
+        return db.Engine.open_recovery(allocator, self.io, self.path, identity, &self.ledger);
+    }
+};
+
+fn submit(gate: *apply.Gate, number: u64, batch: outcome.Batch) !journal.Anchor {
+    var output: [65536]u8 = undefined;
+    var scratch: [65536]u8 = undefined;
+    const bytes = try outcome.encode(&output, &scratch, batch);
+    return gate.append_apply(.{ .index = number, .term = 2 }, batch.kind, bytes);
+}
+
+fn image(engine: *db.Engine, coll: []const u8, expected: []const u8) !void {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    defer key.deinit(gpa);
+    try bson.encode_key(.{ .int32 = 1 }, gpa, &key);
+    const bytes = engine.get_doc("d", coll, key.items) orelse return error.DocumentMissing;
+    try testing.expectEqualSlices(u8, expected, bytes);
+}
+
+fn history(engine: *db.Engine) !void {
+    try image(engine, "a", fixture.post100);
+    try image(engine, "b", fixture.post7);
+    const retry = engine.sessions.map.get(fixture.retry_id).?.at(0);
+    try testing.expectEqualSlices(u8, fixture.post8, retry.outcome.doc);
+    try testing.expectEqual(1, retry.outcome.n_modified);
+    const committed = engine.sessions.map.get(fixture.tx_id).?;
+    try testing.expectEqualSlices(u8, fixture.reply, committed.commit_reply());
+    try testing.expectEqual(4, engine.applied.position.index);
+    try testing.expectEqual(4, engine.clock.now);
+}
+
+test "live apply: whole transaction, exact earlier reply and checkpoint recovery" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+        defer gate.deinit();
+        for (2..5) |number| {
+            var batch = fixture.batch(number);
+            const previous = engine.sessions.map.get(fixture.retry_id);
+            if (number == 4) {
+                batch.history = .{
+                    .mode = .retry,
+                    .session_id = fixture.retry_id,
+                    .txn_number = 8,
+                    .last_use_ms = 4,
+                };
+                batch.statements = &.{.{
+                    .stmt_id = 10,
+                    .outcome = .{ .n = 1, .n_modified = 1, .doc = fixture.post100 },
+                }};
+            }
+            const anchor = try submit(&gate, number, batch);
+            try testing.expectEqual(anchor, engine.applied);
+            try testing.expectEqual(anchor, try env.ledger.journal.anchor(number));
+            try testing.expectEqual(anchor.position, env.ledger.journal.durable);
+            if (number == 4) {
+                try testing.expectEqual(previous, engine.sessions.map.get(fixture.retry_id));
+                try testing.expectEqual(2, engine.sessions.map.get(fixture.retry_id).?.count());
+            }
+        }
+        try gate.read_lock();
+        try history(&engine);
+        gate.read_unlock();
+        try engine.checkpoint();
+        try testing.expectEqual(80, try engine.log.file.length(env.io));
+        try testing.expectEqual(0, env.ledger.journal.protected.position.index);
+        try testing.expectError(error.ReplicationCompactionUnsupported, engine.compact());
+        try gate.fence();
+        try gate.fence();
+        try testing.expectError(error.EngineFenced, gate.read_lock());
+    }
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    try history(&engine);
+}
+
+test "live apply: rejected catalog, duplicate key, history capacity and position change nothing" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    try testing.expectError(
+        error.LiveCatalogOutcomeUnsupported,
+        submit(&gate, 2, fixture.batch(1)),
+    );
+    var duplicate = fixture.batch(2);
+    duplicate.operations = &.{ duplicate.operations[0], duplicate.operations[0] };
+    try testing.expectError(error.ReplicationDocumentExists, submit(&gate, 2, duplicate));
+    engine.sessions.capacity = 0;
+    try testing.expectError(error.TooManySessions, submit(&gate, 2, fixture.batch(2)));
+    engine.sessions.capacity = @import("session.zig").default_capacity;
+    try testing.expectError(error.InvalidJournalPosition, submit(&gate, 3, fixture.batch(2)));
+    try testing.expectEqual(1, engine.applied.position.index);
+    try testing.expectEqual(1, env.ledger.journal.durable.index);
+    try testing.expectEqual(1, engine.seq);
+    try testing.expectEqual(0, engine.get_collection("d", "a").?.doc_count);
+    try testing.expectEqual(0, engine.sessions.map.count());
+    try testing.expect(!engine.replication_fenced);
+    try testing.expectEqual(0, engine.pager.reserved_pages);
+    try testing.expectEqual(0, engine.pager.reserved_retirements);
+    _ = try submit(&gate, 2, fixture.batch(2));
+}
+
+const SyncMode = enum { none, deny_after_journal, fail_journal, fail_wal, pause_wal };
+var sync_mode: SyncMode = .none;
+var denied_allocator: ?*testing.FailingAllocator = null;
+const Clamp = struct {
+    pager: *@import("pager.zig").Pager,
+    reserve_len: usize = 0,
+    mapped_pages: u32 = 0,
+
+    fn arm(self: *Clamp) void {
+        self.reserve_len = self.pager.reserve.len;
+        self.mapped_pages = self.pager.mapped_pages;
+        const exact = self.pager.alloc_tail + self.pager.reserved_pages;
+        self.pager.reserve = self.pager.reserve[0 .. @as(usize, exact) * 4096];
+        self.pager.mapped_pages = exact;
+    }
+
+    fn restore(self: *Clamp) void {
+        if (self.reserve_len == 0) return;
+        self.pager.reserve = self.pager.reserve.ptr[0..self.reserve_len];
+        self.pager.mapped_pages = self.mapped_pages;
+    }
+};
+var publication_clamp: ?*Clamp = null;
+
+fn sync_hook(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    const io = threaded.io();
+    try file.sync(io);
+    var header: [16]u8 = undefined;
+    if ((file.readPositionalAll(io, &header, 0) catch return error.InputOutput) != header.len) {
+        return error.InputOutput;
+    }
+    const is_journal = std.mem.eql(u8, header[0..8], "MFREPL01");
+    const is_wal = std.mem.readInt(u32, header[0..4], .little) == 0x4D4C4F47 and header[4] == 3;
+    if (is_journal and sync_mode == .deny_after_journal) {
+        const failing = denied_allocator.?;
+        failing.fail_index = failing.alloc_index;
+        failing.resize_fail_index = failing.resize_index;
+        if (publication_clamp) |clamp| clamp.arm();
+    }
+    if ((is_journal and sync_mode == .fail_journal) or
+        (is_wal and sync_mode == .fail_wal)) return error.InputOutput;
+    if (is_wal and sync_mode == .pause_wal) {
+        const barrier = publication_barrier.?;
+        barrier.paused.store(true, .release);
+        var attempts: usize = 0;
+        while (!barrier.allow_publish.load(.acquire)) : (attempts += 1) {
+            if (attempts == 5000) return error.InputOutput;
+            std.Io.sleep(io, .fromMilliseconds(1), .awake) catch return error.Canceled;
+        }
+    }
+}
+
+fn install_io(engine: *db.Engine, ledger: *ledger_mod.Ledger, io: std.Io) void {
+    engine.io = io;
+    engine.log.io = io;
+    engine.pager.io = io;
+    ledger.journal.io = io;
+}
+
+test "live apply: no allocation after journal fsync including checkpoint-frozen COW publication" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = try Environment.init(io);
+    defer env.deinit();
+    {
+        var checkpointed = try env.open(gpa);
+        defer checkpointed.deinit();
+        try checkpointed.checkpoint();
+    }
+    var failing = testing.FailingAllocator.init(gpa, .{});
+    const allocator = failing.allocator();
+    var engine = try env.open(allocator);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(allocator, &engine, &env.ledger);
+    defer gate.deinit();
+    var vtable = io.vtable.*;
+    vtable.fileSync = sync_hook;
+    install_io(&engine, &env.ledger, .{ .userdata = io.userdata, .vtable = &vtable });
+    sync_mode = .deny_after_journal;
+    denied_allocator = &failing;
+    var clamp: Clamp = .{ .pager = engine.pager };
+    publication_clamp = &clamp;
+    defer {
+        clamp.restore();
+        publication_clamp = null;
+        sync_mode = .none;
+        denied_allocator = null;
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+    }
+    _ = try submit(&gate, 2, fixture.batch(2));
+    try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqual(failing.fail_index, failing.alloc_index);
+    try testing.expectEqual(failing.resize_fail_index, failing.resize_index);
+    try image(&engine, "a", fixture.post7);
+    try image(&engine, "b", fixture.post7);
+    try testing.expectEqual(2, engine.applied.position.index);
+    const tx = engine.sessions.map.get(fixture.tx_id).?;
+    try testing.expectEqualSlices(u8, fixture.reply, tx.commit_reply());
+    try testing.expect(engine.pager.free_pending.items.len >= 2);
+    try testing.expectEqual(0, engine.pager.reserved_pages);
+    try testing.expectEqual(0, engine.pager.reserved_retirements);
+}
+
+test "live apply: journal or WAL fsync failure fences reads and restart restores whole outcome" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer sync_mode = .none;
+    for ([_]SyncMode{ .fail_journal, .fail_wal }) |mode| {
+        var env = try Environment.init(io);
+        defer env.deinit();
+        var vtable = io.vtable.*;
+        vtable.fileSync = sync_hook;
+        {
+            var engine = try env.open(gpa);
+            defer engine.deinit();
+            var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+            defer gate.deinit();
+            install_io(&engine, &env.ledger, .{ .userdata = io.userdata, .vtable = &vtable });
+            sync_mode = mode;
+            try testing.expectError(error.InputOutput, submit(&gate, 2, fixture.batch(2)));
+            try testing.expectEqual(1, engine.applied.position.index);
+            try testing.expectEqual(0, engine.get_collection("d", "a").?.doc_count);
+            try testing.expectEqual(0, engine.get_collection("d", "b").?.doc_count);
+            try testing.expectEqual(0, engine.sessions.map.count());
+            try testing.expectError(error.EngineFenced, gate.read_lock());
+            try testing.expectError(error.EngineFenced, engine.checkpoint());
+            try testing.expectError(error.EngineFenced, submit(&gate, 2, fixture.batch(2)));
+        }
+        sync_mode = .none;
+        env.ledger.close();
+        env.ledger = try ledger_mod.Ledger.open(gpa, io, env.directory, .{
+            .cluster = identity.cluster,
+            .member = identity.member,
+        }, .{ .payload_bytes_max = 4096, .file_bytes_max = 4 * 1024 * 1024 });
+        var recovered = try env.open(gpa);
+        defer recovered.deinit();
+        try image(&recovered, "a", fixture.post7);
+        try image(&recovered, "b", fixture.post7);
+        try testing.expectEqual(2, recovered.applied.position.index);
+        const tx = recovered.sessions.map.get(fixture.tx_id).?;
+        try testing.expectEqualSlices(u8, fixture.reply, tx.commit_reply());
+        try testing.expect(!recovered.replication_fenced);
+    }
+}
+
+test "live apply: exact duplicate is a no-op and no-change history still has durable redo" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    const original = try submit(&gate, 2, fixture.batch(2));
+    const wal_len = try engine.log.file.length(env.io);
+    const journal_len = try env.ledger.journal.file.length(env.io);
+    try testing.expectEqual(original, try submit(&gate, 2, fixture.batch(2)));
+    try testing.expectEqual(wal_len, try engine.log.file.length(env.io));
+    try testing.expectEqual(journal_len, try env.ledger.journal.file.length(env.io));
+    try testing.expectError(error.RedoJournalMismatch, submit(&gate, 2, fixture.batch(3)));
+    _ = try submit(&gate, 3, .{
+        .kind = .transaction,
+        .cluster_time = 3,
+        .wall_ms = 3,
+        .operations = &.{},
+        .history = .{
+            .mode = .transaction,
+            .session_id = @splat(99),
+            .txn_number = 8,
+            .last_use_ms = 3,
+            .commit_reply = fixture.reply,
+        },
+    });
+    _ = try submit(&gate, 4, .{
+        .cluster_time = 4,
+        .wall_ms = 4,
+        .operations = &.{},
+        .history = .{
+            .mode = .retry,
+            .session_id = @splat(100),
+            .txn_number = 9,
+            .last_use_ms = 4,
+        },
+        .statements = &.{.{ .stmt_id = 1, .outcome = .{} }},
+    });
+    try testing.expectEqual(4, engine.applied.position.index);
+    try testing.expect(try engine.log.file.length(env.io) > wal_len);
+    try engine.checkpoint();
+}
+
+fn encode(allocator: std.mem.Allocator, pairs: []const bson.Pair) ![]const u8 {
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    try bson.write_doc(pairs, allocator, &bytes);
+    return bytes.items;
+}
+
+fn row_bytes(allocator: std.mem.Allocator, id: i32, value: ?i32) ![]const u8 {
+    const pairs = [_]bson.Pair{
+        .{ .key = "_id", .value = .{ .int32 = id } },
+        .{ .key = "v", .value = .{ .int32 = value orelse 0 } },
+    };
+    return encode(allocator, pairs[0..if (value != null) @as(usize, 2) else 1]);
+}
+
+fn document_op(
+    allocator: std.mem.Allocator,
+    action: outcome.Action,
+    id: i32,
+    value: ?i32,
+    time: u64,
+) !outcome.Operation {
+    return .{
+        .action = action,
+        .ns = .{ .db = "d", .coll = "a" },
+        .collection_id = fixture.coll_a,
+        .cluster_time = time,
+        .key = try row_bytes(allocator, id, null),
+        .post_image = if (value) |v| try row_bytes(allocator, id, v) else "",
+    };
+}
+
+fn seed_unique(env: *Environment, allocator: std.mem.Allocator) !void {
+    const spec = try encode(allocator, &.{
+        .{ .key = "name", .value = .{ .string = "v_1" } },
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "v", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "unique", .value = .{ .bool = true } },
+    });
+    var output: [4096]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
+    const bytes = try outcome.encode(&output, &scratch, .{
+        .cluster_time = 2,
+        .wall_ms = 2,
+        .operations = &.{.{
+            .action = .create_index,
+            .ns = .{ .db = "d", .coll = "a" },
+            .collection_id = fixture.coll_a,
+            .cluster_time = 2,
+            .detail = spec,
+        }},
+    });
+    try env.ledger.append(.{ .index = 2, .term = 2 }, .outcome, bytes);
+    try env.ledger.sync();
+}
+
+test "live apply: unique checks follow intermediate order and deletes publish with updates" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try seed_unique(&env, allocator);
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    _ = try submit(&gate, 3, .{ .cluster_time = 3, .wall_ms = 3, .operations = &.{
+        try document_op(allocator, .insert, 1, 7, 3),
+        try document_op(allocator, .insert, 2, 8, 3),
+    } });
+    try engine.checkpoint();
+    try testing.expectError(error.DuplicateKeyIndex, submit(&gate, 4, .{
+        .cluster_time = 4,
+        .wall_ms = 4,
+        .operations = &.{
+            try document_op(allocator, .replace, 1, 8, 4),
+            try document_op(allocator, .delete, 2, null, 4),
+        },
+    }));
+    try testing.expectEqual(3, env.ledger.journal.durable.index);
+    var update = try document_op(allocator, .update, 1, 8, 4);
+    update.detail = try encode(allocator, &.{
+        .{
+            .key = "updatedFields",
+            .value = .{ .doc = &.{.{ .key = "v", .value = .{ .int32 = 8 } }} },
+        },
+        .{ .key = "removedFields", .value = .{ .array = &.{} } },
+        .{ .key = "truncatedArrays", .value = .{ .array = &.{} } },
+    });
+    _ = try submit(&gate, 4, .{ .cluster_time = 4, .wall_ms = 4, .operations = &.{
+        try document_op(allocator, .delete, 2, null, 4), update,
+    } });
+    try image(&engine, "a", fixture.post8);
+    try testing.expectEqual(1, engine.get_collection("d", "a").?.doc_count);
+    try testing.expectEqual(1, engine.get_collection("d", "a").?.find_index("v_1").?.entry_count);
+    try engine.checkpoint();
+}
+
+test "live apply: index splits and COW child relinking are prepared for a whole batch" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init_capacity(threaded.io(), 65536);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try seed_unique(&env, allocator);
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    const operations = try allocator.alloc(outcome.Operation, 300);
+    for (3..5) |time| {
+        for (operations, 0..) |*operation, i| {
+            const id: i32 = @intCast(i + (time - 3) * operations.len);
+            operation.* = try document_op(allocator, .insert, id, id, time);
+        }
+        _ = try submit(&gate, time, .{
+            .cluster_time = time,
+            .wall_ms = @intCast(time),
+            .operations = operations,
+        });
+        const coll = engine.get_collection("d", "a").?;
+        try testing.expectEqual((time - 2) * 300, coll.doc_count);
+        try testing.expect(coll.id_index.depth > 0);
+        try testing.expectEqual(coll.doc_count, coll.find_index("v_1").?.entry_count);
+        try testing.expectEqual(0, engine.pager.reserved_pages);
+        try testing.expectEqual(0, engine.pager.reserved_retirements);
+        try engine.checkpoint();
+    }
+}
+
+const Barrier = struct {
+    paused: std.atomic.Value(bool) = .init(false),
+    allow_publish: std.atomic.Value(bool) = .init(false),
+    started: std.atomic.Value(bool) = .init(false),
+    completed: std.atomic.Value(bool) = .init(false),
+
+    fn writer(gate: *apply.Gate) error{Canceled}!void {
+        _ = submit(gate, 2, fixture.batch(2)) catch return error.Canceled;
+    }
+
+    fn reader(gate: *apply.Gate, barrier: *Barrier) error{Canceled}!void {
+        barrier.started.store(true, .release);
+        defer barrier.completed.store(true, .release);
+        gate.read_lock() catch return error.Canceled;
+        defer gate.read_unlock();
+        image(gate.engine, "a", fixture.post7) catch return error.Canceled;
+        image(gate.engine, "b", fixture.post7) catch return error.Canceled;
+        if (gate.engine.applied.position.index != 2) return error.Canceled;
+        const row = gate.engine.sessions.map.get(fixture.tx_id) orelse return error.Canceled;
+        if (!std.mem.eql(u8, fixture.reply, row.commit_reply())) return error.Canceled;
+    }
+};
+var publication_barrier: ?*Barrier = null;
+
+fn await_flag(io: std.Io, flag: *std.atomic.Value(bool)) !void {
+    for (0..2000) |_| {
+        if (flag.load(.acquire)) return;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    return error.TestBarrierTimeout;
+}
+
+test "live apply: reader cannot cross durable redo before whole data and history publication" {
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = try Environment.init(io);
+    defer env.deinit();
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    var vtable = io.vtable.*;
+    vtable.fileSync = sync_hook;
+    install_io(&engine, &env.ledger, .{ .userdata = io.userdata, .vtable = &vtable });
+    var barrier: Barrier = .{};
+    sync_mode = .pause_wal;
+    publication_barrier = &barrier;
+    defer {
+        sync_mode = .none;
+        publication_barrier = null;
+    }
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    defer barrier.allow_publish.store(true, .release);
+    try group.concurrent(io, Barrier.writer, .{&gate});
+    try await_flag(io, &barrier.paused);
+    try group.concurrent(io, Barrier.reader, .{ &gate, &barrier });
+    try await_flag(io, &barrier.started);
+    try std.Io.sleep(io, .fromMilliseconds(25), .awake);
+    try testing.expect(!barrier.completed.load(.acquire));
+    barrier.allow_publish.store(true, .release);
+    try group.await(io);
+    try testing.expect(barrier.completed.load(.acquire));
+}
+
+test "live apply: allocation failures during preparation never persist partial state" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var failures: usize = 0;
+    for (0..100) |fail_at| {
+        var env = try Environment.init(io);
+        defer env.deinit();
+        var failing = testing.FailingAllocator.init(gpa, .{});
+        const allocator = failing.allocator();
+        var engine = try env.open(allocator);
+        defer engine.deinit();
+        var gate = try apply.Gate.init(allocator, &engine, &env.ledger);
+        defer gate.deinit();
+        const wal_before = try engine.log.file.length(io);
+        const journal_before = try env.ledger.journal.file.length(io);
+        failing.fail_index = failing.alloc_index + fail_at;
+        if (submit(&gate, 2, fixture.batch(2))) |_| {
+            try testing.expect(!failing.has_induced_failure);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            try testing.expectEqual(wal_before, try engine.log.file.length(io));
+            try testing.expectEqual(journal_before, try env.ledger.journal.file.length(io));
+            try testing.expectEqual(1, engine.applied.position.index);
+            try testing.expectEqual(0, engine.get_collection("d", "a").?.doc_count);
+            try testing.expectEqual(0, engine.sessions.map.count());
+            try testing.expectEqual(0, engine.pager.reserved_pages);
+            try testing.expectEqual(0, engine.pager.reserved_retirements);
+            try testing.expect(!engine.replication_fenced);
+        }
+    }
+    try testing.expect(failures >= 10 and failures < 100);
+}
+
+test "live apply: a replaced journal branch fences the old Engine before another append" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    _ = try submit(&gate, 2, fixture.batch(2));
+    try env.ledger.truncate_after(1);
+    try env.ledger.save_term_vote(3, @splat(1));
+    var output: [4096]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
+    const replacement = try outcome.encode(&output, &scratch, fixture.batch(2));
+    try env.ledger.append(.{ .index = 2, .term = 3 }, .transaction, replacement);
+    try env.ledger.sync();
+    const next = try outcome.encode(&output, &scratch, fixture.batch(3));
+    try testing.expectError(error.AppliedAnchorMismatch, gate.append_apply(
+        .{ .index = 3, .term = 3 },
+        .outcome,
+        next,
+    ));
+    try testing.expectEqual(2, engine.applied.position.index);
+    try testing.expectEqual(2, env.ledger.journal.tail.position.index);
+    try testing.expectError(error.EngineFenced, gate.read_lock());
+}
+
+test "live apply: repeated document effects collapse while multikey and exact history survive" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try seed_unique(&env, allocator);
+    {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+        defer gate.deinit();
+        var first = try document_op(allocator, .insert, 1, 7, 3);
+        first.post_image = try encode(allocator, &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "v", .value = .{ .array = &.{ .{ .int32 = 7 }, .{ .int32 = 8 } } } },
+        });
+        _ = try submit(&gate, 3, .{
+            .cluster_time = 3,
+            .wall_ms = 3,
+            .operations = &.{
+                first,
+                try document_op(allocator, .replace, 1, 8, 3),
+                try document_op(allocator, .delete, 1, null, 3),
+                try document_op(allocator, .insert, 1, 100, 3),
+            },
+            .history = .{
+                .mode = .retry,
+                .session_id = fixture.retry_id,
+                .txn_number = 8,
+                .last_use_ms = 3,
+            },
+            .statements = &.{.{
+                .stmt_id = 9,
+                .outcome = .{ .n = 1, .n_modified = 1, .doc = fixture.post8 },
+            }},
+        });
+        try image(&engine, "a", fixture.post100);
+        try testing.expectEqual(1, engine.get_collection("d", "a").?.doc_count);
+        try testing.expect(engine.get_collection("d", "a").?.find_index("v_1").?.multikey);
+        try engine.checkpoint();
+    }
+    var recovered = try env.open(gpa);
+    defer recovered.deinit();
+    try image(&recovered, "a", fixture.post100);
+    try testing.expect(recovered.get_collection("d", "a").?.find_index("v_1").?.multikey);
+    const saved = recovered.sessions.map.get(fixture.retry_id).?.at(0).outcome;
+    try testing.expectEqualSlices(u8, fixture.post8, saved.doc);
+}

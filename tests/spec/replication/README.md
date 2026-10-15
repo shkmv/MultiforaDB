@@ -24,7 +24,7 @@ remove final-statement validation or transaction-history enforcement; both gates
 must fail. This is an internal format gate, not MongoDB command parity.
 
 ```sh
-mise exec -- zig build repl-journal-probe repl-recovery-probe
+mise exec -- zig build repl-journal-probe repl-recovery-probe repl-apply-probe
 node tests/spec/replication/journal-crash.js
 ```
 
@@ -123,10 +123,38 @@ conflicts, complete no-change outcomes, unsupported late options and one oversiz
 redo record containing a 300 KB post-image plus its equally large reply. The LZ4
 regression test additionally exercises the ordinary standalone WAL.
 
-Live preparation/publication, pinned rollback roots, generation installation,
-peer transfer and consensus remain open. Evidence, mutation checks and same-harness
+That startup slice left live preparation/publication, pinned rollback roots,
+generation installation, peer transfer and consensus open. Evidence and same-harness
 A/B: `tests/e2e/results/p4-engine-redo-20261014.txt`. No MongoDB compatibility score
 is added by these internal tests.
+
+## Prepared live document application
+
+`repl_apply.Gate` is an explicit experimental v3 library API. It prepares all four
+document actions plus exact retry/transaction history before journal fsync, then
+fsyncs one whole redo record and publishes without allocation behind a reader
+barrier. It supports multiple collections and zero-change completions. Unsupported
+catalog/security actions, active sessions and capacity failures are refused before
+journaling. Uncertain I/O or an applied-anchor/branch mismatch fences the Engine;
+reopen recovers the complete durable prefix. Replicated compaction is refused.
+
+Eleven tests cover ordered unique constraints, repeated effects and sticky multikey,
+large index splits, owned reservation cleanup, stable Session row/buffer reuse,
+history completeness, no allocation after journal fsync, persistence failures and
+concurrent reader visibility. Fast/Safe each pass 445 tests with one skip. Fourteen
+isolated runtime mutations fail. The combined crash harness is now **21/21**:
+five live boundaries kill a partial journal footer, completed journal fsync,
+partial redo, completed redo fsync and fully published state. Two reopens check
+the complete two-collection transaction, exact history and applied anchor.
+
+The test-only apply probe also accepts `bench DIRECTORY CHECKPOINT_EACH`: 1,000
+resolved two-document transactions with two fsyncs per outcome, optionally including
+checkpoints every 100 outcomes. This is a small initial live-path baseline, not a
+tens-of-GB test or comparison against an older live implementation. Results,
+standalone A/B and limitations: `tests/e2e/results/p4-engine-live-20261015.txt`.
+The protocol is recovery review §9. General catalog/security publication, command
+capture, MVCC/feed integration, rollback, peers and consensus remain open; no wire
+compatibility score or multi-node pass is added.
 
 ## MongoDB behavioral reference
 

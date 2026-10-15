@@ -7,6 +7,7 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const binary = path.resolve(__dirname, '../../../zig-out/bin/repl-journal-probe');
 const recovery_binary = path.resolve(__dirname, '../../../zig-out/bin/repl-recovery-probe');
+const apply_binary = path.resolve(__dirname, '../../../zig-out/bin/repl-apply-probe');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'multiforadb-p4-journal-'));
 const children = new Set();
 
@@ -162,6 +163,27 @@ async function main() {
     }
     console.log(`PASS: recovery SIGKILL ${stage}; whole transaction, exact history and anchor restored`);
   }
-  console.log('P4 CRASH: 16/16; includes atomic startup redo, not live publication/quorum replication');
+  assert.ok(fs.existsSync(apply_binary), 'run: mise exec -- zig build repl-apply-probe');
+  for (const [stage, marker, applied] of [
+    ['partial-journal', 'live-partial', 1],
+    ['journal', 'live-durable', 2],
+    ['partial-redo', 'live-partial', 2],
+    ['redo', 'live-durable', 2],
+    ['published', 'live-published', 4],
+  ]) {
+    const dirname = path.join(directory, `live-${stage}`);
+    fs.mkdirSync(dirname);
+    await kill_at_marker(stage, dirname, marker, apply_binary);
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const result = spawnSync(apply_binary, ['check', dirname, String(applied)], {
+        encoding: 'utf8', timeout: 15000,
+      });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, 'live-ok\n');
+    }
+    console.log(`PASS: live SIGKILL ${stage}; complete data/history at applied ${applied}`);
+  }
+  console.log('P4 CRASH: 21/21; includes prepared document publication, not quorum replication');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

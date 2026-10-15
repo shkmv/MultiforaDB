@@ -164,6 +164,22 @@ pub const Journal = struct {
         self.* = undefined;
     }
 
+    /// Predict the exact next anchor without writing bytes or authorizing acknowledgment.
+    pub fn preview_append(
+        self: *const Journal,
+        position: Position,
+        kind: Kind,
+        payload: []const u8,
+    ) !Anchor {
+        if (self.poisoned) return error.JournalPoisoned;
+        try validate_position(self.tail.position, position);
+        if (payload.len == 0 or payload.len > self.payload_bytes_max) return error.InvalidPayloadSize;
+        const len: u64 = entry_header_len + payload.len + entry_footer_len;
+        if (len > self.file_bytes_max - self.tail.offset) return error.JournalFull;
+        const header = encode_entry_header(position, kind, payload, self.tail.checksum);
+        return .{ .position = position, .checksum = Hash.hash(0, &header) };
+    }
+
     /// Success means complete bytes were written, NOT that they are durable.
     pub fn append(self: *Journal, position: Position, kind: Kind, payload: []const u8) !void {
         if (self.poisoned) return error.JournalPoisoned;

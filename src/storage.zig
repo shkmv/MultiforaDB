@@ -573,6 +573,15 @@ pub const Log = struct {
         try self.append(record_type_redo, "", "", bytes, seq);
     }
 
+    /// The live apply gate must reserve framing/compression before journal persistence.
+    pub fn reserve_redo(self: *Log, len: usize) !void {
+        if (!self.redo_enabled or self.block.items.len != 0) return error.InvalidRedoPreparation;
+        const record_len = header_len + 2 + len;
+        try self.scratch.ensureTotalCapacity(self.gpa, record_len);
+        try self.block.ensureTotalCapacity(self.gpa, record_len);
+        try self.compressed.ensureTotalCapacity(self.gpa, record_len + record_len / 255 + 16);
+    }
+
     pub fn append_upsert(
         self: *Log,
         db: []const u8,

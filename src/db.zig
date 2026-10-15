@@ -654,7 +654,10 @@ pub const Collection = struct {
             .first = self.pager.alloc_pages_assume_reserved(&self.hold, want_pages),
             .pages = want_pages,
         };
-        try self.insert_run(gpa, run.first, run.pages);
+        self.insert_run(gpa, run.first, run.pages) catch |err| {
+            self.pager.free_pages(run.first, run.pages) catch {};
+            return err;
+        };
         self.slab_tail = @as(u64, run.first) << pgr.page_shift;
         self.slab_end = self.slab_tail + (@as(u64, run.pages) << pgr.page_shift);
         return skipped;
@@ -950,6 +953,7 @@ pub const Engine = struct {
     replaying_outcome: bool = false,
     applied: repl_journal.Anchor = .{},
     recovery_context: ?*repl_recovery.Context = null,
+    replication_fenced: bool = false,
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -1459,6 +1463,12 @@ pub const Engine = struct {
         const old_bytes = coll.doc_bytes(off);
         coll.id_index.remove_doc(self.gpa, old_bytes, off);
         for (coll.indexes.items) |ix| ix.remove_doc(self.gpa, old_bytes, off);
+        self.retire_resolved_document(coll, off);
+    }
+
+    /// Index removals are already prepared and performed by the serialized apply gate.
+    pub fn retire_resolved_document(self: *Engine, coll: *Collection, off: u64) void {
+        const old_bytes = coll.doc_bytes(off);
         // This document's log record (and its slab bytes) just became garbage.
         {
             self.counter_lock.lockUncancelable(self.io);
@@ -1481,6 +1491,18 @@ pub const Engine = struct {
         coll.mark_dead(off, old_bytes.len);
     }
 
+    pub fn reserve_resolved_slab(self: *Engine, coll: *Collection, len: usize) !void {
+        // Cleanup can retire a claimed run if its window-map allocation fails.
+        try self.pager.reserve_cow(&coll.hold, 1);
+        self.count_slab_skip(try coll.slab_reserve(self.gpa, len));
+    }
+
+    pub fn publish_resolved_document(self: *Engine, coll: *Collection, bytes: []const u8) u64 {
+        const off = self.publish_doc_bytes(coll, bytes);
+        coll.doc_count += 1;
+        return off;
+    }
+
     /// `bson.encode_key` of a stored document's `_id`, owned by the caller.
     fn id_enc_of(gpa: std.mem.Allocator, doc_bytes: []const u8) ![]u8 {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1498,6 +1520,10 @@ pub const Engine = struct {
     /// Exclusive lock: for commands that mutate the engine.
     pub fn lock(self: *Engine) !void {
         try self.rwlock.lock(self.io);
+        if (self.replication_fenced) {
+            self.rwlock.unlock(self.io);
+            return error.EngineFenced;
+        }
     }
 
     pub fn unlock(self: *Engine) void {
@@ -1508,6 +1534,10 @@ pub const Engine = struct {
     /// Multiple readers may hold it simultaneously; writers wait for them.
     pub fn lock_read(self: *Engine) !void {
         try self.rwlock.lockShared(self.io);
+        if (self.replication_fenced) {
+            self.rwlock.unlockShared(self.io);
+            return error.EngineFenced;
+        }
     }
 
     pub fn unlock_read(self: *Engine) void {
@@ -1523,6 +1553,10 @@ pub const Engine = struct {
             self.catalog_exclusive.store(true, .release);
         } else {
             try self.catalog_lock.lockShared(self.io);
+        }
+        if (self.replication_fenced) {
+            self.unlock_catalog(exclusive);
+            return error.EngineFenced;
         }
     }
 
@@ -3029,6 +3063,7 @@ pub const Engine = struct {
     /// make the next open skip it (PLAN section 4). The log is simply truncated
     /// by the checkpoint at the end.
     pub fn compact(self: *Engine) !void {
+        if (self.log.redo_enabled) return error.ReplicationCompactionUnsupported;
         // Claim it, or leave it to the one already running. A caller that loses
         // this race has nothing to do: the winner's rebuild covers its garbage.
         if (self.compacting.swap(true, .acq_rel)) return;
@@ -4352,6 +4387,7 @@ pub const Engine = struct {
     pub fn checkpoint(self: *Engine) !void {
         try self.checkpoint_lock.lock(self.io);
         defer self.checkpoint_lock.unlock(self.io);
+        if (self.replication_fenced) return error.EngineFenced;
         try self.commit();
         self.reclaim_slabs();
 

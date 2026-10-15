@@ -1029,6 +1029,108 @@ pub const Table = struct {
         assert(s.footprint() == s.charged);
     }
 
+    pub const Prepared = struct {
+        row: *Session,
+        previous: ?*Session,
+        published: bool = false,
+
+        pub fn deinit(self: *Prepared, gpa: std.mem.Allocator) void {
+            if (self.published) return;
+            self.row.deinit(gpa);
+            gpa.destroy(self.row);
+        }
+    };
+
+    /// Caller owns this table's mutex until publish/discard; no live row is changed.
+    pub fn prepare_restore(
+        self: *Table,
+        io: std.Io,
+        id: Id,
+        txn: i64,
+        last_use_ms: i64,
+        statements: []const Session.Recorded,
+        commit_reply: []const u8,
+    ) !Prepared {
+        const previous = self.map.get(id);
+        if (previous) |row| {
+            if (row.busy or row.waiters != 0 or row.txn_state == .open) return error.SessionBusy;
+            if (txn < row.txn_number) return error.StaleReplicationHistory;
+            if (txn == row.txn_number and row.txn_reply_len != 0) {
+                return error.CommittedHistoryReapplied;
+            }
+            if (txn == row.txn_number) try validate_repeated(row, statements);
+        } else if (self.map.count() >= self.capacity) return error.TooManySessions;
+        try self.map.ensureUnusedCapacity(self.gpa, @intFromBool(previous == null));
+        const budget = self.budget_bytes - self.used_bytes +
+            (if (previous) |row| row.charged else @as(u64, 0));
+        var staging = Table.init(self.gpa, 1, budget);
+        defer staging.deinit();
+        staging.idle_timeout_ms = 0;
+        if (previous) |row| try staging.copy_row(row);
+        try staging.restore(io, id, txn, last_use_ms, statements);
+        if (commit_reply.len != 0) {
+            try staging.restore_committed(io, id, txn, last_use_ms, commit_reply);
+        }
+        const row = staging.map.get(id).?;
+        if (previous) |old| {
+            const count = row.statements.items.len -| old.statements.items.len;
+            const bytes = row.docs.items.len -| old.docs.items.len;
+            try self.take_room(old, @intCast(count), bytes);
+        }
+        staging.map.clearRetainingCapacity();
+        staging.used_bytes = 0;
+        return .{ .row = row, .previous = previous };
+    }
+
+    fn copy_row(self: *Table, source: *const Session) !void {
+        const row = try self.gpa.create(Session);
+        errdefer self.gpa.destroy(row);
+        row.* = source.*;
+        row.statements = .empty;
+        row.docs = .empty;
+        row.txn_writes = .empty;
+        row.txn_reads = .empty;
+        errdefer row.deinit(self.gpa);
+        try row.statements.ensureTotalCapacityPrecise(self.gpa, source.statements.items.len);
+        try row.docs.ensureTotalCapacityPrecise(self.gpa, source.docs.items.len);
+        row.statements.appendSliceAssumeCapacity(source.statements.items);
+        row.docs.appendSliceAssumeCapacity(source.docs.items);
+        row.charged = row.footprint();
+        if (row.charged > self.budget_bytes) return error.TooManySessions;
+        try self.map.put(self.gpa, row.id, row);
+        self.used_bytes = row.charged;
+    }
+
+    /// Caller still owns the table mutex; map capacity and complete row are prepared.
+    pub fn publish_prepared(self: *Table, prepared: *Prepared) void {
+        assert(!prepared.published and self.map.get(prepared.row.id) == prepared.previous);
+        if (prepared.previous) |old| {
+            replace_prepared(old, prepared.row);
+            return;
+        }
+        self.map.putAssumeCapacity(prepared.row.id, prepared.row);
+        self.used_bytes += prepared.row.charged;
+        assert(self.used_bytes <= self.budget_bytes);
+        prepared.published = true;
+    }
+
+    fn replace_prepared(old: *Session, replacement: *const Session) void {
+        const statements = old.statements;
+        const docs = old.docs;
+        const writes = old.txn_writes;
+        const reads = old.txn_reads;
+        old.* = replacement.*;
+        old.statements = statements;
+        old.docs = docs;
+        old.txn_writes = writes;
+        old.txn_reads = reads;
+        old.statements.clearRetainingCapacity();
+        old.docs.clearRetainingCapacity();
+        old.statements.appendSliceAssumeCapacity(replacement.statements.items);
+        old.docs.appendSliceAssumeCapacity(replacement.docs.items);
+        old.charged = old.footprint();
+    }
+
     /// Every live session, for a checkpoint to write out. Caller holds the
     /// mutex -- the checkpoint holds it across the whole walk, so a writer
     /// cannot record into a session that has already been half serialized.
@@ -1104,6 +1206,21 @@ pub const Table = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+fn validate_repeated(row: *const Session, statements: []const Session.Recorded) !void {
+    var at: usize = 0;
+    for (statements) |statement| {
+        while (at < row.count() and row.at(at).stmt_id < statement.stmt_id) at += 1;
+        if (at == row.count() or row.at(at).stmt_id != statement.stmt_id) continue;
+        const previous = row.at(at).outcome;
+        const next = statement.outcome;
+        if (previous.incomplete or next.incomplete or previous.n != next.n or
+            previous.n_modified != next.n_modified or !std.mem.eql(u8, previous.doc, next.doc))
+        {
+            return error.ConflictingStatementReply;
+        }
+    }
+}
 
 /// A Table with a threaded Io, so the mutex and the condition are real.
 const TestTable = struct {

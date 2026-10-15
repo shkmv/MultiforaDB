@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     add_repl_journal_probe(b);
     add_repl_recovery_probe(b);
+    add_repl_apply_probe(b);
     const target = b.standardTargetOptions(.{});
     // ReleaseFast by default: a Debug server is 10-200x slower (measured in
     // tests/e2e/compare-run.sh). Devs can still opt into Debug or
@@ -295,5 +296,16 @@ fn add_repl_recovery_probe(b: *std.Build) void {
     });
     const probe = b.addExecutable(.{ .name = "repl-recovery-probe", .root_module = module });
     const step = b.step("repl-recovery-probe", "Build the test-only Engine redo crash fixture");
+    step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+}
+
+fn add_repl_apply_probe(b: *std.Build) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/repl_apply_probe.zig"),
+        .target = b.resolveTargetQuery(.{}),
+        .optimize = .fast,
+    });
+    const probe = b.addExecutable(.{ .name = "repl-apply-probe", .root_module = module });
+    const step = b.step("repl-apply-probe", "Build the test-only live apply crash fixture");
     step.dependOn(&b.addInstallArtifact(probe, .{}).step);
 }

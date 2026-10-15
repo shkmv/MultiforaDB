@@ -47,6 +47,7 @@ const pgr = @import("pager.zig");
 // inner loops keep std.debug.assert (see assert.zig's module comment); these
 // guard the reservation bounds, whose violation is a buffer overrun on a path
 // that has already appended to the log and cannot report failure.
+const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
 
 /// MongoDB's compound index field limit.
@@ -355,6 +356,7 @@ pub const Index = struct {
     /// because two collections are written concurrently and each one's promise
     /// has to survive the other's release -- see `pager.Reservation`.
     hold: pgr.Reservation,
+    prepared_cow: bool = false,
     ovf_tail: u64,
     ovf_end: u64,
     /// Bulk-build staging: entries appended unsorted by append_doc_entries,
@@ -701,9 +703,10 @@ pub const Index = struct {
             ovf_extent_pages,
             pgr.pages_for(overflow_bytes),
         ));
+        try self.ovf_extents.ensureUnusedCapacity(gpa, 1);
         try self.pager.reserve_pages(&self.hold, want_pages);
         const first = self.pager.alloc_pages_assume_reserved(&self.hold, want_pages);
-        try self.ovf_extents.append(gpa, .{ .first = first, .pages = want_pages });
+        self.ovf_extents.appendAssumeCapacity(.{ .first = first, .pages = want_pages });
         self.ovf_tail = @as(u64, first) << pgr.page_shift;
         self.ovf_end = self.ovf_tail + (@as(u64, want_pages) << pgr.page_shift);
     }
@@ -718,6 +721,28 @@ pub const Index = struct {
         for (built.entries.items) |e| {
             self.insert_entry(e.key, off);
         }
+    }
+
+    /// Reserve new nodes/overflow and every possible old-node COW before publication.
+    pub fn reserve_prepared(
+        self: *Index,
+        gpa: std.mem.Allocator,
+        entries: []const Entry,
+        removals: usize,
+    ) !void {
+        assert(!self.prepared_cow);
+        try self.reserve_for(gpa, entries);
+        const n: u64 = entries.len + removals;
+        const growth = std.math.log2_int_ceil(u64, n + 1) + 1;
+        // Each insertion/removal touches a path, adjacent leaf links and split
+        // child parent links. Only old nodes need COW; cap by the whole old tree.
+        const bound = n * (max_slots + 4) * (self.depth + growth + 3) + 16;
+        try self.pager.reserve_cow(&self.hold, @intCast(@min(bound, self.node_pages.items.len)));
+    }
+
+    pub fn remove_entries(self: *Index, built: *const BuiltEntries, off: u64) void {
+        assert(self.prepared_cow);
+        for (built.entries.items) |entry| assert(self.remove_entry(entry.key, off));
     }
 
     /// Build, check, and insert entries for one document — the whole
@@ -1510,6 +1535,9 @@ pub const Index = struct {
     /// the pages a batch can need -- the `catch` here would mean the reservation
     /// was short, which its own assert reports first and more precisely.
     inline fn page_mut(self: *Index, id: u32) *Node {
+        if (self.prepared_cow) {
+            return @ptrCast(self.pager.page_mut_cow_reserved(&self.node_pages.items[id], &self.hold));
+        }
         const p = self.pager.page_mut_cow(&self.node_pages.items[id]) catch
             @panic("multiforadb: out of pages while writing an index node");
         return @ptrCast(p);

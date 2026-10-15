@@ -28,8 +28,10 @@ journal foundation, resolved-outcome codec, persistent state storage, exact loca
 commit binding, protected suffix removal and three-node mongod reference measurements
 are in place. An explicit experimental Engine entry point now restores complete
 journal outcomes, exact retry/transaction replies and checkpoint-bound applied
-anchors before returning a handle. Live outcome preparation/publication, rollback,
-peer transfer and elections remain open.
+anchors before returning a handle. An experimental serialized apply API now prepares
+insert/update/replace/delete effects and retry/transaction history before journal
+and redo fsync, then publishes them together without allocation. Catalog/security
+publication, command capture, rollback, peer transfer and elections remain open.
 Production replication is not implemented. The milestones
 themselves: the
 mmap + WAL foundation (gate results in

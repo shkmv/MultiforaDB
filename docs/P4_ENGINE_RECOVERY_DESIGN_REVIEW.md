@@ -329,8 +329,8 @@ returns only when applied index equals the captured locally durable prefix.
 
 The atomic boundary here is visibility of the returned Engine. Private application
 can allocate and fail; failure destroys the handle, and reopening reconstructs the
-whole durable outcome. Ordinary live mutation is refused in v3. This does not yet
-provide the live preallocation/infallible publication protocol from §3, acknowledgments,
+whole durable outcome. Ordinary mutation methods remain refused in v3; §9 adds a
+separate prepared document API. Startup recovery alone does not provide acknowledgments,
 rollback to a pinned base, staged generation installation, initial sync or consensus.
 Branch mismatches are refused; automatic repair remains to be implemented.
 
@@ -342,3 +342,77 @@ also exposed an existing LZ4 match counter narrowing to u16; it is now usize and
 decompression is bounded before allocating an expanded match. Standalone replay is
 covered by the same regression test. Evidence and limitations:
 `tests/e2e/results/p4-engine-redo-20261014.txt`.
+
+## 9. Prepared live document application (2026-10-15)
+
+This implements the document/history subset of §3 through explicit library
+`repl_apply.Gate`; it is not a serving topology. The caller supplies an already
+resolved, complete outcome. Insert, update, replace and delete are supported across
+multiple existing collections, as are exact retry results, committed transaction
+replies and zero-change completions. DDL/security operations are refused before any
+journal append. Open/busy sessions are refused: integration with active transaction
+snapshots, MVCC and change streams is still future work.
+
+The Gate borrows stable Engine/Ledger addresses with one serialized journal owner.
+It requires a healthy journal-bound v3 Engine with A equal to the actual durable
+journal anchor. Lock order is Engine exclusive RW lock, checkpoint mutex, exclusive
+catalog lock, then session mutex. Payload bytes are copied into Gate-owned bounded
+storage so I/O suspension cannot change the outcome being prepared.
+
+Preparation performs all BSON parsing, collection UUID checks and sequential unique
+decisions in an overlay. Repeated effects on a document collapse to its final image;
+intermediate violations still fail, and transient array keys retain sticky multikey
+metadata. It builds exact old/new index entries, reserves new nodes and overflow
+metadata, slab space, old-node COW pages and retirement-list capacity. Each index
+owns its page/retirement promises. The COW bound includes split-child parent links,
+not just the search path, and is capped by the old tree's node count. All per-batch
+reservations are released on success or failure.
+
+History is staged privately with strict capacity/budget checks. Existing Session
+addresses and persistent buffers are retained; growth is reserved before journal
+persistence. Its logical contents stay unchanged until publication. The whole redo
+record's framing/compression buffers are reserved too. Preparation can grow unused
+Engine capacity, but cannot expose changed documents, statement results or A.
+
+The durable/visible sequence is:
+
+1. Validate the complete supported outcome and prepare every resource above.
+2. Append/fsync one journal outcome at the current persisted term.
+3. Append/fsync its whole Engine redo record, checking the exact predicted anchor.
+4. Publish prepared index removals, final documents/index entries and complete
+   history through `void` methods; restore clock/sequence and advance A.
+5. Release the locks and return the local durable/published anchor.
+
+Publication does no parsing, allocation, uniqueness decisions or fallible I/O.
+`Gate.read_lock` holds the Engine shared RW lock, shared catalog lock and session
+mutex across a multi-namespace/history read. The concurrent gate pauses a writer
+after WAL fsync and proves a reader cannot observe the intermediate state. Raw
+unlocked low-level getters still require caller synchronization. No server path
+uses this API yet.
+
+An append/sync error fences the Engine before releasing the barrier. Normal lock
+entry points and checkpoint reject a fenced handle. Its old in-memory A/data remain
+unchanged; closing and `open_recovery` reconstructs any complete durable outcome.
+An exact repeated applied anchor validates kind/payload and returns without another
+append. A different branch at the same index fences the Engine. Before changing a
+journal branch, the owner must call `Gate.fence`, which drains compliant readers,
+writers and checkpoints. This is refusal, not automatic rollback. v3 compaction is
+also refused pending a reviewed replicated rewrite protocol.
+
+Eleven tests cover all four document actions, intermediate unique conflicts,
+multi-collection publication, repeated effects, history reuse, checkpoint-frozen
+COW, index splits, preparation OOM, zero-change units and persistence failures.
+The no-allocation test reopens a checkpointed Engine with empty WAL buffers, then
+arms a failing allocator at journal fsync. A test-only logical mapping clamp leaves
+exactly the promised pages accessible to allocation, so normal growth slack cannot
+hide a missing COW reservation. Fourteen isolated runtime mutations go red. Five
+additional owned-child SIGKILL cases cover partial journal/footer, journal fsync,
+partial redo, redo fsync and published state, with two reopens each.
+
+No disk format changes are introduced beyond §8. Ordinary server/C API v1 and
+identity-only v2 remain isolated. This slice does not implement command resolution,
+general catalog/security publication, MVCC/feed publication, network receipt,
+pinned rollback bases, staged generations, directory installation, initial sync,
+peer authentication, elections or majority acknowledgment. Existing durable C is
+not advanced by local apply. Measurements and their limits are recorded in
+`tests/e2e/results/p4-engine-live-20261015.txt`.

@@ -817,12 +817,31 @@ prevent opening. Ordinary live mutations in this mode are refused.
 Three additional SIGKILL boundaries cover a torn transaction redo, its completed
 WAL fsync before private application, and checkpoint/truncation; the combined gate
 has sixteen cases. This is startup visibility atomicity: application may allocate
-and fail while the Engine is private. Preallocation and infallible publication on
-a running node, pinned rollback roots, staged generations, directory durability,
+and fail while the Engine is private. That slice left live publication,
+pinned rollback roots, staged generations, directory durability,
 outcome capture, transport and consensus remain open. Default server/C API v1 and
 the earlier identity-only v2 are unchanged. No multi-node pass or quorum claim is
 made. Evidence: `tests/e2e/results/p4-engine-redo-20261014.txt`; format and scope are
 specified in `docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md` §8.
+
+On 2026-10-15 `src/repl_apply.zig` adds experimental serialized **live document
+application** under the approved protocol. All four document actions and complete
+retry/transaction history are prepared before journal fsync, followed by one whole
+redo/fsync and infallible publication behind a reader barrier. Sequential unique
+constraints, repeated document effects, sticky multikey state, slab/index/COW and
+history capacity are resolved first; existing session rows and buffers are reused.
+Uncertain persistence fences reads, writes and checkpoints until reopen; a different
+journal branch cannot reuse an applied Engine. Catalog/security actions and open
+transactions are refused before persistence. This library API is not enabled by the
+server or C API and does not capture commands, publish MVCC/change-feed history,
+acknowledge quorum or repair branches. Experimental v3 compaction is refused.
+Eleven new tests bring Fast/Safe to 445 pass / 1 skip; five live SIGKILL boundaries
+bring the combined crash gate to 21/21. Fourteen runtime mutations guard durability,
+preallocation, history, uniqueness, fencing and reader visibility. Evidence and
+same-harness measurements: `tests/e2e/results/p4-engine-live-20261015.txt`;
+protocol and limitations: recovery review §9. General catalog/security publication,
+command integration, pinned rollback roots, generation installation, peer transfer
+and consensus remain open. This does not close P4 or change the beta release.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take
