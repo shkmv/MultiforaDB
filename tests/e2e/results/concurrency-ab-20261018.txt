@@ -1,0 +1,51 @@
+# Concurrent durable insertOne: f4d5d16 (before) vs 4c74f97 (the fallocate fix), 5 alternating rounds
+# date: 2026-10-18  machine: Linux x86_64, btrfs; databases on the same volume
+# reproduce: concurrent.js as bench-run.sh calls it, one fresh server per binary per round:
+#   node tests/e2e/concurrent.js --url mongodb://127.0.0.1:27019 --label <l> --clients <C> --per-client 2000
+#   server: multiforadb --port 27019 --db <fresh> --compact-threshold 1g; clients C in 1 4 8 16 32, in that order
+# order: rounds 1,3,5 ran base then new; rounds 2,4 ran new then base. Servers were killed -9 between runs.
+# not compared with mongod: the question was whether the two builds differ, not how either compares to it.
+
+[docs/s per round]   round: 1 2 3 4 5
+clients 1   base     522     261     261     323     296
+clients 1   new      244     279     297     308     292
+clients 4   base     838     391     486     427     410
+clients 4   new      434     475     449     475     452
+clients 8   base    1604     726     961     855     886
+clients 8   new      760     746     724     869     790
+clients 16  base    1944    1240    1231    1111    1235
+clients 16  new     1197    1323    1156    1283    1198
+clients 32  base    1610    1711    1771    1655    1664
+clients 32  new     1687    1535    1563    1669    1713
+
+[median of 5]         base     new   new vs base   new lower than base in
+clients 1          296     292      -1.4%      3 of 5 rounds
+clients 4          427     452      +5.9%      2 of 5 rounds
+clients 8          886     760     -14.2%      3 of 5 rounds
+clients 16        1235    1198      -3.0%      3 of 5 rounds
+clients 32        1664    1669      +0.3%      2 of 5 rounds
+
+[median of rounds 2-5]  round 1 excluded, see below
+clients 1        278.5   294.5      +5.7%
+clients 4        418.5   463.5     +10.8%
+clients 8        870.5   768.0     -11.8%
+clients 16      1233.0  1240.5      +0.6%
+clients 32      1687.5  1616.0      -4.2%
+
+[reading]
+No consistent difference. The new build is lower than the old one in 2 or 3 of 5 rounds at every
+client count, and the median difference is -14% to +6%, mixed in sign.
+
+Round 1 is the outlier, and it is the base build's: 522 / 838 / 1604 / 1944 docs/s at 1 / 4 / 8 / 16
+clients, against 261 / 391 / 726 / 1240 in round 2. It follows the run order, not the build: in round 2
+the new build ran first and shows no such inflation. Why the first run is fast (idle machine, cold
+caches, a cooler CPU) was not isolated.
+Without round 1 the median difference is +5.7%, +10.8%, -11.8%, +0.6%, -4.2% at 1, 4, 8, 16, 32
+clients; the one clearly negative row (8 clients) has overlapping ranges (base 726-961, new 724-869).
+
+This supersedes the concurrency reading in bench-20261018-170351.txt and bench-20261018-170936.txt, and
+in the commit that added them. There the base ran first in a single pass, so the -32% / -49% / -21% /
+-5% / -10% it appears to show at 1 / 4 / 8 / 16 / 32 clients is most likely the order effect above and
+not a regression; this run is the evidence for that, and it is five rounds, not a proof.
+Not touched by this file: the bulk insert row (-17% with a +-41% spread in those two reports; -4% median
+in a separate six-run A/B that was not saved) and the disk row (+3 MB on 1054 MB).
