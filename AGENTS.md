@@ -163,6 +163,7 @@ node tests/e2e/e2e3.js         # secondary indexes
 node tests/e2e/e2e4.js         # TTL indexes (server must run --ttl-sweep-secs 1)
 node tests/e2e/e2e6.js         # self-contained full lifecycle (spawns its own server, incl. kill -9)
 node tests/e2e/e2e7.js         # self-contained cursors (spawns its own servers; needs no server running)
+node tests/e2e/diskfull.js     # self-contained full-disk gate (own size-limited tmpfs via unshare; Linux)
 ```
 
 Which suites to run for a given change:
@@ -171,6 +172,7 @@ Which suites to run for a given change:
   (e2e2 crash-a/b) and e2e6
 - anything touching indexes → e2e3.js and e2e4.js
 - anything touching cursors, batching or the reply size → e2e7.js
+- anything touching the pager's growth or what a write reserves → diskfull.js
 - everything → all of the above
 
 `tests/e2e/README.md` has the full matrix, ports, and harness docs

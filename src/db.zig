@@ -46,6 +46,17 @@ const assert_msg = @import("assert.zig").assert_msg;
 /// Slack is bounded by one extent per collection.
 const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
 
+/// Pages in a collection's first slab extent: 256 KiB.
+///
+/// An extent is claimed whole and filled document by document, and since the pager
+/// began backing what it hands out with disk blocks (`Pager.back_with_blocks`) the
+/// unwritten end of every collection's current extent costs real disk. At a flat
+/// 8 MiB that was 322 MB for 40 collections holding 4 MB between them. So a
+/// collection starts small and each extent is about as large as the slab it
+/// already has (`next_extent_pages`), reaching the standard size once it holds
+/// that much: the unwritten remainder stays under half of what is written.
+const slab_extent_first_pages: u32 = 64;
+
 /// Shortest run worth taking off the free list for a slab, 1 MiB. Below this
 /// the extent is exhausted after a few documents, and every exhaustion writes
 /// off whatever is left of the one before it.
@@ -638,10 +649,17 @@ pub const Collection = struct {
         // is garbage, in the whole 8 MiB, and the reservation is the only place
         // that knows about it.
         assert_msg(self.slab_tail <= self.slab_end, "the slab cursor is past the end of its extent");
-        const skipped = self.note_skip(self.slab_end - self.slab_tail);
+        // Measured now, charged only once the new extent is ours. Everything between
+        // here and the cursor move can fail -- the reservation with `NoSpaceLeft`
+        // on a full disk, `insert_run` with `OutOfMemory` -- and a failure leaves the
+        // cursor where it was, so the next write walks away from the same tail
+        // again. Charging first made that a double charge, and the second one
+        // tripped `mark_dead`'s window assert: the first write to a full disk was
+        // refused cleanly and the second killed the server.
+        const abandoned = self.slab_end - self.slab_tail;
         // A document larger than the standard extent gets one of its own; BSON
-        // reaches 16 MB and the extent is 8 MiB.
-        const want_pages: u32 = @max(slab_extent_pages, pgr.pages_for(len));
+        // reaches 16 MB and the standard extent is 8 MiB.
+        const want_pages: u32 = @max(self.next_extent_pages(), pgr.pages_for(len));
         try self.pager.reserve_pages(&self.hold, want_pages);
         // Off the free list first, or window reclamation is decorative: the
         // pages come back, nothing asks for them in a shape they arrive in, and
@@ -658,6 +676,10 @@ pub const Collection = struct {
             self.pager.free_pages(run.first, run.pages) catch {};
             return err;
         };
+        // Against the old run, which `insert_run` left alone: runs are
+        // independent, each with its own window map, so charging after the new
+        // one is in the list changes nothing about where the dead bytes land.
+        const skipped = self.note_skip(abandoned);
         self.slab_tail = @as(u64, run.first) << pgr.page_shift;
         self.slab_end = self.slab_tail + (@as(u64, run.pages) << pgr.page_shift);
         return skipped;
@@ -687,6 +709,17 @@ pub const Collection = struct {
         self.slab_used += bytes;
         self.mark_dead(self.slab_tail, bytes);
         return bytes;
+    }
+
+    /// Pages to ask for when this collection needs another slab extent: as many
+    /// as it has already used, rounded up to a power of two, between the first
+    /// extent's size and the standard one. Derived from `slab_used` rather than
+    /// kept, so it needs no persisting and a reopened collection finds its own
+    /// size again.
+    fn next_extent_pages(self: *const Collection) u32 {
+        const used_pages = std.math.divCeil(u64, self.slab_used, pgr.page_size) catch unreachable;
+        const doubled = std.math.ceilPowerOfTwoAssert(u64, @max(used_pages, slab_extent_first_pages));
+        return @intCast(@min(doubled, slab_extent_pages));
     }
 
     /// Whether a document of `len` bytes fits in this extent even if the cursor
@@ -4872,6 +4905,69 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
     return .{ .arena = arena, .pairs = pairs };
 }
 
+test "a write refused for want of pages can be retried" {
+    // The full-disk crash had a second half. The first write the volume could not
+    // hold was refused cleanly; the *second* killed the server, because
+    // `slab_reserve` had already charged the abandoned tail of the extent to the
+    // collection when the reservation failed, and the retry charged it again --
+    // which `mark_dead` refuses by assertion. A client retrying into a full disk
+    // is the ordinary case, so a refusal has to leave the accounting where it was.
+    //
+    // The refusal is provoked without a full volume: the address space is cut to
+    // what is already mapped, so the first reservation past it is
+    // `DatabaseTooLarge`, which takes the same path out of `reserve_pages` that
+    // `NoSpaceLeft` does.
+    //
+    // Mutation check: charge `note_skip` before the reservation again, as the
+    // line `const abandoned = ...` used to, and the retry below panics.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/refuse.log", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
+    defer engine.deinit();
+    var gen = bson.ObjectIdGen.init(io);
+
+    const real_len = engine.pager.reserve.len;
+    engine.pager.reserve.len = @as(usize, engine.pager.mapped_pages) << pgr.page_shift;
+    defer engine.pager.reserve.len = real_len; // before `deinit` unmaps it
+
+    var pad: [3000]u8 = undefined;
+    @memset(&pad, 'p');
+    var id: i32 = 0;
+    var refused: ?anyerror = null;
+    while (refused == null and id < 100_000) : (id += 1) {
+        const d = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "_id", .value = .{ .int32 = id } },
+            .{ .key = "pad", .value = .{ .string = &pad } },
+        } };
+        engine.insert("d", "c", &d, &gen) catch |err| {
+            refused = err;
+        };
+    }
+    try std.testing.expectEqual(@as(?anyerror, error.DatabaseTooLarge), refused);
+
+    // The same refusal, again and again: nothing was charged by the first.
+    for (0..4) |_| {
+        const d = bson.Document{ .arena = undefined, .pairs = &.{
+            .{ .key = "_id", .value = .{ .int32 = id } },
+            .{ .key = "pad", .value = .{ .string = &pad } },
+        } };
+        try std.testing.expectError(error.DatabaseTooLarge, engine.insert("d", "c", &d, &gen));
+    }
+
+    // And once there is room again the write goes through.
+    engine.pager.reserve.len = real_len;
+    const d = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = id } },
+        .{ .key = "pad", .value = .{ .string = &pad } },
+    } };
+    try engine.insert("d", "c", &d, &gen);
+}
+
 test "reclamation keeps what a snapshot reads and frees the rest" {
     // The precise horizon. It used to be "any open transaction stops reclamation
     // entirely", which was correct and coarse -- a long-open transaction meant a
@@ -6984,8 +7080,11 @@ test "the slab counts what the appender skips" {
     // 2. The abandoned tail. A document bigger than the standard extent takes
     //    one of its own, and everything left in the extent being walked away
     //    from is unreachable -- the extent stays allocated to this collection.
+    //
+    // 200 small documents have used a few KB of the collection's first extent,
+    // which is 256 KiB (`slab_extent_first_pages`), so nearly all of it is left.
     const abandoned = coll.slab_end - coll.slab_tail;
-    try testing.expect(abandoned > 4 * 1024 * 1024);
+    try testing.expect(abandoned > 128 * 1024);
     {
         const big = try gpa.alloc(u8, 9 * 1024 * 1024);
         defer gpa.free(big);
@@ -7007,7 +7106,7 @@ test "the slab counts what the appender skips" {
     // the live documents below it, and the bytes of the run outside any whole
     // window.
     try engine.checkpoint();
-    try testing.expect(engine.reclaimed_bytes > 4 * 1024 * 1024);
+    try testing.expect(engine.reclaimed_bytes > 128 * 1024);
     try testing.expectEqual(gap + abandoned - engine.reclaimed_bytes, engine.dead_bytes);
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
     try testing.expect(engine.dead_bytes < gap + 2 * pgr.map_align);

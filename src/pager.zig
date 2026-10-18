@@ -147,6 +147,13 @@ pub const pages_per_map_align: u32 = @max(1, map_align / page_size);
 /// covers many allocations, and a multiple of every supported system page size.
 const grow_chunk_pages: u32 = 2048; // 8 MiB
 
+/// Granularity of disk-block reservation (`back_with_blocks`), in pages. Smaller
+/// than the growth chunk on purpose: the file length is free to run ahead of the
+/// mapping because a hole costs nothing, but a reserved block is real disk, so it
+/// is claimed in steps of what a write might touch, not of what the file might
+/// one day grow to. 1 MiB keeps the syscall rate at one per megabyte of growth.
+const block_chunk_pages: u32 = 256;
+
 /// Address space reserved by default. Reserved, not committed: a PROT_NONE
 /// anonymous NORESERVE mapping is one VMA and zero pages. Sized for the
 /// tens-of-GB target (D3) with room to spare.
@@ -215,6 +222,47 @@ pub const Watermark = struct {
 
 const wm_hashed_len: usize = page_size - 8;
 
+/// Set once the first time a file system refuses `fallocate`, so the warning is
+/// one line and not one per megabyte.
+var fallocate_unsupported_warned: std.atomic.Value(bool) = .init(false);
+
+/// Back `[offset, offset + len)` of `file` with disk blocks, or fail with
+/// `NoSpaceLeft`. The range must lie inside the file. A no-op where there is no
+/// way to do it (see `Pager.back_with_blocks`).
+fn back_range(file: std.Io.File, offset: u64, len: u64) !void {
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            while (true) {
+                const rc = linux.fallocate(file.handle, 0, @intCast(offset), @intCast(len));
+                switch (linux.errno(rc)) {
+                    .SUCCESS => return,
+                    .INTR => continue,
+                    // ENOSPC, and the quota case which is the same shortage with a
+                    // different owner.
+                    .NOSPC, .DQUOT => return Error.NoSpaceLeft,
+                    // A file system with no fallocate (some network and FUSE
+                    // mounts): the file stays sparse, which is what it was before
+                    // this call existed. Say so once, because on such a mount a full
+                    // disk is SIGBUS again and an operator should know why.
+                    .OPNOTSUPP, .NOSYS, .INVAL => {
+                        if (!fallocate_unsupported_warned.swap(true, .monotonic)) {
+                            std.log.warn(
+                                "the data file's file system cannot preallocate; a full " ++
+                                    "disk will end this process with SIGBUS instead of an error",
+                                .{},
+                            );
+                        }
+                        return;
+                    },
+                    else => |e| return std.posix.unexpectedErrno(e),
+                }
+            }
+        },
+        else => {},
+    }
+}
+
 pub const Error = error{
     /// Not a data file, or a version this build cannot read.
     InvalidDataFile,
@@ -222,6 +270,12 @@ pub const Error = error{
     DatabaseMismatch,
     /// Growth would exceed the reserved address space.
     DatabaseTooLarge,
+    /// The file system could not back a page the pager had promised. Raised from
+    /// the reservation, before the log append, so it is an ordinary failed write:
+    /// the alternative -- the one this replaced -- was the same shortage
+    /// discovered by a store into a page with nothing behind it, which the kernel
+    /// reports as SIGBUS and no error path can catch.
+    NoSpaceLeft,
 };
 
 pub const OpenOptions = struct {
@@ -268,6 +322,17 @@ pub const Pager = struct {
     mapped_pages: u32,
     /// Pages the file is long enough to hold.
     file_pages: u32,
+    /// Pages [0, blocks_pages) have disk blocks behind them, so a store into any
+    /// of them cannot fail for want of space. Under `.mmap` on Linux that is
+    /// `fallocate`'s doing; everywhere else it only records what was asked for,
+    /// and the file stays sparse (see `back_with_blocks`).
+    ///
+    /// A prefix, because every page ever handed out is below `alloc_tail +
+    /// reserved_pages`, which is what `grow_to` backs. Zero at open: a reopened
+    /// file may hold holes below its tail (the unwritten end of a slab extent), so
+    /// the first reservation backs the whole of it rather than trusting a mark
+    /// nothing persisted. Guarded by `alloc_lock`.
+    blocks_pages: u32,
     /// Pages [0, alloc_tail) have been handed out.
     alloc_tail: u32,
     /// Pages promised by `reserve_pages` and not yet handed out.
@@ -426,6 +491,7 @@ pub const Pager = struct {
             .reserve = reserve,
             .mapped_pages = 0,
             .file_pages = @intCast(existing_len / page_size),
+            .blocks_pages = 0,
             .alloc_tail = page_first_data,
             .reserved_pages = 0,
             .alloc_lock = .init,
@@ -452,7 +518,10 @@ pub const Pager = struct {
             try self.grow_to(page_first_data);
             try self.write_header();
         } else {
-            try self.grow_to(@max(page_first_data, self.file_pages));
+            // Mapped, not backed: the file may be tens of GB and backing it here
+            // would walk every extent of it at every open. The first reservation
+            // backs what it needs, and nothing stores into a page before one.
+            try self.extend_mapping(@max(page_first_data, self.file_pages));
             try self.read_header();
             // Everything already in the file is allocated until a watermark
             // narrows it down.
@@ -710,9 +779,14 @@ pub const Pager = struct {
     /// that publishing afterwards cannot fail — the invariant that keeps a
     /// document from ever being live but unindexed.
     ///
-    /// Nothing is dirtied here, so nothing is allocated on disk: `setLength`
-    /// leaves a sparse file, `ls -l` grows and `du` does not. That is what makes
-    /// a generous reservation cheap.
+    /// Nothing is dirtied here, but the blocks are claimed (`back_with_blocks`),
+    /// so a reservation *is* disk: `du` grows with it, up to one block chunk
+    /// past what was asked for. That is the price of the failure being an error
+    /// here and not SIGBUS later, and it is why a reservation has to be sized by
+    /// what a write may touch -- see `Collection.next_extent_pages`.
+    ///
+    /// Fails with `NoSpaceLeft` when the file system cannot back them. Nothing
+    /// has changed by then: the promise is made after the blocks are.
     pub fn reserve_pages(self: *Pager, hold: *Reservation, n: u32) !void {
         self.alloc_lock.lockUncancelable(self.io);
         defer self.alloc_lock.unlock(self.io);
@@ -1067,6 +1141,56 @@ pub const Pager = struct {
 
     // -- growth -------------------------------------------------------------
 
+    /// Make at least `want_pages` pages mapped, file-backed *and* backed by disk
+    /// blocks.
+    ///
+    /// Two different shortages end in the same signal, and they need two
+    /// different remedies. A store past end-of-file is a bug, and `extend_mapping`
+    /// orders the length before the mapping so it cannot happen. A store into a
+    /// page *inside* the file that the file system has no block for is not a bug
+    /// but a full disk: `setLength` leaves a hole, the hole is only filled when
+    /// the page is first dirtied, and a fill that finds no space is SIGBUS in the
+    /// middle of a `memcpy` -- no reply, no error, a dead process, and one that
+    /// died again at the next open while the disk stayed full.
+    ///
+    /// So the blocks are claimed here, where a failure is an error return that
+    /// reaches the client as a refused write.
+    fn grow_to(self: *Pager, want_pages: u32) !void {
+        try self.extend_mapping(want_pages);
+        try self.back_with_blocks(want_pages);
+    }
+
+    /// Claim disk blocks for every page below `want_pages` that has none yet.
+    ///
+    /// `fallocate` mode 0 rather than a write of zeros: it reserves space without
+    /// dirtying a page, so the cost is the file system's bookkeeping and not
+    /// 8 MiB of memory traffic per slab extent. Capped at the file's length,
+    /// because mode 0 would otherwise extend it, and that is `extend_mapping`'s
+    /// call to make.
+    ///
+    /// **This makes the file physically as large as what has been reserved.** A
+    /// collection takes an 8 MiB slab extent at once and fills it document by
+    /// document, so the unwritten tail of every collection's current extent now
+    /// costs disk where it used to cost an address. Measured in the commit that
+    /// introduced this; the alternative was a database that dies on a full disk.
+    ///
+    /// Linux only. macOS has `F_PREALLOCATE`, but it allocates from the physical
+    /// end of file and not at an offset, so it is not a drop-in and was not
+    /// written blind: there the file stays sparse and a full disk is still SIGBUS.
+    /// `.buffer` has no file pages to claim.
+    fn back_with_blocks(self: *Pager, want_pages: u32) !void {
+        if (backing != .mmap or want_pages <= self.blocks_pages) return;
+        assert(want_pages <= self.file_pages);
+        const target = @min(
+            self.file_pages,
+            std.mem.alignForward(u32, want_pages, block_chunk_pages),
+        );
+        const from: u64 = @as(u64, self.blocks_pages) << page_shift;
+        const len: u64 = (@as(u64, target) << page_shift) - from;
+        try back_range(self.file, from, len);
+        self.blocks_pages = target;
+    }
+
     /// Make at least `want_pages` pages mapped and file-backed.
     ///
     /// The order is the whole point: extend the file, *then* map the new
@@ -1075,7 +1199,7 @@ pub const Pager = struct {
     /// page in the range is reachable. The accessors assert against
     /// `mapped_pages` so a violation is a panic with a message rather than a
     /// signal.
-    fn grow_to(self: *Pager, want_pages: u32) !void {
+    fn extend_mapping(self: *Pager, want_pages: u32) !void {
         if (want_pages <= self.mapped_pages) return;
 
         // Round up to a growth chunk, and to the system page size, so a
@@ -1689,6 +1813,80 @@ test "the file is extended before any page in the range is reachable" {
         const on_disk = try pg.file.length(io);
         try testing.expect(on_disk >= @as(u64, pg.mapped_pages) << page_shift);
     }
+}
+
+/// Disk blocks allocated to `file`, in bytes, as the kernel counts them -- the
+/// number `du` prints, and the only thing that tells a hole from a page that has
+/// somewhere to go. `ls -l` and `file.length` cannot: both count the hole.
+fn allocated_bytes(file: std.Io.File) !u64 {
+    var stx: std.os.linux.Statx = undefined;
+    const empty_path = 0x1000; // AT_EMPTY_PATH: stat the descriptor itself
+    const rc = std.os.linux.statx(file.handle, "", empty_path, .{ .BLOCKS = true }, &stx);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+    return stx.blocks * 512;
+}
+
+test "a reservation is backed by disk blocks, not left as a hole" {
+    // The full-disk crash, asserted as the property that prevents it: a page the
+    // pager has promised must have a block behind it before anyone can store into
+    // it. A hole is filled when its page is first dirtied, and a fill that finds
+    // the volume full is SIGBUS -- uncatchable, in the middle of a memcpy. The
+    // end-to-end gate (tests/e2e/diskfull.js) provokes the real thing; this is the
+    // part a unit test can see, and it needs no special volume.
+    //
+    // Mutation check: make `back_range` return at once and the allocated size
+    // stays at a few pages while the file is 8 MiB long, so this goes red.
+    if (builtin.os.tag != .linux or backing != .mmap) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tp = try TmpPager.init(io, 256 << 20);
+    defer tp.deinit();
+    const pg = tp.pg();
+
+    // Even the header and the watermark slots have blocks: `write_header` stored
+    // into page 0 before any reservation existed.
+    try testing.expect(try allocated_bytes(pg.file) >= @as(u64, page_first_data) * page_size);
+
+    var hold: Reservation = .{};
+    try pg.reserve_pages(&hold, 3000);
+    defer pg.release_reservation(&hold);
+    const promised: u64 = @as(u64, pg.alloc_tail + pg.reserved_pages) * page_size;
+    try testing.expect(try allocated_bytes(pg.file) >= promised);
+    // The file is longer than what was claimed, which is the point of keeping the
+    // two apart: length is free, blocks are not.
+    try testing.expect(pg.blocks_pages >= pg.alloc_tail + pg.reserved_pages);
+    try testing.expect(pg.blocks_pages <= pg.file_pages);
+}
+
+test "a reopened file is backed again from the first reservation" {
+    // `blocks_pages` is not persisted, and trusting a number nothing wrote down
+    // would be the bug: the unwritten end of a slab extent is a hole in a file
+    // that was perfectly healthy when it was closed. So an open starts from zero
+    // and the first reservation claims everything below the tail, which costs the
+    // file system one pass over extents it already has.
+    if (builtin.os.tag != .linux or backing != .mmap) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tp = try TmpPager.init(io, 256 << 20);
+    defer tp.deinit();
+    {
+        const pg = tp.pg();
+        var hold: Reservation = .{};
+        try pg.reserve_pages(&hold, 500);
+        pg.release_reservation(&hold);
+    }
+    tp.close();
+    tp.pager = try Pager.open(testing.allocator, io, tp.path, .{ .uuid = 7, .reserve_bytes = 256 << 20 });
+    const pg = tp.pg();
+    try testing.expectEqual(@as(u32, 0), pg.blocks_pages);
+
+    var hold: Reservation = .{};
+    try pg.reserve_pages(&hold, 10);
+    defer pg.release_reservation(&hold);
+    try testing.expect(pg.blocks_pages >= pg.alloc_tail + pg.reserved_pages);
+    try testing.expect(try allocated_bytes(pg.file) >= @as(u64, pg.alloc_tail + pg.reserved_pages) * page_size);
 }
 
 test "two consumers reserving before one commit both keep their promise" {

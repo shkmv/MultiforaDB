@@ -556,6 +556,10 @@ pub const ErrorCode = enum(i32) {
     /// decides the result would depend on the order the operators ran in.
     conflicting_update_operators = 40,
     internal_error = 1,
+    /// `OutOfDiskSpace`. The code and name are taken from mongod's published
+    /// error list, not measured: no mongod was at hand to provoke it, and what
+    /// it says in its own sentence is unrecorded.
+    out_of_disk_space = 14031,
     /// "Unrecognized pipeline stage name". A `Location` code, so mongod names it
     /// `Location40324` rather than after any symbol.
     location_unrecognized_stage = 40324,
@@ -1700,6 +1704,17 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
                 @backingInt(ErrorCode.interrupted),
                 "Interrupted",
                 "operation was interrupted",
+            ) catch {};
+        } else if (err == error.NoSpaceLeft) {
+            // The volume cannot back the pages this write needs. Not transient
+            // and not labelled: a driver retrying into a full disk only fails
+            // again, and the operator has to free space. The server stays up and
+            // reads keep working, which is the point of reporting it here -- the
+            // same shortage used to surface as SIGBUS inside a memcpy.
+            reply.put_error(
+                @backingInt(ErrorCode.out_of_disk_space),
+                "OutOfDiskSpace",
+                "no space left on the device holding the database",
             ) catch {};
         } else if (err == error.MaxTimeMSExpired) {
             // Not transient and not labelled: a driver must not retry it on its

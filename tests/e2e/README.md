@@ -54,6 +54,22 @@ node tests/e2e/e2e7.js              # 86 checks, needs no running server
 E2E7_PORT=27310 node tests/e2e/e2e7.js   # different port if 27230 is taken
 ```
 
+`diskfull.js` is the full-disk gate. It fills a size-limited tmpfs until the volume
+refuses a write, and asserts what a database owes there: an `OutOfDiskSpace` (14031)
+reply rather than a dead process, reads that keep working, a reopen on the volume
+that is still full, no acknowledged document lost across `kill -9`, and writes that
+succeed once space is freed. The volume comes from `unshare -Urm`, so it needs no
+root; where unprivileged user namespaces are off it prints `DISKFULL_SKIP` and exits
+0. Linux only, because the fix (`fallocate` in `Pager.back_with_blocks`) is.
+
+```sh
+node tests/e2e/diskfull.js          # 16 checks, ~6 s, needs no running server
+DISKFULL_PORT=27260 node tests/e2e/diskfull.js   # if 27250 is taken
+DISKFULL_VERBOSE=1 node tests/e2e/diskfull.js    # 80 lines of each server log on failure
+```
+
+Run it after any change to the pager's growth or to what a write reserves.
+
 Rebuild with `zig build` after any change under `src/` before restarting the
 server: `zig build test` compiles the test binary only and leaves
 `zig-out/bin/multiforadb` stale, so the suites keep running against the old

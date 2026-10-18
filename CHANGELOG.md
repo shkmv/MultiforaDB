@@ -13,6 +13,29 @@ features this engine does not implement, and `buildInfo` answers it.
 
 ## [Unreleased]
 
+### Fixed
+- A full disk no longer kills the server. The data file is mmap'd and was grown
+  with `ftruncate`, which leaves a hole; filling the hole on first write with no
+  space left is SIGBUS, uncatchable, in the middle of a `memcpy` -- and the next
+  open died the same way while the volume stayed full. The pager now claims disk
+  blocks with `fallocate` when it reserves pages, so the shortage is an error
+  reply (`OutOfDiskSpace`, 14031) before the write is logged, the server keeps
+  serving reads, and writing resumes when space is freed (`tests/e2e/diskfull.js`).
+  Linux only: macOS files stay sparse and a full disk is still SIGBUS there.
+  The code is mongod's published one, not measured against it.
+- A write refused for want of space no longer corrupts the slab accounting of the
+  collection it was refused in. `slab_reserve` charged the abandoned tail of the
+  extent before the fallible steps, so every retry charged it again and the second
+  tripped an assertion. It surfaced with the fix above, because retrying into a
+  full disk is the normal thing for a client to do; `OutOfMemory` had the same shape.
+
+### Changed
+- A collection's first slab extent is 256 KiB, not 8 MiB, and each next one is about
+  as large as the slab it already has, up to 8 MiB. Backing pages with disk blocks
+  made the unwritten end of every extent cost real disk: 40 collections holding
+  4 MB took 322 MB at a flat 8 MiB, and take 12-13 MB now (5-6 MB before the fix).
+  A single large collection is unchanged within noise.
+
 ## [0.1.0-beta.1] — 2026-10-13
 
 First beta candidate for controlled embedded and single-node deployments.
