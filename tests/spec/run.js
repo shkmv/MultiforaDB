@@ -66,6 +66,19 @@ if (WRITE_SCORECARD && CUSTOM_SUITE) {
     process.exit(2);
 }
 const EXTERNAL_URL = opt('url', null);
+// `--topology replicaset` stands up a three-member MultiforaDB replica set
+// (tests/e2e/cluster-lib.js, `--enable-test-commands` for the fail points) and
+// runs the suite against it through a replica-set URL -- P4's gate for the
+// upstream suites that need a real topology.
+const TOPOLOGY = opt('topology', 'single');
+// Client-side operation timeouts (CSOT) on every client entity, which is the
+// runner's default (see OP_TIMEOUT_MS). `--no-csot` replaces them with socket
+// timeouts, for the retryable-writes suite: under CSOT a driver retries until
+// the budget runs out instead of once, and those cases count retries. The
+// transactions suite keeps CSOT, because without it the driver adds a
+// `wtimeout` to every commit that names a write concern and the cases assert
+// the commit's exact write concern.
+const CSOT = !opt('no-csot', false);
 const PORT = parseInt(opt('port', '27222'), 10);
 const BIN = process.env.MFDB_BIN || path.join(REPO, 'zig-out', 'bin', 'multiforadb');
 const DB_PATH = process.env.MFDB_SPEC_DB || path.join(REPO, '.zig-cache', 'spec.log');
@@ -152,10 +165,29 @@ async function withTimeout(fn, ms, msg) {
     try { return await Promise.race([fn(), guard]); } finally { clearTimeout(timer); }
 }
 
+let cluster = null;
+async function startCluster() {
+    const { Cluster } = require(path.join(REPO, 'tests', 'e2e', 'cluster-lib.js'));
+    cluster = new Cluster({
+        size: 3,
+        basePort: PORT,
+        electionTimeoutMs: 2000,
+        heartbeatMs: 200,
+        extraArgs: ['--enable-test-commands', '--ttl-sweep-secs', '0'],
+    });
+    await cluster.startAll();
+    await cluster.initiate();
+    await cluster.waitConverged();
+    serverOut.push(`cluster in ${cluster.dir}\n`);
+    return `mongodb://${cluster.ports.map((p) => `127.0.0.1:${p}`).join(',')}/?replicaSet=${cluster.name}`;
+}
+
 async function startServer() {
     try { fs.unlinkSync(DB_PATH); } catch (e) { /* first run */ }
     if (!fs.existsSync(BIN)) throw new Error(`${BIN} missing - run \`zig build\` first`);
-    server = spawn(BIN, ['--port', String(PORT), '--db', DB_PATH, '--ttl-sweep-secs', '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    // Test commands on, so the fail-point cases measure the engine instead of
+    // skipping: `configureFailPoint` exists only with this flag, as in mongod.
+    server = spawn(BIN, ['--port', String(PORT), '--db', DB_PATH, '--ttl-sweep-secs', '0', '--enable-test-commands'], { stdio: ['ignore', 'pipe', 'pipe'] });
     try { fs.unlinkSync(SERVER_LOG); } catch (e) { /* first run */ }
     const sink = fs.createWriteStream(SERVER_LOG, { flags: 'a' });
     const grab = (b) => { sink.write(b); serverOut.push(b.toString()); if (serverOut.length > 400) serverOut.shift(); };
@@ -180,6 +212,7 @@ async function startServer() {
 
 function stopServer() {
     if (server && !serverDead) server.kill('SIGKILL');
+    if (cluster) for (let i = 0; i < cluster.size; i++) cluster.procs[i]?.kill('SIGKILL');
 }
 process.on('exit', stopServer);
 process.on('SIGINT', () => { stopServer(); process.exit(130); });
@@ -412,7 +445,7 @@ function withSession(args, entities) {
 async function runOperation(op, entities) {
     const args = withSession(op.arguments || {}, entities);
     const target = entities.map[op.object];
-    if (op.object === 'testRunner') throw new Unsupported(`testRunner operation ${op.name}`);
+    if (op.object === 'testRunner') return runTestRunnerOperation(op, args, entities);
     if (target === undefined) throw new Unsupported(`entity ${op.object}`);
 
     switch (op.name) {
@@ -535,6 +568,63 @@ async function runOperation(op, entities) {
     }
 }
 
+// The test runner's own operations (unified-test-format.md, "Special Test
+// Operations"). Fail points are configured through the named client -- on a
+// replica set that reaches the primary -- and every one configured is turned
+// off when the case ends, pass or fail.
+const TXN_STATES = {
+    NO_TRANSACTION: 'none',
+    STARTING_TRANSACTION: 'starting',
+    TRANSACTION_IN_PROGRESS: 'in_progress',
+    TRANSACTION_COMMITTED: 'committed',
+    TRANSACTION_COMMITTED_EMPTY: 'committed',
+    TRANSACTION_ABORTED: 'aborted',
+};
+
+async function runTestRunnerOperation(op, args, entities) {
+    switch (op.name) {
+        case 'failPoint': {
+            const client = entities.map[args.client];
+            if (!client) throw new Unsupported(`entity ${args.client}`);
+            entities.failpoints.push(args.failPoint.configureFailPoint);
+            await client.db('admin').command(args.failPoint);
+            return;
+        }
+        // Pinning is a mongos behaviour: a replica-set session is never pinned.
+        case 'assertSessionUnpinned': return;
+        case 'assertSessionPinned':
+        case 'targetedFailPoint':
+            throw new Unsupported(`${op.name} (sharded clusters only)`);
+        case 'assertSessionTransactionState': {
+            const state = TXN_STATES[args.session.transaction.state] || args.session.transaction.state;
+            if (state !== args.state) fail(op.name, `session transaction state ${state}, expected ${args.state}`);
+            return;
+        }
+        case 'assertSessionDirty':
+        case 'assertSessionNotDirty': {
+            const dirty = !!args.session.serverSession?.isDirty;
+            if (dirty !== (op.name === 'assertSessionDirty')) fail(op.name, `session dirty is ${dirty}`);
+            return;
+        }
+        case 'assertCollectionExists':
+        case 'assertCollectionNotExists': {
+            const names = (await harness.db(args.databaseName).listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name);
+            const exists = names.includes(args.collectionName);
+            if (exists !== (op.name === 'assertCollectionExists')) fail(op.name, `collection ${args.collectionName} exists is ${exists}`);
+            return;
+        }
+        case 'assertIndexExists':
+        case 'assertIndexNotExists': {
+            const ix = await harness.db(args.databaseName).collection(args.collectionName).indexes().catch(() => []);
+            const exists = ix.some((i) => i.name === args.indexName);
+            if (exists !== (op.name === 'assertIndexExists')) fail(op.name, `index ${args.indexName} exists is ${exists}`);
+            return;
+        }
+        default:
+            throw new Unsupported(`testRunner operation ${op.name}`);
+    }
+}
+
 // Driver result objects carry class instances and `acknowledged`; the spec
 // expects plain documents. Turning them into plain objects keeps the
 // root-document rule meaningful (extra keys tolerated only at the root).
@@ -623,8 +713,11 @@ async function seedInitialData(initialData) {
     for (const spec of initialData) {
         const coll = harness.db(spec.databaseName).collection(spec.collectionName);
         await coll.drop().catch(() => { });
-        if (spec.documents && spec.documents.length) await coll.insertMany(spec.documents);
-        else await harness.db(spec.databaseName).createCollection(spec.collectionName).catch(() => { });
+        // Majority, as the format requires: a case may read the seed from any
+        // member, and on a replica set a w:1 seed might not be there yet.
+        const wc = { writeConcern: { w: 'majority' } };
+        if (spec.documents && spec.documents.length) await coll.insertMany(spec.documents, wc);
+        else await harness.db(spec.databaseName).createCollection(spec.collectionName, wc).catch(() => { });
     }
 }
 
@@ -724,10 +817,15 @@ async function buildEntities(url, createEntities, clients, events, sessions) {
                 // has already run. That is what leaked, and what turned into
                 // 190 phantom timeout FAILs.
                 const observed = (def.observeEvents || []).filter((e) => e in COMMAND_EVENTS);
+                // See CSOT: the per-operation budget, or (`--no-csot`) a
+                // per-socket-read one with the per-case backstop above it.
+                const budget = CSOT
+                    ? { timeoutMS: OP_TIMEOUT_MS }
+                    : { socketTimeoutMS: OP_TIMEOUT_MS, waitQueueTimeoutMS: OP_TIMEOUT_MS };
                 const c = new MongoClient(url, Object.assign({
-                    serverSelectionTimeoutMS: 2000,
+                    serverSelectionTimeoutMS: TOPOLOGY === 'replicaset' ? 10000 : 2000,
                     connectTimeoutMS: 2000,
-                    timeoutMS: OP_TIMEOUT_MS,
+                    ...budget,
                     monitorCommands: observed.length > 0,
                 }, def.uriOptions || {}));
                 // Registered before connect, so a client whose connect throws
@@ -750,6 +848,9 @@ async function buildEntities(url, createEntities, clients, events, sessions) {
                         const kind = name.replace(/Event$/, '');
                         c.on(COMMAND_EVENTS[name], (ev) => {
                             if (!buf.enabled) return;
+                            // The runner's own fail-point commands are not the
+                            // case's (unified-test-format.md, `failPoint`).
+                            if (ev.commandName === 'configureFailPoint') return;
                             if (ignore.has(String(ev.commandName).toLowerCase())) return;
                             if (!def.observeSensitiveCommands && isSensitive(ev)) return;
                             buf.push({ kind, ev });
@@ -923,11 +1024,19 @@ async function runFile(file, url, server) {
         // sessions are: each one is a live cursor on the server and a poll loop
         // in the driver, and leaving one running outlives the case.
         const streams = [];
+        const failpoints = [];
         try {
             await withTimeout(async () => {
+                // unified-test-format.md: on a replica set, killAllSessions
+                // before each case, so a transaction an earlier case left open
+                // cannot hold its documents against this one.
+                if (server.topologies.includes('replicaset')) {
+                    await harness.db('admin').command({ killAllSessions: [] }).catch(() => { });
+                }
                 await seedInitialData(doc.initialData);
                 const entities = await buildEntities(url, doc.createEntities, clients, events, sessions);
                 entities.streams = streams;
+                entities.failpoints = failpoints;
                 for (const op of test.operations) await runOne(op, entities);
                 disableEvents(events);
                 verifyEvents(test.expectEvents, entities);
@@ -949,6 +1058,9 @@ async function runFile(file, url, server) {
             // driver's pool waiting on it, and an `endSessions` emitted into a
             // live buffer would be an event no expectation mentions.
             for (const st of streams) await st.close().catch(() => { });
+            for (const name of failpoints) {
+                await harness.db('admin').command({ configureFailPoint: name, mode: 'off' }).catch(() => { });
+            }
             for (const sess of sessions) await sess.endSession().catch(() => { });
             for (const c of clients) await c.close().catch(() => { });
         }
@@ -957,7 +1069,6 @@ async function runFile(file, url, server) {
 }
 
 async function runOne(op, entities) {
-    if (op.name === 'failPoint' || op.name === 'targetedFailPoint') throw new Unsupported('failPoint');
     let result, err = null;
     try {
         result = await runOperation(op, entities);
@@ -1034,7 +1145,7 @@ function checkError(exp, err, entities, where) {
     if (limit > 0) files = files.slice(0, limit);
     if (!files.length) { console.error('no matching suite files'); process.exit(2); }
 
-    const url = EXTERNAL_URL || await startServer();
+    const url = EXTERNAL_URL || (TOPOLOGY === 'replicaset' ? await startCluster() : await startServer());
 
     harness = new MongoClient(url, { serverSelectionTimeoutMS: 3000, connectTimeoutMS: 3000, socketTimeoutMS: 8000 });
     await harness.connect();

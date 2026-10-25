@@ -36,7 +36,17 @@ node tests/spec/run.js                    # run everything
 node tests/spec/run.js --scorecard        # ... and rewrite scorecard.txt
 node tests/spec/run.js --file find.json --verbose
 node tests/spec/run.js --url mongodb://127.0.0.1:27020   # use a server you started
+node tests/spec/run.js --topology replicaset --suite-dir ...   # three spawned members
 ```
+
+The server the runner spawns has `--enable-test-commands`, so the fail-point
+cases (`failPoint` in the unified format) are measured rather than skipped, and
+on a replica set the runner sends `killAllSessions` before each case as the
+format requires. `--topology replicaset` (P4) stands up three members instead of
+one; with `--url` it labels an external set. `--no-csot` replaces the client
+entities' operation timeout with socket timeouts, for suites that count retries
+(retryable writes), which a CSOT budget extends. `bash tests/spec/fetch.sh` now
+also fetches `source/retryable-writes/tests/`.
 
 ## What is pinned, and why both halves matter
 

@@ -40,6 +40,7 @@ source/unified-test-format/
 source/transactions/tests/
 source/change-streams/tests/
 source/auth/tests/
+source/retryable-writes/tests/
 EOF
 
 echo "fetching $SPEC_COMMIT ..."

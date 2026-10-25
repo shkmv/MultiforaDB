@@ -18,7 +18,7 @@
 # hasServerConnectionId, and maxTimeMS in an expected command (CSOT rewrites
 # it -- the only assertion this runner declines to make).
 
-total	267 pass	32 fail	188 skip	175 files	0 errored
+total	272 pass	33 fail	182 skip	175 files	0 errored
 
 # per-file: name	pass	fail	skip
 aggregate-allowdiskuse.json	3	0	0
@@ -42,7 +42,7 @@ bulkWrite-deleteMany-rawdata.json	1	0	1
 bulkWrite-deleteOne-hint-unacknowledged.json	2	0	2
 bulkWrite-deleteOne-let.json	1	0	1
 bulkWrite-deleteOne-rawdata.json	1	0	1
-bulkWrite-errorResponse.json	0	0	1
+bulkWrite-errorResponse.json	0	1	0
 bulkWrite-insertOne-dots_and_dollars.json	4	0	1
 bulkWrite-replaceOne-dots_and_dollars.json	3	0	1
 bulkWrite-replaceOne-hint-unacknowledged.json	2	0	0
@@ -100,7 +100,7 @@ deleteMany-rawdata.json	1	0	1
 deleteMany.json	2	0	0
 deleteOne-collation.json	0	1	0
 deleteOne-comment.json	2	0	1
-deleteOne-errorResponse.json	0	0	1
+deleteOne-errorResponse.json	1	0	0
 deleteOne-hint-serverError.json	0	0	2
 deleteOne-hint-unacknowledged.json	2	0	2
 deleteOne-hint.json	2	0	0
@@ -114,7 +114,7 @@ distinct-rawdata.json	1	0	1
 distinct.json	2	0	0
 estimatedDocumentCount-comment.json	1	1	1
 estimatedDocumentCount-rawdata.json	1	0	1
-estimatedDocumentCount.json	2	1	3
+estimatedDocumentCount.json	4	1	1
 find-allowdiskuse-serverError.json	0	0	2
 find-allowdiskuse.json	3	0	0
 find-collation.json	0	1	0
@@ -159,7 +159,7 @@ insertMany-rawdata.json	1	0	1
 insertMany.json	3	0	0
 insertOne-comment.json	2	0	1
 insertOne-dots_and_dollars.json	8	0	1
-insertOne-errorResponse.json	0	0	1
+insertOne-errorResponse.json	1	0	0
 insertOne-rawdata.json	1	0	1
 insertOne.json	1	0	0
 replaceOne-collation.json	0	1	0
@@ -187,7 +187,7 @@ updateOne-arrayFilters.json	5	0	0
 updateOne-collation.json	0	1	0
 updateOne-comment.json	2	0	1
 updateOne-dots_and_dollars.json	0	0	4
-updateOne-errorResponse.json	0	0	1
+updateOne-errorResponse.json	1	0	0
 updateOne-hint-unacknowledged.json	2	0	0
 updateOne-hint.json	2	0	0
 updateOne-let.json	1	0	1
@@ -219,7 +219,7 @@ bulkWrite-deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with 
 bulkWrite-deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 bulkWrite-deleteOne-let.json	SKIP	BulkWrite deleteOne with let option	needs server >= 5.0
 bulkWrite-deleteOne-rawdata.json	SKIP	BulkWrite deleteOne with rawData option	needs server >= 8.2.0
-bulkWrite-errorResponse.json	SKIP	bulkWrite operations support errorResponse assertions	runner: failPoint
+bulkWrite-errorResponse.json	FAIL	bulkWrite operations support errorResponse assertions	bulkWrite.errorResponse.code: missing from actual
 bulkWrite-insertOne-dots_and_dollars.json	SKIP	Inserting document with top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
 bulkWrite-replaceOne-dots_and_dollars.json	SKIP	Replacing document with dollar-prefixed key in embedded doc on 5.0+ server	needs server >= 5.0
 bulkWrite-replaceOne-let.json	SKIP	BulkWrite replaceOne with let option	needs server >= 5.0
@@ -295,7 +295,6 @@ deleteMany-let.json	SKIP	deleteMany with let option	needs server >= 5.0
 deleteMany-rawdata.json	SKIP	deleteMany with rawData option	needs server >= 8.2.0
 deleteOne-collation.json	FAIL	DeleteOne when many documents matches with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 deleteOne-comment.json	SKIP	deleteOne with comment - pre 4.4	needs server <= 4.2.99
-deleteOne-errorResponse.json	SKIP	delete operations support errorResponse assertions	runner: failPoint
 deleteOne-hint-serverError.json	SKIP	*	needs server <= 4.3.3
 deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint string fails with client-side error on pre-4.4 server	needs server <= 4.2.99
 deleteOne-hint-unacknowledged.json	SKIP	Unacknowledged deleteOne with hint document fails with client-side error on pre-4.4 server	needs server <= 4.2.99
@@ -310,8 +309,6 @@ estimatedDocumentCount-comment.json	SKIP	estimatedDocumentCount with document co
 estimatedDocumentCount-comment.json	FAIL	estimatedDocumentCount with document comment - pre 4.4.14, server error	estimatedDocumentCount: expected an error, the operation succeeded
 estimatedDocumentCount-rawdata.json	SKIP	Estimated document count with rawData option	needs server >= 8.2.0
 estimatedDocumentCount.json	SKIP	estimatedDocumentCount with maxTimeMS	runner: maxTimeMS in an expected command (CSOT rewrites it)
-estimatedDocumentCount.json	SKIP	estimatedDocumentCount errors correctly--command error	runner: failPoint
-estimatedDocumentCount.json	SKIP	estimatedDocumentCount errors correctly--socket error	runner: failPoint
 estimatedDocumentCount.json	FAIL	estimatedDocumentCount works correctly on views	estimatedDocumentCount: expected 2, got 0
 find-allowdiskuse-serverError.json	SKIP	*	needs server <= 4.3.0
 find-collation.json	FAIL	Find with a collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
@@ -353,7 +350,6 @@ insertMany-dots_and_dollars.json	SKIP	Inserting document with top-level dollar-p
 insertMany-rawdata.json	SKIP	insertMany with rawData option	needs server >= 8.2.0
 insertOne-comment.json	SKIP	insertOne with comment - pre 4.4	needs server <= 4.2.99
 insertOne-dots_and_dollars.json	SKIP	Inserting document with top-level dollar-prefixed key on 5.0+ server	needs server >= 5.0
-insertOne-errorResponse.json	SKIP	insert operations support errorResponse assertions	runner: failPoint
 insertOne-rawdata.json	SKIP	insertOne with rawData option	needs server >= 8.2.0
 replaceOne-collation.json	FAIL	ReplaceOne when one document matches with collation	MongoServerError: collation locale 'en_US' is not implemented by this server. Only 'simple' is, which is byte comparison -- the ordering every read here already uses. A locale is refused rather than ignored, because a client that asks for
 replaceOne-comment.json	SKIP	ReplaceOne with comment - pre 4.4	needs server <= 4.2.99
@@ -375,7 +371,6 @@ updateOne-dots_and_dollars.json	SKIP	Updating document to set top-level dollar-p
 updateOne-dots_and_dollars.json	SKIP	Updating document to set top-level dotted key on 5.0+ server	needs server >= 5.0
 updateOne-dots_and_dollars.json	SKIP	Updating document to set dollar-prefixed key in embedded doc on 5.0+ server	needs server >= 5.0
 updateOne-dots_and_dollars.json	SKIP	Updating document to set dotted key in embedded doc on 5.0+ server	needs server >= 5.0
-updateOne-errorResponse.json	SKIP	update operations support errorResponse assertions	runner: failPoint
 updateOne-let.json	SKIP	UpdateOne with let option	needs server >= 5.0
 updateOne-rawdata.json	SKIP	UpdateOne with rawData option	needs server >= 8.2.0
 updateOne-sort.json	SKIP	UpdateOne with sort option	needs server >= 8.0

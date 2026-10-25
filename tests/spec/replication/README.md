@@ -1,10 +1,32 @@
-# P4 reference observations
+# P4 replication: the gates and the mongod reference
 
-This is a three-node **mongod reference**, not a MultiforaDB replication gate.
-No MultiforaDB topology/peer-replication passes are claimed. The design is in
-`docs/P4_REPLICATION_DESIGN_REVIEW.md`. On 2026-10-13 the human selected a
-homogeneous cluster containing only MultiforaDB members; mongod remains the
-behavioral reference, not a supported peer.
+P4 is implemented for **MultiforaDB members only** (decided 2026-10-13); mongod
+remains the behavioral reference, not a supported peer. The design is in
+`docs/P4_REPLICATION_DESIGN_REVIEW.md`, `docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`
+and, for consensus, transfer, rollback and the driver surface,
+`docs/P4_CLUSTER_DESIGN_REVIEW.md`.
+
+## The replica set gate
+
+```sh
+node tests/e2e/cluster.js                                   # MultiforaDB members
+node tests/spec/run.js --topology replicaset --no-csot \
+  --suite-dir tests/spec/specifications/source/retryable-writes/tests/unified
+node tests/spec/run.js --topology replicaset \
+  --suite-dir tests/spec/specifications/source/transactions/tests/unified
+```
+
+`--topology replicaset` stands up three members with `--enable-test-commands`
+and runs the upstream suite through a replica-set URL; `--url` with the same flag
+runs it against any other set, which is how the mongod 8.0.4 side of the
+comparison in the cluster review §7 was measured. The failing-case lists are
+identical on both. `--no-csot` is for the retryable-writes suite, whose cases
+count retries that a CSOT budget would extend.
+
+One difference from the reference below is deliberate and stronger than mongod:
+a wiped member resyncs here from the whole retained journal, so it keeps every
+retry and transaction result -- where mongod's snapshot initial sync answers 217
+for an old retry, this member answers the original reply.
 
 ## Journal foundation gate
 
@@ -222,6 +244,7 @@ as an observed limitation of the fixture, not a compatibility conclusion.
 Expected write concern exceptions preserve the driver's `error.result`, because
 `ok: 1` and an applied write can coexist with a write concern error.
 
-Not covered yet: authenticated peer transport, partitions, large/interrupted initial
-sync, journal retention exhaustion and the new engine's crash ordering. The earlier
-cases remain mongod observations; MultiforaDB integration and P4 remain open.
+The MultiforaDB side of these observations is `tests/e2e/cluster.js` (above):
+authenticated peer transport, a silent partition of the primary, rollback,
+resync and restart with checkpoints are covered there. Not covered: a large or
+interrupted initial sync and journal retention exhaustion.
