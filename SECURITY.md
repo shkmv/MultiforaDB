@@ -96,6 +96,15 @@ nudge on priority, but they are already recorded — see `README.md`'s
   forge. Getting the public key from somewhere other than the release host is
   the whole point; a key shipped inside a script that host serves proves
   nothing.
+- **Replica set peers authenticate, but do not encrypt.** Members prove the
+  shared `--key-file` to each other with an HMAC-SHA-256 challenge in both
+  directions, bound to both nonces and the set name, before any internal
+  command; a client that has not -- including an authenticated user
+  administrator -- is refused the replication endpoints. The key file is a
+  shared secret: protect it like the data directory (`chmod 600`). Replicated
+  data crosses between members in clear, under the same gateway/private-network
+  model as client traffic. `--enable-test-commands` exposes fail points that can
+  make any command fail or any connection close; never set it in production.
 - **Data pages are not checksummed.** The file header and both watermark slots
   are hashed; B+tree node pages and the document slab are not, so corruption
   inside a data extent is not detected on read.

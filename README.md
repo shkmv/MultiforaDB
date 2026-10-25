@@ -23,16 +23,12 @@ amendment A9) — and **P3, the aggregation tail, is most of the way**: 117 of
 mongod's 154 expression operators and 24 of its 39 stages, up from 19 and 19.
 **P1 (TLS) is deferred with its deployment model documented instead** — see
 "How to deploy it" below — P2 (authorization) is implemented and measured,
-and P4 (replication) has started for **MultiforaDB members only**: an isolated
-journal foundation, resolved-outcome codec, persistent state storage, exact local
-commit binding, protected suffix removal and three-node mongod reference measurements
-are in place. An explicit experimental Engine entry point now restores complete
-journal outcomes, exact retry/transaction replies and checkpoint-bound applied
-anchors before returning a handle. An experimental serialized apply API now prepares
-insert/update/replace/delete effects and retry/transaction history before journal
-and redo fsync, then publishes them together without allocation. Catalog/security
-publication, command capture, rollback, peer transfer and elections remain open.
-Production replication is not implemented. The milestones
+and **P4 (replication) is done for MultiforaDB members**: `--key-file` makes a
+server a real replica set member — Raft elections over a retained journal,
+authenticated peers, rollback, resync, majority write concern and reads, and the
+driver-facing topology — measured against a three-member mongod on the upstream
+retryable-writes and transactions suites with identical failing cases (see
+"Replica sets" below). The milestones
 themselves: the
 mmap + WAL foundation (gate results in
 [`tests/e2e/results/m0-gates.txt`](tests/e2e/results/m0-gates.txt)), server-side
@@ -524,6 +520,51 @@ allows. They are reclaimed when exhausted, when killed, or after
 the least recently used cursor at capacity, whose client then sees the same
 `CursorNotFound` an idle timeout gives.
 
+## Replica sets
+
+Start every member with the same set name and key file, then initiate the set
+once from any of them:
+
+```sh
+openssl rand -base64 48 > key && chmod 600 key        # 6-1024 base64 characters
+multiforadb --port 27017 --db m0/data.log --repl-set rs0 --key-file key &
+multiforadb --port 27018 --db m1/data.log --repl-set rs0 --key-file key &
+multiforadb --port 27019 --db m2/data.log --repl-set rs0 --key-file key &
+mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", members: [
+  {_id: 0, host: "127.0.0.1:27017"}, {_id: 1, host: "127.0.0.1:27018"},
+  {_id: 2, host: "127.0.0.1:27019"}]})'
+```
+
+Clients connect with `?replicaSet=rs0` as to any replica set. What a member does:
+
+- **Elections** are Raft over the retained journal: a member that hears no leader
+  within `settings.electionTimeoutMillis` (default 10 s) asks for a dry-run vote,
+  then a real one; a leader that cannot reach a majority steps down;
+  `replSetStepDown` hands over to a caught-up member and `replSetFreeze` holds a
+  member back. A one-member set elects itself at once.
+- **Writes** go to the primary (others answer NotWritablePrimary, 10107) and are
+  acknowledged after the primary's journal and WAL are both fsynced; `w: N`,
+  `w: "majority"` and `wtimeout` wait for the set and answer the writeConcernErrors
+  mongod does (64, 100). Retryable writes and transactions keep their results
+  across a failover: a retry on the new primary answers the original reply.
+- **Reads** on a secondary need a non-primary read preference (13435 otherwise);
+  `majority` reads the commit point, `linearizable` confirms the primary,
+  `afterClusterTime` waits on a secondary until it has applied that far, and a
+  change stream on any member shows committed events and resumes across a failover.
+- **Rollback**: a member whose applied writes lose to the new primary's branch
+  rebuilds its data from the journal (state ROLLBACK, 9, meanwhile). A member
+  whose data directory is gone resyncs from the primary on restart.
+- **Peers** prove the key file to each other (HMAC challenge in both directions)
+  before any internal command; traffic is in clear, so keep members on a private
+  network as for clients (see "How to deploy it").
+
+What it does not do, each refused rather than ignored: `replSetReconfig`
+(membership is fixed at initiation), arbiters, hidden or delayed members, more
+than 7 members, and converting an existing standalone database (a member starts
+from an empty `--db`; `mongodump`/`mongorestore` moves data in). The journal is
+retained whole, bounded by `--repl-journal-max` (default 64 GiB; writes are
+refused at the bound). Design and measurements: `docs/P4_CLUSTER_DESIGN_REVIEW.md`.
+
 ## Not (yet) implemented
 
 **The rule for everything below: a construct this server does not implement is
@@ -533,7 +574,8 @@ matched nothing, and that is the one class of wrong answer a client cannot
 detect. Several of these refusals exist because the silent version was found
 and removed.
 
-- **A replica set of one, and what that does and does not mean.** This server
+- **A replica set of one, and what that does and does not mean** (without
+  `--key-file`; with it, see "Replica sets" above). This server
   calls itself a replica set by default (`--repl-set`, default `multifora`), and
   that is not a pretence: a single-node set is a supported MongoDB deployment,
   it is how mongod itself is run to get transactions and change streams on one

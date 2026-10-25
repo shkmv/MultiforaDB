@@ -13,6 +13,25 @@ features this engine does not implement, and `buildInfo` answers it.
 
 ## [Unreleased]
 
+### Added
+- Replica sets of MultiforaDB members (P4). `--repl-set NAME --key-file FILE`
+  makes a server a member and `replSetInitiate` creates the set: Raft elections
+  over a retained replication journal, authenticated peer replication, rollback
+  of a losing branch by rebuilding from the journal, resync of a wiped member,
+  `replSetStepDown`/`replSetFreeze`/`replSetGetStatus`/`replSetGetConfig`,
+  `w: N`/`majority` with `wtimeout`, `majority`/`linearizable`/`afterClusterTime`
+  reads judged against the set, primary-only TTL, change streams that show
+  committed events and resume across a failover, and the topology a driver
+  discovers (`hello`, state-change codes, `RetryableWriteError` and
+  `TransientTransactionError` labels). `--repl-host` and `--repl-journal-max`
+  configure it. `createIndexes` waits for its `commitQuorum`. Without
+  `--key-file` nothing changes.
+- `--enable-test-commands` and `configureFailPoint` with `failCommand`,
+  `onPrimaryTransactionalWrite`, `failGetMoreAfterCursorCheckout` and
+  `stopReplProducer`, as mongod's test commands; `killAllSessions`.
+- `tests/e2e/cluster.js`, the replica set gate, and `--topology replicaset` in
+  the spec runner.
+
 ### Fixed
 - A full disk no longer kills the server. The data file is mmap'd and was grown
   with `ftruncate`, which leaves a hole; filling the hole on first write with no
@@ -28,6 +47,13 @@ features this engine does not implement, and `buildInfo` answers it.
   extent before the fallible steps, so every retry charged it again and the second
   tripped an assertion. It surfaced with the fix above, because retrying into a
   full disk is the normal thing for a client to do; `OutOfMemory` had the same shape.
+- `find` over a whole collection under `readConcern: snapshot` answered from the
+  present rather than from its snapshot.
+- `$regex` with a BSON regular expression operand (`{$regex: /^a/}`) matched
+  nothing.
+- `endSessions` now aborts the ended sessions' open transactions, whose buffered
+  writes otherwise held their documents against other transactions.
+- `createUser`, `updateUser` and `dropUser` accept a `writeConcern`, as mongod's do.
 
 ### Changed
 - A collection's first slab extent is 256 KiB, not 8 MiB, and each next one is about

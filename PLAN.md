@@ -742,7 +742,7 @@ there — the advertisement stands.*
 | P1 | **TLS** | **Deferred, with the deployment model documented in its place — see the v0.1.0 row below.** Two claims in this row's original text were wrong and are corrected there: "every credential crosses the wire in clear" (SCRAM sends a proof, not a password; `createUser`'s `pwd` is the one credential that does), and the gate's demand for channel binding (mongod offers no `SCRAM-SHA-256-PLUS` at all, so `src/auth.zig:232-237` refusing `p=` is already parity, not a gap). What remains true and is the reason the row stays open: every document and every query crosses in clear. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, and the same e2e matrix over TLS. The channel-binding clause is **struck**: it asked for a mechanism the reference does not implement |
 | P2 | **Authorization — done, 2026-10-13** | Five built-ins, durable normalized grants, updateUser, fail-closed dispatch, pipeline namespaces, principal-owned cursors/sessions and fresh transaction privilege checks including empty reads. Legacy empty grants are not promoted; local maintenance migration is documented. Unsupported roles and auth-catalog collection views are refused | tests/spec/authorization: 522/522 role/command/database outcomes from mongod 8.3.9; 21/21 standalone security observations; replica-set 27 reference matches + 4 intentional stricter revocation outcomes; 10 persistence checks; fast/safe, existing e2e/spec, mutation and A/B evidence in tests/e2e/results/authorization-20261013.txt |
 | P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator, and the tail has been counted and then closed family by family: **117 of mongod's 154 expression operators and 24 of its 39 stages**, up from 19 and 19 — the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`. §6 records what measuring settled in each, and it was not small: the arithmetic operators had been accumulating in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and **every `$expr` refusal inside a `$match` answered "internal error"**. What is left: `$graphLookup`, `$setWindowFields`, `$redact`, `$documents`, `$densify`/`$fill`, `$geoNear` (which wants geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names a single node has no meaning for | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern — `tests/spec/aggregate/` is **840 cases, 0 fail**, from 70 |
-| P4 | **Replication** | The largest row this plan has ever carried, and it is not a feature but an architecture: an oplog (which this engine does not have — its log is a WAL, and §6's change-stream review already established that a feed cannot be rebuilt from it), secondaries, initial sync, elections, read preference routing, and a write concern that can actually wait for `w: 2`. Everything M4.5 built — the cluster clock, retryable writes, transactions — was shaped for this and currently runs against a set of one | the upstream suites that need `configureFailPoint` and a real topology: 31 of the 35 retryable-write files, the transaction files that step down a primary, and a `--topology replicaset` runner |
+| P4 | **Replication** | **Done, 2026-10-25, for MultiforaDB members** (`docs/P4_CLUSTER_DESIGN_REVIEW.md`). `--repl-set NAME --key-file FILE` makes a real member: `replSetInitiate`, Raft over the retained journal (persistent term/vote, exact `(index, term, checksum)` log matching, a current-term no-op before writes), authenticated peer transport, a follower applier that applies committed outcomes, rollback by rebuilding the Engine from the journal, resync of a wiped member, a primary that steps down without a majority, `replSetStepDown`/`replSetFreeze`, `w: N`/`majority` waits with `wtimeout`, `majority` reads at the commit point, `linearizable` and `afterClusterTime` on any member, primary-only TTL, change streams on every member, and the driver-facing `hello`/state-change codes/error labels. The original row asked for an oplog, secondaries, initial sync, elections, read preference routing and a `w: 2` that waits: all of them, with the journal as the oplog. Without `--key-file` the single-node advertisement is unchanged | **met.** `configureFailPoint` (`failCommand`, `onPrimaryTransactionalWrite`, `failGetMoreAfterCursorCheckout`, `stopReplProducer`) behind `--enable-test-commands`; `node tests/spec/run.js --topology replicaset` on three members. Retryable writes **109 pass / 1 fail** (34 of 35 files clean) and transactions **132 / 15**, against a three-member mongod 8.0.4 under the same runner at 110 / 1 and 132 / 15 **with identical failing-case lists** -- the failures are the driver's own command shapes. `tests/e2e/cluster.js` is the set's own gate, with its invariants mutation-checked |
 
 **P4 entered preparation on 2026-10-13**, at the human's request after beta.
 The P3 tail remains open. `docs/P4_REPLICATION_DESIGN_REVIEW.md` is a proposal,
@@ -842,6 +842,23 @@ same-harness measurements: `tests/e2e/results/p4-engine-live-20261015.txt`;
 protocol and limitations: recovery review §9. General catalog/security publication,
 command integration, pinned rollback roots, generation installation, peer transfer
 and consensus remain open. This does not close P4 or change the beta release.
+
+**P4 closed on 2026-10-25**, under the human's instruction to do the whole row
+("делай весь P4"). The choices the earlier reviews left open -- Raft as the
+consensus, the empty Engine at genesis as the rollback base, Raft catch-up from
+index 1 as the initial sync, a shared key file with an HMAC proof as the peer
+credential, static membership fixed by `replSetInitiate`, and outcome capture at
+`Engine.log_append` under one write gate -- are recorded with their reasons in
+`docs/P4_CLUSTER_DESIGN_REVIEW.md` §1, for review after the fact rather than taken
+silently. Its §7 lists what was measured and the deviations: the leader publishes
+before it journals (acknowledgment still waits for both fsyncs), rollback costs
+the whole retained history, and the journal is retained whole until snapshot
+compaction exists. Measuring it found two engine bugs older than P4: a `find`
+that streamed a whole collection ignored a `readConcern: snapshot`, and `$regex`
+with a BSON regular expression operand matched nothing. Both are fixed.
+Evidence: `tests/e2e/results/p4-cluster-20261025.txt`.
+The serialized live-apply API above (2026-10-15) was built in parallel and is
+not used by a member; §6 records reconciling the two.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take
@@ -3812,3 +3829,43 @@ refuses and which the correlated form is written in, so this row sits behind the
   `add_cluster_time` returns early with no set name, so there is then nothing
   volatile in a reply at all and the comparison is against the bytes rather than
   against a mask.
+
+### P4 — what closing it left behind, each a decision rather than a gap
+
+Recorded at the close of P4 (2026-10-25); `docs/P4_CLUSTER_DESIGN_REVIEW.md` §6–§7
+has the reasoning.
+
+- **Journal compaction with a snapshot base.** The journal is retained from index
+  1, which is what makes rollback (rebuild from the journal) and initial sync
+  (Raft catch-up) one code path. Its cost is that both scale with history and
+  `--repl-journal-max` bounds the set: at the bound writes are refused rather than
+  history dropped. The pinned-COW base of the recovery review §5 is the candidate,
+  together with snapshot+tail initial sync and the incomplete-history markers the
+  mongod reference showed are owed after one (217 for a retry whose reply the
+  snapshot cannot reconstruct).
+- **Dynamic membership.** `replSetReconfig` is refused (115); arbiters, hidden and
+  delayed members, `votes: 0` and priority ordering among electable members are
+  refused in the config. Joint consensus is its own design.
+- **Peer transport encryption.** Peers prove a shared key with an HMAC challenge in
+  both directions; the traffic itself is in clear, under the same gateway /
+  private-network model P1 documents for clients.
+- **One write gate.** The leader serializes every mutation for a verifiable total
+  order. Concurrency expands only after equivalent ordering and publication gates
+  are measured (`tests/e2e/cluster-bench.js` is the harness).
+- **Change-stream history across a restart.** A member's stream positions by the
+  journal -- `(entry, ordinal)`, the same on every member -- and shows only
+  committed entries, so a token resumes on the new primary after a failover. The
+  window is still each member's in-memory ring: a token older than it, or any
+  token after every member restarted, answers ChangeStreamHistoryLost (286). The
+  retained journal holds what a durable window needs; reading events back out of
+  it is the design candidate.
+- **Two apply paths.** A member applies a leader's entry through
+  `repl_recovery`'s per-entry redo, and the leader publishes a write before it
+  journals it. The serialized live-apply API (`src/repl_prepare.zig`,
+  `src/repl_apply.zig`, 2026-10-15) was built in parallel: it prepares every effect
+  before the journal fsync and publishes infallibly after it, which is the shape that
+  removes "publishes before it journals". Reconciling the two is the next step: route
+  the follower's apply, and then the leader's, through the prepared path once it
+  covers catalog actions and MVCC/feed publication.
+- **The streaming `hello`.** `topologyVersion` stays absent, so drivers poll; a
+  failover is noticed at the next poll or at the first state-change code.

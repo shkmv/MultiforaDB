@@ -70,6 +70,24 @@ DISKFULL_VERBOSE=1 node tests/e2e/diskfull.js    # 80 lines of each server log o
 
 Run it after any change to the pager's growth or to what a write reserves.
 
+`cluster.js` is P4's gate: a three-member MultiforaDB replica set (with
+`cluster-lib.js` starting, killing, pausing and initiating members on loopback),
+driven through the driver and through raw OP_MSG where the driver would rewrite
+a session's `lsid` or `txnNumber`. Each section stands up its own set with
+`--enable-test-commands`, so `stopReplProducer` can hold a secondary's journal
+still -- a stopped process still buffers TCP, so SIGSTOP alone does not lose a
+write the way a partition does:
+
+```sh
+node tests/e2e/cluster.js            # every section, needs no running server
+node tests/e2e/cluster.js rollback   # sections whose name contains "rollback"
+KEEP_CLUSTER=1 node tests/e2e/cluster.js   # keep the members' directories
+```
+
+The ordinary suites run against a one-member set as well: start a server with
+`--repl-set NAME --key-file FILE`, send `replSetInitiate: 1`, and run them as
+against a standalone.
+
 Rebuild with `zig build` after any change under `src/` before restarting the
 server: `zig build test` compiles the test binary only and leaves
 `zig-out/bin/multiforadb` stale, so the suites keep running against the old

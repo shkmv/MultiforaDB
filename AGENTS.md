@@ -32,7 +32,7 @@ summary a new session needs before it can read anything else usefully):
 | M7 auth | done — `src/scram.zig`, `src/auth.zig`, `tests/e2e/auth.js` 23/23. Authentication landed here; P2 now enforces five built-ins |
 | M8 collation | done — refused in the dispatch, top level and per statement. `{locale: "simple"}` is accepted because it is the byte comparison this server already does; every other locale and every other field is refused. Before this it was accepted and silently ignored |
 | M9 compression | done — `src/wire.zig` OP_COMPRESSED + zlib, negotiated in `hello`, applied in `src/server.zig` so no command handler knows about it. snappy/zstd refused |
-| **Phase two (P0-P4)** | **P0/P2 done, P3 most of the way, native P1 deferred, P4 journal-bound startup recovery and prepared live document apply implemented.** P0 asked whether the replica-set advertisement stands: **it does**, and PLAN amendment A9 records why and what the answer made obligatory — the framing it was asked under turned out to be wrong on a point of fact, because a single-node set cannot fail over in mongod either. P3 (`$expr` and the aggregation tail) is done for `$expr` and for the operators: **117 of mongod's 154 expression operators and 24 of its 39 stages**, up from 19 and 19, each family measured against mongod 8.3.7 and recorded in `tests/spec/aggregate/` (840 cases). What is left of P3 is `$graphLookup`, `$setWindowFields`, `$redact`, `$documents`, `$densify`/`$fill`, `$geoNear` and the five Atlas/sharding names a single node has no meaning for. **P1 TLS is deferred and its deployment model documented in its place** — a TLS-terminating gateway in front, the server on loopback or a private network, a startup warning on a network bind; PLAN §3's "The TLS decision" records why, including the two claims the original P1 row got wrong. P2 authorization is closed: 522 role cases, 21 standalone and 31 replica-set security observations (27 matches/4 stricter outcomes), and 10 persistence checks. P4 targets only MultiforaDB nodes: isolated journal framing, resolved-outcome codec, persistent state storage, exact local commit binding, protected suffix removal, crash gates, experimental Engine UUID persistence and whole-outcome startup recovery and prepared live document/history publication are implemented; general catalog/security publication, command capture, Engine rollback, peer transfer and elections remain open; PLAN §3 has the rows and §6 the design questions each owes |
+| **Phase two (P0-P4)** | **P0/P2/P4 done, P3 most of the way, native P1 deferred.** **P4 closed 2026-10-25**: `--repl-set NAME --key-file FILE` is a real member -- Raft over the retained journal, authenticated peers, rollback by rebuild, resync, majority write concern and reads, change streams on every member, the driver topology; `docs/P4_CLUSTER_DESIGN_REVIEW.md` has the decisions, measurements and deviations, `tests/e2e/cluster.js` is its gate, and the upstream retryable-writes/transactions suites on three members match a three-member mongod 8.0.4 case for case. Before P4 closed: P0 asked whether the replica-set advertisement stands: **it does**, and PLAN amendment A9 records why and what the answer made obligatory — the framing it was asked under turned out to be wrong on a point of fact, because a single-node set cannot fail over in mongod either. P3 (`$expr` and the aggregation tail) is done for `$expr` and for the operators: **117 of mongod's 154 expression operators and 24 of its 39 stages**, up from 19 and 19, each family measured against mongod 8.3.7 and recorded in `tests/spec/aggregate/` (840 cases). What is left of P3 is `$graphLookup`, `$setWindowFields`, `$redact`, `$documents`, `$densify`/`$fill`, `$geoNear` and the five Atlas/sharding names a single node has no meaning for. **P1 TLS is deferred and its deployment model documented in its place** — a TLS-terminating gateway in front, the server on loopback or a private network, a startup warning on a network bind; PLAN §3's "The TLS decision" records why, including the two claims the original P1 row got wrong. P2 authorization is closed: 522 role cases, 21 standalone and 31 replica-set security observations (27 matches/4 stricter outcomes), and 10 persistence checks. P4 targets only MultiforaDB nodes; its storage layers (journal framing, outcome codec, state storage, ledger, Engine identity and journal-bound recovery) predate the cluster and are used as reviewed; PLAN §3 has the rows and §6 what closing P4 left behind. The experimental serialized live-apply library API (`src/repl_prepare.zig`, `src/repl_apply.zig`, 2026-10-15) landed in parallel and is not what a member uses: a member applies through `repl_recovery`'s per-entry redo (PLAN §6 records reconciling the two) |
 | **v0.1.0, the release bar** | **In progress.** The version means "can be deployed", recorded in PLAN §3. Landed: `LICENSE`/`CHANGELOG.md`/`SECURITY.md`; the peer address and a loopback-only first-user exception; `--max-connections` and a live connection gauge; `--handshake-timeout-ms`; abandoned-transaction abort and idle-session reap; `maxTimeMS`; `currentOp`/`killOp`. structured logging (`--log-level`, `--log-file`); an honest `getCmdLineOpts`; a measured backup procedure and an on-disk format statement; service units and a Dockerfile in `deploy/`; CI in `.gitea/workflows/`; release signing, with `release.sh` refusing to publish unsigned. clean shutdown on SIGTERM/SIGINT with a bounded drain and a final checkpoint; and `--config`. The limits gate is `tests/e2e/limits.js` (65 checks). Docker is now exercised on Linux x86_64 (25 checks); the systemd unit passes syntax/dependency verification with a staged executable, but its installed lifecycle remains unverified. A registered CI runner is confirmed; the first measured run failed downloading Zig, so retries/cache were added. Run 1908 is fully green after dependent workers switched to Group.concurrent. Users now survive checkpoint/compaction (auth gate 29/29). P2 authorization is implemented and measured; public distribution is blocked by the current private repository, and v0.1.0-beta.1 is published with a hardware SSH signature and green CI 1935 — `install.sh` reads the public key from the environment on purpose, so that a key never comes from the host that serves the tarballs |
 | C API (the last row) | done — `src/capi.zig`, `include/multiforadb.h`, reviewed in `docs/C_API_DESIGN_REVIEW.md` first. Ten functions: a BSON command document in, a BSON reply document out, a single-threaded handle, a borrowed reply, and the two sweeps handed to the host. No cursor type: a cursor is a `getMore` |
 
@@ -164,6 +164,7 @@ node tests/e2e/e2e4.js         # TTL indexes (server must run --ttl-sweep-secs 1
 node tests/e2e/e2e6.js         # self-contained full lifecycle (spawns its own server, incl. kill -9)
 node tests/e2e/e2e7.js         # self-contained cursors (spawns its own servers; needs no server running)
 node tests/e2e/diskfull.js     # self-contained full-disk gate (own size-limited tmpfs via unshare; Linux)
+node tests/e2e/cluster.js      # P4: self-contained three-member replica sets (needs no server running)
 ```
 
 Which suites to run for a given change:
@@ -173,6 +174,8 @@ Which suites to run for a given change:
 - anything touching indexes → e2e3.js and e2e4.js
 - anything touching cursors, batching or the reply size → e2e7.js
 - anything touching the pager's growth or what a write reserves → diskfull.js
+- anything touching replication, the write path in cluster mode, sessions or
+  the feed → cluster.js, and the two upstream suites with `--topology replicaset`
 - everything → all of the above
 
 `tests/e2e/README.md` has the full matrix, ports, and harness docs
@@ -212,7 +215,9 @@ a runner that fails the reference measures nothing:
 
 ```sh
 node tests/spec/run.js --suite-dir tests/spec/specifications/source/change-streams/tests/unified
-#   22 pass / 0 fail here; 47 / 0 against mongod, where the difference is
+#   23 pass / 21 fail since the fail-point cases run (P4); every failure fails the
+#   same way on mongod 8.0.4 (runner/driver artifacts). Before P4: 22 / 0 here,
+#   47 / 0 against mongod, where the difference is
 #   cases gated above the 4.4.0 this server reports
 ```
 
@@ -240,13 +245,26 @@ node tests/spec/retryable/run.js      # 22 cases
 node tests/spec/retryable/crash.js    # the session table across a kill -9
 ```
 
+P4's gate is upstream's on a real topology -- the runner stands up three members
+and the failing cases match a three-member mongod 8.0.4 under the same runner:
+
+```sh
+node tests/spec/run.js --topology replicaset --no-csot \
+  --suite-dir tests/spec/specifications/source/retryable-writes/tests/unified   # 109 / 1
+node tests/spec/run.js --topology replicaset \
+  --suite-dir tests/spec/specifications/source/transactions/tests/unified       # 132 / 15
+```
+
 `tests/spec/concerns/` is **57/57**. It was 53/57 and red on purpose for two
 milestones -- the four were `readConcern: snapshot` -- and MVCC closed them. Its
 README says which of its answers are refusals rather than gaps, worth reading
 before treating a red there as a regression.
 
-The transaction gate is upstream's and is **70 pass / 3 fail**, two of the three
-failing against mongod too:
+The transaction gate is upstream's and is **132 pass / 15 fail** on the single
+node as on three members, every failure failing identically against mongod 8.0.4
+(the driver's commit/abort command shapes under CSOT). It read 70 / 3 until P4:
+the fail-point cases skipped then, and the runner now drives them
+(`--enable-test-commands` on the server it spawns):
 
 ```sh
 node tests/spec/run.js --suite-dir tests/spec/specifications/source/transactions/tests/unified
@@ -357,9 +375,15 @@ src/repl_state.zig durable term/vote and nominated commit-anchor storage
 src/repl_ledger.zig exact local journal/commit binding and protected suffix removal
 src/materialization.zig explicit experimental Engine cluster/member/generation identity
 src/repl_redo.zig one whole-outcome Engine redo envelope, exact anchor and generation
-src/repl_recovery.zig strict journal-bound startup recovery (experimental WAL/catalog v3)
+src/repl_recovery.zig journal-bound recovery and the per-entry redo a running member reuses
 src/repl_prepare.zig prepared document/index/history effects and owned reservations
-src/repl_apply.zig experimental serialized document publication and fencing
+src/repl_apply.zig experimental serialized document publication and fencing (not used by a member)
+src/repl_node.zig    the replica set member: Raft, applier, elections, rollback, write concern
+src/repl_capture.zig the leader's resolved outcome for one write command
+src/repl_peer.zig    the outbound peer client: bounded connect, watchdog timeouts, key proof
+src/repl_meta.zig    member identity on disk, the key file, the HMAC proof
+src/repl_commands.zig replSet* commands, the peers' internal commands, cluster hello
+src/failpoint.zig    configureFailPoint behind --enable-test-commands
 src/storage.zig  append-only log: blocks, LZ4, XxHash3, replay, compaction
 src/query.zig    filter matcher, regex engine, sort, projection
 src/index.zig    B+tree indexes: entries, search, query planner, scan resume
@@ -373,7 +397,8 @@ src/auth.zig     the user table, durable through its own log record
 src/scram.zig    SCRAM-SHA-256 credentials and the exchange
 src/wasm.zig     the wasm32 export surface (amendment A8), where the C API was previewed
 src/capi.zig     the C library: handle, BSON document in, BSON document out
-src/main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --ttl-sweep-secs,
+src/main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --key-file, --repl-host,
+                 --repl-journal-max, --enable-test-commands, --ttl-sweep-secs,
                  --cursor-timeout-ms, --cursor-sweep-secs, --max-open-cursors,
                  --compact-threshold
 ```
