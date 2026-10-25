@@ -7,6 +7,8 @@ const bson = @import("bson.zig");
 const wire = @import("wire.zig");
 const commands = @import("commands.zig");
 const db = @import("db.zig");
+const repl_node = @import("repl_node.zig");
+const failpoint = @import("failpoint.zig");
 
 /// Default connection ceiling. mongod's own `maxIncomingConnections` default is
 /// 65536, which is a number chosen for a server that does not spend a thread per
@@ -123,6 +125,12 @@ pub const Server = struct {
     /// Milliseconds a shutdown waits for live connections to drain; 0 goes
     /// straight to the checkpoint.
     drain_ms: i64 = default_drain_ms,
+    /// A replica set member (`--key-file`). Its Engine may be absent (not yet
+    /// initialized) or replaced (rollback), so everything that touches it
+    /// holds the member's engine lock.
+    node: ?*repl_node.Node = null,
+    /// `--enable-test-commands`: the process's fail points.
+    failpoints: ?*failpoint.Registry = null,
 
     pub fn run(self: *Server) !void {
         // Unbounded async limit: connection handlers otherwise fall back to
@@ -142,7 +150,10 @@ pub const Server = struct {
         // The address a client is told to reach this server at has to be the
         // one it connected to, or a driver discovers the server a second time
         // under a different name and monitors both.
-        const advertised = try std.fmt.allocPrint(self.gpa, "{s}:{d}", .{ self.bind_ip, self.port });
+        const advertised = if (self.node) |n|
+            try self.gpa.dupe(u8, n.options.me)
+        else
+            try std.fmt.allocPrint(self.gpa, "{s}:{d}", .{ self.bind_ip, self.port });
         defer self.gpa.free(advertised);
         self.advertised = advertised;
         if (self.repl_set.len > 0) {
@@ -182,6 +193,7 @@ pub const Server = struct {
         // full replay for a shutdown that could have checkpointed.
         install_shutdown_handlers();
         group.async(io, shutdown_monitor, .{ io, self });
+        if (self.node) |n| n.start(&group, io);
 
         while (true) {
             const stream = listener.accept(io) catch |err| switch (err) {
@@ -265,6 +277,10 @@ fn ttl_monitor(io: std.Io, server: *Server) error{Canceled}!void {
         // the collection locks.
         try std.Io.sleep(io, interval, .awake);
         const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        if (server.node) |node| {
+            cluster_ttl_sweep(node, now_ms);
+            continue;
+        }
         _ = server.engine.ttl_sweep(now_ms) catch |err| {
             std.log.warn("TTL sweep failed: {s}", .{@errorName(err)});
             continue;
@@ -283,6 +299,29 @@ fn ttl_monitor(io: std.Io, server: *Server) error{Canceled}!void {
     }
 }
 
+/// A member expires documents only as the primary, and journals the deletions
+/// like any other write so every member removes the same documents. A
+/// secondary's own clock never decides an expiry.
+fn cluster_ttl_sweep(node: *repl_node.Node, now_ms: i64) void {
+    node.enter() catch return;
+    defer node.leave();
+    if (!node.is_writable()) return;
+    node.begin_write() catch return;
+    _ = node.engine.ttl_sweep(now_ms) catch |err| {
+        std.log.warn("TTL sweep failed: {s}", .{@errorName(err)});
+    };
+    _ = node.end_write() catch |err| {
+        std.log.warn("TTL deletions could not be journaled: {s}", .{@errorName(err)});
+        return;
+    };
+    if (node.engine.take_checkpoint()) {
+        node.engine.checkpoint() catch |err| {
+            std.log.warn("checkpoint failed: {s}", .{@errorName(err)});
+            node.engine.checkpoint_pending.store(true, .release);
+        };
+    }
+}
+
 /// Reap what has gone idle, until the group is canceled: cursors nobody has
 /// touched, transactions nobody has committed, and sessions nobody has used.
 /// Takes no engine lock -- every registry it touches owns a leaf mutex.
@@ -293,6 +332,8 @@ fn cursor_monitor(io: std.Io, server: *Server) error{Canceled}!void {
         // there is nothing to reap and the listener wants the CPU.
         try std.Io.sleep(io, interval, .awake);
         const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        if (server.node) |node| node.enter() catch continue;
+        defer if (server.node) |node| node.leave();
         _ = server.engine.cursors.sweep(io, now_ms);
         // The session table rides the same tick rather than growing a fourth
         // fiber: both are leaf-locked registries, neither takes an engine lock,
@@ -358,6 +399,11 @@ fn shutdown_monitor(io: std.Io, server: *Server) error{Canceled}!void {
     // An operation is the thing that can be half-done. An idle connection is
     // not, and closing one costs its client a reconnect and nothing else --
     // which is exactly what it would get from any restart.
+    // A member with no Engine has nothing to drain or checkpoint.
+    if (server.node) |node| node.enter() catch {
+        std.log.info("shutdown complete", .{});
+        std.process.exit(0);
+    };
     const in_flight = server.engine.ops.live_count(io);
     std.log.info("shutdown signal received; draining {d} operation(s)", .{in_flight});
 
@@ -561,6 +607,8 @@ fn handle_connection_inner(
         .repl_set = if (server.repl_set.len > 0) server.repl_set else null,
         .auth_required = server.auth_required,
         .me = server.advertised,
+        .node = server.node,
+        .failpoints = server.failpoints,
     };
 
     while (true) {
@@ -666,6 +714,8 @@ fn handle_connection_inner(
             });
         }
 
+        // `failCommand` with `closeConnection`: no reply, the socket goes.
+        if (ctx.close_connection) return;
         // False means the request set `moreToCome` and there is nothing to send;
         // see `wire.finish` for why answering anyway desyncs the connection.
         const sending = wire.finish(

@@ -214,6 +214,7 @@ pub const StatementIterator = struct {
 };
 
 fn validate_counts(kind: journal.Kind, mode: HistoryMode, nops: usize, ns: usize, time: u64) !void {
+    if (!kind.carries_outcome()) return error.InvalidOutcome;
     if (time == 0 or nops > count_max or ns > count_max) return error.InvalidOutcome;
     if (kind == .transaction) {
         if (mode != .transaction or ns != 0) return error.InvalidOutcome;

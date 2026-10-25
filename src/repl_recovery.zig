@@ -108,20 +108,7 @@ pub const Context = struct {
             const index = engine.applied.position.index + 1;
             const anchor = try self.ledger.journal.anchor(index);
             const entry = try self.ledger.journal.read(index);
-            try self.preflight(entry.kind, entry.payload);
-            const bytes = try redo.encode(
-                self.output,
-                self.generation,
-                anchor,
-                entry.kind,
-                entry.payload,
-                self.scratch,
-            );
-            const seq = std.math.add(u64, engine.seq, 1) catch return error.RedoSequenceExhausted;
-            try engine.log.append_redo(bytes, seq);
-            try engine.log.sync();
-            engine.seq = seq;
-            try self.apply(engine, anchor, entry.kind, entry.payload);
+            try self.redo_entry(engine, anchor, entry.kind, entry.payload);
         }
         const saved = try self.ledger.snapshot();
         if (!std.meta.eql(self.durable, self.ledger.journal.durable) or
@@ -134,7 +121,55 @@ pub const Context = struct {
         engine.last_write_seq = engine.seq;
     }
 
+    /// Persist one journal entry's redo record, then apply it. Startup recovery
+    /// and a running member's applier share it; a running caller holds the
+    /// catalog exclusively, so readers see the whole outcome or none of it.
+    pub fn redo_entry(
+        self: *Context,
+        engine: *db.Engine,
+        anchor: journal.Anchor,
+        kind: journal.Kind,
+        payload: []const u8,
+    ) !void {
+        if (anchor.position.index != engine.applied.position.index + 1) return error.RedoGap;
+        try self.preflight(kind, payload);
+        const bytes = try redo.encode(
+            self.output,
+            self.generation,
+            anchor,
+            kind,
+            payload,
+            self.scratch,
+        );
+        try engine.append_redo(bytes);
+        try self.apply(engine, anchor, kind, payload);
+    }
+
+    /// The leader's half of `redo_entry`: its memory already holds the outcome
+    /// (captured as it was published), so only the redo record and the applied
+    /// anchor are owed.
+    pub fn record_applied(
+        self: *Context,
+        engine: *db.Engine,
+        anchor: journal.Anchor,
+        kind: journal.Kind,
+        payload: []const u8,
+    ) !void {
+        if (anchor.position.index != engine.applied.position.index + 1) return error.RedoGap;
+        const bytes = try redo.encode(
+            self.output,
+            self.generation,
+            anchor,
+            kind,
+            payload,
+            self.scratch,
+        );
+        try engine.append_redo(bytes);
+        engine.applied = anchor;
+    }
+
     fn preflight(self: *Context, kind: journal.Kind, payload: []const u8) !void {
+        if (!kind.carries_outcome()) return;
         const view = try outcome.open(kind, payload, self.scratch);
         var operations = view.operations();
         while (try operations.next()) |operation| {
@@ -145,18 +180,7 @@ pub const Context = struct {
             }
             if (operation.action == .create_index) {
                 var fixed = std.heap.FixedBufferAllocator.init(self.scratch);
-                var doc = try bson.Document.parse(fixed.allocator(), operation.detail);
-                defer doc.deinit();
-                for (doc.pairs) |pair| {
-                    var supported = false;
-                    for ([_][]const u8{
-                        "v",                  "name",                    "key", "unique", "sparse",
-                        "expireAfterSeconds", "partialFilterExpression",
-                    }) |name| {
-                        supported = supported or std.mem.eql(u8, pair.key, name);
-                    }
-                    if (!supported) return error.UnsupportedReplicationIndexOption;
-                }
+                try check_index_options(fixed.allocator(), operation.detail);
             }
         }
     }
@@ -170,18 +194,41 @@ pub const Context = struct {
     ) !void {
         if (anchor.position.index != engine.applied.position.index + 1) return error.RedoGap;
         try self.preflight(kind, payload);
+        if (!kind.carries_outcome()) {
+            engine.applied = anchor;
+            return;
+        }
         const view = try outcome.open(kind, payload, self.scratch);
-        assert(engine.restoring and !engine.replaying_outcome);
+        assert(!engine.replaying_outcome);
         engine.replaying_outcome = true;
         defer engine.replaying_outcome = false;
         var operations = view.operations();
         while (try operations.next()) |operation| try apply_operation(engine, operation);
         try restore_history(engine, view);
-        engine.clock.restore(view.cluster_time);
+        engine.clock.advance(engine.io, view.cluster_time);
         engine.applied = anchor;
-        engine.last_write_seq = engine.seq;
+        // A running Engine's write sequence is the feed's, advanced by each
+        // publication; startup has no feed events and tracks the WAL instead.
+        if (engine.restoring) engine.last_write_seq = engine.seq;
     }
 };
+
+/// The index options every member can rebuild exactly. The leader checks them
+/// before publishing an index, so no follower is ever handed one it must refuse.
+pub fn check_index_options(gpa: std.mem.Allocator, spec: []const u8) !void {
+    var doc = try bson.Document.parse(gpa, spec);
+    defer doc.deinit();
+    for (doc.pairs) |pair| {
+        var supported = false;
+        for ([_][]const u8{
+            "v",                  "name",                    "key", "unique", "sparse",
+            "expireAfterSeconds", "partialFilterExpression",
+        }) |name| {
+            supported = supported or std.mem.eql(u8, pair.key, name);
+        }
+        if (!supported) return error.UnsupportedReplicationIndexOption;
+    }
+}
 
 fn collection(engine: *db.Engine, operation: outcome.Operation) !*db.Collection {
     const coll = engine.get_collection(operation.ns.db, operation.ns.coll) orelse
@@ -224,7 +271,7 @@ fn apply_document(engine: *db.Engine, operation: outcome.Operation) !void {
     const exists = coll.id_index.lookup_exact(encoded.items) != null;
     if (operation.action == .insert and exists) return error.ReplicationDocumentExists;
     if (operation.action != .insert and !exists) return error.ReplicationDocumentMissing;
-    engine.clock.restore(operation.cluster_time);
+    engine.clock.advance(engine.io, operation.cluster_time);
     if (operation.action == .delete) {
         if (!try engine.remove_by_id_key(operation.ns.db, operation.ns.coll, encoded.items)) {
             return error.ReplicationDocumentMissing;
@@ -234,10 +281,12 @@ fn apply_document(engine: *db.Engine, operation: outcome.Operation) !void {
     var post = try bson.Document.parse(engine.gpa, operation.post_image);
     defer post.deinit();
     var gen = bson.ObjectIdGen.init(engine.io);
-    if (operation.action == .insert) {
-        try engine.insert(operation.ns.db, operation.ns.coll, &post, &gen);
-    } else {
-        _ = try engine.replace(operation.ns.db, operation.ns.coll, &post, &gen);
+    switch (operation.action) {
+        .insert => try engine.insert(operation.ns.db, operation.ns.coll, &post, &gen),
+        // An update is applied as one so a follower's change stream reports
+        // it as the leader's did; the bytes are the post-image either way.
+        .update => _ = try engine.update_in_place(operation.ns.db, operation.ns.coll, &post, &gen),
+        else => _ = try engine.replace(operation.ns.db, operation.ns.coll, &post, &gen),
     }
 }
 

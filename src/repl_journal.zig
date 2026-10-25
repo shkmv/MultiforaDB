@@ -39,7 +39,19 @@ pub const Anchor = struct {
     checksum: u64 = 0,
 };
 
-pub const Kind = enum(u32) { outcome = 1, transaction = 2 };
+/// `noop` opens a leader's term (Raft's current-term commit rule) and is also the
+/// linearizable-read barrier; `config` is the replica set configuration, always at
+/// index 1. Neither carries an outcome, and neither changes an Engine's data.
+pub const Kind = enum(u32) {
+    outcome = 1,
+    transaction = 2,
+    noop = 3,
+    config = 4,
+
+    pub fn carries_outcome(self: Kind) bool {
+        return self == .outcome or self == .transaction;
+    }
+};
 
 pub const Entry = struct {
     position: Position,

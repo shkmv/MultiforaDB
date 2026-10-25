@@ -929,6 +929,30 @@ pub const Table = struct {
         return aborted;
     }
 
+    /// Abort open transactions -- every one, or only those of `only` -- the
+    /// way `killAllSessions` and `endSessions` do in mongod. A session a
+    /// command holds right now is left alone: its transaction ends with that
+    /// command's own answer, and the next command finds it aborted anyway.
+    pub fn abort_transactions(self: *Table, io: std.Io, only: ?[]const Id) u32 {
+        self.mutex.lock(io) catch return 0;
+        defer self.mutex.unlock(io);
+        var aborted: u32 = 0;
+        for (self.map.keys(), self.map.values()) |id, s| {
+            if (s.txn_state != .open) continue;
+            if (s.busy or s.waiters > 0) continue;
+            if (only) |ids| {
+                var named = false;
+                for (ids) |want| named = named or std.mem.eql(u8, &want, &id);
+                if (!named) continue;
+            }
+            s.txn_state = .aborted;
+            s.txn_clear();
+            self.recharge(s);
+            aborted += 1;
+        }
+        return aborted;
+    }
+
     /// Put a session back as an open found it: from the catalog section a
     /// checkpoint wrote, or from a log record replayed on top of that.
     ///

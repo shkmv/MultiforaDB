@@ -1017,7 +1017,7 @@ pub fn copy_pairs(
     return out;
 }
 
-fn copy_values(
+pub fn copy_values(
     arena: std.mem.Allocator,
     items: []const Value,
 ) std.mem.Allocator.Error![]const Value {

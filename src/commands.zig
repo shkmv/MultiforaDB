@@ -19,6 +19,9 @@ const authz_command = @import("authz_command.zig");
 const scram_mod = @import("scram.zig");
 const session = @import("session.zig");
 const clock = @import("clock.zig");
+const repl_node = @import("repl_node.zig");
+const repl_commands = @import("repl_commands.zig");
+const failpoint = @import("failpoint.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
@@ -202,6 +205,41 @@ pub const Context = struct {
     /// Documents seen since the deadline was last checked. See
     /// `deadline_check_stride`.
     deadline_tick: u32 = 0,
+    /// A replica set member (`--key-file`): every write is journaled and
+    /// replicated through it, and every command holds its Engine shared.
+    /// Null keeps the single-node advertisement exactly as it was.
+    node: ?*repl_node.Node = null,
+    /// This connection's proof of the cluster key, for the internal commands.
+    peer: repl_commands.PeerAuth = .{},
+    /// What the write in flight must wait for after it is journaled, judged
+    /// from its `writeConcern`; and the journal index it waits on.
+    cluster_concern: repl_node.Node.WriteConcern = .{},
+    cluster_index: ?u64 = null,
+    /// The write concern failed because the primary stepped down, so the
+    /// reply carries `RetryableWriteError` for a retryable write.
+    write_concern_label: bool = false,
+    /// `--enable-test-commands`: the process's fail points. Null refuses
+    /// `configureFailPoint` as an unknown command, which is mongod's answer
+    /// when test commands are off.
+    failpoints: ?*failpoint.Registry = null,
+    /// Set when a fail point asks for this connection to be closed with no
+    /// reply; the front-end does it.
+    close_connection: bool = false,
+    /// Whether the command in flight executed a retryable statement rather
+    /// than replaying recorded ones only; `onPrimaryTransactionalWrite` fires
+    /// on executed statements, as mongod's does.
+    executed_statements: bool = false,
+    /// `createIndexes`' `commitQuorum` on a replica set member: how many
+    /// members must hold the index build before the command answers. Null on
+    /// every other command, and when the quorum asked for is zero.
+    commit_quorum: ?repl_node.Node.WriteConcern = null,
+    /// A `linearizable` read confirms, after it ran, that this member was
+    /// still the primary a majority follows.
+    linearizable: bool = false,
+    /// The driver's `appName` from its handshake, which `failCommand` may
+    /// target.
+    app_name_buf: [128]u8 = undefined,
+    app_name_len: usize = 0,
 
     /// Should this operation stop? Called from inside the loops that can run
     /// long.
@@ -291,6 +329,9 @@ pub const WriteConcernError = struct {
     code: i32,
     name: []const u8,
     msg: []const u8,
+    /// `errInfo: {wtimeout: true}`, which is how a driver tells a timeout
+    /// from every other write concern failure.
+    wtimeout: bool = false,
 };
 
 /// One command's claim on a session, and the statement ids it answers for.
@@ -857,9 +898,9 @@ const command_table = [_]Command{
     .{ .name = "saslStart", .kind = .none, .no_auth = true, .handler = cmd_sasl_start },
     .{ .name = "saslContinue", .kind = .none, .no_auth = true, .handler = cmd_sasl_continue },
     .{ .name = "logout", .kind = .none, .handler = cmd_logout },
-    .{ .name = "createUser", .kind = .write, .handler = cmd_create_user },
-    .{ .name = "updateUser", .kind = .write, .handler = cmd_update_user },
-    .{ .name = "dropUser", .kind = .write, .handler = cmd_drop_user },
+    .{ .name = "createUser", .kind = .write, .write_concern = true, .handler = cmd_create_user },
+    .{ .name = "updateUser", .kind = .write, .write_concern = true, .handler = cmd_update_user },
+    .{ .name = "dropUser", .kind = .write, .write_concern = true, .handler = cmd_drop_user },
     .{ .name = "usersInfo", .kind = .read, .handler = cmd_users_info },
     .{ .name = "buildInfo", .kind = .none, .handler = cmd_build_info },
     .{ .name = "getParameter", .kind = .none, .handler = cmd_get_parameter },
@@ -874,6 +915,7 @@ const command_table = [_]Command{
     .{ .name = "currentOp", .kind = .none, .handler = cmd_current_op },
     .{ .name = "killOp", .kind = .none, .handler = cmd_kill_op },
     .{ .name = "endSessions", .kind = .none, .handler = cmd_end_sessions },
+    .{ .name = "killAllSessions", .kind = .none, .handler = cmd_kill_all_sessions },
     .{ .name = "startSession", .kind = .none, .handler = cmd_start_session },
     .{ .name = "refreshSessions", .kind = .none, .handler = cmd_refresh_sessions },
     // Real commands on a standalone, and refusals there: see
@@ -896,6 +938,17 @@ const command_table = [_]Command{
         .handler = cmd_transaction_control,
     },
     .{ .name = "connectionStatus", .kind = .none, .handler = cmd_connection_status },
+    // Test-only, refused as unknown unless `--enable-test-commands`.
+    .{ .name = "configureFailPoint", .kind = .none, .handler = cmd_configure_fail_point },
+    // A cluster member (`--key-file`) answers these in `repl_commands`; they
+    // are here so dispatch and authorization know them.
+    .{ .name = "replSetInitiate", .kind = .none, .handler = cmd_cluster_only },
+    .{ .name = "replSetStepDown", .kind = .none, .handler = cmd_cluster_only },
+    .{ .name = "replSetFreeze", .kind = .none, .handler = cmd_cluster_only },
+    .{ .name = "replSetReconfig", .kind = .none, .handler = cmd_cluster_only },
+    .{ .name = "mfPeerAuth", .kind = .none, .no_auth = true, .handler = cmd_cluster_only },
+    .{ .name = "mfReplVote", .kind = .none, .no_auth = true, .handler = cmd_cluster_only },
+    .{ .name = "mfReplAppend", .kind = .none, .no_auth = true, .handler = cmd_cluster_only },
     // killCursors touches only the cursor store, so it needs no lock -- and its
     // own field really is the collection name, unlike getMore's.
     .{ .name = "killCursors", .kind = .none, .handler = cmd_kill_cursors },
@@ -1283,6 +1336,9 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (user_command) try ctx.engine.user_command_lock.lock(ctx.io);
     defer if (user_command) ctx.engine.user_command_lock.unlock(ctx.io);
     ctx.write_concern_error = null;
+    ctx.write_concern_label = false;
+    ctx.linearizable = false;
+    ctx.commit_quorum = null;
     // Cleared here and not further down, for the same reason the write-concern
     // error is: the read-concern check below is what *sets* it, and clearing it
     // after that check threw away the snapshot it had just taken.
@@ -1378,9 +1434,30 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // is session -> catalog -> collection -> log. The claim is also what makes
     // two commands carrying one key serialize instead of both finding the
     // statement unrecorded and both executing it.
+    // A cluster member that is not the primary refuses a write before it
+    // claims a session, and a read that did not ask for a secondary.
+    if (ctx.node) |node| {
+        if (try cluster_refusal(node, msg, reply, cmd)) return;
+    }
     ctx.retry = null;
     if (try begin_retry(ctx, msg, reply, cmd)) return;
     errdefer end_retry(ctx);
+    // Cluster mode: the write gate, taken after the session and before any
+    // Engine lock. Whatever the command published is journaled on every path
+    // out, including the early returns below that are not error returns.
+    var gated = false;
+    defer if (gated) cluster_close(ctx);
+    if (ctx.node) |node| if (cmd.kind == .write) {
+        node.begin_write() catch |err| switch (err) {
+            error.NotWritablePrimary => {
+                try repl_commands.put_not_writable(reply, retryable_write(msg));
+                end_retry(ctx);
+                return;
+            },
+            else => return err,
+        };
+        gated = true;
+    };
 
     var ns: ?struct { db: []const u8, coll: []const u8 } = null;
     if (cmd.locks.coll != .none) {
@@ -1574,10 +1651,40 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     coll = null;
     if (catalog_held) ctx.engine.unlock_catalog(catalog_write);
     catalog_held = false;
+    if (ctx.linearizable) {
+        ctx.linearizable = false;
+        if (bson.get_pair(reply.pairs.items, "code") == null) {
+            const deadline = ctx.deadline_ms orelse std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() + 60_000;
+            if (!(ctx.node.?.confirm_leadership(deadline) catch false)) {
+                reply.pairs.clearRetainingCapacity();
+                try reply.put_error(
+                    189,
+                    "PrimarySteppedDown",
+                    "could not confirm this member is still the primary for a linearizable read",
+                );
+            }
+        }
+    }
     // Here, and only here: no lock is held, so taking the target's is not a
     // second one. See `Context.pending_write`.
     if (ctx.pending_write) |pending| {
         ctx.pending_write = null;
+        // `$out`/`$merge` is the one write a `.read` command makes, so it
+        // takes the cluster gate here, holding nothing else.
+        var out_gated = false;
+        defer if (out_gated) cluster_close(ctx);
+        if (ctx.node) |node| {
+            node.begin_write() catch |err| switch (err) {
+                error.NotWritablePrimary => {
+                    reply.pairs.clearRetainingCapacity();
+                    try repl_commands.put_not_writable(reply, false);
+                    end_retry(ctx);
+                    return result;
+                },
+                else => return err,
+            };
+            out_gated = true;
+        }
         apply_pending_write(ctx, pending) catch |err| {
             // The pipeline's own answer is already in `reply`; replace it with
             // the failure, because a client told `ok: 1` would believe the
@@ -1592,7 +1699,12 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             reply.pairs.clearRetainingCapacity();
             try reply.put_error(@backingInt(ErrorCode.operation_failed), "OperationFailed", detail);
         };
+        if (out_gated) {
+            out_gated = false;
+            try cluster_close_checked(ctx);
+        }
         try ctx.engine.commit();
+        if (ctx.cluster_index) |at| try cluster_wait(ctx, msg, at);
     }
     // Keyed on what the command *is*, not on which lock it happened to take.
     // These two agreed for every command until `drop` gave up its collection
@@ -1608,6 +1720,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // goes after them rather than before, and what that costs.
         if (ctx.retry) |*r| {
             if (r.fresh.items.len > 0) {
+                ctx.executed_statements = true;
                 ctx.engine.log_session(
                     r.session.id,
                     r.session.txn_number,
@@ -1625,6 +1738,13 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     );
                 };
             }
+        }
+        // Cluster mode: journal the outcome -- operations and the retry
+        // history just captured with them -- and release the gate before the
+        // commit and any checkpoint, which take the gate themselves.
+        if (gated) {
+            gated = false;
+            try cluster_close_checked(ctx);
         }
         // Durability (seal + fsync) coalesces across concurrent writers. A
         // commit error deliberately wins over the handler's captured `result`:
@@ -1656,6 +1776,9 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 ctx.engine.request_compact();
             };
         }
+        // The write concern, waited out holding no lock and no gate. A failure
+        // is reported beside the write, never instead of it: the write stays.
+        if (ctx.cluster_index) |at| try cluster_wait(ctx, msg, at);
     }
     // After the commit, never before it: a second command carrying the same key
     // is waiting on this session, and letting it replay a result whose write was
@@ -1684,6 +1807,414 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 /// differently: the server names the connection, the browser has no connection to
 /// name.
 pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
+    var forced_wce: ?[]const bson.Pair = null;
+    var forced_labels: ?[]const bson.Value = null;
+    const internal = std.mem.startsWith(u8, msg.command_name(), "mf") or
+        std.mem.eql(u8, msg.command_name(), "configureFailPoint");
+    if (ctx.failpoints) |fp| if (!internal) {
+        if (fp.match_command(ctx.io, msg.command_name(), ctx.app_name_buf[0..ctx.app_name_len])) |fc| {
+            if (fc.block_ms > 0) std.Io.sleep(ctx.io, .fromMilliseconds(fc.block_ms), .awake) catch {};
+            if (fc.close_connection) {
+                ctx.close_connection = true;
+                return null;
+            }
+            if (fc.error_code) |code| {
+                reply.put_error(code, code_name_of(code), "Failing command via 'failCommand' failpoint") catch {};
+                if (fc.error_labels) |labels| {
+                    reply.put("errorLabels", .{ .array = labels }) catch {};
+                } else add_error_labels(ctx, msg, reply) catch {};
+                if (ctx.node) |node| {
+                    if (node.enter()) {
+                        defer node.leave();
+                        add_cluster_time(ctx, reply) catch {};
+                    } else |_| {}
+                } else add_cluster_time(ctx, reply) catch {};
+                return null;
+            }
+            forced_wce = fc.write_concern_error;
+            forced_labels = fc.error_labels;
+        }
+    };
+    // mongod's `onPrimaryTransactionalWrite`, at the granularity of one
+    // retryable write command: refused before it is applied, or applied and
+    // then answered by a closed connection the driver must retry through.
+    if (ctx.failpoints) |fp| if (std.mem.eql(u8, msg.command_name(), "getMore")) {
+        if (fp.get_more_failure(ctx.io)) |code| {
+            reply.put_error(code, code_name_of(code), "Failing getMore via 'failGetMoreAfterCursorCheckout' failpoint") catch {};
+            add_error_labels(ctx, msg, reply) catch {};
+            return null;
+        }
+    };
+    const transactional = retryable_write(msg) and is_write_command(msg.command_name());
+    if (ctx.failpoints) |fp| if (transactional) {
+        if (fp.transactional_write(ctx.io, true)) |tw| {
+            if (tw.close) {
+                ctx.close_connection = true;
+                return null;
+            }
+            reply.put_error(tw.fail_code.?, code_name_of(tw.fail_code.?), "Failing write for test before commit") catch {};
+            return null;
+        }
+    };
+    ctx.executed_statements = false;
+    const failed = execute_routed(ctx, msg, reply);
+    if (ctx.failpoints) |fp| if (transactional and ctx.executed_statements) {
+        if (fp.transactional_write(ctx.io, false)) |tw| {
+            if (tw.close) ctx.close_connection = true;
+        }
+    };
+    if (forced_wce) |wce| {
+        if (bson.get_pair(reply.pairs.items, "code") == null) {
+            reply.put("writeConcernError", .{ .doc = wce }) catch {};
+        }
+    }
+    if (forced_labels) |labels| {
+        reply.put("errorLabels", .{ .array = labels }) catch {};
+    } else add_error_labels(ctx, msg, reply) catch {};
+    return failed;
+}
+
+/// A member of the single-node advertisement has no set to initiate, step
+/// down or replicate to: code 76, which is what mongod started without
+/// `--replSet` answers for the same commands.
+fn cmd_cluster_only(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const text = try std.fmt.allocPrint(
+        reply.arena_alloc(),
+        "{s} needs a replica set member started with --key-file",
+        .{msg.command_name()},
+    );
+    try reply.put_error(76, "NoReplicationEnabled", text);
+}
+
+/// `configureFailPoint`, mongod's test command. Answers with how many times
+/// the fail point fired since it was last configured.
+fn cmd_configure_fail_point(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    const fp = ctx.failpoints orelse {
+        return reply.put_error(
+            @backingInt(ErrorCode.command_not_found),
+            "CommandNotFound",
+            "no such command: 'configureFailPoint' (start the server with --enable-test-commands)",
+        );
+    };
+    if (try refuse_outside_admin(msg, reply, "configureFailPoint")) return;
+    const name_text = switch (msg.body.get("configureFailPoint").?) {
+        .string => |n| n,
+        else => return bad_value(reply, "configureFailPoint takes the fail point's name"),
+    };
+    const name = std.meta.stringToEnum(failpoint.Name, name_text) orelse {
+        const text = try std.fmt.allocPrint(reply.arena_alloc(), "Cannot find failPoint named {s}", .{name_text});
+        return reply.put_error(@backingInt(ErrorCode.bad_value), "BadValue", text);
+    };
+    const mode = failpoint.parse_mode(msg.body.get("mode") orelse bson.Value.null) orelse
+        return bad_value(reply, "mode must be 'alwaysOn', 'off', {times: n} or {skip: n}");
+    const data: []const bson.Pair = switch (msg.body.get("data") orelse bson.Value{ .doc = &.{} }) {
+        .doc => |d| d,
+        else => return bad_value(reply, "data must be an object"),
+    };
+    const count = fp.configure(ctx.io, name, mode, data) catch
+        return bad_value(reply, "the fail point's data is malformed");
+    try reply.put("count", .{ .int64 = @intCast(count) });
+    try reply.put_ok();
+}
+
+fn is_write_command(name: []const u8) bool {
+    for ([_][]const u8{ "insert", "update", "delete", "findAndModify", "findandmodify" }) |w| {
+        if (std.mem.eql(u8, name, w)) return true;
+    }
+    return false;
+}
+
+/// mongod's code names for the codes the driver specifications inject.
+fn code_name_of(code: i32) []const u8 {
+    return switch (code) {
+        1 => "InternalError",
+        2 => "BadValue",
+        6 => "HostUnreachable",
+        7 => "HostNotFound",
+        8 => "UnknownError",
+        9 => "FailedToParse",
+        11 => "UserNotFound",
+        13 => "Unauthorized",
+        14 => "TypeMismatch",
+        20 => "IllegalOperation",
+        24 => "LockTimeout",
+        26 => "NamespaceNotFound",
+        43 => "CursorNotFound",
+        79 => "UnknownReplWriteConcern",
+        100 => "UnsatisfiableWriteConcern",
+        117 => "ConflictingOperationInProgress",
+        133 => "FailedToSatisfyReadPreference",
+        225 => "TransactionTooOld",
+        246 => "SnapshotUnavailable",
+        256 => "TransactionCommitted",
+        263 => "OperationNotSupportedInTransaction",
+        11000 => "DuplicateKey",
+        11601 => "Interrupted",
+        63 => "StaleShardVersion",
+        150 => "StaleEpoch",
+        234 => "RetryChangeStream",
+        13388 => "StaleConfig",
+        50 => "MaxTimeMSExpired",
+        64 => "WriteConcernFailed",
+        89 => "NetworkTimeout",
+        91 => "ShutdownInProgress",
+        112 => "WriteConflict",
+        189 => "PrimarySteppedDown",
+        251 => "NoSuchTransaction",
+        262 => "ExceededTimeLimit",
+        9001 => "SocketException",
+        10107 => "NotWritablePrimary",
+        11600 => "InterruptedAtShutdown",
+        11602 => "InterruptedDueToReplStateChange",
+        13435 => "NotPrimaryNoSecondaryOk",
+        13436 => "NotPrimaryOrSecondary",
+        else => "Location",
+    };
+}
+
+/// mongod's `isRetriableError`, which decides both labels below.
+fn retriable_code(code: i32) bool {
+    return switch (code) {
+        6, 7, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436 => true,
+        else => false,
+    };
+}
+
+/// The codes a change stream resumes after, which mongod labels on a failed
+/// `getMore`: the retriable ones plus the sharding and read-preference ones.
+fn resumable_change_stream_code(code: i32) bool {
+    return retriable_code(code) or switch (code) {
+        63, 133, 150, 234, 13388 => true,
+        else => false,
+    };
+}
+
+/// mongod's `ErrorLabelBuilder`: a retryable write (or a transaction's commit
+/// or abort) failing with a retriable code -- top level or write concern -- is
+/// `RetryableWriteError`; a transaction statement failing with one, or with a
+/// conflict, is `TransientTransactionError`. A reply that already carries
+/// labels keeps exactly those.
+fn add_error_labels(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (ctx.repl_set == null) return;
+    if (bson.get_pair(reply.pairs.items, "errorLabels") != null) return;
+    const code: ?i32 = if (bson.get_pair(reply.pairs.items, "code")) |c| switch (c) {
+        .int32 => |v| v,
+        else => null,
+    } else null;
+    const wc_code: ?i32 = if (bson.get_pair(reply.pairs.items, "writeConcernError")) |w| switch (w) {
+        .doc => |d| if (bson.get_pair(d, "code")) |c| switch (c) {
+            .int32 => |v| v,
+            else => null,
+        } else null,
+        else => null,
+    } else null;
+    if (code == null and wc_code == null) return;
+    const name = msg.command_name();
+    // A change stream's driver resumes on this label alone (servers 4.4+).
+    if (std.mem.eql(u8, name, "getMore")) if (code) |c| {
+        if (resumable_change_stream_code(c)) {
+            const one = try reply.arena_alloc().alloc(bson.Value, 1);
+            one[0] = .{ .string = "ResumableChangeStreamError" };
+            return reply.put("errorLabels", .{ .array = one });
+        }
+    };
+    if (msg.body.get("txnNumber") == null) return;
+    const commit_or_abort = std.mem.eql(u8, name, "commitTransaction") or std.mem.eql(u8, name, "abortTransaction");
+    const in_txn = msg.body.get("autocommit") != null;
+    var labels: std.ArrayListUnmanaged(bson.Value) = .empty;
+    const arena = reply.arena_alloc();
+    if (in_txn) if (code) |c| {
+        var transient = c == 112 or c == 24 or c == 246;
+        if (commit_or_abort) {
+            transient = transient or (c == 251 and wc_code == null);
+        } else transient = transient or retriable_code(c) or c == 251;
+        if (transient) try labels.append(arena, .{ .string = "TransientTransactionError" });
+    };
+    if (!in_txn or commit_or_abort) {
+        const retriable = (if (code) |c| retriable_code(c) else false) or
+            (if (wc_code) |c| retriable_code(c) else false);
+        if (retriable) try labels.append(arena, .{ .string = "RetryableWriteError" });
+    }
+    if (labels.items.len > 0) try reply.put("errorLabels", .{ .array = labels.items });
+}
+
+fn execute_routed(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
+    const node = ctx.node orelse return execute_local(ctx, msg, reply);
+    ctx.cluster_concern = .{};
+    ctx.cluster_index = null;
+    const name = msg.command_name();
+    if (repl_commands.engine_free(name)) {
+        const failed = execute_engine_free(ctx, msg, reply);
+        // The cluster time needs the Engine's clock, which a member that is
+        // not serving does not have; the reply is complete without it.
+        if (node.enter()) {
+            defer node.leave();
+            add_cluster_time(ctx, reply) catch {};
+        } else |_| {}
+        return failed;
+    }
+    node.enter() catch |err| {
+        const cmd = if (command_index.get(name)) |i| &command_table[i] else null;
+        const writing = if (cmd) |c| c.kind == .write else false;
+        if (err == error.NotYetInitialized and writing) {
+            repl_commands.put_not_writable(reply, false) catch {};
+        } else if (err == error.NotYetInitialized) {
+            reply.put_error(
+                repl_commands.not_primary_no_secondary_ok,
+                "NotPrimaryNoSecondaryOk",
+                "not primary and secondaryOk=false: this member has no replica set config yet",
+            ) catch {};
+        } else {
+            reply.put_error(
+                repl_commands.not_primary_or_secondary,
+                "NotPrimaryOrSecondary",
+                "node is not in primary or recovering state: it is rolling back",
+            ) catch {};
+        }
+        return null;
+    };
+    defer node.leave();
+    return execute_local(ctx, msg, reply);
+}
+
+/// A write a driver may retry on another member: a retryable write outside a
+/// transaction, or a transaction's commit or abort.
+pub fn retryable_write(msg: *wire.Message) bool {
+    const name = msg.command_name();
+    if (std.mem.eql(u8, name, "commitTransaction") or std.mem.eql(u8, name, "abortTransaction")) {
+        return true;
+    }
+    return msg.body.get("txnNumber") != null and msg.body.get("autocommit") == null;
+}
+
+/// Whether the read preference lets a non-primary member answer.
+fn secondary_ok(msg: *wire.Message) bool {
+    // OP_QUERY's legacy secondaryOk flag.
+    if (msg.op_code == wire.op_code_query and msg.flags & 4 != 0) return true;
+    const pairs = switch (msg.body.get("$readPreference") orelse return false) {
+        .doc => |d| d,
+        else => return false,
+    };
+    const mode = bson.get_pair(pairs, "mode") orelse return false;
+    return mode == .string and !std.mem.eql(u8, mode.string, "primary");
+}
+
+/// A non-primary member's refusals, before any session or lock. Answers
+/// whether dispatch is done.
+fn cluster_refusal(node: *repl_node.Node, msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
+    if (node.is_writable()) return false;
+    if (cmd.kind == .write or cmd.transactional) {
+        try repl_commands.put_not_writable(reply, retryable_write(msg));
+        return true;
+    }
+    // A transaction runs on the primary, its reads included.
+    if (msg.body.get("autocommit") != null) {
+        try repl_commands.put_not_writable(reply, false);
+        try repl_commands.put_label(reply, "TransientTransactionError");
+        return true;
+    }
+    // A cursor opened here is continued here, whatever its first command asked.
+    if (cmd.kind == .read and !std.mem.eql(u8, cmd.name, "getMore") and !secondary_ok(msg)) {
+        try reply.put_error(
+            repl_commands.not_primary_no_secondary_ok,
+            "NotPrimaryNoSecondaryOk",
+            "not primary and secondaryOk=false",
+        );
+        return true;
+    }
+    return false;
+}
+
+/// Journal what the gated command captured, on a path that cannot report a
+/// failure: the error is logged, and a member that lost its leadership with
+/// published effects has already scheduled its own rollback.
+fn cluster_close(ctx: *Context) void {
+    const node = ctx.node.?;
+    if (node.end_write()) |written| {
+        if (written) |at| ctx.cluster_index = at;
+    } else |err| std.log.warn("a write could not be journaled: {s}", .{@errorName(err)});
+}
+
+fn cluster_close_checked(ctx: *Context) !void {
+    if (try ctx.node.?.end_write()) |at| ctx.cluster_index = at;
+}
+
+/// Wait out the write concern a cluster write named, recording a failure as a
+/// `writeConcernError` beside the write's own answer.
+fn cluster_wait(ctx: *Context, msg: *wire.Message, at: u64) !void {
+    const concern = ctx.cluster_concern;
+    ctx.cluster_index = null;
+    if (ctx.commit_quorum) |quorum| {
+        ctx.commit_quorum = null;
+        switch (ctx.node.?.wait_for(at, quorum)) {
+            .satisfied, .unsatisfiable => {},
+            .timed_out => return error.MaxTimeMSExpired,
+            .stepped_down => return error.InterruptedDueToReplStateChange,
+        }
+    }
+    if (!concern.majority and concern.w <= 1) return;
+    switch (ctx.node.?.wait_for(at, concern)) {
+        .satisfied => {},
+        .timed_out => ctx.write_concern_error = .{
+            .code = 64,
+            .name = "WriteConcernFailed",
+            .msg = "waiting for replication timed out",
+            .wtimeout = true,
+        },
+        .stepped_down => {
+            ctx.write_concern_error = .{
+                .code = 189,
+                .name = "PrimarySteppedDown",
+                .msg = "Primary stepped down while waiting for replication",
+            };
+            ctx.write_concern_label = retryable_write(msg);
+        },
+        .unsatisfiable => ctx.write_concern_error = .{
+            .code = @backingInt(ErrorCode.unsatisfiable_write_concern),
+            .name = "UnsatisfiableWriteConcern",
+            .msg = "Not enough data-bearing nodes",
+        },
+    }
+}
+
+/// A cluster member's commands that never touch its Engine: the topology,
+/// the peers' internal commands, and the handshake a driver sends first.
+fn execute_engine_free(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
+    const node = ctx.node.?;
+    const cmd = &command_table[command_index.get(msg.command_name()).?];
+    // Peers prove the cluster key instead; everything else is a client.
+    if (ctx.auth_required and !cmd.no_auth) {
+        const first_initiate = std.mem.eql(u8, cmd.name, "replSetInitiate") and
+            !node.initialized() and ctx.client_is_loopback;
+        if (!ctx.authenticated and !first_initiate) {
+            reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", "command requires authentication") catch {};
+            return null;
+        }
+        // Roles live in the Engine; a member without one can check only that
+        // the client authenticated.
+        if (ctx.authenticated) {
+            if (node.enter()) {
+                defer node.leave();
+                const refused = authorize_command(ctx, msg, reply, cmd) catch |err| return err;
+                if (refused) return null;
+            } else |_| {}
+        }
+    }
+    const handled = repl_commands.dispatch_engine_free(ctx, msg, reply) catch |err| {
+        reply.pairs.clearRetainingCapacity();
+        reply.put_error(@backingInt(ErrorCode.internal_error), "InternalError", "internal error") catch {};
+        return err;
+    };
+    if (handled) return null;
+    cmd.handler(ctx, msg, reply) catch |err| {
+        reply.pairs.clearRetainingCapacity();
+        reply.put_error(@backingInt(ErrorCode.internal_error), "InternalError", "internal error") catch {};
+        return err;
+    };
+    return null;
+}
+
+fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
     var failed: ?anyerror = null;
     dispatch(ctx, msg, reply) catch |err| {
         // Discard any partial reply -- the client would read the first `ok`
@@ -1716,6 +2247,23 @@ pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror 
                 "OutOfDiskSpace",
                 "no space left on the device holding the database",
             ) catch {};
+        } else if (err == error.ReplicationJournalFull) {
+            reply.put_error(
+                @backingInt(ErrorCode.out_of_disk_space),
+                "OutOfDiskSpace",
+                "the replication journal is at its --repl-journal-max bound; writes are refused " ++
+                    "rather than history dropped",
+            ) catch {};
+        } else if (err == error.InterruptedDueToReplStateChange or err == error.NotWritablePrimary) {
+            // The member stopped being the primary while this write ran; what
+            // it did is not journaled and is rolled back. A driver retries a
+            // retryable write on the new primary.
+            reply.put_error(
+                repl_commands.interrupted_due_to_repl_state_change,
+                "InterruptedDueToReplStateChange",
+                "operation was interrupted because this member stepped down",
+            ) catch {};
+            if (retryable_write(msg)) repl_commands.put_label(reply, "RetryableWriteError") catch {};
         } else if (err == error.MaxTimeMSExpired) {
             // Not transient and not labelled: a driver must not retry it on its
             // own, because a retry would spend the same time again. Measured
@@ -2090,6 +2638,9 @@ fn refuse_collation_spec(value: bson.Value, reply: *wire.Reply) !bool {
     return false;
 }
 
+/// `{ok: 1.0}`: what a repeated `commitTransaction` answers on any member.
+const commit_ok_reply = [_]u8{ 17, 0, 0, 0, 1, 'o', 'k', 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0 };
+
 fn transaction_step(
     ctx: *Context,
     msg: *wire.Message,
@@ -2118,6 +2669,20 @@ fn transaction_step(
                         try unauthorized(reply);
                         return true;
                     }
+                    // Cluster mode: one gated outcome carries every write the
+                    // transaction applies and the reply a repeated commit owes.
+                    var gated = false;
+                    if (ctx.node) |node| {
+                        node.begin_write() catch |err| switch (err) {
+                            error.NotWritablePrimary => {
+                                try repl_commands.put_not_writable(reply, true);
+                                return true;
+                            },
+                            else => return err,
+                        };
+                        gated = true;
+                    }
+                    defer if (gated) cluster_close(ctx);
                     apply_transaction(ctx, s) catch |err| {
                         if (err == error.WriteConflict) {
                             // The transaction is dead, which is mongod's answer
@@ -2152,6 +2717,11 @@ fn transaction_step(
                         );
                         return true;
                     };
+                    if (gated) {
+                        try ctx.node.?.capture.record_commit(s.id, claim.number, now_ms(ctx), &commit_ok_reply);
+                        gated = false;
+                        try cluster_close_checked(ctx);
+                    }
                     // Durable before the client is told: the same rule every
                     // other acknowledged write here follows.
                     try ctx.engine.commit();
@@ -2160,6 +2730,7 @@ fn transaction_step(
                 s.txn_snapshot = 0;
                 ctx.engine.sessions.txn_clear(ctx.io, s);
                 try reply.put_ok();
+                if (ctx.cluster_index) |at| try cluster_wait(ctx, msg, at);
             },
             .committed => if (committing) {
                 // Idempotent on purpose: a retried commit is the shape the
@@ -2451,6 +3022,13 @@ fn write_uuid(out: *[36]u8, id: session.Id) void {
 const election_id: [12]u8 = .{ 0x7f, 0xff, 0xff, 0xff } ++ @as([7]u8, @splat(0)) ++ .{0x01};
 
 fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
+    if (ctx.node != null) {
+        try repl_commands.put_hello_fields(ctx, reply);
+    } else try add_single_node_info(ctx, reply);
+    try add_limits(ctx, reply);
+}
+
+fn add_single_node_info(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("isWritablePrimary", .{ .bool = true });
     // The replica-set advertisement. Everything in this block is measured
     // against a single-node `rs0` on mongod 8.3.7, and what is *absent* from it
@@ -2471,6 +3049,9 @@ fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
         try reply.put("me", .{ .string = ctx.me });
         try reply.put("electionId", .{ .object_id = election_id });
     }
+}
+
+fn add_limits(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("maxBsonObjectSize", .{ .int32 = wire.max_bson_object_size });
     try reply.put("maxMessageSizeBytes", .{ .int32 = 48000000 });
     try reply.put("maxWriteBatchSize", .{ .int32 = 100000 });
@@ -2509,7 +3090,27 @@ fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
     // leaned on 8 as a second line of defence that never existed.
 }
 
+/// Remember the handshake's `client.application.name`.
+fn note_app_name(ctx: *Context, msg: *wire.Message) void {
+    const client = switch (msg.body.get("client") orelse return) {
+        .doc => |d| d,
+        else => return,
+    };
+    const app = switch (bson.get_pair(client, "application") orelse return) {
+        .doc => |d| d,
+        else => return,
+    };
+    const name = switch (bson.get_pair(app, "name") orelse return) {
+        .string => |n| n,
+        else => return,
+    };
+    const n = @min(name.len, ctx.app_name_buf.len);
+    @memcpy(ctx.app_name_buf[0..n], name[0..n]);
+    ctx.app_name_len = n;
+}
+
 fn cmd_hello(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    note_app_name(ctx, msg);
     try add_server_info(ctx, reply);
     try negotiate_compression(ctx, msg, reply);
     try reply.put_ok();
@@ -2546,9 +3147,11 @@ fn negotiate_compression(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) 
 }
 
 fn cmd_is_master(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    note_app_name(ctx, msg);
     try add_server_info(ctx, reply);
     try negotiate_compression(ctx, msg, reply);
-    try reply.put("ismaster", .{ .bool = true });
+    const writable = if (bson.get_pair(reply.pairs.items, "isWritablePrimary")) |v| v.bool else true;
+    try reply.put("ismaster", .{ .bool = writable });
     try reply.put("helloOk", .{ .bool = true });
     try reply.put_ok();
 }
@@ -3273,7 +3876,11 @@ pub fn add_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
     if (ctx.repl_set == null) return;
     const now = ctx.engine.clock.read(ctx.io);
     if (now == 0) return;
-    try reply.put("operationTime", .{ .timestamp = now });
+    // A member's operationTime is the last write it holds, not its clock: a
+    // client gossips the clock forward, and a secondary asked to read after
+    // a gossiped time it has no write for would wait for nothing.
+    const op_time = if (ctx.node) |n| n.applied_time_now() else now;
+    if (op_time != 0) try reply.put("operationTime", .{ .timestamp = op_time });
     const sig = try reply.arena_alloc().alloc(bson.Pair, 2);
     sig[0] = .{ .key = "hash", .value = .{ .binary = .{
         .subtype = 0,
@@ -3327,6 +3934,13 @@ fn judge_after_cluster_time(
             return true;
         }
     }
+    // A secondary waits until it has applied a write at that time, which is
+    // the whole of causal consistency across members.
+    if (ctx.node) |node| if (!node.is_writable()) {
+        const deadline = ctx.deadline_ms orelse std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() + 60_000;
+        if (!node.wait_applied_time(want, deadline)) return error.MaxTimeMSExpired;
+        return false;
+    };
     const now = ctx.engine.clock.read(ctx.io);
     if (want > now) {
         const text = try std.fmt.allocPrint(
@@ -3428,6 +4042,44 @@ fn reject_bad_read_concern(
             .db = msg.db_name() orelse "",
             .coll = "",
         };
+    }
+    if (ctx.node) |node| return judge_cluster_read_concern(ctx, node, msg, reply, cmd, want);
+    return false;
+}
+
+/// `majority` and `linearizable` on a replica set member, judged against the
+/// commit point rather than against a set of one.
+fn judge_cluster_read_concern(
+    ctx: *Context,
+    node: *repl_node.Node,
+    msg: *wire.Message,
+    reply: *wire.Reply,
+    cmd: *const Command,
+    want: ReadLevel,
+) !bool {
+    const deadline = ctx.deadline_ms orelse std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() + 60_000;
+    switch (want) {
+        .majority => switch (node.majority_point()) {
+            .local => {},
+            // The version index serves the commands that can read a snapshot;
+            // the others wait for the commit point to reach what is applied.
+            .snapshot => |seq| if (std.mem.eql(u8, cmd.name, "find")) {
+                ctx.read_snapshot = .{ .seq = seq, .at = 0, .db = msg.db_name() orelse "", .coll = "" };
+            } else if (!node.wait_committed_applied(deadline)) return error.MaxTimeMSExpired,
+            .behind => if (!node.wait_committed_applied(deadline)) return error.MaxTimeMSExpired,
+        },
+        .linearizable => {
+            if (!node.is_writable()) {
+                try reply.put_error(
+                    repl_commands.not_writable_primary,
+                    "NotWritablePrimary",
+                    "cannot satisfy linearizable read concern on non-primary node",
+                );
+                return true;
+            }
+            ctx.linearizable = true;
+        },
+        else => {},
     }
     return false;
 }
@@ -3539,6 +4191,7 @@ fn reject_bad_write_concern(
         try invalid_arg(reply, "Command does not support writeConcern");
         return true;
     }
+    if (ctx.node != null) return judge_cluster_write_concern(ctx, reply, pairs, w, acknowledgements);
 
     // Neither of the two below refuses the command any more, and that is the
     // whole change: a write concern this deployment cannot meet is reported
@@ -3577,6 +4230,49 @@ fn reject_bad_write_concern(
     return false;
 }
 
+/// A replica set member waits for what the concern names, after the write is
+/// journaled (`cluster_wait`). Only a mode no config defines is judged here.
+fn judge_cluster_write_concern(
+    ctx: *Context,
+    reply: *wire.Reply,
+    pairs: []const bson.Pair,
+    w: ?bson.Value,
+    acknowledgements: ?i64,
+) !bool {
+    var concern: repl_node.Node.WriteConcern = .{};
+    if (bson.get_pair(pairs, "wtimeout")) |t| {
+        if (t.is_number()) {
+            const ms = t.as_f128();
+            concern.timeout_ms = if (ms <= 0) 0 else if (ms > 1e12) std.math.maxInt(i32) else @intFromFloat(ms);
+        }
+    }
+    if (acknowledgements) |n| {
+        concern.w = @intCast(@max(1, n));
+    } else if (w) |value| switch (value) {
+        .string => |mode| if (std.mem.eql(u8, mode, "majority")) {
+            concern.majority = true;
+        } else {
+            ctx.write_concern_error = .{
+                .code = @backingInt(ErrorCode.unknown_repl_write_concern),
+                .name = "UnknownReplWriteConcern",
+                .msg = try std.fmt.allocPrint(
+                    reply.arena_alloc(),
+                    "No write concern mode named '{s}' found in replica set configuration",
+                    .{mode},
+                ),
+            };
+        },
+        .doc => ctx.write_concern_error = .{
+            .code = @backingInt(ErrorCode.unknown_repl_write_concern),
+            .name = "UnknownReplWriteConcern",
+            .msg = "tagged write concerns are not supported by this replica set",
+        },
+        else => {},
+    };
+    ctx.cluster_concern = concern;
+    return false;
+}
+
 /// Attach a deferred write-concern failure to whatever the command answered.
 ///
 /// From one place at the end of the request, like the cluster time next to it:
@@ -3589,11 +4285,21 @@ pub fn add_write_concern_error(ctx: *Context, reply: *wire.Reply) !void {
     // for its own reasons never reached the write, so there is no write for the
     // concern to have failed on.
     if (bson.get_pair(reply.pairs.items, "code") != null) return;
-    const e = try reply.arena_alloc().alloc(bson.Pair, 3);
+    const arena = reply.arena_alloc();
+    const e = try arena.alloc(bson.Pair, if (wce.wtimeout) 4 else 3);
     e[0] = .{ .key = "code", .value = .{ .int32 = wce.code } };
     e[1] = .{ .key = "codeName", .value = .{ .string = wce.name } };
     e[2] = .{ .key = "errmsg", .value = .{ .string = wce.msg } };
+    if (wce.wtimeout) {
+        const info = try arena.alloc(bson.Pair, 1);
+        info[0] = .{ .key = "wtimeout", .value = .{ .bool = true } };
+        e[3] = .{ .key = "errInfo", .value = .{ .doc = info } };
+    }
     try reply.put("writeConcernError", .{ .doc = e });
+    if (ctx.write_concern_label) {
+        ctx.write_concern_label = false;
+        try repl_commands.put_label(reply, "RetryableWriteError");
+    }
 }
 
 /// The field grammar: which keys may appear and what types they may hold.
@@ -3711,8 +4417,31 @@ fn reject_bad_session_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const
 /// command's own field is `endSessions` and the parsed argument has a
 /// different name -- and it is reproduced rather than tidied, because a name
 /// that differs from the real server's is worse than an odd one.
-fn cmd_end_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    return judge_session_list(msg, reply, command_for("endSessions"));
+fn cmd_end_sessions(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    try judge_session_list(msg, reply, command_for("endSessions"));
+    if (bson.get_pair(reply.pairs.items, "code") != null) return;
+    // An ended session's open transaction is aborted, as mongod's is: its
+    // buffered writes would otherwise hold their documents against every
+    // other transaction until the lifetime limit reaped them.
+    var ids: std.ArrayListUnmanaged(session.Id) = .empty;
+    for (msg.body.get("endSessions").?.array) |entry| {
+        const bin = (bson.get_pair(entry.doc, "id") orelse continue).binary;
+        if (bin.data.len != @sizeOf(session.Id)) continue;
+        try ids.append(reply.arena_alloc(), scoped_session_id(ctx, bin.data[0..@sizeOf(session.Id)].*));
+    }
+    if (ids.items.len > 0) _ = ctx.engine.sessions.abort_transactions(ctx.io, ids.items);
+}
+
+/// `killAllSessions`: abort every open transaction. The unified test runner
+/// sends it before each case on a replica set, so one case's abandoned
+/// transaction cannot hold documents against the next.
+fn cmd_kill_all_sessions(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    switch (msg.body.get("killAllSessions").?) {
+        .array => {},
+        else => |v| return wrong_type_dynamic(reply, "killAllSessions.killAllSessions", v, "array"),
+    }
+    _ = ctx.engine.sessions.abort_transactions(ctx.io, null);
+    try reply.put_ok();
 }
 
 /// `refreshSessions` keeps a session alive past its idle timeout. There is no
@@ -5041,6 +5770,7 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         else => return bad_value(reply, "indexes must be an array"),
     };
 
+    const quorum = try judge_commit_quorum(ctx, msg, reply) orelse return;
     const existed = ctx.engine.get_collection(db_name, coll_name) != null;
     if (ctx.txn) |claim| {
         // **Only on a namespace this transaction itself brings into being.**
@@ -5071,7 +5801,7 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         try reply.put("numIndexesBefore", .{ .int32 = 1 });
         try reply.put("numIndexesAfter", .{ .int32 = num });
         try reply.put("createdCollectionAutomatically", .{ .bool = true });
-        try reply.put("commitQuorum", .{ .string = "votingMembers" });
+        try reply.put("commitQuorum", quorum);
         return reply.put_ok();
     }
     const coll = try ctx.engine.get_or_create_collection(db_name, coll_name);
@@ -5219,8 +5949,64 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     //
     // `votingMembers` is the default and, on a set of one, is also the truth:
     // the one voting member agreed by building it. Measured.
-    if (ctx.repl_set != null) try reply.put("commitQuorum", .{ .string = "votingMembers" });
+    if (ctx.repl_set != null) try reply.put("commitQuorum", quorum);
     try reply.put_ok();
+}
+
+/// `commitQuorum`: `"votingMembers"` (the default), `"majority"` or a count.
+/// Answers the value the reply echoes, or null on a refusal already written.
+/// On a member it also sets what `cluster_wait` waits for: the build is one
+/// journaled outcome, and the command answers once that many members hold it
+/// -- mongod's semantics from the client's side, without its two-phase build.
+fn judge_commit_quorum(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !?bson.Value {
+    const members: i64 = if (ctx.node) |node| node.member_count() else 1;
+    const given = msg.body.get("commitQuorum") orelse bson.Value{ .string = "votingMembers" };
+    var concern: repl_node.Node.WriteConcern = .{};
+    switch (given) {
+        .string => |mode| if (std.mem.eql(u8, mode, "majority")) {
+            concern.majority = true;
+        } else if (std.mem.eql(u8, mode, "votingMembers")) {
+            concern.w = @intCast(members);
+        } else {
+            const text = try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                "No write concern mode named '{s}' found in replica set configuration",
+                .{mode},
+            );
+            try reply.put_error(@backingInt(ErrorCode.unknown_repl_write_concern), "UnknownReplWriteConcern", text);
+            return null;
+        },
+        .int32, .int64, .double => {
+            const n: i64 = switch (given) {
+                .int32 => |v| v,
+                .int64 => |v| v,
+                .double => |v| if (v >= 0 and v < 100) @intFromFloat(v) else -1,
+                else => unreachable,
+            };
+            if (n < 0) {
+                try bad_value(reply, "commitQuorum must be a non-negative number, 'majority' or 'votingMembers'");
+                return null;
+            }
+            if (n > members) {
+                try reply.put_error(
+                    @backingInt(ErrorCode.unsatisfiable_write_concern),
+                    "UnsatisfiableCommitQuorum",
+                    "Not enough data-bearing voting nodes to satisfy the commit quorum",
+                );
+                return null;
+            }
+            concern.w = @intCast(n);
+        },
+        else => {
+            try wrong_type(reply, "createIndexes.commitQuorum", given, "string or number");
+            return null;
+        },
+    }
+    if (ctx.node != null and (concern.majority or concern.w > 1)) {
+        concern.timeout_ms = if (ctx.deadline_ms) |d| @max(1, d - std.Io.Timestamp.now(ctx.io, .real).toMilliseconds()) else 0;
+        ctx.commit_quorum = concern;
+    }
+    return given;
 }
 
 fn cmd_list_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
@@ -5764,7 +6550,10 @@ fn find_feed(
     // *plus* this transaction's own unapplied writes, and a resumable walk over
     // index offsets has nowhere to put a document that is not in the index yet.
     // So it materializes, which is the same arm a sort no index provides takes.
-    if (coll != null and ctx.txn == null) {
+    // Nor can a snapshot read (`snapshot`, or `majority` behind the commit
+    // point): the walk follows the index as it is now, and only the collected
+    // arm resolves each document to the version its snapshot sees.
+    if (coll != null and ctx.txn == null and ctx.read_snapshot == null) {
         const c = coll.?;
         if (stream_shape(c, plan, req.sort_keys)) |st| {
             var feed = Feed{ .source = .{ .stream = st }, .remaining_limit = remaining };

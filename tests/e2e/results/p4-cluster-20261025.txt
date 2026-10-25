@@ -1,0 +1,171 @@
+P4 replica sets of MultiforaDB members: consensus, transfer, rollback, driver surface
+Date: 2026-10-25. Parent: 1e0d3233e71a4f4e7b96513a88184f50de467f01 (uncommitted work on top).
+Scope: MultiforaDB members only. Design and deviations: docs/P4_CLUSTER_DESIGN_REVIEW.md.
+
+Machine: 12 cpus, Linux 7.2.8, one NVMe filesystem shared by all members (loopback).
+Toolchain: Zig 0.17.0 (mise); node 26.8.2; mongodb driver 7.x (tests/e2e lockfile).
+Reference: mongod 8.0.4 (fastdl ubuntu2204 build), three members, enableTestCommands,
+  electionTimeoutMillis 2000, heartbeatIntervalMillis 200; same runner and driver.
+
+Unit tests (zig build test, ReleaseFast and ReleaseSafe): 443 pass / 1 skip / 0 fail each.
+  New: replica set config parse/refusals, loopback host equivalence, vote freshness,
+  quorum index, fail point modes and failCommand matching, member meta, peer proofs,
+  $regex with a BSON regex operand.
+
+tests/e2e/cluster.js (14 sections, each on its own three-member set unless noted):
+-- uninitialized member
+  ok   hello before initiate is neither primary nor secondary
+  ok   replSetGetStatus is NotYetInitialized (94)
+  ok   a write is NotWritablePrimary (10107)
+  ok   a config naming another set is InvalidReplicaSetConfig (93)
+  ok   a config not naming this member is refused
+  ok   an internal command without the cluster key is Unauthorized (13)
+  ok   replSetInitiate with no config makes a set of one
+  ok   a second initiate is AlreadyInitialized (23)
+-- replication and topology
+  ok   member 0 hello names the set, its hosts, itself and the primary
+  ok   member 0 reports its own role
+  ok   the primary reports a pv1 electionId
+  ok   member 1 hello names the set, its hosts, itself and the primary
+  ok   member 1 reports its own role
+  ok   member 2 hello names the set, its hosts, itself and the primary
+  ok   member 2 reports its own role
+  ok   secondary 1 holds every replicated write
+  ok   secondary 1 holds the index
+  ok   secondary 1 applied the drop and the rename
+  ok   secondary 1 refuses a write (10107)
+  ok   secondary 2 holds every replicated write
+  ok   secondary 2 holds the index
+  ok   secondary 2 applied the drop and the rename
+  ok   secondary 2 refuses a write (10107)
+  ok   w: 4 on three members applies the write and answers UnsatisfiableWriteConcern (100)
+-- write concern and majority reads under lag
+  ok   majority with replication stopped times out (64, errInfo.wtimeout) and keeps the write
+  ok   a local read sees the uncommitted writes
+  ok   a majority read sees only the commit point
+  ok   once replication resumes the majority read catches up
+  ok   a linearizable read is served by the primary
+-- index builds wait for their commit quorum
+  ok   a majority build answers once a majority holds it
+  ok   the default votingMembers quorum waits for every member (MaxTimeMSExpired with one held still)
+  ok   a quorum larger than the set is refused before building
+  ok   an unknown quorum mode is refused (79)
+-- failover and retryable writes
+  ok   the retryable findAndModify ran once
+  ok   a new primary is elected (1163 ms)
+  ok   the same statement on the new primary returns its original post-image
+  ok   and does not run again
+  ok   every write lands exactly once across a second failover
+  ok   the killed members rejoin as secondaries
+-- a primary that loses its majority steps down
+  ok   the isolated primary stops accepting writes (1021 ms)
+  ok   a write to it is NotWritablePrimary
+-- transactions across failover
+  ok   a committed transaction commits again on the new primary
+  ok   both of its collections hold its writes
+  ok   an uncommitted transaction is NoSuchTransaction (251) on the new primary
+  ok   and its write is absent
+-- rollback of a losing branch
+  ok   member 0 holds exactly the winning branch
+  ok   member 0 has no index from the losing branch
+  ok   member 1 holds exactly the winning branch
+  ok   member 1 has no index from the losing branch
+  ok   member 2 holds exactly the winning branch
+  ok   member 2 has no index from the losing branch
+  ok   the old primary logged its rollback
+  ok   a retry whose first attempt was rolled back executes on the new branch
+  ok   the losing member was not re-elected before it rolled back
+-- restart, resync and step down
+  ok   every member killed at once: the set comes back with its data
+  ok   a wiped member resyncs its documents and indexes
+  ok   and the users
+  ok   the stepped-down member reports itself not writable
+  ok   another member becomes primary
+  ok   writes continue through the driver
+-- TTL and change streams
+  ok   a change stream on the primary sees the insert
+  ok   a change stream on a secondary sees the replicated insert
+  ok   the primary expires the document
+  ok   secondary 1 applied the primary's expiry
+  ok   secondary 2 applied the primary's expiry
+-- change streams: committed events, resumed across a failover
+  ok   an event the set has not committed is not shown
+  ok   it is shown once it commits
+  ok   a token from the old primary resumes on the new one at the next event
+-- auth across members
+  ok   an unauthenticated write is Unauthorized (13)
+  ok   the replicated user authenticates on secondary 1 and reads
+  ok   the replicated user authenticates on secondary 2 and reads
+-- checkpoints, large outcomes and a large transaction
+  ok   member 0 holds every document after checkpoints and a full restart
+  ok   member 1 holds every document after checkpoints and a full restart
+  ok   member 2 holds every document after checkpoints and a full restart
+-- a standalone database is never adopted
+  ok   an existing --db file is refused and left untouched
+cluster: 75 pass / 0 fail
+
+Upstream suites on three MultiforaDB members (node tests/spec/run.js --topology replicaset)
+versus three mongod 8.0.4 members (--url, same runner, same driver):
+                                   MultiforaDB              mongod 8.0.4
+  retryable-writes (--no-csot)     109 pass /  1 fail / 32 skip    110 /  1 / 31
+  transactions                     132 pass / 15 fail / 111 skip   132 / 15 / 111
+  change-streams                    23 pass / 21 fail / 45 skip     46 / 20 / 23
+  Failing-case lists: identical for retryable-writes and transactions (diffed).
+  Change-streams: identical except cases gated on a server above 4.4 (this server
+  reports 4.4.0) and StaleShardVersion (gated out on 8.0). Every remaining failure
+  fails the same way on mongod: driver command shapes under CSOT (wtimeout /
+  writeConcern on commit and abort), getMore events consumed by stream
+  establishment, bulkWrite insertedIds after a network error.
+  The same suites against one standalone-mode node: transactions 132/15/111 and
+  change-streams 23/21/45 (they read 70/3 and 22/0 before: the fail-point cases
+  skipped then and now run, with --enable-test-commands on the spawned server).
+
+crud scorecard re-recorded (tests/spec/scorecard.txt): 272 pass / 33 fail / 182 skip
+  (was 267 / 32 / 188). The +5 passes and +1 fail are fail-point cases that used to
+  skip; the one new fail (bulkWrite-errorResponse) fails identically on mongod 8.0.4.
+  The whole crud suite against three members: 272 / 33 / 182, same failing cases.
+Local corpora (single node): aggregate 840/0, positional 69/0, operators 275/0,
+  indexes 78/0, concerns 57/0, admin 58/1 (the deliberate red). On three members the
+  concerns corpus reads 50/7: its seven w > 1 cases were recorded on one node, and
+  w: 2 is satisfiable on three.
+Authorization: 522/522, security 21 + 27/4, persistence 10/10 -- unchanged.
+
+e2e matrix, standalone and against a one-member set in cluster mode (both green):
+  cluster  49/49 checks passed
+  cluster  E2E_OK
+  cluster  2/2 checks passed
+  cluster  E2E2_OK
+  cluster  16/16 checks passed
+  cluster  E2E3_OK
+  cluster  17/17 checks passed
+  cluster  E2E4_OK
+  cluster  1/1 checks passed
+  cluster  CRASH_PHASE_A_OK
+  cluster  3/3 checks passed
+  cluster  E2E2_OK
+  cluster  retryable: 22 pass, 0 fail across 1 file(s)
+  cluster  RETRYABLE_OK
+  standalone also: e2e6 72/72, e2e7 88/88, auth 29/29, limits 65/65, retryable crash OK.
+
+Mutation checks (one invariant broken at a time, the guarding section rerun):
+  majority read served from the commit point        -> red
+  a truncated applied suffix forces a rollback       -> red
+  followers restore retry history                    -> red
+  a write is journaled before it is acknowledged     -> red
+  commit needs a majority                            -> red
+  a primary without a majority steps down            -> red
+  a change stream shows only committed entries       -> red
+
+Write cost (node tests/e2e/cluster-bench.js 3000, same machine, one disk for all):
+  standalone (advertised set of one) sequential  13050 inserts/s   16 clients  24611 inserts/s
+  cluster of 1, w: 1                 sequential   3301 inserts/s   16 clients   1910 inserts/s
+  cluster of 3, w: 1                 sequential    779 inserts/s   16 clients    748 inserts/s
+  cluster of 3, w: majority          sequential    554 inserts/s   16 clients    818 inserts/s
+  What it says: every cluster write takes the single write gate and two fsyncs
+  (journal, then WAL redo) with no group commit, and on one disk the members' fsyncs
+  compete. Concurrency does not help under the gate. Both are recorded in PLAN §6
+  ("One write gate") as the next performance work; the standalone path is unchanged.
+
+Engine bugs found while measuring, fixed with tests:
+  find streaming a whole collection ignored readConcern snapshot (and majority);
+  $regex with a BSON regular-expression operand matched nothing.

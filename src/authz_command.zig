@@ -33,8 +33,9 @@ pub fn allowed(grants: *const authz.Grants, msg: *const wire.Message, name: []co
         return grants.root() or truthy(msg.body.get("$ownOps") orelse .null);
     }
     if (one_of(name, &.{
-        "hostInfo",         "getCmdLineOpts",   "serverStatus", "getParameter", "killOp",
-        "replSetGetStatus", "replSetGetConfig",
+        "hostInfo",         "getCmdLineOpts",     "serverStatus",    "getParameter",    "killOp",
+        "replSetGetStatus", "replSetGetConfig",   "replSetInitiate", "replSetStepDown", "replSetFreeze",
+        "replSetReconfig",  "configureFailPoint", "killAllSessions",
     })) return grants.root();
     if (eql(name, "aggregate")) return aggregate_allowed(grants, msg, database, coll);
     if (eql(name, "renameCollection")) return rename_allowed(grants, msg);

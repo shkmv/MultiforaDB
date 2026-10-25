@@ -27,7 +27,7 @@ pub fn encode(
     if (overlaps(result, payload) or overlaps(result, scratch)) {
         return error.AliasedRedoBuffer;
     }
-    _ = try outcome.open(kind, payload, scratch);
+    if (kind.carries_outcome()) _ = try outcome.open(kind, payload, scratch);
     try validate_anchor(anchor);
     if (!materialization.uuid_valid(generation)) return error.InvalidMaterializationIdentity;
     @memset(result[0..header_len], 0);
@@ -54,7 +54,7 @@ pub fn open(bytes: []const u8, generation: [16]u8, scratch: []u8) !View {
     if (bytes.len - header_len != std.mem.readInt(u32, bytes[56..60], .little)) {
         return error.InvalidRedo;
     }
-    _ = try outcome.open(kind, bytes[header_len..], scratch);
+    if (kind.carries_outcome()) _ = try outcome.open(kind, bytes[header_len..], scratch);
     return .{ .anchor = anchor, .kind = kind, .payload = bytes[header_len..] };
 }
 

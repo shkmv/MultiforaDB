@@ -128,6 +128,13 @@ pub const Clock = struct {
     pub fn restore(self: *Clock, t: Time) void {
         if (t > self.now) self.now = t;
     }
+
+    /// `restore` on a running engine: a follower applying a leader's outcome.
+    pub fn advance(self: *Clock, io: std.Io, t: Time) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (t > self.now) self.now = t;
+    }
 };
 
 // ---------------------------------------------------------------------------

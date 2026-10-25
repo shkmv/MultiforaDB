@@ -64,6 +64,10 @@ pub const default_max_bytes: usize = 4 << 20;
 
 const Entry = struct {
     seq: u64,
+    /// A replica set member's position for this event: the journal entry that
+    /// carried it and its ordinal within that entry (`stamp_of`). Zero on a
+    /// standalone feed, which positions by `seq`.
+    stamp: u64 = 0,
     /// Owned. The namespace is kept beside the event rather than parsed back
     /// out of it, because every reader filters on it and none of them should
     /// have to walk a document to do so.
@@ -141,6 +145,23 @@ pub const Feed = struct {
     /// agree with itself about a window.
     capacity: usize = default_capacity,
     max_bytes: usize = default_max_bytes,
+    /// **A replica set member's feed positions by the journal, not by `seq`**
+    /// (docs/P4_CLUSTER_DESIGN_REVIEW.md §5). Every member publishes the events
+    /// of an entry as it applies it, in journal order, so `(index, ordinal)`
+    /// names the same event on every member and across a failover; a token
+    /// carries it and the cluster's tag instead of a process generation. Only
+    /// entries the set has committed are visible: a stream never shows a write
+    /// a rollback could take back. Null on a standalone feed.
+    cluster_tag: ?u32 = null,
+    /// The journal entry whose events are being published now, and the
+    /// ordinal of the next one; set by the member under its write gate.
+    stamp_index: u64 = 0,
+    stamp_ordinal: u64 = 0,
+    /// The highest entry a reader may see: committed and applied here.
+    visible_index: std.atomic.Value(u64) = .init(0),
+    /// The highest stamp the ring has dropped; a position below it has lost
+    /// history.
+    dropped_stamp: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, generation: u32) Feed {
         return .{ .gpa = gpa, .generation = generation };
@@ -186,7 +207,8 @@ pub const Feed = struct {
         defer self.mutex.unlock(io);
 
         const seq = self.next_seq;
-        const doc = self.build(seq, change) catch return 0;
+        const stamp = if (self.cluster_tag != null) stamp_of(self.stamp_index, self.stamp_ordinal) else 0;
+        const doc = self.build(if (self.cluster_tag != null) stamp else seq, change) catch return 0;
         const db_copy = self.gpa.dupe(u8, change.db) catch {
             self.gpa.free(doc);
             return 0;
@@ -196,7 +218,8 @@ pub const Feed = struct {
             self.gpa.free(db_copy);
             return 0;
         };
-        var entry: Entry = .{ .seq = seq, .db = db_copy, .coll = coll_copy, .bytes = doc };
+        var entry: Entry = .{ .seq = seq, .stamp = stamp, .db = db_copy, .coll = coll_copy, .bytes = doc };
+        if (self.cluster_tag != null) self.stamp_ordinal += 1;
 
         if (self.entries.items.len < self.capacity) {
             self.entries.append(self.gpa, entry) catch {
@@ -208,6 +231,7 @@ pub const Feed = struct {
             // it. That subtraction is the whole of the history window.
             var victim = &self.entries.items[self.head];
             self.bytes -= victim.bytes.len;
+            self.dropped_stamp = @max(self.dropped_stamp, victim.stamp);
             victim.deinit(self.gpa);
             self.entries.items[self.head] = entry;
             self.head = (self.head + 1) % self.capacity;
@@ -226,6 +250,7 @@ pub const Feed = struct {
         while (self.bytes > self.max_bytes and self.entries.items.len > 1) {
             var victim = &self.entries.items[self.head];
             self.bytes -= victim.bytes.len;
+            self.dropped_stamp = @max(self.dropped_stamp, victim.stamp);
             victim.deinit(self.gpa);
             _ = self.entries.orderedRemove(self.head);
             if (self.head >= self.entries.items.len) self.head = 0;
@@ -297,6 +322,7 @@ pub const Feed = struct {
         scope: Scope,
         limit: usize,
     ) ReadError!Batch {
+        if (self.cluster_tag != null) return self.read_clustered(arena, from, scope, limit);
         // `from + 1 < oldest_seq` rather than `<`: a reader positioned exactly
         // at the oldest event's predecessor has lost nothing.
         if (from + 1 < self.oldest_seq and self.entries.items.len > 0) return error.HistoryLost;
@@ -317,12 +343,68 @@ pub const Feed = struct {
         return .{ .docs = docs.items, .next = next, .invalidated = invalidated };
     }
 
-    /// The seq a stream opened *now* starts from: everything already in the
-    /// ring is in the past.
+    /// The member's half of `read_locked`: positions are stamps, and the walk
+    /// stops at the first entry the set has not committed (events are in
+    /// stamp order, so nothing after it is visible either).
+    fn read_clustered(
+        self: *Feed,
+        arena: std.mem.Allocator,
+        from: u64,
+        scope: Scope,
+        limit: usize,
+    ) ReadError!Batch {
+        if (from < self.dropped_stamp) return error.HistoryLost;
+        const visible = self.visible_index.load(.acquire);
+        var docs: std.ArrayListUnmanaged([]const u8) = .empty;
+        var next = from;
+        var invalidated = false;
+        var i: usize = 0;
+        while (i < self.entries.items.len) : (i += 1) {
+            const e = &self.entries.items[(self.head + i) % self.entries.items.len];
+            if (e.stamp <= from) continue;
+            if (e.stamp >> ordinal_bits > visible) break;
+            next = e.stamp;
+            if (!scope.covers(e.db, e.coll)) continue;
+            try docs.append(arena, try arena.dupe(u8, e.bytes));
+            if (std.mem.indexOf(u8, e.bytes, "invalidate") != null) invalidated = true;
+            if (docs.items.len >= limit) break;
+        }
+        return .{ .docs = docs.items, .next = next, .invalidated = invalidated };
+    }
+
+    /// The position a stream opened *now* starts from: everything already in
+    /// the ring is in the past.
     pub fn head_seq(self: *Feed, io: std.Io) u64 {
         self.mutex.lock(io) catch return 0;
         defer self.mutex.unlock(io);
+        if (self.cluster_tag != null) {
+            return stamp_of(self.visible_index.load(.acquire), ordinal_max);
+        }
         return self.next_seq - 1;
+    }
+
+    pub const ordinal_bits = 20;
+    const ordinal_max: u64 = (1 << ordinal_bits) - 1;
+
+    pub fn stamp_of(index: u64, ordinal: u64) u64 {
+        return (index << ordinal_bits) | @min(ordinal, ordinal_max);
+    }
+
+    /// Make this a replica set member's feed (see `cluster_tag`).
+    pub fn set_clustered(self: *Feed, tag: u32) void {
+        self.cluster_tag = tag;
+    }
+
+    /// The journal entry the events published next belong to.
+    pub fn set_stamp(self: *Feed, io: std.Io, index: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.stamp_index = index;
+        self.stamp_ordinal = 0;
+    }
+
+    pub fn set_visible(self: *Feed, index: u64) void {
+        self.visible_index.store(index, .release);
     }
 
     /// Park until an event newer than `from` arrives or the budget runs out.
@@ -351,6 +433,15 @@ pub const Feed = struct {
     fn has_after(self: *Feed, io: std.Io, from: u64) bool {
         self.mutex.lock(io) catch return true;
         defer self.mutex.unlock(io);
+        if (self.cluster_tag != null) {
+            const visible = self.visible_index.load(.acquire);
+            var i: usize = 0;
+            while (i < self.entries.items.len) : (i += 1) {
+                const e = &self.entries.items[(self.head + i) % self.entries.items.len];
+                if (e.stamp > from and e.stamp >> ordinal_bits <= visible) return true;
+            }
+            return false;
+        }
         return self.next_seq > from + 1;
     }
 
@@ -363,13 +454,16 @@ pub const Feed = struct {
     // equality. What it must be is orderable, and recognisable as *ours*.
 
     const token_tag: u8 = 0xC5;
+    /// A replica set member's token: the cluster's tag and a stamp, valid on
+    /// every member of that set.
+    const cluster_token_tag: u8 = 0xC6;
 
     /// `<tag><generation><seq>` in hex. 26 characters, uppercase like mongod's,
     /// so a token is visibly a token in a log.
     pub fn token(self: *const Feed, arena: std.mem.Allocator, seq: u64) ![]u8 {
         var raw: [13]u8 = undefined;
-        raw[0] = token_tag;
-        std.mem.writeInt(u32, raw[1..5], self.generation, .big);
+        raw[0] = if (self.cluster_tag != null) cluster_token_tag else token_tag;
+        std.mem.writeInt(u32, raw[1..5], self.cluster_tag orelse self.generation, .big);
         std.mem.writeInt(u64, raw[5..13], seq, .big);
         const out = try arena.alloc(u8, raw.len * 2);
         _ = std.fmt.bufPrint(out, "{X:0>26}", .{std.mem.readInt(u104, &raw, .big)}) catch {
@@ -390,8 +484,8 @@ pub const Feed = struct {
         while (i < raw.len) : (i += 1) {
             raw[i] = std.fmt.parseInt(u8, data[i * 2 .. i * 2 + 2], 16) catch return null;
         }
-        if (raw[0] != token_tag) return null;
-        if (std.mem.readInt(u32, raw[1..5], .big) != self.generation) return null;
+        if (raw[0] != (if (self.cluster_tag != null) cluster_token_tag else token_tag)) return null;
+        if (std.mem.readInt(u32, raw[1..5], .big) != (self.cluster_tag orelse self.generation)) return null;
         return std.mem.readInt(u64, raw[5..13], .big);
     }
 

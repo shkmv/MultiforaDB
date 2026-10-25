@@ -29,6 +29,12 @@ pub const repl_redo = @import("repl_redo.zig");
 pub const repl_recovery = @import("repl_recovery.zig");
 pub const repl_prepare = @import("repl_prepare.zig");
 pub const repl_apply = @import("repl_apply.zig");
+pub const repl_capture = @import("repl_capture.zig");
+pub const repl_meta = @import("repl_meta.zig");
+pub const repl_peer = @import("repl_peer.zig");
+pub const repl_node = @import("repl_node.zig");
+pub const repl_commands = @import("repl_commands.zig");
+pub const failpoint = @import("failpoint.zig");
 
 test {
     _ = @import("assert.zig");
@@ -59,4 +65,7 @@ test {
     _ = @import("repl_recovery_test.zig");
     _ = @import("repl_redo_test.zig");
     _ = @import("repl_apply_test.zig");
+    _ = @import("repl_meta.zig");
+    _ = @import("repl_node.zig");
+    _ = @import("failpoint.zig");
 }

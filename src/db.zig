@@ -35,6 +35,8 @@ const repl_journal = @import("repl_journal.zig");
 const repl_ledger = @import("repl_ledger.zig");
 const repl_redo = @import("repl_redo.zig");
 const repl_recovery = @import("repl_recovery.zig");
+const repl_capture = @import("repl_capture.zig");
+const repl_outcome = @import("repl_outcome.zig");
 // Always active, including in the default ReleaseFast build -- see assert.zig
 // for why std.debug.assert is the wrong tool for these invariants.
 const assert = @import("assert.zig").assert;
@@ -987,6 +989,19 @@ pub const Engine = struct {
     applied: repl_journal.Anchor = .{},
     recovery_context: ?*repl_recovery.Context = null,
     replication_fenced: bool = false,
+    /// Cluster mode: the leader's outcome for the write command holding
+    /// `cluster_gate`. While armed, `log_append` records resolved operations
+    /// instead of WAL records; the cluster journals them at the command's end.
+    capture: ?*repl_capture.Capture = null,
+    /// Cluster mode: serializes every mutation so the journal is a total order,
+    /// and keeps a checkpoint from describing effects not yet journaled. Taken
+    /// before checkpoint_lock and catalog_lock (docs/P4_CLUSTER_DESIGN_REVIEW.md §3).
+    cluster_gate: std.Io.Mutex = .init,
+    /// Cluster mode: the write sequence at the set's commit point while this
+    /// member holds applied writes the set has not committed, 0 otherwise.
+    /// Version history at and above it is kept, so a `majority` read can be
+    /// served as of the commit point (docs/P4_CLUSTER_DESIGN_REVIEW.md §5).
+    majority_floor: std.atomic.Value(u64) = .init(0),
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what
@@ -1107,6 +1122,18 @@ pub const Engine = struct {
         var recovery = try repl_recovery.Context.init(gpa, ledger, identity, options);
         defer recovery.deinit(gpa);
         return open_internal(gpa, io, path, identity, &recovery);
+    }
+
+    /// A cluster member's open: the caller keeps `recovery` after this returns,
+    /// for the redo records of every outcome the running member journals.
+    pub fn open_cluster(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: materialization.Identity,
+        recovery: *repl_recovery.Context,
+    ) !Engine {
+        return open_internal(gpa, io, path, identity, recovery);
     }
 
     fn open_internal(
@@ -1820,6 +1847,20 @@ pub const Engine = struct {
         self.commit_done.broadcast(self.io);
     }
 
+    /// Cluster mode: append one complete outcome's redo record and make it
+    /// durable. The record carries its own journal anchor, so it is the whole
+    /// of what replay needs to restore the outcome.
+    pub fn append_redo(self: *Engine, bytes: []const u8) !void {
+        {
+            try self.log_lock.lock(self.io);
+            defer self.log_lock.unlock(self.io);
+            const seq = std.math.add(u64, self.seq, 1) catch return error.RedoSequenceExhausted;
+            try self.log.append_redo(bytes, seq);
+            self.seq = seq;
+        }
+        try self.commit();
+    }
+
     /// Log an append (and its seq increment) under the log lock, marking
     /// the append as in flight so a commit leader's seal covers it.
     fn log_append(
@@ -1831,6 +1872,7 @@ pub const Engine = struct {
     ) !void {
         try self.require_mutation_mode();
         if (self.replaying_outcome) return;
+        if (self.capture) |cap| return self.capture_record(cap, kind, db, coll, doc);
         _ = self.pending_appends.fetchAdd(1, .acq_rel);
         defer {
             // The increment above pairs with this decrement on every return
@@ -1888,6 +1930,116 @@ pub const Engine = struct {
         }
     }
 
+    /// One resolved document write for the cluster journal. `old` is the stored
+    /// document an update replaced, for the description a follower's change
+    /// stream reports.
+    fn capture_document(
+        self: *Engine,
+        cap: *repl_capture.Capture,
+        coll: *const Collection,
+        db_name: []const u8,
+        coll_name: []const u8,
+        action: repl_outcome.Action,
+        id_value: bson.Value,
+        post: []const u8,
+        old: ?[]const u8,
+    ) !void {
+        var key: std.ArrayListUnmanaged(u8) = .empty;
+        defer key.deinit(self.gpa);
+        try bson.write_doc(&[_]bson.Pair{.{ .key = "_id", .value = id_value }}, self.gpa, &key);
+        var desc: std.ArrayListUnmanaged(u8) = .empty;
+        defer desc.deinit(self.gpa);
+        if (action == .update) {
+            // A description the diff could not produce is an empty one: the
+            // follower applies the post-image either way.
+            self.build_update_description(old orelse post, post, &desc) catch {
+                desc.clearRetainingCapacity();
+                try self.build_update_description(post, post, &desc);
+            };
+        }
+        try self.capture_operation(cap, .{
+            .action = action,
+            .ns = .{ .db = db_name, .coll = coll_name },
+            .collection_id = coll.uuid orelse return error.InvalidCollectionIdentity,
+            .key = key.items,
+            .post_image = post,
+            .detail = desc.items,
+        });
+    }
+
+    /// Stamp an operation with its own cluster time, as `log_append` stamps a
+    /// WAL record, and hand it to the capture. Takes no lock: the cluster gate
+    /// already serializes every capturing writer.
+    fn capture_operation(
+        self: *Engine,
+        cap: *repl_capture.Capture,
+        operation: repl_outcome.Operation,
+    ) !void {
+        var stamped = operation;
+        stamped.cluster_time = self.clock.tick(self.io, wall_secs(self.io));
+        stamped.wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        try cap.add(stamped);
+    }
+
+    /// The catalog and security records, translated into resolved operations.
+    /// Called at the point `log_append` would have written them, which is
+    /// before each of them is published.
+    fn capture_record(
+        self: *Engine,
+        cap: *repl_capture.Capture,
+        comptime kind: LogKind,
+        db: []const u8,
+        coll: []const u8,
+        doc: []const u8,
+    ) !void {
+        var operation: repl_outcome.Operation = .{ .action = .insert, .ns = .{ .db = db, .coll = coll } };
+        switch (kind) {
+            .upsert, .delete, .session => unreachable,
+            .collection_identity => {
+                operation.action = .create_collection;
+                operation.collection_id = doc[15..31].*;
+                operation.detail = &empty_doc;
+            },
+            .index_create, .index_drop => {
+                operation.action = if (kind == .index_create) .create_index else .drop_index;
+                operation.collection_id = try self.collection_uuid(db, coll);
+                operation.detail = doc;
+                if (kind == .index_create) try repl_recovery.check_index_options(self.gpa, doc);
+            },
+            .drop_collection => {
+                operation.action = .drop_collection;
+                operation.collection_id = try self.collection_uuid(db, coll);
+            },
+            .drop_database => operation.action = .drop_database,
+            .rename => {
+                var arena = std.heap.ArenaAllocator.init(self.gpa);
+                defer arena.deinit();
+                const parsed = try bson.Document.parse(arena.allocator(), doc);
+                operation.action = .rename_collection;
+                operation.collection_id = try self.collection_uuid(db, coll);
+                operation.to = .{
+                    .db = parsed.get("toDb").?.string,
+                    .coll = parsed.get("toColl").?.string,
+                };
+                if (self.get_collection(operation.to.db, operation.to.coll) != null) {
+                    operation.replaced_id = try self.collection_uuid(operation.to.db, operation.to.coll);
+                }
+                return self.capture_operation(cap, operation);
+            },
+            .user => {
+                const dropping = std.mem.eql(u8, doc, &empty_doc);
+                operation.action = if (dropping) .user_drop else .user_upsert;
+                if (!dropping) operation.detail = doc;
+            },
+        }
+        try self.capture_operation(cap, operation);
+    }
+
+    fn collection_uuid(self: *Engine, db: []const u8, coll: []const u8) ![16]u8 {
+        const found = self.get_collection(db, coll) orelse return error.ReplicationCollectionMissing;
+        return found.uuid orelse error.InvalidCollectionIdentity;
+    }
+
     /// Append what a retryable write just recorded, so a reopen still knows it.
     ///
     /// Called with the command's writes already appended and its commit not yet
@@ -1906,6 +2058,7 @@ pub const Engine = struct {
         stmts: []const session.Session.Recorded,
     ) !void {
         assert(stmts.len > 0);
+        if (self.capture) |cap| return cap.record_retry(id, txn, last_use_ms, stmts);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -2182,7 +2335,14 @@ pub const Engine = struct {
 
         // 5. Log (and sync) before anything becomes visible. The append
         //    takes the log lock; durability (fsync) is the command's commit.
-        try self.log_append(.upsert, db_name, coll_name, doc_bytes);
+        //    In cluster mode the resolved write is captured for the journal
+        //    instead, with the verb a follower must apply.
+        if (self.capture) |cap| {
+            const action: repl_outcome.Action = if (prev_off == null)
+                .insert
+            else if (mode == .update) .update else .replace;
+            try self.capture_document(cap, coll, db_name, coll_name, action, id_value, doc_bytes, old_bytes_for_diff);
+        } else try self.log_append(.upsert, db_name, coll_name, doc_bytes);
 
         // 6. Replace drops the old document (and its index entries).
         if (mode != .insert) self.evict_doc(coll, id_enc);
@@ -2202,7 +2362,7 @@ pub const Engine = struct {
         self.release_write_reservations(coll);
         self.note_compact();
         self.note_checkpoint();
-        if (self.replaying_outcome) return .modified;
+        if (self.replaying_outcome and self.restoring) return .modified;
         // Published *after* the write is visible and while the collection lock
         // is still held, so an event can never describe a write a concurrent
         // reader cannot yet see, and two writers cannot interleave their events
@@ -2293,14 +2453,21 @@ pub const Engine = struct {
         var id_doc: std.ArrayListUnmanaged(u8) = .empty;
         defer id_doc.deinit(self.gpa);
         try bson.write_doc(&id_pairs, self.gpa, &id_doc);
-        try self.log_append(.delete, db_name, coll_name, id_doc.items);
+        if (self.capture) |cap| {
+            try self.capture_operation(cap, .{
+                .action = .delete,
+                .ns = .{ .db = db_name, .coll = coll_name },
+                .collection_id = coll.uuid orelse return error.InvalidCollectionIdentity,
+                .key = id_doc.items,
+            });
+        } else try self.log_append(.delete, db_name, coll_name, id_doc.items);
 
         // The delete's event, published before the eviction only in the sense
         // that the document's bytes are still readable here: `id_doc` is
         // exactly the `{_id: ...}` the log record carries, which is also the
         // event's `documentKey`.
         const removed_off = off;
-        if (self.replaying_outcome) {
+        if (self.replaying_outcome and self.restoring) {
             self.evict_doc(coll, id_enc);
             return true;
         }
@@ -2463,7 +2630,7 @@ pub const Engine = struct {
         // snapshot of anything.
         _ = self.cursors.kill_namespace(self.io, from_db, from_coll);
         self.doc_versions.forget_namespace(self.io, from_db, from_coll);
-        if (self.replaying_outcome) return;
+        if (self.replaying_outcome and self.restoring) return;
 
         const ct = self.clock.read(self.io);
         const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
@@ -2550,7 +2717,7 @@ pub const Engine = struct {
         const removed = db.collections.fetchRemove(coll_name) orelse return false;
         self.free_collection(removed.value);
         self.gpa.free(removed.key);
-        if (self.replaying_outcome) return true;
+        if (self.replaying_outcome and self.restoring) return true;
         // **Two events, and the second one closes every stream on this
         // namespace.** `drop` carries an `ns` and no `documentKey`;
         // `invalidate` carries neither. Measured -- nothing about the two
@@ -2830,8 +2997,10 @@ pub const Engine = struct {
 
     // -- internals -----------------------------------------------------------
 
+    /// A redo-mode Engine mutates only by applying a journaled outcome or while
+    /// a cluster write command's capture is armed.
     fn require_mutation_mode(self: *const Engine) !void {
-        if (self.log.redo_enabled and !(self.restoring and self.replaying_outcome)) {
+        if (self.log.redo_enabled and !self.replaying_outcome and self.capture == null) {
             return error.UnjournaledMutation;
         }
     }
@@ -2841,7 +3010,8 @@ pub const Engine = struct {
         db_name: []const u8,
         coll_name: []const u8,
     ) !*Collection {
-        if (self.log.redo_enabled and !self.restoring and
+        if (self.log.redo_enabled and !self.restoring and !self.replaying_outcome and
+            self.capture == null and
             self.get_collection(db_name, coll_name) == null) return error.UnjournaledMutation;
         const db = self.dbs.getPtr(db_name) orelse {
             // Creating, so the same rule `drop_collection` states: the maps may
@@ -2865,7 +3035,7 @@ pub const Engine = struct {
         new_coll.* = try Collection.init(self.gpa, self.pager, self.layout_epoch_seq);
         errdefer new_coll.id_index.deinit(self.gpa);
         try db.collections.ensureUnusedCapacity(self.gpa, 1);
-        if (self.log.identity != null and !self.restoring) {
+        if (self.log.identity != null and !self.restoring and !self.replaying_outcome) {
             try self.assign_collection_identity(db_name, coll_name, new_coll);
         }
         // No allocation or other fallible work after the identity WAL append.
@@ -2901,7 +3071,7 @@ pub const Engine = struct {
         coll_name: []const u8,
         uuid: [16]u8,
     ) !void {
-        if (!self.restoring or !self.replaying_outcome) return error.RecoveryOnly;
+        if (!self.replaying_outcome) return error.RecoveryOnly;
         if (!materialization.uuid_valid(uuid)) return error.InvalidCollectionIdentity;
         if (self.get_collection(db_name, coll_name) != null) {
             return error.ReplicationCollectionExists;
@@ -4360,7 +4530,10 @@ pub const Engine = struct {
         // history worth forgetting.
         var pinned: std.ArrayListUnmanaged(u64) = .empty;
         defer pinned.deinit(self.gpa);
-        if (self.sessions.oldest_snapshot(self.io)) |horizon| {
+        const floor = self.majority_floor.load(.acquire);
+        const oldest = self.sessions.oldest_snapshot(self.io);
+        const held: ?u64 = if (floor == 0) oldest else if (oldest) |o| @min(o, floor) else floor;
+        if (held) |horizon| {
             self.doc_versions.trim_below(self.io, horizon);
             self.doc_versions.pinned_offsets(self.io, self.gpa, horizon, &pinned) catch {
                 // Could not enumerate what to keep, so keep everything: the
@@ -4418,6 +4591,12 @@ pub const Engine = struct {
     /// compaction has always used. That is the crash-recovery invariant (PLAN
     /// D6) reduced to an ordering.
     pub fn checkpoint(self: *Engine) !void {
+        // A cluster member's memory may hold a leader's captured effects or a
+        // follower's half-applied outcome; neither may reach a catalog whose
+        // applied anchor does not cover it.
+        const gated = self.log.redo_enabled and !self.restoring;
+        if (gated) try self.cluster_gate.lock(self.io);
+        defer if (gated) self.cluster_gate.unlock(self.io);
         try self.checkpoint_lock.lock(self.io);
         defer self.checkpoint_lock.unlock(self.io);
         if (self.replication_fenced) return error.EngineFenced;

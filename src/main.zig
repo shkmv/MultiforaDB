@@ -22,6 +22,20 @@ const usage =
     \\  --db <path>   database file (default multiforadb.log)
     \\  --repl-set <name>       call itself a replica set member (default
     \\                          "multifora"; empty stays a standalone)
+    \\  --key-file <path>
+    \\                be a real replica set member: peers prove this shared key,
+    \\                every write is journaled and replicated, and the set is
+    \\                created with replSetInitiate. Without it the server is a
+    \\                single node that advertises a set of one.
+    \\  --repl-host <host:port>
+    \\                this member's address as the set config names it
+    \\                (default <bind>:<port>)
+    \\  --enable-test-commands
+    \\                accept configureFailPoint (failCommand, stopReplProducer),
+    \\                as mongod's enableTestCommands does. Never in production.
+    \\  --repl-journal-max <bytes>
+    \\                bound on the retained replication journal; suffixes
+    \\                k/m/g (default 64g). At the bound writes are refused.
     \\  --ttl-sweep-secs <n>
     \\                seconds between TTL index sweeps (default 60, 0 disables)
     \\  --cursor-timeout-ms <n>
@@ -188,6 +202,11 @@ const Options = struct {
     /// `--auth`: every connection must prove a user before it may do more than
     /// `ping`, `hello` and `isMaster`.
     auth: bool = false,
+    /// `--key-file`: cluster mode (docs/P4_CLUSTER_DESIGN_REVIEW.md).
+    key_file: ?[]const u8 = null,
+    enable_test_commands: bool = false,
+    repl_host: ?[]const u8 = null,
+    repl_journal_max: u64 = mongo.repl_node.default_journal_bytes_max,
     compact_threshold: u64 = 16 * 1024 * 1024,
     change_stream_events: usize = mongo.feed.default_capacity,
     change_stream_bytes: usize = mongo.feed.default_max_bytes,
@@ -240,15 +259,21 @@ pub fn main(init: std.process.Init) !void {
     defer log.close_file(init.io);
 
     const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
-    var engine = mongo.db.Engine.open(init.gpa, init.io, opts.db_path) catch |err| {
-        open_failed(err, opts.db_path);
-    };
-    defer engine.deinit();
-    engine.compact_threshold = opts.compact_threshold;
-    // The engine builds its registry with the defaults so an embedded caller
-    // needs no configuration; the CLI replaces it when asked for something else.
-    try engine.reconfigure_cursors(opts.max_open_cursors, opts.cursor_timeout_ms);
-    engine.reconfigure_feed(opts.change_stream_events, opts.change_stream_bytes);
+    // Cluster mode opens its Engine itself -- once it has a config, and again
+    // after a rollback -- so it owns this storage; otherwise it is opened here.
+    var engine: mongo.db.Engine = undefined;
+    const node = try open_cluster_member(init, &opts, &engine);
+    defer if (node) |n| n.deinit() else engine.deinit();
+    if (node == null) {
+        engine = mongo.db.Engine.open(init.gpa, init.io, opts.db_path) catch |err| {
+            open_failed(err, opts.db_path);
+        };
+        engine.compact_threshold = opts.compact_threshold;
+        // The engine builds its registry with the defaults so an embedded caller
+        // needs no configuration; the CLI replaces it when asked for something else.
+        try engine.reconfigure_cursors(opts.max_open_cursors, opts.cursor_timeout_ms);
+        engine.reconfigure_feed(opts.change_stream_events, opts.change_stream_bytes);
+    }
     std.log.info("multiforadb v{s}: opened database '{s}' (compact threshold {d})", .{
         mongo.commands.multifora_version,
         opts.db_path,
@@ -268,7 +293,8 @@ pub fn main(init: std.process.Init) !void {
     // combination outright. The remedies are both one step, and the message
     // names them, because an error that only says no on the command install.sh
     // prints is the failure 821407b already fixed once.
-    if (opts.auth and !is_loopback_bind(opts.bind_ip) and engine.users.is_empty(init.io)) {
+    const users_empty = if (node) |n| !n.initialized() else engine.users.is_empty(init.io);
+    if (opts.auth and !is_loopback_bind(opts.bind_ip) and users_empty) {
         std.debug.print(
             "multiforadb: refusing to start: --auth with no users yet and --bind {s}.\n" ++
                 "  The first user may be created without credentials, and that is\n" ++
@@ -339,8 +365,56 @@ pub fn main(init: std.process.Init) !void {
         .handshake_timeout_ms = opts.handshake_timeout_ms,
         .cmd_line = &cmd_line,
         .drain_ms = opts.drain_ms,
+        .node = node,
     };
+    var failpoints = mongo.failpoint.Registry.init(init.gpa);
+    defer failpoints.deinit();
+    if (opts.enable_test_commands) {
+        std.log.warn("test commands are enabled (configureFailPoint); never use this in production", .{});
+        server.failpoints = &failpoints;
+        if (node) |n| n.failpoints = &failpoints;
+    }
     try server.run();
+}
+
+/// `--key-file` makes this process a replica set member; null otherwise.
+fn open_cluster_member(
+    init: std.process.Init,
+    opts: *const Options,
+    engine: *mongo.db.Engine,
+) !?*mongo.repl_node.Node {
+    const key_path = opts.key_file orelse return null;
+    if (opts.repl_set.len == 0) {
+        std.debug.print("multiforadb: --key-file makes a replica set member and needs --repl-set\n", .{});
+        std.process.exit(1);
+    }
+    const key = mongo.repl_meta.load_key(init.io, key_path) catch |err| {
+        std.debug.print("multiforadb: cannot use key file '{s}': {s}\n" ++
+            "  it must hold 6 to 1024 base64 characters\n", .{ key_path, @errorName(err) });
+        std.process.exit(1);
+    };
+    const wildcard = std.mem.eql(u8, opts.bind_ip, "0.0.0.0") or std.mem.eql(u8, opts.bind_ip, "::");
+    if (opts.repl_host == null and wildcard) {
+        std.debug.print("multiforadb: bound to every interface, this member needs --repl-host " ++
+            "naming the address its peers and clients reach it at\n", .{});
+        std.process.exit(1);
+    }
+    const me = opts.repl_host orelse
+        try std.fmt.allocPrint(init.gpa, "{s}:{d}", .{ opts.bind_ip, opts.port });
+    return mongo.repl_node.Node.init(init.gpa, init.io, .{
+        .db_path = opts.db_path,
+        .set_name = opts.repl_set,
+        .key = key,
+        .me = me,
+        .journal_bytes_max = opts.repl_journal_max,
+        .engine_settings = .{
+            .compact_threshold = opts.compact_threshold,
+            .cursor_capacity = opts.max_open_cursors,
+            .cursor_timeout_ms = opts.cursor_timeout_ms,
+            .feed_events = opts.change_stream_events,
+            .feed_bytes = opts.change_stream_bytes,
+        },
+    }, engine) catch |err| open_failed(err, opts.db_path);
 }
 
 /// Null means --help: the caller prints usage and exits.
@@ -431,6 +505,22 @@ fn parse_args(init: std.process.Init) !?Options {
             o.db_path = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--repl-set")) {
             o.repl_set = it.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--enable-test-commands")) {
+            o.enable_test_commands = true;
+        } else if (std.mem.eql(u8, arg, "--key-file")) {
+            o.key_file = it.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--repl-host")) {
+            o.repl_host = it.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, arg, "--repl-journal-max")) {
+            const v = it.next() orelse return error.MissingValue;
+            o.repl_journal_max = parse_size_suffix(v) orelse {
+                std.debug.print("multiforadb: invalid journal bound '{s}'\n", .{v});
+                return error.InvalidJournalBound;
+            };
+            if (o.repl_journal_max < 64 * 1024 * 1024) {
+                std.debug.print("multiforadb: --repl-journal-max must be at least 64m\n", .{});
+                return error.InvalidJournalBound;
+            }
         } else if (std.mem.eql(u8, arg, "--auth")) {
             // No value: the flag's presence is the setting, like mongod's.
             o.auth = true;
