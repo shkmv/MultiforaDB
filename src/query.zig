@@ -1110,8 +1110,15 @@ fn match_operator(
         return (actuals.len > 0) == want;
     }
     if (op == .regex) {
+        // A driver sends `{$regex: /x/i}` as a BSON regular expression, which
+        // carries its own flags; `$options` beside it, when present, wins.
+        var flags = regex_options;
         const pattern = switch (value) {
             .string => |s| s,
+            .regex => |r| blk: {
+                if (flags.len == 0) flags = r.options;
+                break :blk r.pattern;
+            },
             .doc => |pairs| blk: {
                 const pat = bson.get_pair(pairs, "$regex") orelse return false;
                 break :blk switch (pat) {
@@ -1122,7 +1129,7 @@ fn match_operator(
             else => return false,
         };
         for (actuals) |a| {
-            if (a == .string and regex_match(pattern, regex_options, a.string)) return true;
+            if (a == .string and regex_match(pattern, flags, a.string)) return true;
         }
         return false;
     }
@@ -2032,6 +2039,11 @@ test "regex filter" {
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "^X" } }} } }}), &d));
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "sm[i]th$" } }} } }}), &d));
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "th$" } }} } }}), &d));
+    // The same operator with a BSON regular expression operand, which is what
+    // a driver sends for `{$regex: /^al/}`; it matched nothing until this.
+    try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .regex = .{ .pattern = "^Al", .options = "" } } }} } }}), &d));
+    try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .regex = .{ .pattern = "^AL", .options = "i" } } }} } }}), &d));
+    try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .regex = .{ .pattern = "^AL", .options = "" } } }} } }}), &d));
 }
 
 test "regex engine basics" {
