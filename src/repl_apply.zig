@@ -129,6 +129,7 @@ pub const Gate = struct {
         engine.seq = seq;
         engine.committed_seq = seq;
         engine.last_write_seq = seq;
+        engine.feed.continue_after(engine.io, seq);
         engine.applied = anchor;
         return anchor;
     }

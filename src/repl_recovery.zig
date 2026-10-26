@@ -119,6 +119,7 @@ pub const Context = struct {
         }
         assert(engine.applied.position.index == self.durable.index);
         engine.last_write_seq = engine.seq;
+        engine.feed.continue_after(engine.io, engine.seq);
     }
 
     /// Persist one journal entry's redo record, then apply it. Startup recovery

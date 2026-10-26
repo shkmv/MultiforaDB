@@ -334,6 +334,31 @@ async function main() {
     gate.ok(true, 'writes continue through the driver');
   });
 
+  // An Engine opened from its log has counted its writes in the WAL's
+  // sequence; the change feed numbered from 1 again, so the first writes after
+  // a restart were stamped below every snapshot already taken.
+  await section('snapshots after every member restarts', 3, async (cl) => {
+    await cl.initiate();
+    await cl.waitConverged();
+    const c = await cl.client();
+    const col = c.db('t').collection('a');
+    for (let i = 0; i < 20; i++) await col.insertOne({ _id: i, v: 0 }, { writeConcern: { w: 'majority' } });
+    await Promise.all([0, 1, 2].map((i) => cl.kill(i)));
+    await Promise.all([0, 1, 2].map((i) => cl.start(i)));
+    const p = await cl.waitPrimary(30000);
+    await cl.waitConverged(30000);
+    const lsid = newLsid();
+    const t = (doc) => ({ ...doc, lsid, autocommit: false, txnNumber: Long.fromNumber(1) });
+    const first = await cl.raw(p, 't', t({ find: 'a', filter: { _id: 5 }, startTransaction: true, readConcern: { level: 'snapshot' } }));
+    await col.updateOne({ _id: 5 }, { $set: { v: 1 } }, { writeConcern: { w: 'majority' } });
+    await col.insertOne({ _id: 'late' }, { writeConcern: { w: 'majority' } });
+    const again = await cl.raw(p, 't', t({ find: 'a', filter: { _id: { $in: [5, 'late'] } } }));
+    const seen = again.cursor.firstBatch;
+    gate.ok(first.cursor.firstBatch[0].v === 0 && seen.length === 1 && seen[0].v === 0,
+      'a transaction opened after the restart does not see a later update or insert', seen);
+    await cl.raw(p, 'admin', t({ abortTransaction: 1 }));
+  });
+
   await section('TTL and change streams', 3, async (cl) => {
     const p = await cl.initiate();
     await cl.waitConverged();

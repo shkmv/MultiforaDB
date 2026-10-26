@@ -395,6 +395,17 @@ pub const Feed = struct {
         self.cluster_tag = tag;
     }
 
+    /// Number the next event after `seq`. An Engine that opened from its log
+    /// has already counted that many writes into `last_write_seq`, and every
+    /// snapshot and version from then on is compared against the numbers this
+    /// feed hands out; restarting them at 1 would put new writes below old
+    /// snapshots.
+    pub fn continue_after(self: *Feed, io: std.Io, seq: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (seq >= self.next_seq) self.next_seq = seq + 1;
+    }
+
     /// The journal entry the events published next belong to.
     pub fn set_stamp(self: *Feed, io: std.Io, index: u64) void {
         self.mutex.lockUncancelable(io);
