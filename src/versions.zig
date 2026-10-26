@@ -98,7 +98,8 @@ pub const Index = struct {
     /// Record that a write at `seq` replaced whatever was at `was` -- `null` when
     /// the document did not exist. Never fails a write: an index that cannot
     /// grow forgets history, which costs a reader its snapshot and costs the
-    /// writer nothing.
+    /// writer nothing -- and raises the horizon, so the reader is told so
+    /// instead of being shown the present.
     pub fn note(
         self: *Index,
         io: std.Io,
@@ -108,12 +109,12 @@ pub const Index = struct {
         seq: u64,
         was: ?u64,
     ) void {
-        self.mutex.lock(io) catch return;
+        self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const k = self.key(db, coll, id) catch return;
+        const k = self.key(db, coll, id) catch return self.forget(seq);
         const got = self.map.getOrPut(self.gpa, k) catch {
             self.gpa.free(k);
-            return;
+            return self.forget(seq);
         };
         if (got.found_existing) {
             self.gpa.free(k);
@@ -130,7 +131,7 @@ pub const Index = struct {
             }
             got.value_ptr.* = .empty;
         }
-        got.value_ptr.append(self.gpa, .{ .seq = seq, .off = was }) catch return;
+        got.value_ptr.append(self.gpa, .{ .seq = seq, .off = was }) catch return self.forget(seq);
         if (got.value_ptr.items.len > max_chain) {
             // The oldest superseded version goes, and the horizon rises with it:
             // a snapshot below the version we just forgot can no longer be
@@ -138,6 +139,12 @@ pub const Index = struct {
             const dropped = got.value_ptr.orderedRemove(0);
             if (dropped.seq > self.horizon) self.horizon = dropped.seq;
         }
+    }
+
+    /// A version that could not be recorded: no snapshot below its write may be
+    /// served, since it would read the present where the past belonged.
+    fn forget(self: *Index, seq: u64) void {
+        if (seq > self.horizon) self.horizon = seq;
     }
 
     /// Forget a document's history entirely -- its namespace is gone.
@@ -305,4 +312,21 @@ test "a chain longer than the bound raises the horizon rather than growing" {
     try std.testing.expectEqual(Resolved.too_old, idx.as_of(io, "d", "c", "id1", 1));
     // A snapshot inside what is retained still resolves.
     try std.testing.expect(idx.as_of(io, "d", "c", "id1", max_chain + 2) != .too_old);
+}
+
+test "a version that cannot be allocated raises the horizon instead of vanishing" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    for (0..3) |fail_at| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_at });
+        var idx = Index.init(failing.allocator());
+        defer idx.deinit();
+        idx.note(io, "d", "c", "id1", 9, 100);
+        try std.testing.expect(failing.has_induced_failure);
+        // The write at 9 replaced offset 100; a snapshot at 8 must not read the
+        // present, and is refused instead.
+        try std.testing.expectEqual(Resolved.too_old, idx.as_of(io, "d", "c", "id1", 8));
+        try std.testing.expectEqual(Resolved.current, idx.as_of(io, "d", "c", "id1", 9));
+    }
 }
