@@ -215,3 +215,105 @@ per-entry halves of startup recovery that a running member reuses.
 - `w: 2` is satisfiable on a three-member set, so the `tests/spec/concerns`
   corpus -- recorded on a one-node set -- answers seven of its cases differently
   there, as mongod would.
+
+## 8. One apply path for members (2026-10-25)
+
+Recovery review §9 built a serialized apply (`repl_prepare.Plan`,
+`repl_apply.Gate`) that prepares every effect of an outcome before anything is
+persisted and then publishes infallibly. It landed in parallel with this review,
+so a member applied entries through `repl_recovery`'s per-entry redo instead:
+redo record first, then the ordinary Engine write methods, which can fail part
+way through. Any failure, including a full disk, made the member rebuild its
+Engine from the whole journal, and on a full disk the rebuild failed too and the
+process exited.
+
+**What changed.** Asked which half to reconcile, the human chose the members'
+apply and left the leader's write path alone; and entries carrying catalog or
+security actions on the redo path, with one explicit rule for choosing.
+
+- A follower's applier, and a new leader draining its received entries before
+  opening its term, apply an entry through `Gate.apply_durable` when every
+  operation in it is a document action (`repl_prepare.supports`). The entry is
+  already durable in the member's journal; `apply_durable` takes the Engine
+  write lock, the checkpoint lock, the catalog exclusively and the session table
+  (all under the cluster gate the applier holds), prepares the Plan, reserves the
+  redo record's buffers, appends and fsyncs the redo record, and publishes.
+- Publication now includes what an Engine write publishes besides data: one
+  change event per operation, in operation order and carrying the operation's own
+  cluster time and update description (computed during preparation from the
+  image before it), then one prior version per changed document under its first
+  event's sequence. Both histories drop rather than fail when they cannot
+  allocate, as they do for an Engine write, so publication still cannot fail part
+  way; it is no longer allocation-free, which `append_apply` (the library API,
+  without events or versions) still is.
+- Sessions other clients hold no longer block the apply. Only the history row
+  matters: `prepare_restore` refuses it while it is checked out or holds an open
+  transaction.
+- An error before the redo record changes nothing, so the applier classifies it.
+  Exhaustion (`OutOfMemory`, `NoSpaceLeft`, `TooManySessions`) and a held history
+  row (`SessionBusy`) **defer** the entry: the applier waits 250 ms and tries the
+  same entry again, logging once every ten seconds. On `SessionBusy` it also
+  aborts transactions left open on the member, which cannot commit on a member
+  that is not the primary; mongod aborts them at the step-down. Every other error
+  -- a document that exists or is missing, a duplicate key, a collection identity
+  that differs, stale history -- means memory and journal disagree, and the
+  member rebuilds as before. A failed redo record fences the Engine and the
+  process exits; reopening applies the entry once, from the journal.
+- Entries with catalog or security actions (collection create/drop/rename, index
+  create/drop, `dropDatabase`, users) keep the redo path under the catalog held
+  exclusively, and a failure there still rebuilds. A first insert into a new
+  collection carries an implicit `create_collection` and goes that way too; in
+  steady state these entries are rare.
+- Startup recovery keeps the redo path: its Engine is private until the whole
+  journal prefix is applied, so a failure there fails the open, not a reader.
+- The leader keeps capturing its own writes as they run (§3). Its visibility
+  before the journal fsync is the visibility mongod gives a `local` read before
+  the journal flush; acknowledgment still waits for both fsyncs.
+
+**A P4 bug found on the way.** An Engine opened from its log set
+`last_write_seq` to the WAL sequence, while the change feed, whose sequence
+`last_write_seq` follows from then on, numbered from 1 again. After a member
+restarted, the first writes were stamped below every snapshot already taken: a
+transaction opened after a restart saw a later update and a later insert, and a
+`majority` read served from a commit point recorded before the restart could see
+past it. `Feed.continue_after` now starts the feed after the recovered sequence,
+both at the end of recovery and after `append_apply`.
+A prior version the index could not allocate had the same shape on a smaller
+scale: it vanished, and a snapshot from before the write read the present. It now
+raises the version horizon, so that snapshot is refused as too old.
+
+**Gates.**
+
+- Unit (`src/repl_apply_test.zig`, `src/versions.zig`), Fast and Safe: received
+  entries apply in order with one change event per operation and the prior
+  versions a snapshot needs; another client's session does not block and a held
+  history row defers without a change; every allocation failure during
+  preparation leaves WAL, data, sessions, feed and reservations untouched and the
+  same entry then applies; a failed redo fsync fences and reopening applies the
+  entry once; a version that cannot be allocated raises the horizon.
+- `tests/e2e/cluster.js`, now 81 checks over seventeen sections. Three are new:
+  a transaction opened after every member restarted does not see a later update
+  or insert; change streams on a secondary match the primary's event for event --
+  resume tokens, update descriptions and full documents -- for an insert, an
+  update, a replacement and a delete in a collection that already exists; and a
+  member whose apply meets a full disk (`mfPreparedApplyNoSpace`, a test-only fail
+  point) logs the deferral, applies the entry once the shortage passes, and does
+  not rebuild.
+- Mutation checks, each red in isolation: a shortage classified as divergence
+  (e2e); no change events or versions published (unit, and the secondary stream
+  section); no versions published (unit); a member's apply refusing other
+  sessions again (unit); every entry sent down the redo path (e2e); the feed
+  restarting at 1 after recovery (unit and e2e); a version allocation failure
+  dropped without the horizon (unit).
+- Unchanged: the upstream suites on three members (retryable-writes 109 / 1,
+  transactions 132 / 15, change-streams 23 / 21), the single-node suites and
+  corpora, both e2e matrices and `diskfull.js` 16 / 16. Write cost on the same
+  machine is within noise of §7: 784/s (w: 1) and 564/s (majority) sequential on
+  three members, 3,232/s on one. Evidence:
+  `tests/e2e/results/p4-member-apply-20261026.txt`.
+
+**Left as found.** A member that takes no client commands takes no checkpoint:
+its monitor checkpoints only while it is the primary, and a secondary takes the
+checkpoint its applier armed in the epilogue of its next command. Every
+deployment that monitors its members sends them commands, and the e2e harness
+cannot tell the two triggers apart, so it is recorded rather than changed.

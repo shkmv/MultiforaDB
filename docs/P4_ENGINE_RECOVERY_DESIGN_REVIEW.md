@@ -387,8 +387,11 @@ Publication does no parsing, allocation, uniqueness decisions or fallible I/O.
 `Gate.read_lock` holds the Engine shared RW lock, shared catalog lock and session
 mutex across a multi-namespace/history read. The concurrent gate pauses a writer
 after WAL fsync and proves a reader cannot observe the intermediate state. Raw
-unlocked low-level getters still require caller synchronization. No server path
-uses this API yet.
+unlocked low-level getters still require caller synchronization. Since
+2026-10-25 a replica set member applies entries of document actions through
+`Gate.apply_durable`, a variant for an entry already in the member's journal that
+also publishes change events and prior versions; `P4_CLUSTER_DESIGN_REVIEW.md` §8
+describes it.
 
 An append/sync error fences the Engine before releasing the barrier. Normal lock
 entry points and checkpoint reject a fenced handle. Its old in-memory A/data remain

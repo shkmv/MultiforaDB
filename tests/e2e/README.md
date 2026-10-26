@@ -76,7 +76,8 @@ driven through the driver and through raw OP_MSG where the driver would rewrite
 a session's `lsid` or `txnNumber`. Each section stands up its own set with
 `--enable-test-commands`, so `stopReplProducer` can hold a secondary's journal
 still -- a stopped process still buffers TCP, so SIGSTOP alone does not lose a
-write the way a partition does:
+write the way a partition does -- and `mfPreparedApplyNoSpace` can make a member's
+apply meet a full disk, which it must outlast without rebuilding:
 
 ```sh
 node tests/e2e/cluster.js            # every section, needs no running server

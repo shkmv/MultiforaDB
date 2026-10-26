@@ -54,8 +54,22 @@ features this engine does not implement, and `buildInfo` answers it.
 - `endSessions` now aborts the ended sessions' open transactions, whose buffered
   writes otherwise held their documents against other transactions.
 - `createUser`, `updateUser` and `dropUser` accept a `writeConcern`, as mongod's do.
+- A replica set member that restarted numbered its first new writes below the
+  snapshots it had already handed out: the change feed counted from 1 again while
+  the Engine's write sequence had resumed from its log. A transaction opened after
+  the restart saw later updates and inserts. The feed now continues after the
+  recovered sequence.
+- A prior document version that could not be allocated vanished silently, so a
+  snapshot from before that write read the present. It now raises the version
+  horizon and the snapshot is refused as too old.
 
 ### Changed
+- A replica set member applies entries of document writes through the prepared
+  path (`repl_apply.Gate.apply_durable`): every effect, change event and prior
+  version is prepared before the redo record is written, and publication cannot
+  fail part way. A shortage of disk or memory now defers the entry and retries it
+  instead of rebuilding the member from its journal. Entries with catalog or user
+  changes, startup recovery and the primary's own writes keep their paths.
 - A collection's first slab extent is 256 KiB, not 8 MiB, and each next one is about
   as large as the slab it already has, up to 8 MiB. Backing pages with disk blocks
   made the unwritten end of every extent cost real disk: 40 collections holding

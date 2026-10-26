@@ -857,8 +857,9 @@ compaction exists. Measuring it found two engine bugs older than P4: a `find`
 that streamed a whole collection ignored a `readConcern: snapshot`, and `$regex`
 with a BSON regular expression operand matched nothing. Both are fixed.
 Evidence: `tests/e2e/results/p4-cluster-20261025.txt`.
-The serialized live-apply API above (2026-10-15) was built in parallel and is
-not used by a member; §6 records reconciling the two.
+The serialized live-apply API above (2026-10-15) was built in parallel; since the
+same day a member applies entries of document actions through it (design review
+§8), and §6 records what still goes through redo.
 
 **Sequencing, and the argument for it.** P1 before P2, because authorization
 over a clear channel protects nothing an attacker on the path cannot take
@@ -3859,13 +3860,19 @@ has the reasoning.
   token after every member restarted, answers ChangeStreamHistoryLost (286). The
   retained journal holds what a durable window needs; reading events back out of
   it is the design candidate.
-- **Two apply paths.** A member applies a leader's entry through
-  `repl_recovery`'s per-entry redo, and the leader publishes a write before it
-  journals it. The serialized live-apply API (`src/repl_prepare.zig`,
-  `src/repl_apply.zig`, 2026-10-15) was built in parallel: it prepares every effect
-  before the journal fsync and publishes infallibly after it, which is the shape that
-  removes "publishes before it journals". Reconciling the two is the next step: route
-  the follower's apply, and then the leader's, through the prepared path once it
-  covers catalog actions and MVCC/feed publication.
+- **What still applies through redo.** Since 2026-10-25 a member applies entries of
+  document actions through the prepared path (`Gate.apply_durable`, design review
+  §8): everything is prepared before the redo record, a shortage defers the entry
+  instead of rebuilding, and publication cannot fail part way. Three things stay
+  outside it, by the human's choice: entries with catalog or security actions
+  (they redo under the exclusive catalog, and a failure rebuilds), startup
+  recovery (a private Engine), and the leader's own writes, which are captured as
+  they run and visible before the journal fsync, as a mongod `local` read is.
+  Preparing catalog actions (an index built privately and swapped in) and running
+  a leader's command into an overlay are each their own design.
+- **History that cannot be allocated.** A change event or a prior version the
+  Engine cannot allocate is dropped so the write does not fail. A dropped version
+  raises the version horizon (a snapshot below it is told it is too old); a dropped
+  event is still silent to a stream reading past it.
 - **The streaming `hello`.** `topologyVersion` stays absent, so drivers poll; a
   failover is noticed at the next poll or at the first state-change code.

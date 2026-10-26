@@ -1,0 +1,159 @@
+P4: a member applies document entries through the prepared path (Gate.apply_durable)
+Date: 2026-10-26. Parent: 994550f0182f773bafdf961a54909e5b9a289e6b (uncommitted work on top).
+Design: docs/P4_CLUSTER_DESIGN_REVIEW.md §8.
+
+Machine: 12 cpus, Linux 7.2.8, one NVMe filesystem shared by all members (loopback).
+Toolchain: Zig 0.17.0 (mise); node v26.8.2; mongodb driver from tests/e2e lockfile.
+
+Unit tests (zig build test, ReleaseFast and ReleaseSafe): pass, exit 0 each.
+  New: four durable-apply tests (src/repl_apply_test.zig), one version-horizon test (src/versions.zig).
+
+tests/e2e/cluster.js (17 sections):
+-- uninitialized member
+  ok   hello before initiate is neither primary nor secondary
+  ok   replSetGetStatus is NotYetInitialized (94)
+  ok   a write is NotWritablePrimary (10107)
+  ok   a config naming another set is InvalidReplicaSetConfig (93)
+  ok   a config not naming this member is refused
+  ok   an internal command without the cluster key is Unauthorized (13)
+  ok   replSetInitiate with no config makes a set of one
+  ok   a second initiate is AlreadyInitialized (23)
+-- replication and topology
+  ok   member 0 hello names the set, its hosts, itself and the primary
+  ok   member 0 reports its own role
+  ok   the primary reports a pv1 electionId
+  ok   member 1 hello names the set, its hosts, itself and the primary
+  ok   member 1 reports its own role
+  ok   member 2 hello names the set, its hosts, itself and the primary
+  ok   member 2 reports its own role
+  ok   secondary 1 holds every replicated write
+  ok   secondary 1 holds the index
+  ok   secondary 1 applied the drop and the rename
+  ok   secondary 1 refuses a write (10107)
+  ok   secondary 2 holds every replicated write
+  ok   secondary 2 holds the index
+  ok   secondary 2 applied the drop and the rename
+  ok   secondary 2 refuses a write (10107)
+  ok   w: 4 on three members applies the write and answers UnsatisfiableWriteConcern (100)
+-- write concern and majority reads under lag
+  ok   majority with replication stopped times out (64, errInfo.wtimeout) and keeps the write
+  ok   a local read sees the uncommitted writes
+  ok   a majority read sees only the commit point
+  ok   once replication resumes the majority read catches up
+  ok   a linearizable read is served by the primary
+-- index builds wait for their commit quorum
+  ok   a majority build answers once a majority holds it
+  ok   the default votingMembers quorum waits for every member (MaxTimeMSExpired with one held still)
+  ok   a quorum larger than the set is refused before building
+  ok   an unknown quorum mode is refused (79)
+-- failover and retryable writes
+  ok   the retryable findAndModify ran once
+  ok   a new primary is elected (1161 ms)
+  ok   the same statement on the new primary returns its original post-image
+  ok   and does not run again
+  ok   every write lands exactly once across a second failover
+  ok   the killed members rejoin as secondaries
+-- a primary that loses its majority steps down
+  ok   the isolated primary stops accepting writes (1020 ms)
+  ok   a write to it is NotWritablePrimary
+-- transactions across failover
+  ok   a committed transaction commits again on the new primary
+  ok   both of its collections hold its writes
+  ok   an uncommitted transaction is NoSuchTransaction (251) on the new primary
+  ok   and its write is absent
+-- rollback of a losing branch
+  ok   member 0 holds exactly the winning branch
+  ok   member 0 has no index from the losing branch
+  ok   member 1 holds exactly the winning branch
+  ok   member 1 has no index from the losing branch
+  ok   member 2 holds exactly the winning branch
+  ok   member 2 has no index from the losing branch
+  ok   the old primary logged its rollback
+  ok   a retry whose first attempt was rolled back executes on the new branch
+  ok   the losing member was not re-elected before it rolled back
+-- restart, resync and step down
+  ok   every member killed at once: the set comes back with its data
+  ok   a wiped member resyncs its documents and indexes
+  ok   and the users
+  ok   the stepped-down member reports itself not writable
+  ok   another member becomes primary
+  ok   writes continue through the driver
+-- snapshots after every member restarts
+  ok   a transaction opened after the restart does not see a later update or insert
+-- a member short of space defers its apply instead of rebuilding
+  ok   the member applies the entry once the shortage passes
+  ok   it logged the deferral
+  ok   and did not rebuild its Engine
+-- TTL and change streams
+  ok   a change stream on the primary sees the insert
+  ok   a change stream on a secondary sees the replicated insert
+  ok   the primary expires the document
+  ok   secondary 1 applied the primary's expiry
+  ok   secondary 2 applied the primary's expiry
+-- change streams on a secondary match the primary event for event
+  ok   insert, update, replace and delete reach the secondary with the same tokens and descriptions
+  ok   the update carries its description
+-- change streams: committed events, resumed across a failover
+  ok   an event the set has not committed is not shown
+  ok   it is shown once it commits
+  ok   a token from the old primary resumes on the new one at the next event
+-- auth across members
+  ok   an unauthenticated write is Unauthorized (13)
+  ok   the replicated user authenticates on secondary 1 and reads
+  ok   the replicated user authenticates on secondary 2 and reads
+-- checkpoints, large outcomes and a large transaction
+  ok   member 0 holds every document after checkpoints and a full restart
+  ok   member 1 holds every document after checkpoints and a full restart
+  ok   member 2 holds every document after checkpoints and a full restart
+-- a standalone database is never adopted
+  ok   an existing --db file is refused and left untouched
+cluster: 81 pass / 0 fail
+
+Upstream on three members, then single node (tests/spec/run.js):
+  retryable-writes --no-csot  crud+aggregate: 109 pass, 1 fail, 32 skip across 35/35 files (0 files errored)
+  transactions                crud+aggregate: 132 pass, 15 fail, 111 skip across 44/44 files (0 files errored)
+  change-streams              crud+aggregate: 23 pass, 21 fail, 45 skip across 9/9 files (0 files errored)
+  crud scorecard (single)     crud+aggregate: 272 pass, 33 fail, 182 skip across 175/175 files (0 files errored)
+  transactions (single)       crud+aggregate: 132 pass, 15 fail, 111 skip across 44/44 files (0 files errored)
+  change-streams (single)     crud+aggregate: 23 pass, 21 fail, 45 skip across 9/9 files (0 files errored)
+  corpus aggregate: crud+aggregate: 840 pass, 0 fail, 0 skip across 9/9 files (0 files errored)
+  corpus positional: crud+aggregate: 69 pass, 0 fail, 0 skip across 3/3 files (0 files errored)
+  corpus operators: crud+aggregate: 275 pass, 0 fail, 0 skip across 13/13 files (0 files errored)
+  corpus indexes: crud+aggregate: 78 pass, 0 fail, 0 skip across 4/4 files (0 files errored)
+  corpus concerns: crud+aggregate: 57 pass, 0 fail, 0 skip across 3/3 files (0 files errored)
+  corpus admin: crud+aggregate: 58 pass, 1 fail, 0 skip across 4/4 files (0 files errored)
+
+E2E matrix, standalone and against a one-member set: every suite OK (see AGENTS.md list).
+diskfull.js: 16/16 checks passed
+
+Mutation checks (one at a time, restored after each):
+  mutation 0 [a resource shortage defers instead of rebuilding] e2e -> RED (caught)
+        FAIL it logged the deferral
+        FAIL and did not rebuild its Engine
+  mutation 1 [an applied entry publishes change events and versions] unit -> RED (caught)
+      FAIL (TestExpectedEqual)
+      FAIL (TestExpectedEqual)
+      error: the following test command failed with exit code 1:
+  mutation 1 [an applied entry publishes change events and versions] e2e -> GREEN (NOT caught)  <- against the existing change-stream sections, whose secondary events come in entries with an implicit create (redo path); the section below was added for it
+  mutation 2 [an applied entry publishes prior versions] unit -> RED (caught)
+      FAIL (TestExpectedEqual)
+      error: the following test command failed with exit code 1:
+  mutation 3 [a member's apply tolerates other clients' sessions] unit -> RED (caught)
+      3/5 repl_apply_test.test.durable apply: another client's session does not block, a held history row defers...FAIL (ActiveSessionsUnsupported)
+      error: the following test command failed with exit code 1:
+  mutation 4 [document entries take the prepared path] e2e -> RED (caught)
+        FAIL it logged the deferral
+  mutation 5 [the feed continues after the recovered sequence] unit -> RED (caught)
+      FAIL (TestExpectedEqual)
+      error: the following test command failed with exit code 1:
+  mutation 5 [the feed continues after the recovered sequence] e2e -> RED (caught)
+        FAIL a transaction opened after the restart does not see a later update or insert -- [{"_id":5,"v":1},{"_id":"late"}]
+  rerun of mutation 1 against 'change streams on a secondary match the primary event for event': RED (caught; the secondary stream never delivers)
+  version allocation failure dropped without raising the horizon: unit RED (caught)
+
+Write cost (node tests/e2e/cluster-bench.js 3000):
+  # 3000 documents per run, 12 cpus, linux 7.2.8-9-omarchy
+  standalone (advertised set of one) sequential  12320 inserts/s   16 clients  23927 inserts/s
+  cluster of 1, w: 1                 sequential   3232 inserts/s   16 clients   1992 inserts/s
+  cluster of 3, w: 1                 sequential    784 inserts/s   16 clients    781 inserts/s
+  cluster of 3, w: majority          sequential    564 inserts/s   16 clients    816 inserts/s
