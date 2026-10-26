@@ -359,6 +359,24 @@ async function main() {
     await cl.raw(p, 'admin', t({ abortTransaction: 1 }));
   });
 
+  await section('a member short of space defers its apply instead of rebuilding', 3, async (cl) => {
+    const p = await cl.initiate();
+    await cl.waitConverged();
+    const c = await cl.client();
+    const col = c.db('t').collection('a');
+    await col.insertOne({ _id: 0 }, { writeConcern: { w: 3 } });
+    const s = others(p)[0];
+    await failpoint(cl, s, 'mfPreparedApplyNoSpace', { times: 8 });
+    await col.insertOne({ _id: 1 }, { writeConcern: { w: 'majority' } });
+    await cl.waitConverged(30000);
+    const x = await cl.direct(s);
+    const n = await x.db('t').collection('a').countDocuments({}, { readPreference: 'secondary' });
+    await x.close();
+    gate.ok(n === 2, 'the member applies the entry once the shortage passes', n);
+    gate.ok(/deferred \(NoSpaceLeft\)/.test(cl.log(s)), 'it logged the deferral');
+    gate.ok(!/rebuilding/.test(cl.log(s)), 'and did not rebuild its Engine');
+  });
+
   await section('TTL and change streams', 3, async (cl) => {
     const p = await cl.initiate();
     await cl.waitConverged();
@@ -389,6 +407,34 @@ async function main() {
         `secondary ${i} applied the primary's expiry`);
       await x.close();
     }
+  });
+
+  // Entries of document actions only reach a secondary's Engine through the
+  // prepared apply; the collection exists first, so none of these carries the
+  // implicit create that sends an entry down the redo path.
+  await section('change streams on a secondary match the primary event for event', 3, async (cl) => {
+    const p = await cl.initiate();
+    await cl.waitConverged();
+    const c = await cl.client();
+    const col = c.db('t').collection('ev');
+    await col.insertOne({ _id: 'seed' }, { writeConcern: { w: 3 } });
+    const stream = col.watch();
+    const sd = await cl.direct(others(p)[0]);
+    const secStream = sd.db('t').collection('ev').watch([], { readPreference: 'secondary' });
+    await stream.tryNext();
+    await secStream.tryNext();
+    const w = { writeConcern: { w: 3 } };
+    await col.insertOne({ _id: 1, a: 1, b: { c: 1 } }, w);
+    await col.updateOne({ _id: 1 }, { $set: { 'b.c': 2 }, $unset: { a: '' } }, w);
+    await col.replaceOne({ _id: 1 }, { z: 1 }, w);
+    await col.deleteOne({ _id: 1 }, w);
+    const shape = (e) => JSON.stringify([e._id, e.operationType, e.documentKey, e.updateDescription, e.fullDocument]);
+    const mine = []; const theirs = [];
+    for (let i = 0; i < 4; i++) { mine.push(shape(await stream.next())); theirs.push(shape(await secStream.next())); }
+    gate.ok(JSON.stringify(mine) === JSON.stringify(theirs),
+      'insert, update, replace and delete reach the secondary with the same tokens and descriptions', { mine, theirs });
+    gate.ok(JSON.parse(theirs[1])[3]?.updatedFields?.['b.c'] === 2, 'the update carries its description', theirs[1]);
+    await stream.close(); await secStream.close(); await sd.close();
   });
 
   await section('change streams: committed events, resumed across a failover', 3, async (cl) => {

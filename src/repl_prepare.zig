@@ -1,8 +1,10 @@
 //! Prepared document effects. Caller owns Engine write/catalog/checkpoint/session locks.
-//! Live DDL/security, MVCC and change-feed publication are deliberately not enabled.
+//! Live DDL/security publication is deliberately not enabled. MVCC versions and
+//! change events are published only when `Options.changes` asks for them.
 const std = @import("std");
 const db = @import("db.zig");
 const bson = @import("bson.zig");
+const feed = @import("feed.zig");
 const index = @import("index.zig");
 const outcome = @import("repl_outcome.zig");
 const session = @import("session.zig");
@@ -30,6 +32,9 @@ const Document = struct {
     before: ?u64,
     post: []const u8,
     built: []Built,
+    /// The first of this document's change events, whose sequence is the
+    /// write's identity in the version index.
+    first_change: ?usize = null,
 
     fn changed(self: Document) bool {
         const original = if (self.before) |off| self.coll.doc_bytes(off) else "";
@@ -43,9 +48,47 @@ const Group = struct {
     multikey: bool = false,
 };
 
+pub const Options = struct {
+    /// Refuse while any session is open or checked out, the library Gate's
+    /// contract. A member's applier clears it: `prepare_restore` still refuses
+    /// a busy or open history row, and no other row is touched.
+    exclusive_sessions: bool = true,
+    /// Publish one change event per operation and each changed document's
+    /// prior version, as an Engine write does, so change streams and snapshot
+    /// reads see an applied entry the way they see a local write. Both
+    /// histories drop rather than fail on allocation, so publication still
+    /// cannot fail part way.
+    changes: bool = false,
+};
+
+const Change = struct {
+    verb: feed.Verb,
+    db: []const u8,
+    coll: []const u8,
+    document_key: []const u8,
+    full_document: []const u8,
+    update_description: []u8,
+    cluster_time: u64,
+    seq: u64 = 0,
+};
+
+/// Whether every operation is a document action, the only kind a Plan prepares.
+pub fn supports(view: outcome.View) !bool {
+    var iterator = view.operations();
+    while (try iterator.next()) |operation| {
+        switch (operation.action) {
+            .insert, .update, .replace, .delete => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
 pub const Plan = struct {
     gpa: std.mem.Allocator,
     engine: *db.Engine,
+    options: Options = .{},
+    changes: std.ArrayListUnmanaged(Change) = .empty,
     documents: std.ArrayListUnmanaged(Document) = .empty,
     lookup: Lookup = .empty,
     unique: Lookup = .empty,
@@ -55,21 +98,24 @@ pub const Plan = struct {
     history: ?session.Table.Prepared = null,
 
     pub fn init(gpa: std.mem.Allocator, engine: *db.Engine, view: outcome.View) !Plan {
-        var self: Plan = .{ .gpa = gpa, .engine = engine };
+        return init_options(gpa, engine, view, .{});
+    }
+
+    pub fn init_options(
+        gpa: std.mem.Allocator,
+        engine: *db.Engine,
+        view: outcome.View,
+        options: Options,
+    ) !Plan {
+        var self: Plan = .{ .gpa = gpa, .engine = engine, .options = options };
         errdefer self.deinit();
-        var iterator = view.operations();
-        while (try iterator.next()) |operation| {
-            switch (operation.action) {
-                .insert, .update, .replace, .delete => {},
-                else => return error.LiveCatalogOutcomeUnsupported,
-            }
-        }
-        for (engine.sessions.rows()) |row| {
+        if (!try supports(view)) return error.LiveCatalogOutcomeUnsupported;
+        if (options.exclusive_sessions) for (engine.sessions.rows()) |row| {
             if (row.txn_state == .open or row.busy or row.waiters != 0) {
                 return error.ActiveSessionsUnsupported;
             }
-        }
-        iterator = view.operations();
+        };
+        var iterator = view.operations();
         while (try iterator.next()) |operation| try self.prepare_operation(operation);
         try self.prepare_history(view);
         try self.collect();
@@ -86,6 +132,8 @@ pub const Plan = struct {
         for (self.slabs.keys()) |coll| self.engine.pager.release_reservation(&coll.hold);
         for (self.documents.items) |*document| self.free_document(document);
         if (self.history) |*history| history.deinit(self.gpa);
+        for (self.changes.items) |change| self.gpa.free(change.update_description);
+        self.changes.deinit(self.gpa);
         self.documents.deinit(self.gpa);
         self.lookup.deinit(self.gpa);
         self.unique.deinit(self.gpa);
@@ -158,6 +206,7 @@ pub const Plan = struct {
         if (operation.action != .insert and doc.post.len == 0) {
             return error.ReplicationDocumentMissing;
         }
+        if (self.options.changes) try self.prepare_change(at, operation);
         for (doc.built) |*built| {
             if (built.ix.unique) for (built.after.entries.items) |entry| {
                 assert(self.unique.remove(.{ .owner = @intFromPtr(built.ix), .bytes = entry.key }));
@@ -172,6 +221,44 @@ pub const Plan = struct {
             built.multikey = built.multikey or built.after.multikey;
             if (built.ix.unique) try self.check_unique(built, at);
         }
+    }
+
+    /// The event an Engine write would publish for `operation`, built while the
+    /// document's previous image is still the plan's: an update describes its
+    /// difference from the image before it, even inside one entry.
+    fn prepare_change(self: *Plan, at: usize, operation: outcome.Operation) !void {
+        const doc = &self.documents.items[at];
+        var description: std.ArrayListUnmanaged(u8) = .empty;
+        defer description.deinit(self.gpa);
+        if (operation.action == .update) {
+            self.engine.build_update_description(doc.post, operation.post_image, &description) catch |err| {
+                // As an Engine write does: an event without a description
+                // rather than no write. Only exhaustion is worth a retry.
+                if (err == error.OutOfMemory) return err;
+                description.clearRetainingCapacity();
+            };
+        }
+        try self.changes.ensureUnusedCapacity(self.gpa, 1);
+        const owned = try description.toOwnedSlice(self.gpa);
+        if (doc.first_change == null) doc.first_change = self.changes.items.len;
+        self.changes.appendAssumeCapacity(.{
+            .verb = switch (operation.action) {
+                .insert => .insert,
+                .update => .update,
+                .replace => .replace,
+                .delete => .delete,
+                else => unreachable,
+            },
+            .db = operation.ns.db,
+            .coll = operation.ns.coll,
+            .document_key = operation.key,
+            .full_document = switch (operation.action) {
+                .insert, .replace => operation.post_image,
+                else => &.{},
+            },
+            .update_description = owned,
+            .cluster_time = operation.cluster_time,
+        });
     }
 
     fn check_unique(self: *Plan, built: *Built, document_at: usize) !void {
@@ -253,5 +340,35 @@ pub const Plan = struct {
             for (doc.built) |*built| built.ix.insert_entries(&built.after, off);
         }
         if (self.history) |*history| self.engine.sessions.publish_prepared(history);
+        if (self.options.changes) self.publish_changes();
+    }
+
+    /// Events in operation order, then one version per changed document under
+    /// its first event's sequence: no reader can hold a snapshot between two
+    /// events of one entry, since the whole entry publishes under the catalog.
+    fn publish_changes(self: *Plan) void {
+        const engine = self.engine;
+        const wall_ms = std.Io.Timestamp.now(engine.io, .real).toMilliseconds();
+        for (self.changes.items) |*change| {
+            const seq = engine.feed.publish(engine.io, .{
+                .verb = change.verb,
+                .db = change.db,
+                .coll = change.coll,
+                .document_key = change.document_key,
+                .full_document = change.full_document,
+                .update_description = change.update_description,
+                .cluster_time = change.cluster_time,
+                .wall_ms = wall_ms,
+            });
+            // A dropped event (0) leaves the write sequence where it was.
+            if (seq != 0) engine.last_write_seq = seq;
+            change.seq = engine.last_write_seq;
+        }
+        for (self.documents.items) |doc| {
+            if (!doc.changed()) continue;
+            const change = self.changes.items[doc.first_change.?];
+            engine.doc_versions.note(engine.io, change.db, change.coll, doc.key, change.seq, doc.before);
+        }
+        engine.note_checkpoint();
     }
 };

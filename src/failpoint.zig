@@ -3,6 +3,8 @@
 //! on `failCommand`; the replication gates use `stopReplProducer` to hold a
 //! secondary's journal still while its leader stays reachable, which is what a
 //! partition looks like without one (a stopped process still buffers TCP).
+//! `mfPreparedApplyNoSpace` is this server's own: a member's prepared apply
+//! fails as a full disk would, before it persists anything.
 //!
 //! Process-wide, like mongod's: a fail point configured on one connection
 //! applies to every connection. One mutex, a leaf; nothing is held while a
@@ -10,7 +12,13 @@
 const std = @import("std");
 const bson = @import("bson.zig");
 
-pub const Name = enum { failCommand, stopReplProducer, onPrimaryTransactionalWrite, failGetMoreAfterCursorCheckout };
+pub const Name = enum {
+    failCommand,
+    stopReplProducer,
+    onPrimaryTransactionalWrite,
+    failGetMoreAfterCursorCheckout,
+    mfPreparedApplyNoSpace,
+};
 const name_count = @typeInfo(Name).@"enum".field_names.len;
 
 pub const Mode = union(enum) {

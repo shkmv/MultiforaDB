@@ -3187,7 +3187,7 @@ pub const Engine = struct {
     /// itself and would deadlock against the caller's.
     /// Arm a checkpoint when the log has grown past the threshold. Cheap enough
     /// to call on every write: one relaxed load and a compare.
-    fn note_checkpoint(self: *Engine) void {
+    pub fn note_checkpoint(self: *Engine) void {
         if (self.log.log_bytes < self.checkpoint_threshold) return;
         self.checkpoint_pending.store(true, .release);
     }
@@ -3528,7 +3528,7 @@ pub const Engine = struct {
     /// wrong -- a client re-reading the field saw the same value -- but it made
     /// a watcher that diffs `updatedFields` believe every sibling of the
     /// changed field had changed too.
-    fn build_update_description(
+    pub fn build_update_description(
         self: *Engine,
         old_bytes: []const u8,
         new_bytes: []const u8,

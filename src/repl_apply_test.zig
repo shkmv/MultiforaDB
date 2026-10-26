@@ -671,3 +671,193 @@ test "live apply: repeated document effects collapse while multikey and exact hi
     const saved = recovered.sessions.map.get(fixture.retry_id).?.at(0).outcome;
     try testing.expectEqualSlices(u8, fixture.post8, saved.doc);
 }
+
+/// Journal `number` the way a member's journal receives it, ahead of the Engine.
+fn receive(env: *Environment, number: u64, batch: outcome.Batch, out: []u8) !journal.Anchor {
+    var scratch: [65536]u8 = undefined;
+    const bytes = try outcome.encode(out, &scratch, batch);
+    try env.ledger.append(.{ .index = number, .term = 2 }, batch.kind, bytes);
+    try env.ledger.sync();
+    return env.ledger.journal.anchor(number);
+}
+
+fn apply_received(gate: *apply.Gate, env: *Environment, number: u64) !void {
+    const anchor = try env.ledger.journal.anchor(number);
+    const entry = try env.ledger.journal.read(number);
+    try gate.apply_durable(anchor, entry.kind, entry.payload);
+}
+
+fn retry_batch() outcome.Batch {
+    var batch = fixture.batch(4);
+    batch.history = .{ .mode = .retry, .session_id = fixture.retry_id, .txn_number = 8, .last_use_ms = 4 };
+    batch.statements = &.{.{ .stmt_id = 10, .outcome = .{ .n = 1, .n_modified = 1, .doc = fixture.post100 } }};
+    return batch;
+}
+
+fn receive_history(env: *Environment) !void {
+    var out: [65536]u8 = undefined;
+    for (2..4) |number| _ = try receive(env, number, fixture.batch(number), &out);
+    _ = try receive(env, 4, retry_batch(), &out);
+}
+
+fn id_key() !std.ArrayListUnmanaged(u8) {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    try bson.encode_key(.{ .int32 = 1 }, gpa, &key);
+    return key;
+}
+
+test "durable apply: received entries apply in order with change events and versions" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    try receive_history(&env);
+    {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        // Opening applied the journal whole; reopen on a shorter Engine below.
+        try history(&engine);
+    }
+    var env2 = try Environment.init(threaded.io());
+    defer env2.deinit();
+    var engine = try env2.open(gpa);
+    defer engine.deinit();
+    try receive_history(&env2);
+    try testing.expectError(error.AppliedAnchorMismatch, apply.Gate.init(gpa, &engine, &env2.ledger));
+    var gate = try apply.Gate.init_durable(gpa, &engine, &env2.ledger);
+    defer gate.deinit();
+    try testing.expectError(error.RedoGap, apply_received(&gate, &env2, 3));
+    var key = try id_key();
+    defer key.deinit(gpa);
+    const before = engine.last_write_seq;
+    try apply_received(&gate, &env2, 2);
+    // One event per operation, and a snapshot from before the entry sees neither insert.
+    try testing.expectEqual(2, engine.feed.entries.items.len);
+    try testing.expectEqual(before + 2, engine.last_write_seq);
+    try testing.expectEqual(.absent, engine.doc_versions.as_of(env2.io, "d", "a", key.items, before));
+    const inserted = engine.last_write_seq;
+    const post7_off = engine.get_collection("d", "a").?.id_index.lookup_exact(key.items).?;
+    try apply_received(&gate, &env2, 3);
+    try apply_received(&gate, &env2, 4);
+    try testing.expectEqual(4, engine.feed.entries.items.len);
+    try testing.expectEqual(inserted + 2, engine.last_write_seq);
+    const older = engine.doc_versions.as_of(env2.io, "d", "a", key.items, inserted);
+    try testing.expectEqual(post7_off, older.older);
+    try history(&engine);
+    try testing.expectError(error.RedoGap, apply_received(&gate, &env2, 4));
+    engine.deinit();
+    engine = try env2.open(gpa);
+    try history(&engine);
+}
+
+test "durable apply: another client's session does not block, a held history row defers" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    try receive_history(&env);
+    var gate = try apply.Gate.init_durable(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    const reader: [16]u8 = @splat(9);
+    try engine.sessions.restore(env.io, reader, 1, 1, &.{});
+    engine.sessions.map.get(reader).?.busy = true;
+    try apply_received(&gate, &env, 2);
+    try engine.sessions.restore(env.io, fixture.retry_id, 1, 1, &.{});
+    engine.sessions.map.get(fixture.retry_id).?.busy = true;
+    const wal_before = try engine.log.file.length(env.io);
+    try testing.expectError(error.SessionBusy, apply_received(&gate, &env, 3));
+    try testing.expectEqual(2, engine.applied.position.index);
+    try testing.expectEqual(wal_before, try engine.log.file.length(env.io));
+    try testing.expectEqual(2, engine.feed.entries.items.len);
+    try testing.expect(!engine.replication_fenced);
+    engine.sessions.map.get(fixture.retry_id).?.busy = false;
+    try apply_received(&gate, &env, 3);
+    try apply_received(&gate, &env, 4);
+    engine.sessions.map.get(reader).?.busy = false;
+    try history(&engine);
+}
+
+test "durable apply: preparation failures change nothing and the entry applies on retry" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var failures: usize = 0;
+    for (0..200) |fail_at| {
+        var env = try Environment.init(io);
+        defer env.deinit();
+        var failing = testing.FailingAllocator.init(gpa, .{});
+        const allocator = failing.allocator();
+        var engine = try env.open(allocator);
+        defer engine.deinit();
+        var out: [65536]u8 = undefined;
+        _ = try receive(&env, 2, fixture.batch(2), &out);
+        var gate = try apply.Gate.init_durable(allocator, &engine, &env.ledger);
+        defer gate.deinit();
+        const wal_before = try engine.log.file.length(io);
+        failing.fail_index = failing.alloc_index + fail_at;
+        if (apply_received(&gate, &env, 2)) |_| {
+            if (!failing.has_induced_failure) break;
+            // Only a history publication may drop under exhaustion; the data,
+            // the anchor and the retry history are whole regardless.
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            try testing.expectEqual(wal_before, try engine.log.file.length(io));
+            try testing.expectEqual(1, engine.applied.position.index);
+            try testing.expectEqual(0, engine.get_collection("d", "a").?.doc_count);
+            try testing.expectEqual(0, engine.sessions.map.count());
+            try testing.expectEqual(0, engine.feed.entries.items.len);
+            try testing.expectEqual(0, engine.pager.reserved_pages);
+            try testing.expect(!engine.replication_fenced);
+            failing.fail_index = std.math.maxInt(usize);
+            try apply_received(&gate, &env, 2);
+        }
+        try image(&engine, "a", fixture.post7);
+        try image(&engine, "b", fixture.post7);
+        try testing.expectEqual(2, engine.applied.position.index);
+        try testing.expectEqualSlices(u8, fixture.reply, engine.sessions.map.get(fixture.tx_id).?.commit_reply());
+    }
+    try testing.expect(failures >= 10);
+}
+
+test "durable apply: a failed redo fsync fences and reopening applies the entry once" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer sync_mode = .none;
+    var env = try Environment.init(io);
+    defer env.deinit();
+    var out: [65536]u8 = undefined;
+    _ = try receive(&env, 2, fixture.batch(2), &out);
+    var vtable = io.vtable.*;
+    vtable.fileSync = sync_hook;
+    {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        try testing.expectEqual(2, engine.applied.position.index);
+    }
+    var env2 = try Environment.init(io);
+    defer env2.deinit();
+    {
+        var engine = try env2.open(gpa);
+        defer engine.deinit();
+        _ = try receive(&env2, 2, fixture.batch(2), &out);
+        var gate = try apply.Gate.init_durable(gpa, &engine, &env2.ledger);
+        defer gate.deinit();
+        install_io(&engine, &env2.ledger, .{ .userdata = io.userdata, .vtable = &vtable });
+        sync_mode = .fail_wal;
+        try testing.expectError(error.InputOutput, apply_received(&gate, &env2, 2));
+        try testing.expect(engine.replication_fenced);
+        try testing.expectEqual(1, engine.applied.position.index);
+        try testing.expectEqual(0, engine.get_collection("d", "a").?.doc_count);
+        try testing.expectError(error.EngineFenced, apply_received(&gate, &env2, 2));
+        sync_mode = .none;
+    }
+    var recovered = try env2.open(gpa);
+    defer recovered.deinit();
+    try image(&recovered, "a", fixture.post7);
+    try testing.expectEqual(2, recovered.applied.position.index);
+    try testing.expectEqual(1, recovered.get_collection("d", "a").?.doc_count);
+}

@@ -17,6 +17,8 @@ const journal = @import("repl_journal.zig");
 const ledger_mod = @import("repl_ledger.zig");
 const outcome = @import("repl_outcome.zig");
 const recovery = @import("repl_recovery.zig");
+const apply_mod = @import("repl_apply.zig");
+const prepare = @import("repl_prepare.zig");
 const capture_mod = @import("repl_capture.zig");
 const meta_mod = @import("repl_meta.zig");
 const peer_mod = @import("repl_peer.zig");
@@ -297,12 +299,18 @@ pub const Node = struct {
     engine: *db.Engine,
     engine_open: bool = false,
     applier: recovery.Context = undefined,
+    /// The prepared path for entries of document actions only; `applier`
+    /// redoes the rest (docs/P4_CLUSTER_DESIGN_REVIEW.md §8).
+    gate: apply_mod.Gate = undefined,
     capture: capture_mod.Capture,
     /// Leader-side encode buffers, used under the cluster gate.
     out_buf: []u8,
     scratch: []u8,
     /// The follower applier's copy of one journal payload.
     apply_buf: []u8,
+    /// Why the applier last deferred an entry, and when it last said so.
+    deferred_cause: anyerror = error.Unexpected,
+    deferred_log_ms: i64 = 0,
 
     // ---- volatile Raft state, under mutex ----
     mutex: std.Io.Mutex = .init,
@@ -505,6 +513,10 @@ pub const Node = struct {
         };
         self.engine.reconfigure_feed(settings.feed_events, settings.feed_bytes);
         self.engine.feed.set_clustered(@truncate(std.hash.XxHash3.hash(0, &identity.cluster)));
+        self.gate = apply_mod.Gate.init_durable(self.gpa, self.engine, &self.ledger) catch |err| {
+            self.engine.deinit();
+            return err;
+        };
         self.engine_open = true;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -515,6 +527,7 @@ pub const Node = struct {
 
     fn close_engine(self: *Node) void {
         if (!self.engine_open) return;
+        self.gate.deinit();
         self.engine.deinit();
         self.applier.deinit(self.gpa);
         self.engine_open = false;
@@ -1553,10 +1566,18 @@ pub const Node = struct {
             switch (work) {
                 .rollback => self.roll_back(),
                 .apply => self.apply_committed() catch |err| {
+                    if (err == error.ApplyDeferred) {
+                        try self.defer_apply();
+                        continue;
+                    }
                     std.log.err("applying the journal failed ({s}); rebuilding this member", .{@errorName(err)});
                     self.request_rollback();
                 },
                 .drain => self.open_term() catch |err| {
+                    if (err == error.ApplyDeferred) {
+                        try self.defer_apply();
+                        continue;
+                    }
                     std.log.err("opening the leader's term failed ({s})", .{@errorName(err)});
                     self.mutex.lockUncancelable(self.io);
                     defer self.mutex.unlock(self.io);
@@ -1568,6 +1589,21 @@ pub const Node = struct {
     }
 
     const Work = enum { rollback, apply, drain };
+
+    /// The prepared path could not apply the next entry yet and changed
+    /// nothing: wait, then try again. A member short of disk or memory falls
+    /// behind instead of rebuilding into the same shortage.
+    fn defer_apply(self: *Node) error{Canceled}!void {
+        const now = now_ms(self.io);
+        if (now - self.deferred_log_ms >= 10_000) {
+            self.deferred_log_ms = now;
+            std.log.warn("applying journal entry {d} deferred ({s}); retrying", .{
+                self.engine.applied.position.index + 1,
+                @errorName(self.deferred_cause),
+            });
+        }
+        try std.Io.sleep(self.io, .fromMilliseconds(250), .awake);
+    }
 
     /// Apply every committed entry this member has not, one outcome at a time,
     /// each under the gate and the catalog held exclusively.
@@ -1586,7 +1622,8 @@ pub const Node = struct {
         }
     }
 
-    /// Apply journal entry `applied + 1`.
+    /// Apply journal entry `applied + 1`: prepared when it holds only document
+    /// actions, else redone under the catalog held exclusively.
     fn apply_next(self: *Node) !void {
         try self.engine.cluster_gate.lock(self.io);
         defer self.engine.cluster_gate.unlock(self.io);
@@ -1599,11 +1636,15 @@ pub const Node = struct {
             @memcpy(self.apply_buf[0..read.payload.len], read.payload);
             break :blk .{ .anchor = anchor, .kind = read.kind, .len = read.payload.len };
         };
-        try self.engine.lock_catalog(true);
-        defer self.engine.unlock_catalog(true);
         self.engine.feed.set_stamp(self.io, index);
         const payload = self.apply_buf[0..entry.len];
-        try self.applier.redo_entry(self.engine, entry.anchor, entry.kind, payload);
+        if (try self.preparable(entry.kind, payload)) {
+            try self.apply_prepared(entry.anchor, entry.kind, payload);
+        } else {
+            try self.engine.lock_catalog(true);
+            defer self.engine.unlock_catalog(true);
+            try self.applier.redo_entry(self.engine, entry.anchor, entry.kind, payload);
+        }
         const time: clock.Time = if (entry.kind.carries_outcome() and payload.len >= outcome.header_len)
             std.mem.readInt(u64, payload[24..32], .little)
         else
@@ -1612,6 +1653,41 @@ pub const Node = struct {
         defer self.mutex.unlock(self.io);
         self.note_applied_locked(index, time);
         self.changed.broadcast(self.io);
+    }
+
+    /// Holding the gate, which owns `scratch`.
+    fn preparable(self: *Node, kind: journal.Kind, payload: []const u8) !bool {
+        if (!kind.carries_outcome()) return false;
+        return prepare.supports(try outcome.open(kind, payload, self.scratch));
+    }
+
+    fn apply_prepared(self: *Node, anchor: journal.Anchor, kind: journal.Kind, payload: []const u8) !void {
+        self.try_prepared(anchor, kind, payload) catch |err| {
+            if (self.engine.replication_fenced) self.fatal("redo record", err);
+            if (!deferrable(err)) return err;
+            // A transaction left open from this member's own term as primary
+            // can never commit now; mongod aborts it at the step-down.
+            if (err == error.SessionBusy) _ = self.engine.sessions.abort_transactions(self.io, null);
+            self.deferred_cause = err;
+            return error.ApplyDeferred;
+        };
+    }
+
+    fn try_prepared(self: *Node, anchor: journal.Anchor, kind: journal.Kind, payload: []const u8) !void {
+        if (self.failpoints) |fp| {
+            if (fp.fire(self.io, .mfPreparedApplyNoSpace)) return error.NoSpaceLeft;
+        }
+        try self.gate.apply_durable(anchor, kind, payload);
+    }
+
+    /// What the prepared path refuses before it persists anything and a later
+    /// attempt can outlive. Anything else means this member's memory and its
+    /// journal disagree, which only a rebuild repairs.
+    fn deferrable(err: anyerror) bool {
+        return switch (err) {
+            error.OutOfMemory, error.NoSpaceLeft, error.SessionBusy, error.TooManySessions => true,
+            else => false,
+        };
     }
 
     /// A new leader applies everything it holds -- entries it received but
