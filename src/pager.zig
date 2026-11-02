@@ -1280,11 +1280,12 @@ pub const Pager = struct {
 
     // -- watermark ----------------------------------------------------------
 
-    /// Adopt the newest valid watermark, or none. Never fails on a damaged
-    /// watermark: a data file whose slots are both unreadable is treated as
-    /// having no checkpoint, which means a full replay -- the database must
-    /// always open (ground rule 4). The caller learns which happened from
-    /// `loaded.generation == 0`.
+    /// Adopt the newest valid watermark, or none when no checkpoint was ever
+    /// written. Two slots exist so a torn write leaves the other: both damaged
+    /// is not a crash but damage, and it is refused. Treating it as "no
+    /// checkpoint" replayed a log that every checkpoint had truncated, opened
+    /// with only the newest writes, and let the next checkpoints overwrite the
+    /// image that held the rest.
     fn load_watermark(self: *Pager) !void {
         const a = self.read_slot(page_watermark_a);
         const b = self.read_slot(page_watermark_b);
@@ -1316,15 +1317,15 @@ pub const Pager = struct {
             };
             try self.read_freelist(wm);
         } else if (self.watermark_attempted()) {
-            // Only worth saying when a watermark was *written* and cannot be
-            // read: a data file that simply never reached its first checkpoint
-            // is the normal state of a young database, and warning about it
-            // trains people to ignore the warning that matters.
+            // A data file that never reached its first checkpoint is the normal
+            // state of a young database; both slots written and unreadable is not.
             std.log.warn(
-                "data file '{s}' has a damaged watermark; " ++
-                    "treating it as having no checkpoint and replaying the log in full",
+                "data file '{s}' has both checkpoint watermarks damaged; the log " ++
+                    "holds only what came after the last checkpoint, so opening would " ++
+                    "lose the rest. Restore from a backup, or keep the files for repair.",
                 .{self.path},
             );
+            return error.DamagedWatermark;
         }
     }
 
@@ -2144,13 +2145,13 @@ test "slots alternate by generation, so a torn write leaves the older one" {
     try testing.expectEqual(@as(u64, 20), again.loaded.seq);
 }
 
-test "both slots unreadable opens anyway, with no checkpoint" {
-    // Ground rule 4: the database must always open. Once the log is truncated
-    // this costs data, which is why it warns -- but refusing to start would
-    // cost all of it.
+test "both slots unreadable is refused, not opened as empty" {
+    // Once the log is truncated, opening "with no checkpoint" is a database
+    // holding only the newest writes -- and its next checkpoints overwrite the
+    // image that held the rest. Refused, the file stays for a repair.
     //
-    // Mutation check: return an error from load_watermark instead and this
-    // fails outright.
+    // Mutation check: fall through to a full replay instead and the open below
+    // succeeds.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -2167,10 +2168,7 @@ test "both slots unreadable opens anyway, with no checkpoint" {
         @memset(&junk, 0xA5);
         try f.writePositionalAll(io, &junk, page_size);
     }
-    var again = try reopen(io, tp.path);
-    defer again.deinit();
-    try testing.expectEqual(@as(u64, 0), again.loaded.generation);
-    try testing.expectEqual(@as(u64, 0), again.loaded.seq);
+    try testing.expectError(error.DamagedWatermark, reopen(io, tp.path));
 }
 
 test "a hash-valid but impossible slot is refused" {
@@ -2195,10 +2193,9 @@ test "a hash-valid but impossible slot is refused" {
         std.mem.writeInt(u64, b[wm_hashed_len..][0..8], header_hash(b[0..wm_hashed_len]), .little);
         try f.writePositionalAll(io, &b, page_size);
     }
-    var again = try reopen(io, tp.path);
-    defer again.deinit();
-    // Refused, so no checkpoint rather than a nonsensical one.
-    try testing.expectEqual(@as(u64, 0), again.loaded.generation);
+    // Refused: the only checkpoint is nonsense, which is damage rather than a
+    // database that never checkpointed.
+    try testing.expectError(error.DamagedWatermark, reopen(io, tp.path));
 }
 
 test "freed pages are withheld for two generations and survive a reopen" {

@@ -198,6 +198,16 @@ const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 /// of them. The key is the SHA-256 of what remains, so its length never leaks
 /// into a proof.
 pub fn load_key(io: std.Io, path: []const u8) !Key {
+    // The key is every member's credential: readable by another local account,
+    // it lets that account authenticate as a peer and append to the journal.
+    // mongod refuses the same file for the same reason.
+    if (std.posix.mode_t != u0) {
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return error.KeyFileMissing,
+            else => return err,
+        };
+        if (stat.permissions.toMode() & 0o077 != 0) return error.KeyFilePermissionsTooOpen;
+    }
     var buf: [2048]u8 = undefined;
     const text = std.Io.Dir.cwd().readFile(io, path, &buf) catch |err| switch (err) {
         error.FileNotFound => return error.KeyFileMissing,
@@ -318,4 +328,25 @@ test "peer proofs bind role, set and both nonces" {
     const other: Key = @splat(8);
     try testing.expect(!proof_matches(&c, &proof(&other, .client, "rs", &a, &b)));
     assert(c.len == 32);
+}
+
+test "a key file another account can read is refused" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data = "abcdefghijkl\n" });
+    const path = try std.fmt.allocPrint(
+        testing.allocator,
+        ".zig-cache/tmp/{s}/key",
+        .{tmp.sub_path},
+    );
+    defer testing.allocator.free(path);
+    var file = try tmp.dir.openFile(io, "key", .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setPermissions(io, .fromMode(0o644));
+    try testing.expectError(error.KeyFilePermissionsTooOpen, load_key(io, path));
+    try file.setPermissions(io, .fromMode(0o600));
+    _ = try load_key(io, path);
 }

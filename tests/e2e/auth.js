@@ -33,7 +33,13 @@ async function codeOf(f) {
 
 (async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-gate-'));
-    const server = spawn(BIN, ['--port', String(PORT), '--db', path.join(dir, 'auth.log'), '--auth'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    // The first user comes from `--bootstrap-user`, its password from the
+    // environment: no unauthenticated createUser exists on a standalone server.
+    const server = spawn(BIN, ['--port', String(PORT), '--db', path.join(dir, 'auth.log'), '--auth',
+        '--bootstrap-user', 'alice'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, MULTIFORADB_BOOTSTRAP_PASSWORD: 'secret' },
+    });
     let dead = null;
     server.on('exit', (c) => { dead = c; });
     const url = (creds) => `mongodb://${creds ? creds + '@' : ''}127.0.0.1:${PORT}/?authSource=admin`;
@@ -62,16 +68,11 @@ async function codeOf(f) {
         ok(`${name} requires auth`, code === 13, `got ${code}`);
     }
 
-    // The first user may be created on an empty table -- otherwise there is no way
-    // to create one and the server is a brick -- and only the first.
-    ok('bootstrap refuses a user without admin privileges', (await codeOf(() =>
-        anon.db('admin').command({ createUser: 'bad_role', pwd: 'secret', roles: [] }))) === 2);
-    ok('unsupported password normalization does not consume bootstrap', (await codeOf(() =>
-        anon.db('admin').command({ createUser: 'bad_password', pwd: '\uff11', roles: ['root'] }))) === 2);
-    ok('first createUser allowed', (await codeOf(() =>
-        anon.db('admin').command({ createUser: 'alice', pwd: 'secret', roles: ['root'] }))) === null);
-    ok('second createUser refused', (await codeOf(() =>
-        anon.db('admin').command({ createUser: 'carol', pwd: 'x', roles: [] }))) === 13);
+    // No unauthenticated createUser, loopback included: behind a TLS gateway on
+    // the same host every client is loopback. The first user came from
+    // --bootstrap-user before the server listened.
+    ok('unauthenticated createUser refused on loopback', (await codeOf(() =>
+        anon.db('admin').command({ createUser: 'carol', pwd: 'x', roles: ['root'] }))) === 13);
     await anon.close();
 
     // SCRAM, through the official driver.

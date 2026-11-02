@@ -44,6 +44,10 @@ const assert = @import("assert.zig").assert;
 // message is all an operator gets.
 const assert_msg = @import("assert.zig").assert_msg;
 
+/// The largest document a write may store: mongod's maxBsonObjectSize, which
+/// `wire` advertises and `commands` asserts is the same number.
+pub const max_document_bytes: usize = 16 * 1024 * 1024;
+
 /// Pages in a standard slab extent: 8 MiB, as the old in-memory segments were.
 /// Slack is bounded by one extent per collection.
 const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
@@ -1004,6 +1008,9 @@ pub const Engine = struct {
     /// checkpoint, and a credential that vanishes on a restart locks everyone
     /// out.
     users: auth_mod.Table = undefined,
+    /// Keys the salt `saslStart` answers for a user that does not exist, so it
+    /// is stable per name, as a real user's is, and no outsider can compute it.
+    decoy_key: [32]u8 = @splat(0),
     /// Loading must never create a new identity or append a WAL record.
     restoring: bool = true,
     replaying_outcome: bool = false,
@@ -1229,6 +1236,11 @@ pub const Engine = struct {
             // name a real position in a feed that never held its event.
             .doc_versions = versions_mod.Index.init(gpa),
             .users = auth_mod.Table.init(gpa),
+            .decoy_key = blk: {
+                var key: [32]u8 = undefined;
+                io.random(&key);
+                break :blk key;
+            },
             .feed = feed_mod.Feed.init(gpa, blk: {
                 var bytes: [4]u8 = undefined;
                 io.random(&bytes);
@@ -1256,25 +1268,25 @@ pub const Engine = struct {
         var replay_from: u64 = 0;
         if (engine.pager.loaded.generation != 0) {
             if (engine.log.snapshot_builder) return error.SnapshotTargetNotEmpty;
-            var catalog_loaded = true;
+            // **Refused, not replayed around.** Every checkpoint truncates the
+            // log, so the log holds only what came after this image: replaying
+            // it "in full" opened a database holding the last few writes, and
+            // the next two checkpoints overwrote the image that held the rest.
+            // Refusing leaves the file intact for a repair or a restore, which
+            // is the only way back from damage this deep (ground rule 4 covers
+            // damage the database can recover from itself).
             engine.read_catalog() catch |err| {
-                // A materialization with truncated WAL cannot safely fall back
-                // to an empty catalog or silently adopt another generation.
-                if (identity != null) return err;
-                // The image is unusable but the log is not. Warn, drop
-                // everything loaded, and fall back to a full replay -- the
-                // database must always open.
                 std.log.warn(
-                    "data file catalog unreadable ({s}); " ++
-                        "replaying the log in full",
+                    "the data file's checkpoint catalog is unreadable ({s}); the log " ++
+                        "holds only what came after it, so opening would lose the rest. " ++
+                        "Restore from a backup, or keep the files for repair.",
                     .{@errorName(err)},
                 );
-                engine.reset_after_failed_catalog();
-                catalog_loaded = false;
+                return err;
             };
             // An empty collection catalog may still hold users and sessions.
             // Its watermark must seed the sequence just like a populated one.
-            if (catalog_loaded) {
+            {
                 replay_from = engine.pager.loaded.seq;
                 engine.replay_maintains_indexes = true;
                 engine.seq = replay_from;
@@ -2286,9 +2298,12 @@ pub const Engine = struct {
         mode: feed_mod.Verb,
     ) !Written {
         try self.require_mutation_mode();
-        const coll = try self.get_or_create_collection(db_name, coll_name);
         const doc_bytes = try self.serialize_with_id(doc, oid_gen);
         defer self.gpa.free(doc_bytes);
+        // mongod's limit, checked before anything is logged: replay refuses a
+        // record this large, so storing one made the next open fail.
+        if (doc_bytes.len > max_document_bytes) return error.DocumentTooLarge;
+        const coll = try self.get_or_create_collection(db_name, coll_name);
         // A document _id materializes a spine; free it right after the key
         // is serialized.
         var id_arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -3336,6 +3351,12 @@ pub const Engine = struct {
         // this race has nothing to do: the winner's rebuild covers its garbage.
         if (self.compacting.swap(true, .acq_rel)) return;
         defer self.compacting.store(false, .release);
+        // A rebuild moves every document and frees the pages they left, and an
+        // open snapshot may still be sent to one of those by the version index.
+        // `reclaim_slabs` pins such pages; a rebuild cannot, so it waits. No
+        // re-arm: the next write that finds the garbage over the threshold arms
+        // it again, and nothing here has cost a checkpoint.
+        if (self.snapshot_floor() != null) return;
 
         // Reclamation first, because it is the cheap half of the same job: a
         // checkpoint hands back whole windows for the cost of one publish,
@@ -3447,7 +3468,43 @@ pub const Engine = struct {
         var old_extents = try self.gpa.alloc(pgr.Extent, coll.slab_runs.items.len);
         defer self.gpa.free(old_extents);
         for (coll.slab_runs.items, 0..) |r, i| old_extents[i] = .{ .first = r.first, .pages = r.pages };
+        var moved: std.ArrayListUnmanaged(Moved) = .empty;
+        defer moved.deinit(self.gpa);
+        try moved.ensureTotalCapacity(self.gpa, @intCast(coll.doc_count));
 
+        // **No way back from here.** The runs and counters are reset and the
+        // indexes are rebuilt in place, so a failure part way -- a full disk in
+        // `slab_reserve`, say -- left an `_id_` index naming offsets no run owned,
+        // and the next delete of one tripped an always-on assert, on every open
+        // after the next checkpoint published it. `compact` checkpointed just
+        // before this, so the image on disk and the log hold every committed
+        // write: stopping here loses nothing, and the restart rebuilds memory
+        // from them.
+        self.rebuild_moved(coll, old_extents, &moved) catch |err| std.debug.panic(
+            "compaction failed after it began moving documents ({s}); the last " ++
+                "checkpoint and the log are intact -- restart to recover",
+            .{@errorName(err)},
+        );
+
+        // Every document has moved, so every offset an open cursor is holding
+        // now names different bytes. Bumped last, after the rebuild can no
+        // longer fail: a cursor invalidated by a rebuild that then errored out
+        // would have been invalidated for nothing.
+        self.layout_epoch_seq += 1;
+        coll.layout_epoch = self.layout_epoch_seq;
+        self.counter_lock.lockUncancelable(self.io);
+        self.compactions += 1;
+        self.counter_lock.unlock(self.io);
+    }
+
+    /// The half of `rebuild_collection` that cannot be undone: a fresh slab,
+    /// every document copied into it, every index rebuilt from the new offsets.
+    fn rebuild_moved(
+        self: *Engine,
+        coll: *Collection,
+        old_extents: []const pgr.Extent,
+        moved: *std.ArrayListUnmanaged(Moved),
+    ) !void {
         // Fresh slab. The old extents stay allocated until the free list
         // releases them, two generations on.
         coll.free_runs(self.gpa);
@@ -3459,12 +3516,6 @@ pub const Engine = struct {
         // both reset: every byte it copies is live, so a fresh slab has no
         // garbage to place. Anything the copy skips is marked as it happens.
         coll.dead_unlocated = 0;
-
-        // Walk in _id order, which is also the order the new slab ends up in --
-        // so a later scan reads it sequentially.
-        var moved: std.ArrayListUnmanaged(Moved) = .empty;
-        defer moved.deinit(self.gpa);
-        try moved.ensureTotalCapacity(self.gpa, @intCast(coll.doc_count));
 
         // The `_id_` tree is the enumeration, and it is in key order -- so the
         // new slab ends up ordered and a later scan reads it sequentially.
@@ -3479,23 +3530,12 @@ pub const Engine = struct {
             self.pager.release_reservation(&coll.hold);
             try moved.append(self.gpa, .{ .off = appended.off });
         }
-        // Republish the offsets.
 
         // Rebuild every index from the new offsets, bulk-packed.
         try self.repack_index(coll, &coll.id_index, moved.items);
         for (coll.indexes.items) |ix| try self.repack_index(coll, ix, moved.items);
 
         for (old_extents) |e| try self.pager.free_pages(e.first, e.pages);
-
-        // Every document has moved, so every offset an open cursor is holding
-        // now names different bytes. Bumped last, after the rebuild can no
-        // longer fail: a cursor invalidated by a rebuild that then errored out
-        // would have been invalidated for nothing.
-        self.layout_epoch_seq += 1;
-        coll.layout_epoch = self.layout_epoch_seq;
-        self.counter_lock.lockUncancelable(self.io);
-        self.compactions += 1;
-        self.counter_lock.unlock(self.io);
     }
 
     /// What the slab is doing, for `serverStatus`. Collections under the same
@@ -4545,25 +4585,6 @@ pub const Engine = struct {
 
     /// Discard everything a failed catalog load put in place, so the caller can
     /// replay the log into a clean engine.
-    fn reset_after_failed_catalog(self: *Engine) void {
-        // Do not let a partially decoded authentication section override the
-        // WAL during fallback replay.
-        self.users.deinit();
-        self.users = auth_mod.Table.init(self.gpa);
-        var db_it = self.dbs.iterator();
-        while (db_it.next()) |db_entry| {
-            self.free_db(db_entry.value_ptr);
-            self.gpa.free(db_entry.key_ptr.*);
-        }
-        self.dbs.clearRetainingCapacity();
-        self.live_docs = 0;
-        self.dead_docs = 0;
-        self.live_bytes = 0;
-        self.dead_bytes = 0;
-        self.seq = 0;
-        self.committed_seq = 0;
-    }
-
     /// Hand back every slab window with nothing live left in it, across every
     /// collection. The first phase of a checkpoint.
     ///
@@ -4599,6 +4620,14 @@ pub const Engine = struct {
         return self.sessions.any_open_transaction(self.io);
     }
 
+    /// The oldest snapshot a reader may still hold -- an open transaction's or
+    /// the majority read floor -- or null when nothing older than now is held.
+    fn snapshot_floor(self: *Engine) ?u64 {
+        const floor = self.majority_floor.load(.acquire);
+        const oldest = self.sessions.oldest_snapshot(self.io);
+        return if (floor == 0) oldest else if (oldest) |o| @min(o, floor) else floor;
+    }
+
     fn reclaim_slabs(self: *Engine) void {
         // **The horizon, precisely.** It used to be "any open transaction stops
         // reclamation entirely", which was correct and coarse: a long-open
@@ -4611,10 +4640,7 @@ pub const Engine = struct {
         // history worth forgetting.
         var pinned: std.ArrayListUnmanaged(u64) = .empty;
         defer pinned.deinit(self.gpa);
-        const floor = self.majority_floor.load(.acquire);
-        const oldest = self.sessions.oldest_snapshot(self.io);
-        const held: ?u64 = if (floor == 0) oldest else if (oldest) |o| @min(o, floor) else floor;
-        if (held) |horizon| {
+        if (self.snapshot_floor()) |horizon| {
             self.doc_versions.trim_below(self.io, horizon);
             self.doc_versions.pinned_offsets(self.io, self.gpa, horizon, &pinned) catch {
                 // Could not enumerate what to keep, so keep everything: the
@@ -5239,6 +5265,59 @@ test "a write refused for want of pages can be retried" {
         .{ .key = "pad", .value = .{ .string = &pad } },
     } };
     try engine.insert("d", "c", &d, &gen);
+}
+
+test "a rebuild waits while a snapshot can still read old versions" {
+    // A rebuild frees the pages documents moved off, and the version index may
+    // still send an open transaction to one of them -- a read of whatever the
+    // pager handed that page to next.
+    //
+    // Mutation check: drop the `snapshot_floor` return in `compact` and the
+    // version below moves out from under the snapshot.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/rb.log",
+        .{tmp.sub_path},
+    );
+    defer std.testing.allocator.free(path);
+    var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
+    defer engine.deinit();
+    var gen = bson.ObjectIdGen.init(io);
+
+    const v1 = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "v", .value = .{ .int32 = 1 } },
+    } };
+    try engine.insert("d", "c", &v1, &gen);
+    const live = engine.last_write_seq;
+    var s = try engine.sessions.checkout(io, @as([16]u8, @splat(0xE2)), 1, now_ms_for_test(io));
+    s.txn_state = .open;
+    s.txn_snapshot = live;
+    engine.sessions.checkin(io, s, now_ms_for_test(io));
+    const v2 = bson.Document{ .arena = undefined, .pairs = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "v", .value = .{ .int32 = 2 } },
+    } };
+    _ = try engine.replace("d", "c", &v2, &gen);
+
+    var id_enc: std.ArrayListUnmanaged(u8) = .empty;
+    defer id_enc.deinit(std.testing.allocator);
+    try bson.encode_key(.{ .int32 = 1 }, std.testing.allocator, &id_enc);
+    const before = engine.doc_versions.as_of(io, "d", "c", id_enc.items, live);
+    try std.testing.expect(before == .older);
+    const coll = engine.dbs.get("d").?.collections.get("c").?;
+    const runs_before = coll.slab_runs.items.len;
+    const first_before = coll.slab_runs.items[0].first;
+
+    try engine.compact();
+    // Nothing moved: the run the old version lives in is still the collection's.
+    try std.testing.expectEqual(runs_before, coll.slab_runs.items.len);
+    try std.testing.expectEqual(first_before, coll.slab_runs.items[0].first);
 }
 
 test "reclamation keeps what a snapshot reads and frees the rest" {
@@ -6032,6 +6111,30 @@ test "the cluster clock advances on writes and survives a restart" {
     try reopened.insert("app", "users", &d3, &env.gen);
     reopened.unlock();
     try testing.expect(reopened.clock.read(io) > carried);
+}
+
+test "a document over the BSON limit is refused before it is logged" {
+    // Two acknowledged 9 MB `$set`s once stored an 18 MB document that replay
+    // refused, so the database would not open again after a kill -9.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open_single_fiber(gpa, env.io, tmp.path);
+    defer engine.deinit();
+
+    const big = try gpa.alloc(u8, max_document_bytes);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    var doc = try make_doc(gpa, 1, big);
+    defer doc.deinit();
+    try engine.lock();
+    defer engine.unlock();
+    try testing.expectError(error.DocumentTooLarge, engine.insert("app", "big", &doc, &env.gen));
+    try testing.expect(engine.log.data_bytes == 0);
 }
 
 test "insert, query, remove" {

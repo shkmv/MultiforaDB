@@ -18,6 +18,11 @@ const usage =
     \\usage: multiforadb [options]
     \\  --port <n>    listen port (default 27017)
     \\  --auth        require SCRAM authentication (see docs/M7_AUTH_DESIGN_REVIEW.md)
+    \\  --bootstrap-user <name>
+    \\                with --auth and no users yet, create this user (root on
+    \\                admin) at startup -- on a replica set member, accept it as a
+    \\                root login until the set has users; its password is read
+    \\                from MULTIFORADB_BOOTSTRAP_PASSWORD, never the command line
     \\  --bind <ip>   bind address (default 127.0.0.1)
     \\  --db <path>   database file (default multiforadb.log)
     \\  --repl-set <name>       call itself a replica set member (default
@@ -212,6 +217,9 @@ const Options = struct {
     /// `--auth`: every connection must prove a user before it may do more than
     /// `ping`, `hello` and `isMaster`.
     auth: bool = false,
+    /// `--bootstrap-user`: with `--auth` and no users, create this one (root on
+    /// admin) at startup, its password from `bootstrap_password_env`.
+    bootstrap_user: ?[]const u8 = null,
     /// `--key-file`: cluster mode (docs/P4_CLUSTER_DESIGN_REVIEW.md).
     key_file: ?[]const u8 = null,
     enable_test_commands: bool = false,
@@ -291,32 +299,7 @@ pub fn main(init: std.process.Init) !void {
         opts.compact_threshold,
     });
 
-    // **The one startup combination that hands the database away.** With
-    // `--auth` and no users yet, `createUser` is allowed without credentials --
-    // otherwise there would be no way to make the first account. That exception
-    // is restricted to loopback, which is mongod's rule, but the restriction is
-    // only as good as the server's idea of where a peer is: put a TLS
-    // terminator or any other proxy in front and every client arrives from
-    // 127.0.0.1, so the exception reopens to the whole network.
-    //
-    // Rather than try to detect a proxy -- the MongoDB wire protocol carries no
-    // forwarded-for, so there is nothing honest to detect it with -- refuse the
-    // combination outright. The remedies are both one step, and the message
-    // names them, because an error that only says no on the command install.sh
-    // prints is the failure 821407b already fixed once.
-    const users_empty = if (node) |n| !n.initialized() else engine.users.is_empty(init.io);
-    if (opts.auth and !is_loopback_bind(opts.bind_ip) and users_empty) {
-        std.debug.print(
-            "multiforadb: refusing to start: --auth with no users yet and --bind {s}.\n" ++
-                "  The first user may be created without credentials, and that is\n" ++
-                "  meant to be possible only from this machine. Bound to a network\n" ++
-                "  address, any client could take the account.\n" ++
-                "  Either start on 127.0.0.1, create the user, and restart bound where\n" ++
-                "  you want it -- or drop --auth if this database needs no accounts.\n",
-            .{opts.bind_ip},
-        );
-        std.process.exit(1);
-    }
+    const bootstrap = bootstrap_first_user(init, &opts, node, &engine);
 
     // **Bound to a network address, everything crosses in clear.** There is no
     // transport encryption in this server (PLAN P1): the supported deployment
@@ -367,6 +350,7 @@ pub fn main(init: std.process.Init) !void {
         .oid_gen = oid_gen,
         .connection_counter = .init(1),
         .engine = &engine,
+        .bootstrap = if (bootstrap) |*b| b else null,
         .start_time = std.Io.Timestamp.now(init.io, .real),
         .ttl_sweep_secs = opts.ttl_sweep_secs,
         .repl_set = opts.repl_set,
@@ -389,6 +373,78 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// `--key-file` makes this process a replica set member; null otherwise.
+/// Where `--bootstrap-user` reads its password: never argv, which `ps` and
+/// `getCmdLineOpts` show to anyone who can ask.
+const bootstrap_password_env = "MULTIFORADB_BOOTSTRAP_PASSWORD";
+
+/// **The first account, without a window.** `--auth` with no users used to let
+/// a loopback client create the first account without credentials -- and behind
+/// a TLS gateway on the same host, the deployment SECURITY.md recommends, every
+/// client is loopback. The wire protocol carries no forwarded-for, so no address
+/// can be trusted for this; the operator names the first user instead.
+///
+/// A standalone server creates that user before it listens. A replica set
+/// member cannot -- it has no Engine before `replSetInitiate`, and its users are
+/// replicated writes -- so it returns a credential that logs in as root for as
+/// long as the set has no users (`commands.Bootstrap`), which is what initiates
+/// the set and creates the first real user.
+fn bootstrap_first_user(
+    init: std.process.Init,
+    opts: *const Options,
+    node: ?*mongo.repl_node.Node,
+    engine: *mongo.db.Engine,
+) ?mongo.commands.Bootstrap {
+    if (opts.bootstrap_user != null and !opts.auth) {
+        bootstrap_refused("--bootstrap-user needs --auth", .{});
+    }
+    if (!opts.auth) return null;
+    const users_exist = if (node) |n|
+        n.initialized() and !engine.users.is_empty(init.io)
+    else
+        !engine.users.is_empty(init.io);
+    const name = opts.bootstrap_user orelse {
+        if (users_exist) return null;
+        // A member that joins a set, or lags it, has no users until they
+        // replicate here -- and with no unauthenticated path there is nothing to
+        // guard -- so it starts; it only cannot be where the set's first login is.
+        if (node != null) {
+            std.log.info("no users here yet and no --bootstrap-user: logins wait for " ++
+                "users to replicate to this member", .{});
+            return null;
+        }
+        bootstrap_refused("--auth with no users: name the first one with --bootstrap-user " ++
+            "NAME and its password in " ++ bootstrap_password_env ++ ", or drop --auth if " ++
+            "this database needs no accounts", .{});
+    };
+    if (users_exist) {
+        std.log.info("users exist, so --bootstrap-user '{s}' is not used", .{name});
+        return null;
+    }
+    const password = init.environ_map.get(bootstrap_password_env) orelse "";
+    if (password.len == 0) {
+        bootstrap_refused("--bootstrap-user needs its password in " ++ bootstrap_password_env, .{});
+    }
+    if (mongo.commands.password_problem(password)) |why| bootstrap_refused("{s}", .{why});
+    if (node != null) {
+        const b = mongo.commands.bootstrap_credential(init.io, name, password) catch |err| {
+            bootstrap_refused("cannot use --bootstrap-user '{s}': {s}", .{ name, @errorName(err) });
+        };
+        std.log.info("'{s}' logs in as root on admin until the set has a user " ++
+            "(--bootstrap-user)", .{name});
+        return b;
+    }
+    mongo.commands.create_bootstrap_user(engine, init.io, name, password) catch |err| {
+        bootstrap_refused("cannot create --bootstrap-user '{s}': {s}", .{ name, @errorName(err) });
+    };
+    std.log.info("created the first user '{s}' on admin with root (--bootstrap-user)", .{name});
+    return null;
+}
+
+fn bootstrap_refused(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("multiforadb: refusing to start: " ++ fmt ++ ".\n", args);
+    std.process.exit(1);
+}
+
 fn open_cluster_member(
     init: std.process.Init,
     opts: *const Options,
@@ -401,7 +457,8 @@ fn open_cluster_member(
     }
     const key = mongo.repl_meta.load_key(init.io, key_path) catch |err| {
         std.debug.print("multiforadb: cannot use key file '{s}': {s}\n" ++
-            "  it must hold 6 to 1024 base64 characters\n", .{ key_path, @errorName(err) });
+            "  it must hold 6 to 1024 base64 characters and be readable by its owner only " ++
+            "(chmod 600)\n", .{ key_path, @errorName(err) });
         std.process.exit(1);
     };
     const wildcard = std.mem.eql(u8, opts.bind_ip, "0.0.0.0") or std.mem.eql(u8, opts.bind_ip, "::");
@@ -539,6 +596,8 @@ fn parse_args(init: std.process.Init) !?Options {
                 });
                 return error.InvalidJournalBound;
             }
+        } else if (std.mem.eql(u8, arg, "--bootstrap-user")) {
+            o.bootstrap_user = it.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, arg, "--auth")) {
             // No value: the flag's presence is the setting, like mongod's.
             o.auth = true;

@@ -131,6 +131,8 @@ pub const Server = struct {
     node: ?*repl_node.Node = null,
     /// `--enable-test-commands`: the process's fail points.
     failpoints: ?*failpoint.Registry = null,
+    /// A replica set member's `--bootstrap-user` (`commands.Bootstrap`).
+    bootstrap: ?*const commands.Bootstrap = null,
 
     pub fn run(self: *Server) !void {
         // Unbounded async limit: connection handlers otherwise fall back to
@@ -619,9 +621,14 @@ fn handle_connection_inner(
         .me = server.advertised,
         .node = server.node,
         .failpoints = server.failpoints,
+        .bootstrap = server.bootstrap,
     };
 
     while (true) {
+        // A pooled connection lives for hours, and one bulk insert or one large
+        // batch used to pin its peak -- up to 48 MiB each way -- for all of them.
+        trim_buffer(server.gpa, &msg_buf);
+        trim_buffer(server.gpa, &out_buf);
         var len_bytes: [4]u8 = undefined;
         reader.interface.readSliceAll(&len_bytes) catch return; // clean client disconnect (EOF or RST)
         const total: u32 = std.mem.readInt(u32, &len_bytes, .little);
@@ -770,4 +777,11 @@ fn handle_connection_inner(
             return;
         };
     }
+}
+
+/// What a connection keeps between requests: the common size, not the peak.
+pub const retained_buffer_bytes = 1 << 20;
+
+fn trim_buffer(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) void {
+    if (buf.capacity > retained_buffer_bytes) buf.clearAndFree(gpa);
 }

@@ -162,6 +162,14 @@ pub const Stream = struct {
     backward: bool = false,
     anchor_buf: [anchor_key_max]u8 = undefined,
     anchor_len: u16 = 0,
+    /// The whole anchor when it is longer than `anchor_key_max` -- a long string
+    /// `_id`, say. During a request it borrows the index's own bytes, which the
+    /// collection lock keeps still; `Store.keep_source` copies it into memory
+    /// the cursor owns before the request ends.
+    anchor_long: []const u8 = &.{},
+    /// A long anchor could not be kept (no memory), so the cursor cannot say
+    /// where to resume: the next `getMore` is refused rather than guessed at.
+    anchor_truncated: bool = false,
     anchor_off: u64 = 0,
     /// Entries sharing the anchor's key that this cursor has already yielded.
     /// Without it, an anchor whose document was deleted between batches would
@@ -180,6 +188,7 @@ pub const Stream = struct {
     }
 
     pub fn anchor_key(self: *const Stream) []const u8 {
+        if (self.anchor_long.len > 0) return self.anchor_long;
         return self.anchor_buf[0..self.anchor_len];
     }
 
@@ -202,8 +211,11 @@ pub const Stream = struct {
     /// standing still makes `getMore` loop forever, and both are far easier to
     /// see here than in a client's result set. Equal keys are legal (a
     /// duplicate band), which is exactly why `band_index` also has to move.
+    ///
+    /// A key past `anchor_key_max` -- a 2 KB string `_id` is one -- is held by
+    /// reference in `anchor_long` (see there). It used to be an assert: one long
+    /// `_id` and a `find({})` aborted the server.
     pub fn advance(self: *Stream, key: []const u8, off: u64, leaf: u32, slot: u32) void {
-        assert(key.len <= anchor_key_max);
         // What makes `started()` derivable, so pin it here rather than trust it.
         assert_msg(key.len > 0, "an encoded index key is never empty");
         if (self.started()) {
@@ -225,8 +237,11 @@ pub const Stream = struct {
                 self.band_index = 0;
             }
         }
-        @memcpy(self.anchor_buf[0..key.len], key);
-        self.anchor_len = @intCast(key.len);
+        const kept = key[0..@min(key.len, anchor_key_max)];
+        @memcpy(self.anchor_buf[0..kept.len], kept);
+        self.anchor_len = @intCast(kept.len);
+        self.anchor_long = if (key.len > anchor_key_max) key else &.{};
+        self.anchor_truncated = false;
         self.anchor_off = off;
         self.hint_leaf = leaf;
         self.hint_slot = slot;
@@ -275,6 +290,9 @@ pub const Cursor = struct {
     last_use_ms: i64 = 0,
     arena: std.heap.ArenaAllocator,
     source: Source,
+    /// A stream's long anchor (`Stream.anchor_long`), owned by the store's gpa
+    /// and replaced batch by batch rather than accumulated in the arena.
+    long_anchor: []u8 = &.{},
 
     pub fn ns(self: *const Cursor) Ns {
         return .{
@@ -409,6 +427,7 @@ pub const Store = struct {
 
     /// Free a cursor: its arena first, then the box the slot pointed at.
     fn destroy_cursor(gpa: std.mem.Allocator, c: *Cursor) void {
+        gpa.free(c.long_anchor);
         c.arena.deinit();
         gpa.destroy(c);
     }
@@ -428,6 +447,25 @@ pub const Store = struct {
         assert_msg(id > 0, "a cursor id must be a positive int64");
         assert_msg(slot_of(id) == slot, "a cursor id must address its own slot");
         return id;
+    }
+
+    /// Save a batch's position into `c`. A stream anchored on a long key borrows
+    /// the index's bytes for the request; they are copied here into memory the
+    /// cursor owns, replacing the previous copy. The caller owns `c` (it is
+    /// pinned, or not yet published).
+    pub fn keep_source(self: *Store, c: *Cursor, source: Source) void {
+        c.source = source;
+        if (c.source != .stream) return;
+        const st = &c.source.stream;
+        if (st.anchor_long.len == 0 or st.anchor_long.ptr == c.long_anchor.ptr) return;
+        const copy = self.gpa.dupe(u8, st.anchor_long) catch {
+            st.anchor_long = &.{};
+            st.anchor_truncated = true;
+            return;
+        };
+        self.gpa.free(c.long_anchor);
+        c.long_anchor = copy;
+        st.anchor_long = copy;
     }
 
     /// Register a cursor and return its id, or null when the caller should
@@ -466,8 +504,9 @@ pub const Store = struct {
             .snapshot = spec.snapshot,
             .last_use_ms = now_ms,
             .arena = arena,
-            .source = spec.source,
+            .source = undefined,
         };
+        self.keep_source(c, spec.source);
         @memcpy(c.ns_db_buf[0..spec.ns.db.len], spec.ns.db);
         c.ns_db_len = @intCast(spec.ns.db.len);
         @memcpy(c.ns_coll_buf[0..spec.ns.coll.len], spec.ns.coll);
@@ -1133,4 +1172,18 @@ test "Stream.advance accepts a reverse cursor moving down" {
     s.advance("bbb", 2, 1, 4);
     s.advance("aaa", 3, 1, 3);
     try testing.expectEqualStrings("aaa", s.anchor_key());
+}
+
+test "a key past the anchor bound is anchored whole" {
+    // Was an assert: one 2 KB string `_id` and a `find({})` aborted the server.
+    var s: Stream = .{};
+    var long: [anchor_key_max * 2]u8 = @splat('k');
+    s.advance(&long, 1, 0, 0);
+    try testing.expectEqual(long.len, s.anchor_key().len);
+    var longer = long;
+    longer[longer.len - 1] = 'z';
+    s.advance(&longer, 2, 0, 1);
+    try testing.expectEqualSlices(u8, &longer, s.anchor_key());
+    s.advance("l", 3, 0, 2);
+    try testing.expectEqualStrings("l", s.anchor_key());
 }

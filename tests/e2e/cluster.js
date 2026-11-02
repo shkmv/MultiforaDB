@@ -465,12 +465,26 @@ async function main() {
   });
 
   await section('auth across members', 3, async (cl) => {
-    // `--auth` set: the first user comes through the localhost exception, then
-    // every member authenticates it -- users replicate like any write.
+    // `--auth` set: no unauthenticated replSetInitiate or createUser, loopback
+    // included -- behind a gateway on the same host every client is loopback.
+    // The first login is the --bootstrap-user, root until the set has a user;
+    // then every member authenticates the first real one -- users replicate.
+    {
+      const { MongoClient } = require('mongodb');
+      const anon = new MongoClient(`mongodb://${cl.host(0)}/?directConnection=true`, { serverSelectionTimeoutMS: 5000 });
+      await anon.connect();
+      await gate.throws(() => anon.db('admin').command({ replSetInitiate: cl.config() }),
+        (e) => e.code === 13, 'an unauthenticated replSetInitiate is refused on loopback');
+      await anon.close();
+    }
     const p = await cl.initiate();
     const local = await cl.direct(p);
+    await gate.throws(() => local.db('admin').command({ createUser: 'reader', pwd: 'pw', roles: [{ role: 'read', db: 't' }] }),
+      (e) => e.code === 2, 'the first user must be root, or the set is left with no administrator');
     await local.db('admin').command({ createUser: 'root', pwd: 'pw', roles: ['root'], writeConcern: { w: 'majority' } });
     await local.close();
+    await gate.throws(() => cl.direct(p), (e) => e.code === 18 || /auth/i.test(e.message),
+      'the bootstrap login stops working once a user exists');
     cl.credentials = 'root:pw@';
     await cl.waitConverged();
     const { MongoClient } = require('mongodb');

@@ -209,6 +209,10 @@ pub const Context = struct {
     /// replicated through it, and every command holds its Engine shared.
     /// Null keeps the single-node advertisement exactly as it was.
     node: ?*repl_node.Node = null,
+    /// A replica set member's `--bootstrap-user`: how its first login happens.
+    bootstrap: ?*const Bootstrap = null,
+    /// Set while a SASL step runs on a member with no Engine to read.
+    outside_engine: bool = false,
     /// This connection's proof of the cluster key, for the internal commands.
     peer: repl_commands.PeerAuth = .{},
     /// What the write in flight must wait for after it is journaled, judged
@@ -1167,8 +1171,6 @@ fn authorize_command(
     cmd: *const Command,
 ) !bool {
     if (!ctx.auth_required or cmd.no_auth) return false;
-    if (!ctx.authenticated and std.mem.eql(u8, cmd.name, "createUser") and
-        ctx.client_is_loopback and ctx.engine.users.is_empty(ctx.io)) return false;
     ctx.grants = .{};
     const principal = ctx.principal orelse {
         try unauthorized(reply);
@@ -1180,14 +1182,21 @@ fn authorize_command(
         principal.db(),
         principal.name(),
     );
-    if (row) |user| {
-        if (std.mem.eql(u8, user.cred.stored(), &principal.stored_key)) {
-            ctx.grants = authz.Grants.decode(reply.arena_alloc(), user.roles) catch .{};
-            if (authz_command.allowed(&ctx.grants, msg, cmd.name) and
-                session_user_matches(ctx, msg) and cursor_authorized(ctx, msg, cmd.name))
-            {
-                return false;
-            }
+    const proved: ?authz.Grants = if (row) |user|
+        (if (std.mem.eql(u8, user.cred.stored(), &principal.stored_key))
+            authz.Grants.decode(reply.arena_alloc(), user.roles) catch .{}
+        else
+            null)
+    else if (is_bootstrap_user(ctx, principal.db(), principal.name())) |b|
+        (if (std.mem.eql(u8, b.cred.stored(), &principal.stored_key)) root_grants() else null)
+    else
+        null;
+    if (proved) |grants| {
+        ctx.grants = grants;
+        if (authz_command.allowed(&ctx.grants, msg, cmd.name) and
+            session_user_matches(ctx, msg) and cursor_authorized(ctx, msg, cmd.name))
+        {
+            return false;
         }
     }
     try unauthorized(reply);
@@ -1303,6 +1312,60 @@ fn record_transaction_permissions(
     return false;
 }
 
+/// A replica set member's `--bootstrap-user`. A member has no Engine before
+/// `replSetInitiate` and its users are replicated writes, so its first user
+/// cannot be made at startup the way a standalone server's is. Instead this
+/// credential logs in as root on `admin` for as long as the set has no users --
+/// enough to initiate it and create the first real one -- and is held by the
+/// server, not the Engine, so it works before there is one.
+pub const Bootstrap = struct {
+    name: []const u8,
+    cred: scram_mod.Credential,
+    /// `decoy_credential`'s key while there is no Engine to hold one.
+    decoy_key: [32]u8,
+};
+
+/// The bootstrap credential, while it is the way in: on a member with no Engine
+/// yet, or whose user table is still empty. The caller has entered the node
+/// unless `outside_engine` is set.
+fn bootstrap_active(ctx: *Context) ?*const Bootstrap {
+    const b = ctx.bootstrap orelse return null;
+    if (ctx.node == null) return null;
+    if (ctx.outside_engine) return b;
+    return if (ctx.engine.users.is_empty(ctx.io)) b else null;
+}
+
+fn is_bootstrap_user(ctx: *Context, db_name: []const u8, name: []const u8) ?*const Bootstrap {
+    const b = bootstrap_active(ctx) orelse return null;
+    if (!std.mem.eql(u8, db_name, "admin") or !std.mem.eql(u8, name, b.name)) return null;
+    return b;
+}
+
+/// The credential `db.name` proves: the user table's, or the bootstrap one.
+fn user_credential(ctx: *Context, db_name: []const u8, name: []const u8) ?scram_mod.Credential {
+    if (bootstrap_active(ctx) != null) {
+        const b = is_bootstrap_user(ctx, db_name, name) orelse return null;
+        return b.cred;
+    }
+    return ctx.engine.users.credential(ctx.io, db_name, name);
+}
+
+fn root_grants() authz.Grants {
+    return authz.Grants.parse(.{ .array = &.{.{ .string = "root" }} }, "admin") catch unreachable;
+}
+
+/// A member's bootstrap credential, from `--bootstrap-user` and its password.
+pub fn bootstrap_credential(io: std.Io, name: []const u8, pwd: []const u8) !Bootstrap {
+    if (name.len == 0 or name.len > authz.user_max or std.mem.indexOfScalar(u8, name, 0) != null) {
+        return error.InvalidUserName;
+    }
+    if (password_problem(pwd) != null) return error.InvalidPassword;
+    const cred = try salt_password(io, name, pwd);
+    var b: Bootstrap = .{ .name = name, .cred = cred, .decoy_key = undefined };
+    io.random(&b.decoy_key);
+    return b;
+}
+
 fn transaction_permission_limit(ctx: *Context, reply: *wire.Reply) !bool {
     const s = ctx.txn.?.session;
     s.txn_state = .aborted;
@@ -1313,6 +1376,32 @@ fn transaction_permission_limit(ctx: *Context, reply: *wire.Reply) !bool {
         "transaction authorization requirements exceed 128 predicates",
     );
     return true;
+}
+
+/// A credential nothing can prove, for a user that does not exist, answered the
+/// way a real one is: the same salt every time it is asked for (keyed per name
+/// by a secret drawn at open, so no outsider can compute it) and no PBKDF2. It
+/// used to be a fresh random salt per call -- two calls told a missing user from
+/// a real one -- through 15,000 PBKDF2 rounds anyone could ask for unauthenticated.
+fn decoy_credential(ctx: *Context, db_name: []const u8, user: []const u8) scram_mod.Credential {
+    const mechanism = scram_mod.Mechanism.sha256;
+    var cred: scram_mod.Credential = .{
+        .mechanism = mechanism,
+        .iterations = mechanism.default_iterations(),
+        .salt_len = @intCast(mechanism.salt_len()),
+        .key_len = @intCast(mechanism.key_len()),
+    };
+    var mac: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
+    const key = if (ctx.outside_engine) &ctx.bootstrap.?.decoy_key else &ctx.engine.decoy_key;
+    var hmac = std.crypto.auth.hmac.sha2.HmacSha256.init(key);
+    hmac.update(db_name);
+    hmac.update(&.{0});
+    hmac.update(user);
+    hmac.final(&mac);
+    @memcpy(cred.salt[0..cred.salt_len], mac[0..cred.salt_len]);
+    ctx.io.random(cred.stored_key[0..cred.key_len]);
+    ctx.io.random(cred.server_key[0..cred.key_len]);
+    return cred;
 }
 
 fn unauthorized(reply: *wire.Reply) !void {
@@ -1388,18 +1477,17 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // connects first, which is the opposite of what `--auth` was asked for. The
     // address itself was unavailable until `server.zig` learned to call
     // `getpeername`; both halves landed together.
+    //
+    // And then it went altogether: behind a TLS gateway on the same host every
+    // client is loopback. The first user comes from `--bootstrap-user` instead --
+    // created at startup on a standalone server, a login on a member (`Bootstrap`).
     if (ctx.auth_required and !ctx.authenticated and !cmd.no_auth) {
-        const first_user = std.mem.eql(u8, cmd.name, "createUser") and
-            ctx.client_is_loopback and
-            ctx.engine.users.is_empty(ctx.io);
-        if (!first_user) {
-            const text = try std.fmt.allocPrint(
-                reply.arena_alloc(),
-                "Command {s} requires authentication",
-                .{cmd.name},
-            );
-            return reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
-        }
+        const text = try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "Command {s} requires authentication",
+            .{cmd.name},
+        );
+        return reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", text);
     }
     if (try authorize_command(ctx, msg, reply, cmd)) return;
     if (authz_command.catalog_refused(msg, cmd.name)) {
@@ -2081,6 +2169,22 @@ fn execute_routed(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerr
         }
         return failed;
     }
+    // A member's first login happens before it has an Engine: `replSetInitiate`
+    // needs root, and only the bootstrap credential can be root then.
+    if (ctx.bootstrap != null and !node.initialized() and
+        (std.mem.eql(u8, name, "saslStart") or std.mem.eql(u8, name, "saslContinue")))
+    {
+        const cmd = &command_table[command_index.get(name).?];
+        ctx.outside_engine = true;
+        defer ctx.outside_engine = false;
+        cmd.handler(ctx, msg, reply) catch |err| {
+            reply.pairs.clearRetainingCapacity();
+            const code = @backingInt(ErrorCode.internal_error);
+            reply.put_error(code, "InternalError", "internal error") catch {};
+            return err;
+        };
+        return null;
+    }
     node.enter() catch |err| {
         const cmd = if (command_index.get(name)) |i| &command_table[i] else null;
         const writing = if (cmd) |c| c.kind == .write else false;
@@ -2212,9 +2316,10 @@ fn execute_engine_free(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?a
     const cmd = &command_table[command_index.get(msg.command_name()).?];
     // Peers prove the cluster key instead; everything else is a client.
     if (ctx.auth_required and !cmd.no_auth) {
-        const first_initiate = std.mem.eql(u8, cmd.name, "replSetInitiate") and
-            !node.initialized() and ctx.client_is_loopback;
-        if (!ctx.authenticated and !first_initiate) {
+        // No unauthenticated `replSetInitiate`, loopback included: behind a
+        // gateway on the same host every client is loopback. The first login is
+        // the `--bootstrap-user` (`Bootstrap`), which is root until users exist.
+        if (!ctx.authenticated) {
             reply.put_error(@backingInt(ErrorCode.unauthorized), "Unauthorized", "command requires authentication") catch {};
             return null;
         }
@@ -2225,7 +2330,16 @@ fn execute_engine_free(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?a
                 defer node.leave();
                 const refused = authorize_command(ctx, msg, reply, cmd) catch |err| return err;
                 if (refused) return null;
-            } else |_| {}
+            } else |_| {
+                // The Engine is closed (a rollback or a snapshot install), so the
+                // user table cannot be read. Judge by the grants this connection
+                // last proved -- skipping the check let any user, a read-only
+                // one included, run root's commands for the whole window.
+                if (!authz_command.allowed(&ctx.grants, msg, cmd.name)) {
+                    unauthorized(reply) catch {};
+                    return null;
+                }
+            }
         }
     }
     const handled = repl_commands.dispatch_engine_free(ctx, msg, reply) catch |err| {
@@ -2341,6 +2455,22 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
                 "this retryable write was applied and what it answered was not recorded: " ++
                     "its session record was lost to a torn commit, so the statement cannot " ++
                     "be replayed and must not be run again",
+            ) catch {};
+        } else if (err == error.SortMemoryLimit) {
+            reply.put_error(
+                292,
+                "QueryExceededMemoryLimitNoDiskUseAllowed",
+                "Sort exceeded memory limit of " ++
+                    std.fmt.comptimePrint("{d}", .{blocking_sort_max_bytes}) ++
+                    " bytes, and this server cannot sort externally; add an index on the sort " ++
+                    "keys or a limit",
+            ) catch {};
+        } else if (err == error.RegexTooComplex) {
+            bad_value(
+                reply,
+                "Regular expression match exceeded this server's limit of " ++
+                    std.fmt.comptimePrint("{d}", .{query.regex_step_limit}) ++
+                    " steps for one value; refused rather than left to run",
             ) catch {};
         } else if (is_eval_error(err)) {
             // **An expression refusal that escaped its stage.** The aggregate
@@ -5424,7 +5554,9 @@ fn cmd_create_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void 
     }
     const requested = msg.body.get("roles") orelse bson.Value{ .array = &.{} };
     const grants = try parse_grants(reply, requested, db_name) orelse return;
-    if (ctx.auth_required and !ctx.authenticated and !grants.root()) {
+    // The bootstrap login stops working once a user exists, so a first user
+    // without root would leave the set with no one able to administer it.
+    if (bootstrap_active(ctx) != null and !grants.root()) {
         return bad_value(reply, "the first user must have an explicit root role on admin");
     }
     if (try refuse_user_options(msg, reply)) return;
@@ -5466,31 +5598,59 @@ fn derive_credential(
     name: []const u8,
     pwd: []const u8,
 ) !?scram_mod.Credential {
-    if (pwd.len == 0) {
-        try bad_value(reply, "password must not be empty");
+    if (password_problem(pwd)) |why| {
+        try bad_value(reply, why);
         return null;
     }
+    return salt_password(ctx.io, name, pwd) catch {
+        try bad_value(reply, "the password could not be salted");
+        return null;
+    };
+}
+
+/// Why a password cannot be stored, or null when it can.
+pub fn password_problem(pwd: []const u8) ?[]const u8 {
+    if (pwd.len == 0) return "password must not be empty";
     for (pwd) |byte| {
         if (byte < 0x20 or byte > 0x7e) {
-            try bad_value(
-                reply,
-                "passwords must use printable ASCII until Unicode SASLprep is implemented",
-            );
-            return null;
+            return "passwords must use printable ASCII until Unicode SASLprep is implemented";
         }
     }
+    return null;
+}
+
+fn salt_password(io: std.Io, name: []const u8, pwd: []const u8) !scram_mod.Credential {
     var salt: [scram_mod.max_salt]u8 = undefined;
-    ctx.io.random(&salt);
+    io.random(&salt);
     return scram_mod.derive(
         .sha256,
         name,
         pwd,
         salt[0..scram_mod.Mechanism.sha256.salt_len()],
         scram_mod.Mechanism.sha256.default_iterations(),
-    ) catch {
-        try bad_value(reply, "the password could not be salted");
-        return null;
-    };
+    );
+}
+
+/// `--bootstrap-user`: the first account, made before the server listens, with
+/// the credential `createUser` would make and root on admin. Durable on return.
+/// The caller has checked that the user table is empty and the name and
+/// password are acceptable (`password_problem`).
+pub fn create_bootstrap_user(
+    engine: *db.Engine,
+    io: std.Io,
+    name: []const u8,
+    pwd: []const u8,
+) !void {
+    if (name.len == 0 or name.len > authz.user_max or std.mem.indexOfScalar(u8, name, 0) != null) {
+        return error.InvalidUserName;
+    }
+    if (password_problem(pwd) != null) return error.InvalidPassword;
+    const grants = try authz.Grants.parse(.{ .array = &.{.{ .string = "root" }} }, "admin");
+    var arena = std.heap.ArenaAllocator.init(engine.gpa);
+    defer arena.deinit();
+    const cred = try salt_password(io, name, pwd);
+    try engine.create_user("admin", name, cred, try grants.encode(arena.allocator()));
+    try engine.commit();
 }
 
 fn refuse_user_options(msg: *wire.Message, reply: *wire.Reply) !bool {
@@ -5624,20 +5784,8 @@ fn cmd_sasl_start(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const probe = auth_mod.decode_user(encoded, &user_buf) catch {
         return authentication_failed(reply);
     };
-    const cred = ctx.engine.users.credential(ctx.io, db_name, probe) orelse blk: {
-        // A credential nothing can prove, derived so that a nonexistent user
-        // costs what a real one does -- the timing and the sentence are the only
-        // things an attacker gets, and neither may differ.
-        var salt: [scram_mod.max_salt]u8 = undefined;
-        ctx.io.random(salt[0..]);
-        break :blk scram_mod.derive(
-            .sha256,
-            probe,
-            "",
-            salt[0..scram_mod.Mechanism.sha256.salt_len()],
-            scram_mod.Mechanism.sha256.default_iterations(),
-        ) catch return authentication_failed(reply);
-    };
+    const cred = user_credential(ctx, db_name, probe) orelse
+        decoy_credential(ctx, db_name, probe);
 
     var nonce_bytes: [18]u8 = undefined;
     ctx.io.random(&nonce_bytes);
@@ -5675,8 +5823,8 @@ fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
     }
     var out: [256]u8 = undefined;
     const len = auth_mod.finish(&ctx.conversation, payload, &out) catch return authentication_failed(reply);
-    const current = ctx.engine.users.credential(
-        ctx.io,
+    const current = user_credential(
+        ctx,
         ctx.conversation.db_name(),
         ctx.conversation.user_name(),
     ) orelse return authentication_failed(reply);
@@ -5689,6 +5837,12 @@ fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
         ctx.conversation.cred.stored(),
     ) catch return authentication_failed(reply);
     ctx.authenticated = true;
+    // A new principal has proved no roles yet; the previous one's must not stand
+    // in for them where the user table cannot be read. The bootstrap user is
+    // root, and has no table to be read from.
+    const conv = &ctx.conversation;
+    const bootstrap = is_bootstrap_user(ctx, conv.db_name(), conv.user_name());
+    ctx.grants = if (bootstrap != null) root_grants() else .{};
     try reply.put("conversationId", .{ .int32 = ctx.conversation.id });
     try reply.put("done", .{ .bool = true });
     try reply.put("payload", .{ .binary = .{ .subtype = 0, .data = try reply.arena_alloc().dupe(u8, out[0..len]) } });
@@ -6377,9 +6531,9 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 },
                 // Measured: a per-document writeError with `ok: 1`, not a
                 // command error -- the rest of the batch still goes in.
-                error.HashedArray => try write_errors.append(
+                error.HashedArray, error.DocumentTooLarge => try write_errors.append(
                     reply.arena_alloc(),
-                    try hashed_array_write_error(reply, i),
+                    try refused_document_write_error(reply, i, err),
                 ),
                 else => return err,
             }
@@ -6733,13 +6887,19 @@ fn find_source(
 
     // Ordering needs the values: materialize into the reply arena and sort.
     const reply_arena = reply.arena_alloc();
-    var tree_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-    for (matched) |off| try tree_docs.append(reply_arena, try doc_tree(reply_arena, c, off));
-    if (shape.closes_here and shape.page_end > 0 and shape.page_end *| 4 <= tree_docs.items.len) {
-        try query.sort_docs_top_k(reply_arena, tree_docs.items, shape.sort_keys, shape.page_end);
-    } else {
-        try query.sort_docs(reply_arena, tree_docs.items, shape.sort_keys);
+    if (shape.closes_here and shape.page_end > 0 and shape.page_end *| 4 <= matched.len) {
+        const backing = reply.arena.child_allocator;
+        const keys = shape.sort_keys;
+        const best = try select_top_k(reply_arena, backing, c, matched, keys, shape.page_end);
+        return buffered_source(arena.allocator(), if (skip < best.len) best[skip..] else &.{});
     }
+    var sort_bytes: usize = 0;
+    var tree_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+    for (matched) |off| {
+        try charge_blocking_sort(&sort_bytes, c.doc_bytes(off).len);
+        try tree_docs.append(reply_arena, try doc_tree(reply_arena, c, off));
+    }
+    try query.sort_docs(reply_arena, tree_docs.items, shape.sort_keys);
     const rest = if (skip < tree_docs.items.len) tree_docs.items[skip..] else &.{};
     return buffered_source(arena.allocator(), rest);
 }
@@ -6780,7 +6940,11 @@ fn transaction_source(
         &view,
     );
     var docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-    for (view.items) |d| try docs.append(reply_arena, try doc_tree_bytes(reply_arena, d.bytes));
+    var sort_bytes: usize = 0;
+    for (view.items) |d| {
+        if (shape.sort_keys.len > 0) try charge_blocking_sort(&sort_bytes, d.bytes.len);
+        try docs.append(reply_arena, try doc_tree_bytes(reply_arena, d.bytes));
+    }
 
     if (shape.sort_keys.len > 0) {
         // Always the full sort, never the top-k shortcut: the overlay means the
@@ -7311,6 +7475,89 @@ fn scan_planned(
 /// `arena`: keys and leaf values point into the slab's stable bytes, only
 /// the pair/value skeleton is allocated. The arena owns the skeleton, so
 /// the result is never deinit'd — the reply arena frees it with the reply.
+/// mongod's blocking-sort limit, here in stored bytes. A sort no index orders
+/// held every match in memory, and on a large collection that got the server
+/// killed for running out of it. mongod spills to disk past this; this server
+/// cannot, so it refuses (292) instead.
+pub const blocking_sort_max_bytes: usize = 100 * 1024 * 1024;
+
+/// The best `k` of `offs` by `keys`, parsed into `out`, holding at most a few
+/// times `k` documents at once rather than every match. Candidates are parsed a
+/// chunk at a time into a scratch arena; at each chunk boundary only the best
+/// `k` survive, re-parsed into the other arena, and the scratch is reused. A
+/// sort with a limit used to parse every match first -- a whole collection held
+/// to return twenty documents -- where mongod keeps only the page.
+fn select_top_k(
+    out: std.mem.Allocator,
+    backing: std.mem.Allocator,
+    coll: *const Collection,
+    offs: []const u64,
+    keys: []const query.SortKey,
+    k: usize,
+) ![]*const bson.Document {
+    assert_msg(k > 0, "a top-k selection with no k");
+    const chunk_max = @max(k *| 4, 1024);
+    var arenas = [2]std.heap.ArenaAllocator{ .init(backing), .init(backing) };
+    defer for (&arenas) |*a| a.deinit();
+    var current: usize = 0;
+    var held: Candidates = .{};
+    for (offs) |off| {
+        const a = arenas[current].allocator();
+        try charge_blocking_sort(&held.bytes, coll.doc_bytes(off).len);
+        try held.docs.append(a, try doc_tree(a, coll, off));
+        try held.offs.append(a, off);
+        // By count, and by bytes before the cap: large documents reach the cap
+        // long before the count, and only the page itself may exceed it.
+        if (held.docs.items.len < chunk_max and held.bytes < blocking_sort_max_bytes / 2) continue;
+        const next = 1 - current;
+        _ = arenas[next].reset(.retain_capacity);
+        held = try held.best(a, arenas[next].allocator(), coll, keys, k);
+        current = next;
+    }
+    const best = try held.best(arenas[current].allocator(), out, coll, keys, k);
+    return best.docs.items;
+}
+
+/// `select_top_k`'s working set: documents, their offsets, and their bytes.
+const Candidates = struct {
+    docs: std.ArrayListUnmanaged(*const bson.Document) = .empty,
+    offs: std.ArrayListUnmanaged(u64) = .empty,
+    bytes: usize = 0,
+
+    /// The best `k`, in order, re-parsed into `into`.
+    fn best(
+        self: *Candidates,
+        scratch: std.mem.Allocator,
+        into: std.mem.Allocator,
+        coll: *const Collection,
+        keys: []const query.SortKey,
+        k: usize,
+    ) !Candidates {
+        // Sorting moves the documents and not the offsets, so the offsets are
+        // found again by document.
+        var off_of: std.AutoHashMapUnmanaged(*const bson.Document, u64) = .empty;
+        try off_of.ensureTotalCapacity(scratch, @intCast(self.docs.items.len));
+        for (self.docs.items, self.offs.items) |d, off| off_of.putAssumeCapacity(d, off);
+        try query.sort_docs_top_k(scratch, self.docs.items, keys, k);
+        const n = @min(k, self.docs.items.len);
+        var kept: Candidates = .{};
+        try kept.docs.ensureTotalCapacity(into, n);
+        try kept.offs.ensureTotalCapacity(into, n);
+        for (self.docs.items[0..n]) |d| {
+            const off = off_of.get(d).?;
+            kept.bytes += coll.doc_bytes(off).len;
+            kept.docs.appendAssumeCapacity(try doc_tree(into, coll, off));
+            kept.offs.appendAssumeCapacity(off);
+        }
+        return kept;
+    }
+};
+
+fn charge_blocking_sort(total: *usize, bytes: usize) error{SortMemoryLimit}!void {
+    total.* += bytes;
+    if (total.* > blocking_sort_max_bytes) return error.SortMemoryLimit;
+}
+
 fn doc_tree(arena: std.mem.Allocator, coll: *const Collection, off: u64) !*const bson.Document {
     return doc_tree_bytes(arena, coll.doc_bytes(off));
 }
@@ -7507,6 +7754,8 @@ fn open_scan(coll: *Collection, st: *cursor.Stream) ?Scan {
         else
             .{ .fwd = ix.iter() } };
     }
+    // A long anchor the cursor could not keep: no position to resume from.
+    if (st.anchor_truncated) return null;
     if (st.backward) {
         const r = ix.resume_reverse(
             st.anchor_key(),
@@ -8381,7 +8630,9 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 }
                 ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
                     error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
-                    error.HashedArray => return hashed_array_error(reply),
+                    error.HashedArray,
+                    error.DocumentTooLarge,
+                    => return refused_document_error(reply, err),
                     else => return err,
                 };
                 const id = new_doc.get("_id") orelse bson.Value.null;
@@ -8437,10 +8688,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
                     break;
                 },
-                error.HashedArray => {
+                error.HashedArray, error.DocumentTooLarge => {
                     try write_errors.append(
                         reply.arena_alloc(),
-                        try hashed_array_write_error(reply, si),
+                        try refused_document_write_error(reply, si, err),
                     );
                     break;
                 },
@@ -8717,7 +8968,9 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         } else {
             ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
                 error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
-                error.HashedArray => return hashed_array_error(reply),
+                error.HashedArray,
+                error.DocumentTooLarge,
+                => return refused_document_error(reply, err),
                 else => return err,
             };
         }
@@ -8758,7 +9011,9 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
             try buffer_txn_write(ctx, claim, .replace, db_name, coll_name, copy);
         } else {
             _ = ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen) catch |err| switch (err) {
-                error.HashedArray => return hashed_array_error(reply),
+                error.HashedArray,
+                error.DocumentTooLarge,
+                => return refused_document_error(reply, err),
                 else => return err,
             };
         }
@@ -9762,7 +10017,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     var end: usize = if (in_trees) trees.items.len else offs.items.len;
     var count_stage: ?[]const u8 = null;
 
-    for (stages) |stage_v| {
+    for (stages, 0..) |stage_v, stage_index| {
         // Coarse on its own -- a stage boundary says nothing about a stage that
         // runs for a minute -- which is why `$lookup` and `$group` carry their
         // own checks below. This one catches a long pipeline of cheap stages,
@@ -9909,6 +10164,28 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             const keys = try parse_sort_keys(reply, stage[0].value);
             if (keys.len > 0) {
                 const arena = reply.arena_alloc();
+                const window = if (in_trees) 0 else end - start;
+                const limit = limit_after(stages, stage_index);
+                if (!in_trees and limit != null and limit.? > 0 and limit.? *| 4 <= window) {
+                    // `$sort` then `$limit`: only the page is ever held, as on
+                    // mongod. The `$limit` stage still runs, over k documents.
+                    const best = try select_top_k(
+                        arena,
+                        ctx.gpa,
+                        coll.?,
+                        offs.items[start..end],
+                        keys,
+                        limit.?,
+                    );
+                    var all: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+                    try all.appendSlice(ctx.gpa, best);
+                    trees.deinit(ctx.gpa);
+                    trees = all;
+                    in_trees = true;
+                    start = 0;
+                    end = trees.items.len;
+                    continue;
+                }
                 if (!in_trees) {
                     // Sorting needs the values; materialize and switch the
                     // stream to tree form for the rest of the pipeline.
@@ -9928,7 +10205,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     // to match its deinit.
                     var all: std.ArrayListUnmanaged(*const bson.Document) = .empty;
                     errdefer all.deinit(ctx.gpa);
-                    for (offs.items) |off| try all.append(ctx.gpa, try doc_tree(arena, coll.?, off));
+                    var sort_bytes: usize = 0;
+                    for (offs.items) |off| {
+                        try charge_blocking_sort(&sort_bytes, coll.?.doc_bytes(off).len);
+                        try all.append(ctx.gpa, try doc_tree(arena, coll.?, off));
+                    }
                     trees.deinit(ctx.gpa);
                     trees = all;
                     all = .empty;
@@ -14989,6 +15270,17 @@ fn run_lookup(
     for (spec) |pair| {
         const which = pair.key;
         if (std.mem.eql(u8, which, "from")) {
+            // Authorization and the lock set read the first `from` and this loop
+            // the last, so a second one named a collection nobody had checked --
+            // `system.users` behind a `read` grant.
+            if (from != null) {
+                try reply.put_error(
+                    40413,
+                    "IDLDuplicateField",
+                    "BSON field '$lookup.from' is a duplicate field",
+                );
+                return null;
+            }
             from = str_arg(pair.value) orelse {
                 const text = try std.fmt.allocPrint(
                     arena,
@@ -15721,7 +16013,7 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // batch and then hand the same documents out again on the next getMore.
     // Registered after `release`'s defer, so it runs before it.
     defer {
-        c.source = feed.source;
+        ctx.engine.cursors.keep_source(c, feed.source);
         c.remaining_limit = feed.remaining_limit;
     }
     if (feed.source == .stream) {
@@ -15734,7 +16026,10 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         feed.scan = open_scan(coll.?, &feed.source.stream);
         if (feed.scan == null) {
             done = true;
-            return query_plan_killed(reply, "the index this cursor was following is gone");
+            return query_plan_killed(reply, if (feed.source.stream.anchor_truncated)
+                "this cursor could not keep the long index key it stopped on (out of memory)"
+            else
+                "the index this cursor was following is gone");
         }
     }
     var values: std.ArrayListUnmanaged(bson.Value) = .empty;
@@ -16718,6 +17013,7 @@ fn filter_refusal(reply: *wire.Reply, diag: query.FilterDiagnostic) !void {
     return switch (diag.kind.code()) {
         9 => failed_to_parse(reply, msg),
         14 => reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", msg),
+        51091 => reply.put_error(51091, "Location51091", msg),
         else => bad_value(reply, msg),
     };
 }
@@ -16771,6 +17067,14 @@ fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]con
         .all_needs_array => "$all needs an array",
         .size_needs_number => "Failed to parse $size. Expected a number",
         .regex_needs_string => "$regex has to be a string",
+        .regex_unsupported => try std.fmt.allocPrint(
+            arena,
+            "{s} uses {s}, which this server's regular expressions do not implement. It is " ++
+                "refused rather than answered, because a pattern read some other way would " ++
+                "match the wrong documents.",
+            .{ diag.operator, diag.detail },
+        ),
+        .regex_too_long => "Regular expression is too long",
         .regex_operand => try std.fmt.allocPrint(
             arena,
             "Can't have RegEx as arg to non-equality predicate over field '{s}'.",
@@ -16863,6 +17167,20 @@ fn int_value(v: ?bson.Value) ?i64 {
 /// code and sentence below is measured: the two stages have *different* codes
 /// for the same mistake, and `{$limit: 0}` has a third code and a sentence that
 /// mentions neither the stage nor the value, while `{$skip: 0}` is simply legal.
+/// The count of a `$limit` directly after `stages[i]`, when it is a plain
+/// positive integer; anything else is left to the `$limit` stage to judge.
+fn limit_after(stages: []const bson.Value, i: usize) ?usize {
+    if (i + 1 >= stages.len or stages[i + 1] != .doc) return null;
+    const next = stages[i + 1].doc;
+    if (next.len != 1 or !std.mem.eql(u8, next[0].key, "$limit")) return null;
+    const n: i64 = switch (next[0].value) {
+        .int32 => |v| v,
+        .int64 => |v| v,
+        else => return null,
+    };
+    return if (n > 0) @intCast(n) else null;
+}
+
 fn stage_count(reply: *wire.Reply, v: bson.Value, stage: []const u8) !?usize {
     const limit = std.mem.eql(u8, stage, "$limit");
     const code: i32 = if (limit) 5107201 else 5107200;
@@ -16952,12 +17270,38 @@ fn hashed_array_error(reply: *wire.Reply) !void {
 /// The write shape: one entry in `writeErrors` beside `ok: 1`, so the rest of
 /// a batch still lands. A writeError carries no `codeName`, measured.
 fn hashed_array_write_error(reply: *wire.Reply, i: usize) !bson.Value {
+    return refused_document_write_error(reply, i, error.HashedArray);
+}
+
+/// A document the engine refused to store, as a command error.
+fn refused_document_error(reply: *wire.Reply, err: anyerror) !void {
+    if (err == error.HashedArray) return hashed_array_error(reply);
+    assert_msg(err == error.DocumentTooLarge, "refused_document_error got another error");
+    return reply.put_error(10334, "BSONObjectTooLarge", document_too_large_message);
+}
+
+/// The same as one statement's writeError, so the rest of the batch goes on.
+fn refused_document_write_error(reply: *wire.Reply, i: usize, err: anyerror) !bson.Value {
+    const too_large = err == error.DocumentTooLarge;
     const e = try reply.arena_alloc().alloc(bson.Pair, 3);
     e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
-    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.hashed_array_value) } };
-    e[2] = .{ .key = "errmsg", .value = .{ .string = hashed_array_message } };
+    e[1] = .{ .key = "code", .value = .{
+        .int32 = if (too_large) 10334 else @backingInt(ErrorCode.hashed_array_value),
+    } };
+    e[2] = .{ .key = "errmsg", .value = .{
+        .string = if (too_large) document_too_large_message else hashed_array_message,
+    } };
     return .{ .doc = e };
 }
+
+comptime {
+    std.debug.assert(db.max_document_bytes == wire.max_bson_object_size);
+}
+
+const document_too_large_message = std.fmt.comptimePrint(
+    "document is larger than the maximum BSON size of {d} bytes",
+    .{wire.max_bson_object_size},
+);
 
 fn failed_to_parse(reply: *wire.Reply, msg: []const u8) !void {
     return reply.put_error(@backingInt(ErrorCode.failed_to_parse), "FailedToParse", msg);
@@ -17292,65 +17636,52 @@ test "authorization refuses writes before session checkout or catalog effects" {
     try testing.expectEqual(@as(?i32, null), allowed);
 }
 
-test "the first-user exception is loopback-only" {
-    // **The half that was missing.** `--auth` with an empty user table has to
-    // let *someone* create the first account or the server is a brick, and this
-    // server allowed it from anywhere -- so `--auth --bind 0.0.0.0` handed the
-    // first admin to whichever client on the network connected first. mongod
-    // calls the same rule the *localhost* exception, which is the half this had
-    // dropped.
+test "a standalone server makes its first user only from --bootstrap-user" {
+    // **No address proves a client local.** The loopback exception closed the
+    // network bind, and a TLS gateway on the same host reopened it: every client
+    // arrives from 127.0.0.1. So a standalone server takes no unauthenticated
+    // `createUser` at all -- loopback included -- and its first user is made at
+    // startup by `create_bootstrap_user`.
     //
-    // Both directions are asserted, because only checking the refusal would
-    // pass equally well against a server that had bricked itself.
+    // Mutation check: drop `ctx.node != null` from `first_user_exception` and the
+    // loopback attempt below succeeds.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
     var t = try TestDb.init(io);
     defer t.deinit();
 
-    // A remote peer, no users yet: refused, and specifically as Unauthorized
-    // rather than by falling through to some other complaint about the command.
-    var remote = t.ctx(io);
-    remote.auth_required = true;
-    remote.client_is_loopback = false;
-    try testing.expectEqual(
-        @as(?i32, @backingInt(ErrorCode.unauthorized)),
-        try run_for_code_db(&remote, "createUser", .{ .string = "u" }, &.{
-            .{ .key = "pwd", .value = .{ .string = "p" } },
-            .{ .key = "roles", .value = .{ .array = &.{} } },
-        }, "admin"),
-    );
+    for ([_]bool{ false, true }) |loopback| {
+        var anon = t.ctx(io);
+        anon.auth_required = true;
+        anon.client_is_loopback = loopback;
+        try testing.expectEqual(
+            @as(?i32, @backingInt(ErrorCode.unauthorized)),
+            try run_for_code_db(&anon, "createUser", .{ .string = "u" }, &.{
+                .{ .key = "pwd", .value = .{ .string = "p" } },
+                .{ .key = "roles", .value = .{ .array = &.{.{ .string = "root" }} } },
+            }, "admin"),
+        );
+        // Nothing was created by the attempt -- the refusal is not cosmetic.
+        try testing.expect(t.engine.users.is_empty(io));
+    }
 
-    // Nothing was created by the attempt -- the refusal is not merely cosmetic.
-    try testing.expect(t.engine.users.is_empty(io));
-
-    // The same command over loopback succeeds, which is what keeps the server
-    // usable and what makes the assertion above mean something.
-    var local = t.ctx(io);
-    local.auth_required = true;
-    local.client_is_loopback = true;
+    try create_bootstrap_user(&t.engine, io, "admin_user", "secret");
+    const cred = t.engine.users.credential(io, "admin", "admin_user").?;
+    var ctx = t.ctx(io);
+    ctx.auth_required = true;
+    ctx.authenticated = true;
+    ctx.principal = try authz.Principal.init("admin", "admin_user", cred.stored());
+    // Root on admin: it can make the next user.
     try testing.expectEqual(
         @as(?i32, null),
-        try run_for_code_db(&local, "createUser", .{ .string = "u" }, &.{
-            .{ .key = "pwd", .value = .{ .string = "p" } },
-            .{ .key = "roles", .value = .{ .array = &.{.{ .string = "root" }} } },
-        }, "admin"),
-    );
-    try testing.expect(!t.engine.users.is_empty(io));
-
-    // And once a user exists the exception is spent: a second unauthenticated
-    // `createUser` is refused even on loopback. Without this the gate would be
-    // "empty table OR loopback" for anyone who read it quickly.
-    var local_again = t.ctx(io);
-    local_again.auth_required = true;
-    local_again.client_is_loopback = true;
-    try testing.expectEqual(
-        @as(?i32, @backingInt(ErrorCode.unauthorized)),
-        try run_for_code_db(&local_again, "createUser", .{ .string = "v" }, &.{
+        try run_for_code_db(&ctx, "createUser", .{ .string = "v" }, &.{
             .{ .key = "pwd", .value = .{ .string = "p" } },
             .{ .key = "roles", .value = .{ .array = &.{} } },
         }, "admin"),
     );
+    const bad = create_bootstrap_user(&t.engine, io, "x", "\x01");
+    try testing.expectError(error.InvalidPassword, bad);
 }
 
 test "every operator that indexes a fixed argument declares its arity" {
@@ -23355,4 +23686,220 @@ test "retry capture reserve: payload admission fails before any statement is rec
     try testing.expectEqual(0, retry.fresh.items.len);
     try testing.expectEqual(0, row.count());
     try testing.expectEqual(0, row.statements.capacity);
+}
+
+test "saslStart answers a missing user the same salt every time, as a real one" {
+    // A fresh random salt per call told a missing user from a real one in two
+    // requests, and each call ran 15,000 PBKDF2 rounds for anyone who asked.
+    //
+    // Mutation check: draw the salt with `ctx.io.random` in `decoy_credential`
+    // and the two answers differ.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var t = try TestDb.init(io);
+    defer t.deinit();
+    var salts: [2][]const u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for (&salts) |*salt| {
+        var ctx = t.ctx(io);
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        var msg = try parse_fake_msg_db("saslStart", .{ .int32 = 1 }, &.{
+            .{ .key = "mechanism", .value = .{ .string = "SCRAM-SHA-256" } },
+            .{ .key = "payload", .value = .{ .binary = .{
+                .subtype = 0,
+                .data = "n,,n=nobody,r=abcdefghijklmnop",
+            } } },
+        }, "admin");
+        defer msg.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const payload = bson.get_pair(reply.pairs.items, "payload").?.binary.data;
+        const at = std.mem.indexOf(u8, payload, ",s=").? + 3;
+        const end = std.mem.indexOfScalarPos(u8, payload, at, ',').?;
+        salt.* = try arena.allocator().dupe(u8, payload[at..end]);
+    }
+    try testing.expectEqualStrings(salts[0], salts[1]);
+}
+
+test "$lookup refuses a second from, which authorization never saw" {
+    // Authorization and the lock set read the first `from`; the stage read the
+    // last. `{from: "pub", from: "system.users"}` behind a `read` grant read the
+    // user table, unlocked.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const lookup: []const bson.Pair = &.{
+        .{ .key = "from", .value = .{ .string = "pub" } },
+        .{ .key = "from", .value = .{ .string = "system.users" } },
+        .{ .key = "localField", .value = .{ .string = "a" } },
+        .{ .key = "foreignField", .value = .{ .string = "a" } },
+        .{ .key = "as", .value = .{ .string = "x" } },
+    };
+    const stage: []const bson.Pair = &.{.{ .key = "$lookup", .value = .{ .doc = lookup } }};
+    const code = try run_for_code(&ctx, "aggregate", .{ .string = "pub" }, &.{
+        .{ .key = "pipeline", .value = .{ .array = &.{.{ .doc = stage }} } },
+        .{ .key = "cursor", .value = .{ .doc = &.{} } },
+    });
+    try testing.expectEqual(@as(?i32, 40413), code);
+}
+
+test "a sort with a limit keeps the page, across chunk boundaries" {
+    // `select_top_k` holds a few times `k` documents, not every match. Enough
+    // documents here to cross several of its chunk boundaries, in an order that
+    // puts winners in every chunk.
+    //
+    // Mutation check: empty `held` at a chunk boundary instead of keeping its
+    // best `k`, and the page below comes back wrong.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    const n = 5000;
+    var docs: [n]bson.Value = undefined;
+    var pairs: [n][2]bson.Pair = undefined;
+    for (0..n) |i| {
+        // A permutation of 0..n, so the smallest keys are scattered.
+        const k: i32 = @intCast((i * 7919) % n);
+        pairs[i] = .{
+            .{ .key = "_id", .value = .{ .int32 = @intCast(i) } },
+            .{ .key = "k", .value = .{ .int32 = k } },
+        };
+        docs[i] = .{ .doc = &pairs[i] };
+    }
+    try dispatch_insert(&tdb, io, "t", &docs);
+
+    var ctx = tdb.ctx(io);
+    var msg = try parse_fake_msg("find", .{ .string = "t" }, &.{
+        .{ .key = "sort", .value = .{ .doc = &.{.{ .key = "k", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "skip", .value = .{ .int32 = 2 } },
+        .{ .key = "limit", .value = .{ .int32 = 5 } },
+    });
+    defer msg.deinit();
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    try dispatch(&ctx, &msg, &reply);
+    const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+    const batch = bson.get_pair(cur, "firstBatch").?.array;
+    try testing.expectEqual(@as(usize, 5), batch.len);
+    for (batch, 2..) |d, want| {
+        try testing.expectEqual(@as(i32, @intCast(want)), bson.get_pair(d.doc, "k").?.int32);
+    }
+}
+
+test "a member that cannot open its Engine still checks roles" {
+    // During a rollback or a snapshot install `node.enter()` fails, the user
+    // table cannot be read, and the check used to be skipped: any authenticated
+    // user, a read-only one included, ran root's commands for the whole window.
+    // A member with no config yet fails `enter()` the same way.
+    //
+    // Mutation check: make the `else |_|` branch in `execute_engine_free` empty
+    // again and the read-only freeze below is no longer refused.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(
+        testing.allocator,
+        ".zig-cache/tmp/{s}/member.log",
+        .{tmp.sub_path},
+    );
+    defer testing.allocator.free(path);
+    var engine: db.Engine = undefined;
+    const node = try repl_node.Node.init(testing.allocator, io, .{
+        .db_path = path,
+        .set_name = "rs",
+        .key = @splat(4),
+        .me = "127.0.0.1:1",
+        .journal_bytes_max = @import("repl_snapshot_generation_fixture.zig").options.file_bytes_max,
+    }, &engine);
+    defer node.deinit();
+    try testing.expectError(error.NotYetInitialized, node.enter());
+
+    var gen = bson.ObjectIdGen.init(io);
+    var ctx = test_ctx(io, &engine, &gen, 1);
+    ctx.node = node;
+    ctx.auth_required = true;
+    ctx.authenticated = true;
+    ctx.grants = try authz.Grants.parse(.{ .array = &.{.{ .doc = &.{
+        .{ .key = "role", .value = .{ .string = "read" } },
+        .{ .key = "db", .value = .{ .string = "t" } },
+    } }} }, "admin");
+    const unauthorized_code: i32 = @backingInt(ErrorCode.unauthorized);
+    for ([_]struct { grants: authz.Grants, refused: bool }{
+        .{ .grants = ctx.grants, .refused = true },
+        .{ .grants = root_grants(), .refused = false },
+    }) |case| {
+        ctx.grants = case.grants;
+        var msg = try parse_fake_msg_db("replSetFreeze", .{ .int32 = 10 }, &.{}, "admin");
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        _ = execute(&ctx, &msg, &reply);
+        const code = if (bson.get_pair(reply.pairs.items, "code")) |c| c.int32 else 0;
+        try testing.expectEqual(case.refused, code == unauthorized_code);
+    }
+}
+
+test "a cursor resumes after an index key longer than its inline anchor" {
+    // A key past `cursor.anchor_key_max` used to trip an assert -- one 2 KB
+    // string `_id` and a `find({})` aborted the server -- and then could only
+    // be refused on the next getMore. The cursor now keeps the whole key.
+    //
+    // Mutation check: drop the copy in `Store.keep_source` and the ownership
+    // check below fails; anchor on the prefix only and the getMores never end.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    const long_a: [2000]u8 = @splat('x');
+    const long_b: [3000]u8 = @splat('x');
+    try dispatch_insert(&tdb, io, "t", &.{
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .string = "a" } }} },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .string = &long_a } }} },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .string = &long_b } }} },
+        .{ .doc = &.{.{ .key = "_id", .value = .{ .string = "z" } }} },
+    });
+    var ctx = tdb.ctx(io);
+    var seen = std.ArrayListUnmanaged(usize).empty;
+    defer seen.deinit(testing.allocator);
+    var id: i64 = 0;
+    var first = true;
+    while (first or id != 0) {
+        var msg = if (first)
+            try parse_fake_msg("find", .{ .string = "t" }, &.{
+                .{ .key = "batchSize", .value = .{ .int32 = 1 } },
+            })
+        else
+            try parse_fake_msg("getMore", .{ .int64 = id }, &.{
+                .{ .key = "collection", .value = .{ .string = "t" } },
+                .{ .key = "batchSize", .value = .{ .int32 = 1 } },
+            });
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        try dispatch(&ctx, &msg, &reply);
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+        const batch = bson.get_pair(cur, if (first) "firstBatch" else "nextBatch").?.array;
+        for (batch) |d| try seen.append(testing.allocator, bson.get_pair(d.doc, "_id").?.string.len);
+        id = bson.get_pair(cur, "id").?.int64;
+        first = false;
+        if (id == 0 or seen.getLast() <= cursor.anchor_key_max) continue;
+        // Stopped on a long key: the cursor must hold it in its own memory, not
+        // in the index bytes the request borrowed -- those move with the tree.
+        const now = now_ms(&ctx);
+        const c = try tdb.engine.cursors.pin(io, id, .{ .db = "test", .coll = "t" }, now);
+        defer tdb.engine.cursors.release(io, c, now, false);
+        const st = c.source.stream;
+        try testing.expect(st.anchor_key().len > seen.getLast());
+        try testing.expectEqual(c.long_anchor.ptr, st.anchor_key().ptr);
+    }
+    try testing.expectEqualSlices(usize, &.{ 1, 2000, 3000, 1 }, seen.items);
 }

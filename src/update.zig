@@ -143,6 +143,8 @@ pub const UpdateError = error{
     /// renamed nothing.
     RenameDestinationNotString,
     OutOfMemory,
+    /// A `$pull` condition's regex ran past `query.regex_step_limit`.
+    RegexTooComplex,
 };
 
 /// What a refusal was about, so the reply can name it instead of saying "bad
@@ -1575,7 +1577,7 @@ fn op_pull(
             var items: std.ArrayListUnmanaged(bson.Value) = .empty;
             defer items.deinit(arena);
             for (arr) |elem| {
-                if (!pull_matches(arena, p.value, elem)) {
+                if (!try pull_matches(arena, p.value, elem)) {
                     try items.append(arena, elem);
                 }
             }
@@ -1981,7 +1983,7 @@ fn unset_path(
     }
 }
 
-fn pull_matches(arena: std.mem.Allocator, condition: bson.Value, elem: bson.Value) bool {
+fn pull_matches(arena: std.mem.Allocator, condition: bson.Value, elem: bson.Value) UpdateError!bool {
     switch (condition) {
         .doc => |cond_pairs| {
             // Field-level operators apply to the **element itself**:
@@ -1993,7 +1995,9 @@ fn pull_matches(arena: std.mem.Allocator, condition: bson.Value, elem: bson.Valu
             // nothing at all and answered ok.
             if (query.all_field_operator_keys(cond_pairs)) {
                 for (cond_pairs) |p| {
-                    if (!(query.value_matches_operator(arena, p.key, p.value, elem) catch false)) {
+                    if (!(query.value_matches_operator(arena, p.key, p.value, elem) catch |e|
+                        return pull_error(e)))
+                    {
                         return false;
                     }
                 }
@@ -2005,10 +2009,29 @@ fn pull_matches(arena: std.mem.Allocator, condition: bson.Value, elem: bson.Valu
                 .doc => |pairs| pairs,
                 else => return false,
             };
-            return (query.matches(arena, &.{ .arena = undefined, .pairs = cond_pairs }, &.{ .arena = undefined, .pairs = elem_doc }) catch false);
+            return query.matches(
+                arena,
+                &.{ .arena = undefined, .pairs = cond_pairs },
+                &.{ .arena = undefined, .pairs = elem_doc },
+            ) catch |e| return pull_error(e);
         },
+        // `$pull: {tags: /^a/}` removes the strings the pattern matches, as on
+        // mongod; it used to compare the regex as a value and remove nothing.
+        .regex => |r| return elem == .string and
+            try query.regex_match(arena, r.pattern, r.options, elem.string),
         else => return bson.compare(condition, elem) == .eq,
     }
+}
+
+/// A matcher failure inside `$pull`: an element that cannot be read does not
+/// match, as before; running out of memory or out of regex budget is the
+/// update's failure, not a silent "keep the element".
+fn pull_error(err: query.QueryError) UpdateError!bool {
+    return switch (err) {
+        error.InvalidBson => false,
+        error.OutOfMemory => error.OutOfMemory,
+        error.RegexTooComplex => error.RegexTooComplex,
+    };
 }
 
 fn numeric_add(a: bson.Value, b: bson.Value) UpdateError!bson.Value {

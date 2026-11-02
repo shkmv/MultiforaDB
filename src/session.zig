@@ -257,12 +257,15 @@ pub const Session = struct {
     ) !void {
         assert_msg(self.busy, "a transaction write was buffered without checking the session out");
         assert_msg(self.txn_state == .open, "a transaction write was buffered outside an open transaction");
-        var head: [11]u8 = undefined;
+        // u32 lengths: an `_id` has no limit of its own below the document's,
+        // and a u16 truncated one past 64 KiB, so the next frame was read out
+        // of the middle of the `_id`'s bytes.
+        var head: [txn_write_head]u8 = undefined;
         head[0] = @backingInt(op);
-        std.mem.writeInt(u16, head[1..3], @intCast(db_name.len), .little);
-        std.mem.writeInt(u16, head[3..5], @intCast(coll_name.len), .little);
-        std.mem.writeInt(u16, head[5..7], @intCast(id_enc.len), .little);
-        std.mem.writeInt(u32, head[7..11], @intCast(doc.len), .little);
+        std.mem.writeInt(u32, head[1..5], @intCast(db_name.len), .little);
+        std.mem.writeInt(u32, head[5..9], @intCast(coll_name.len), .little);
+        std.mem.writeInt(u32, head[9..13], @intCast(id_enc.len), .little);
+        std.mem.writeInt(u32, head[13..17], @intCast(doc.len), .little);
         try self.txn_writes.ensureUnusedCapacity(
             gpa,
             head.len + db_name.len + coll_name.len + id_enc.len + doc.len,
@@ -294,10 +297,10 @@ pub const Session = struct {
                 std.mem.eql(u8, e.coll, coll_name) and
                 std.mem.eql(u8, e.id, id_enc)) return;
         }
-        var head: [6]u8 = undefined;
-        std.mem.writeInt(u16, head[0..2], @intCast(db_name.len), .little);
-        std.mem.writeInt(u16, head[2..4], @intCast(coll_name.len), .little);
-        std.mem.writeInt(u16, head[4..6], @intCast(id_enc.len), .little);
+        var head: [txn_read_head]u8 = undefined;
+        std.mem.writeInt(u32, head[0..4], @intCast(db_name.len), .little);
+        std.mem.writeInt(u32, head[4..8], @intCast(coll_name.len), .little);
+        std.mem.writeInt(u32, head[8..12], @intCast(id_enc.len), .little);
         var hash_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &hash_bytes, hash, .little);
         try self.txn_reads.ensureUnusedCapacity(
@@ -324,11 +327,11 @@ pub const Session = struct {
         };
 
         pub fn next(self: *TxnReads) ?Entry {
-            if (self.at + 6 > self.bytes.len) return null;
-            const db_len = std.mem.readInt(u16, self.bytes[self.at..][0..2], .little);
-            const coll_len = std.mem.readInt(u16, self.bytes[self.at + 2 ..][0..2], .little);
-            const id_len = std.mem.readInt(u16, self.bytes[self.at + 4 ..][0..2], .little);
-            var p = self.at + 6;
+            if (self.at + txn_read_head > self.bytes.len) return null;
+            const db_len = std.mem.readInt(u32, self.bytes[self.at..][0..4], .little);
+            const coll_len = std.mem.readInt(u32, self.bytes[self.at + 4 ..][0..4], .little);
+            const id_len = std.mem.readInt(u32, self.bytes[self.at + 8 ..][0..4], .little);
+            var p = self.at + txn_read_head;
             const db_name = self.bytes[p .. p + db_len];
             p += db_len;
             const coll_name = self.bytes[p .. p + coll_len];
@@ -346,6 +349,11 @@ pub const Session = struct {
     }
 
     /// Walk the buffer in the order it was written.
+    /// Frame heads of the two in-memory buffers: an op byte and four u32
+    /// lengths, and three u32 lengths.
+    const txn_write_head = 17;
+    const txn_read_head = 12;
+
     pub const TxnWrites = struct {
         bytes: []const u8,
         at: usize = 0,
@@ -362,13 +370,13 @@ pub const Session = struct {
         };
 
         pub fn next(self: *TxnWrites) ?Entry {
-            if (self.at + 11 > self.bytes.len) return null;
+            if (self.at + txn_write_head > self.bytes.len) return null;
             const op: TxnOp = @fromBackingInt(@intCast(self.bytes[self.at]));
-            const db_len = std.mem.readInt(u16, self.bytes[self.at + 1 ..][0..2], .little);
-            const coll_len = std.mem.readInt(u16, self.bytes[self.at + 3 ..][0..2], .little);
-            const id_len = std.mem.readInt(u16, self.bytes[self.at + 5 ..][0..2], .little);
-            const doc_len = std.mem.readInt(u32, self.bytes[self.at + 7 ..][0..4], .little);
-            var p = self.at + 11;
+            const db_len = std.mem.readInt(u32, self.bytes[self.at + 1 ..][0..4], .little);
+            const coll_len = std.mem.readInt(u32, self.bytes[self.at + 5 ..][0..4], .little);
+            const id_len = std.mem.readInt(u32, self.bytes[self.at + 9 ..][0..4], .little);
+            const doc_len = std.mem.readInt(u32, self.bytes[self.at + 13 ..][0..4], .little);
+            var p = self.at + txn_write_head;
             const db_name = self.bytes[p .. p + db_len];
             p += db_len;
             const coll_name = self.bytes[p .. p + coll_len];
@@ -1919,4 +1927,33 @@ test "session metadata epochs retain prepared replies across idle intervals" {
     try testing.expectEqual(@as(usize, 2), row.count());
     try testing.expectEqual(@as(u32, 1), row.at(0).outcome.n);
     try testing.expectEqual(@as(u32, 2), row.at(1).outcome.n);
+}
+
+test "a transaction write with an _id past 64 KiB reads back whole" {
+    // The frame lengths were u16. A 70,000-byte `_id` was truncated in the head
+    // while all of it was appended, so the walk read its next frame out of the
+    // middle of the `_id` -- and commit applied whatever that said.
+    const gpa = testing.allocator;
+    var s: Session = .{ .id = sid(1), .txn_number = 1, .last_use_ms = 0 };
+    defer s.deinit(gpa);
+    s.busy = true;
+    s.txn_state = .open;
+    const long_id = try gpa.alloc(u8, 70_000);
+    defer gpa.free(long_id);
+    @memset(long_id, 'x');
+    try s.txn_buffer(gpa, .insert, "app", "c", long_id, "doc-one");
+    try s.txn_buffer(gpa, .insert, "app", "c", "short", "doc-two");
+    try s.txn_read(gpa, "app", "c", long_id, 7);
+    try s.txn_read(gpa, "app", "c", "short", 8);
+
+    var writes = s.txn_iter();
+    const first = writes.next().?;
+    try testing.expectEqual(long_id.len, first.id.len);
+    try testing.expectEqualStrings("doc-one", first.doc);
+    try testing.expectEqualStrings("short", writes.next().?.id);
+    try testing.expect(writes.next() == null);
+    var reads = s.read_iter();
+    try testing.expectEqual(@as(u64, 7), reads.next().?.hash);
+    try testing.expectEqual(@as(u64, 8), reads.next().?.hash);
+    try testing.expect(reads.next() == null);
 }

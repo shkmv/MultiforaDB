@@ -58,10 +58,15 @@ nudge on priority, but they are already recorded — see `README.md`'s
   that can run long, but not an operation blocked waiting for a lock, and not
   one inside a sort — those run to completion whatever `killOp` says.
 - **Authentication is off by default.** With `--auth` set and an empty user
-  table, a client may create the first user without authenticating — otherwise
-  there would be no way to create one. That exception is restricted to the
-  loopback interface, as mongod's is. The first user must have an explicit
-  `root` grant on `admin`, so bootstrap cannot leave an unusable empty-role user.
+  table, a standalone server needs `--bootstrap-user NAME` (password in
+  `MULTIFORADB_BOOTSTRAP_PASSWORD`) and creates that user, root on `admin`,
+  before it listens; without it the server refuses to start. No client may
+  create a user or run `replSetInitiate` unauthenticated: the loopback check
+  mongod uses is defeated by a gateway on the same host, where every client
+  arrives from 127.0.0.1. A replica set member's `--bootstrap-user` is a login
+  instead — root on `admin` while the set has no users, which is enough to
+  initiate it and create the first real user (it must hold `root`) — because a
+  member's users are replicated writes it cannot make at startup.
 - **SCRAM credential material is stored unencrypted in both the WAL and the
   checkpoint data file.** The server enforces no permissions on those files.
   Protect the data directory and backups with filesystem permissions.
@@ -101,7 +106,8 @@ nudge on priority, but they are already recorded — see `README.md`'s
   directions, bound to both nonces and the set name, before any internal
   command; a client that has not -- including an authenticated user
   administrator -- is refused the replication endpoints. The key file is a
-  shared secret: protect it like the data directory (`chmod 600`). Replicated
+  shared secret: protect it like the data directory (`chmod 600`); a member refuses
+  to start with one that group or others can read. Replicated
   data crosses between members in clear, under the same gateway/private-network
   model as client traffic. `--enable-test-commands` exposes fail points that can
   make any command fail or any connection close; never set it in production.

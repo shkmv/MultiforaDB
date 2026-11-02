@@ -32,7 +32,8 @@ pub const max_chain: usize = 64;
 
 /// How many documents the index tracks. The window, in the review's terms: a
 /// snapshot older than what is retained cannot be served, and saying so is the
-/// answer rather than serving the present under its name.
+/// answer rather than serving the present under its name. Past it the documents
+/// written longest ago are forgotten first (`evict_oldest`).
 pub const max_documents: usize = 4096;
 
 /// One superseded version: at `seq`, this document's offset *was* `off`.
@@ -119,25 +120,53 @@ pub const Index = struct {
         if (got.found_existing) {
             self.gpa.free(k);
         } else {
-            if (self.map.count() > max_documents) {
-                // The window is full. Forgetting *this* document rather than an
-                // arbitrary other one keeps the eviction honest: the reader who
-                // loses is the one reading what is being written now.
-                got.value_ptr.* = .empty;
-                _ = self.map.remove(k);
-                self.gpa.free(k);
-                self.horizon = seq;
-                return;
-            }
             got.value_ptr.* = .empty;
         }
-        got.value_ptr.append(self.gpa, .{ .seq = seq, .off = was }) catch return self.forget(seq);
+        got.value_ptr.append(self.gpa, .{ .seq = seq, .off = was }) catch {
+            if (got.value_ptr.items.len == 0) {
+                _ = self.map.remove(k);
+                self.gpa.free(k);
+            }
+            return self.forget(seq);
+        };
         if (got.value_ptr.items.len > max_chain) {
             // The oldest superseded version goes, and the horizon rises with it:
             // a snapshot below the version we just forgot can no longer be
             // served, and it must be told so rather than shown the present.
             const dropped = got.value_ptr.orderedRemove(0);
             if (dropped.seq > self.horizon) self.horizon = dropped.seq;
+        }
+        // Last: it may remove entries, `got`'s among them.
+        if (self.map.count() > max_documents) self.evict_oldest();
+    }
+
+    /// The window is full: forget the quarter of documents whose last write is
+    /// oldest, and raise the horizon only to the newest write forgotten.
+    ///
+    /// A snapshot above that loses nothing -- every write it could be shielded
+    /// from is still here. The window used to forget the document being written
+    /// and raise the horizon to *now*, so one bulk insert past 4096 documents
+    /// made every open transaction, on any collection, SnapshotTooOld.
+    fn evict_oldest(self: *Index) void {
+        const Aged = struct { newest: u64, key: []const u8 };
+        const aged = self.gpa.alloc(Aged, self.map.count()) catch return;
+        defer self.gpa.free(aged);
+        var it = self.map.iterator();
+        var n: usize = 0;
+        while (it.next()) |e| : (n += 1) {
+            const versions = e.value_ptr.items;
+            aged[n] = .{ .newest = versions[versions.len - 1].seq, .key = e.key_ptr.* };
+        }
+        std.mem.sort(Aged, aged, {}, struct {
+            fn less(_: void, a: Aged, b: Aged) bool {
+                return a.newest < b.newest;
+            }
+        }.less);
+        for (aged[0 .. max_documents / 4]) |a| {
+            var kv = self.map.fetchRemove(a.key).?;
+            kv.value.deinit(self.gpa);
+            self.gpa.free(kv.key);
+            self.forget(a.newest);
         }
     }
 
@@ -244,14 +273,22 @@ pub const Index = struct {
         if (snapshot < self.horizon) return .too_old;
         var stack_key: [512]u8 = undefined;
         const need = db.len + coll.len + id.len + 2;
-        const k = if (need <= stack_key.len) blk: {
+        // A key too long for the stack is built on the heap, never skipped:
+        // `note` records long keys, and answering `.current` for one showed a
+        // snapshot the present. No memory means no answer, which is `too_old`.
+        const heap_key: ?[]u8 = if (need > stack_key.len)
+            (self.key(db, coll, id) catch return .too_old)
+        else
+            null;
+        defer if (heap_key) |h| self.gpa.free(h);
+        const k = heap_key orelse blk: {
             @memcpy(stack_key[0..db.len], db);
             stack_key[db.len] = 0;
             @memcpy(stack_key[db.len + 1 ..][0..coll.len], coll);
             stack_key[db.len + 1 + coll.len] = 0;
             @memcpy(stack_key[db.len + coll.len + 2 ..][0..id.len], id);
             break :blk stack_key[0..need];
-        } else return .current;
+        };
         const list = self.map.get(k) orelse return .current;
         // Oldest first, so the first entry above the snapshot is the write the
         // reader must be shielded from -- and what it was *before* that write is
@@ -329,4 +366,44 @@ test "a version that cannot be allocated raises the horizon instead of vanishing
         try std.testing.expectEqual(Resolved.too_old, idx.as_of(io, "d", "c", "id1", 8));
         try std.testing.expectEqual(Resolved.current, idx.as_of(io, "d", "c", "id1", 9));
     }
+}
+
+test "a full window forgets the oldest writes, not the snapshots of everyone" {
+    // Past 4096 documents the index used to raise the horizon to the newest
+    // write, so a bulk insert made every open transaction SnapshotTooOld.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var idx = Index.init(std.testing.allocator);
+    defer idx.deinit();
+
+    var id_buf: [16]u8 = undefined;
+    var seq: u64 = 1;
+    while (seq <= max_documents + 1) : (seq += 1) {
+        const id = std.fmt.bufPrint(&id_buf, "{d}", .{seq}) catch unreachable;
+        idx.note(io, "d", "c", id, seq, null);
+    }
+    try std.testing.expect(idx.map.count() <= max_documents);
+    // A snapshot taken among recent writes still reads: the last insert is
+    // invisible to it, and an older document is current.
+    const recent = max_documents - 10;
+    const last = std.fmt.bufPrint(&id_buf, "{d}", .{max_documents + 1}) catch unreachable;
+    try std.testing.expectEqual(Resolved.absent, idx.as_of(io, "d", "c", last, recent));
+    try std.testing.expectEqual(Resolved.current, idx.as_of(io, "d", "c", "5", recent));
+    // A snapshot older than what was forgotten is told so.
+    try std.testing.expectEqual(Resolved.too_old, idx.as_of(io, "d", "c", "5", 2));
+}
+
+test "a long key resolves through its history, not to the present" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var idx = Index.init(std.testing.allocator);
+    defer idx.deinit();
+    const long_id: [600]u8 = @splat('u');
+    idx.note(io, "app", "users", &long_id, 5, null);
+    idx.note(io, "app", "users", &long_id, 9, 100);
+    try std.testing.expectEqual(Resolved.absent, idx.as_of(io, "app", "users", &long_id, 4));
+    const before = idx.as_of(io, "app", "users", &long_id, 6);
+    try std.testing.expectEqual(Resolved{ .older = 100 }, before);
 }

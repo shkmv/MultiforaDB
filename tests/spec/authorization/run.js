@@ -15,8 +15,11 @@ async function main() {
     let log = '';
     const server = spawn(bin, [
         '--db', path.join(directory, 'data.log'), '--port', String(port), '--auth', '--repl-set',
-        process.argv.includes('--replicaset') ? 'authz' : '',
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+        process.argv.includes('--replicaset') ? 'authz' : '', '--bootstrap-user', 'beta_gate',
+    ], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, MULTIFORADB_BOOTSTRAP_PASSWORD: 'local_beta_gate' },
+    });
     server.stdout.on('data', (chunk) => { log += chunk; });
     server.stderr.on('data', (chunk) => { log += chunk; });
     const exited = once(server, 'exit');
@@ -28,9 +31,8 @@ async function main() {
             const client = new MongoClient(url, options);
             try {
                 await client.connect();
-                await client.db('admin').command({
-                    createUser: 'beta_gate', pwd: 'local_beta_gate', roles: ['root'],
-                });
+                // The first user came from --bootstrap-user.
+                await client.db('admin').command({ ping: 1 });
                 ready = true;
                 break;
             } catch (error) {

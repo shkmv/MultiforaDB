@@ -249,7 +249,9 @@ fn cmd_step_down(ctx: *Context, node: *Node, msg: *wire.Message, reply: *wire.Re
         .bool => |b| b,
         else => false,
     };
-    node.step_down(secs * 1000, catch_up * 1000, force) catch |err| switch (err) {
+    const secs_ms = std.math.mul(i64, secs, 1000) catch return seconds_out_of_range(reply);
+    const catch_up_ms = std.math.mul(i64, catch_up, 1000) catch return seconds_out_of_range(reply);
+    node.step_down(secs_ms, catch_up_ms, force) catch |err| switch (err) {
         error.NotWritablePrimary => return reply.put_error(
             not_writable_primary,
             "NotWritablePrimary",
@@ -264,11 +266,18 @@ fn cmd_step_down(ctx: *Context, node: *Node, msg: *wire.Message, reply: *wire.Re
     try reply.put_ok();
 }
 
+/// A client's seconds that overflow as milliseconds: an unchecked multiply
+/// here was a panic in a safe build and undefined in a fast one.
+fn seconds_out_of_range(reply: *wire.Reply) !void {
+    return reply.put_error(2, "BadValue", "the number of seconds is out of range");
+}
+
 fn cmd_freeze(ctx: *Context, node: *Node, msg: *wire.Message, reply: *wire.Reply) !void {
     if (try admin_refused(ctx, reply, node)) return;
     const secs = number_arg(msg.body.get("replSetFreeze"), 0) orelse
         return reply.put_error(2, "BadValue", "replSetFreeze takes a number of seconds");
-    node.freeze(secs * 1000) catch {
+    const secs_ms = std.math.mul(i64, secs, 1000) catch return seconds_out_of_range(reply);
+    node.freeze(secs_ms) catch {
         return reply.put_error(95, "NotSecondary", "cannot freeze node when primary or running for election");
     };
     try reply.put_ok();

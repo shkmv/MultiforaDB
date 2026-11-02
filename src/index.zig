@@ -2683,6 +2683,12 @@ fn analyze_clause(value: bson.Value, info: *CompInfo) void {
                     .array => |a| a,
                     else => return,
                 };
+                // A regex member matches by pattern, which no key lookup can
+                // generate candidates for.
+                for (info.in_values.?) |m| if (m == .regex) {
+                    info.in_values = null;
+                    return;
+                };
             } else if (std.mem.eql(u8, p.key, "$gt")) {
                 info.lo = p.value;
                 info.lo_incl = false;

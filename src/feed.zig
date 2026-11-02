@@ -247,6 +247,15 @@ pub const Feed = struct {
     /// Drop from the oldest end until the byte bound holds. Count and bytes are
     /// two bounds because they bound different mistakes.
     fn trim(self: *Feed) void {
+        if (self.bytes <= self.max_bytes) return;
+        // Oldest first in memory before anything is removed. A wrapped ring
+        // (`head != 0`) that shrinks below capacity is appended to at its
+        // physical end, which is the middle of its logical order: readers then
+        // skipped or repeated events. Unwrapped, the end is the newest slot.
+        if (self.head != 0) {
+            std.mem.rotate(Entry, self.entries.items, self.head);
+            self.head = 0;
+        }
         while (self.bytes > self.max_bytes and self.entries.items.len > 1) {
             var victim = &self.entries.items[self.head];
             self.bytes -= victim.bytes.len;
@@ -670,4 +679,47 @@ test "a scope filters events but the position advances past them" {
     // was given. A stream that resumed from its last *delivered* event would
     // replay the one it filtered out.
     try std.testing.expectEqual(@as(u64, 3), scoped.next);
+}
+
+test "a byte trim of a wrapped ring keeps events in order" {
+    // A full ring rotates `head`; a byte trim then shrank it below capacity and
+    // the next event was appended at the physical end -- the middle of the
+    // logical order -- so a reader one event at a time skipped one.
+    //
+    // Mutation check: drop the rotate at the top of `trim` and the walk below
+    // sees a position jump.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var feed = Feed.init_with_window(std.testing.allocator, 7, 4, default_max_bytes);
+    defer feed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const change: Change = .{
+        .verb = .insert,
+        .db = "d",
+        .coll = "c",
+        .cluster_time = 1,
+        .wall_ms = 0,
+    };
+    // Five into four slots leaves `head` mid-ring, where the trim keeps it.
+    for (0..5) |_| _ = feed.publish(io, change);
+    try std.testing.expect(feed.head != 0);
+    feed.max_bytes = feed.bytes - 1;
+    _ = feed.publish(io, change);
+    feed.max_bytes = default_max_bytes;
+    for (0..2) |_| _ = feed.publish(io, change);
+
+    var from = feed.oldest_seq - 1;
+    var visited: usize = 0;
+    while (from + 1 < feed.next_seq) : (visited += 1) {
+        const batch = try feed.read(io, arena.allocator(), from, .{}, 1);
+        try std.testing.expectEqual(@as(usize, 1), batch.docs.len);
+        try std.testing.expectEqual(from + 1, batch.next);
+        from = batch.next;
+    }
+    // Every event still held is reachable: out of order, `oldest_seq` was read
+    // off the wrong slot and hid the older ones.
+    try std.testing.expectEqual(feed.entries.items.len, visited);
 }

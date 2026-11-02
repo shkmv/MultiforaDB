@@ -12,7 +12,9 @@ const bson = @import("bson.zig");
 /// The byte matcher operates on stored (canonical, validated) bytes, so an
 /// InvalidBson from the walker means a storage bug rather than hostile
 /// input — but it must still be a possible error, not a panic.
-pub const QueryError = error{ OutOfMemory, InvalidBson };
+/// `RegexTooComplex`: a match ran past `regex_step_limit`. Refused rather than
+/// left to run, because nothing else would stop it.
+pub const QueryError = error{ OutOfMemory, InvalidBson, RegexTooComplex };
 
 // ---------------------------------------------------------------------------
 // Filter validation
@@ -56,6 +58,11 @@ pub const FilterDiagnostic = struct {
         /// order on patterns, so mongod refuses it rather than comparing the
         /// pattern's text -- which is what this server did, silently.
         regex_operand,
+        /// A pattern using syntax the regex engine does not implement; the
+        /// construct is in `detail`. Refused rather than read some other way.
+        regex_unsupported,
+        /// Longer than mongod's 32764 bytes.
+        regex_too_long,
         /// `$type` and `$mod`, whose refusals mongod spells out one by one.
         unknown_type_alias,
         invalid_type_code,
@@ -74,6 +81,7 @@ pub const FilterDiagnostic = struct {
             return switch (self) {
                 .type_needs_one => 9,
                 .type_operand => 14,
+                .regex_too_long => 51091,
                 else => 2,
             };
         }
@@ -159,6 +167,9 @@ fn validate_filter_doc(
 
 /// The value under a field name: an operator document, or data to compare.
 fn validate_predicate(value: bson.Value, diag: *FilterDiagnostic, depth: usize) FilterError!void {
+    if (value == .regex) {
+        return validate_regex(diag, "$regex", value.regex.pattern, value.regex.options);
+    }
     const ops = is_operator_doc(value) orelse return;
     for (ops) |p| try validate_operator(p.key, p.value, diag, depth);
 }
@@ -171,24 +182,34 @@ fn validate_operator(
 ) FilterError!void {
     if (depth >= max_filter_depth) return refuse(diag, name, .unsupported);
     switch (parse_op(name)) {
-        .eq, .ne, .exists, .options => {},
+        .eq, .ne, .exists => {},
+        .options => if (operand == .string and regex_flags(operand.string) == null) {
+            diag.detail = "an option other than i, m, s and u";
+            return refuse(diag, name, .regex_unsupported);
+        },
         .gt, .gte, .lt, .lte => if (operand == .regex) {
             const field = diag.field;
             const e = refuse(diag, name, .regex_operand);
             diag.field = field;
             return e;
         },
-        .in, .nin => if (operand != .array) return refuse(diag, name, .in_needs_array),
+        .in, .nin => {
+            if (operand != .array) return refuse(diag, name, .in_needs_array);
+            for (operand.array) |m| if (m == .regex) {
+                try validate_regex(diag, name, m.regex.pattern, m.regex.options);
+            };
+        },
         .all => if (operand != .array) return refuse(diag, name, .all_needs_array),
         .size => if (!operand.is_number()) return refuse(diag, name, .size_needs_number),
         .regex => switch (operand) {
-            .string, .regex => {},
+            .string => |pattern| try validate_regex(diag, name, pattern, ""),
+            .regex => |r| try validate_regex(diag, name, r.pattern, r.options),
             else => return refuse(diag, name, .regex_needs_string),
         },
         // `$not` negates one field's predicate, so its operand is that
         // predicate: an operator document or a regex, never a value.
         .not => switch (operand) {
-            .regex => {},
+            .regex => |r| try validate_regex(diag, name, r.pattern, r.options),
             .doc => |sub| {
                 if (sub.len == 0 or !all_operator_keys(sub)) return refuse(diag, name, .not_operand);
                 for (sub) |p| try validate_operator(p.key, p.value, diag, depth + 1);
@@ -265,6 +286,7 @@ fn validate_type_operand(operand: bson.Value, diag: *FilterDiagnostic) FilterErr
 pub fn validate_pull_condition(condition: bson.Value, diag: *FilterDiagnostic) FilterError!void {
     const pairs = switch (condition) {
         .doc => |d| d,
+        .regex => |r| return validate_regex(diag, "$regex", r.pattern, r.options),
         // A plain value is an equality against the element.
         else => return,
     };
@@ -301,6 +323,19 @@ fn logical_branches(p: bson.Pair, diag: *FilterDiagnostic) FilterError![]const b
     if (branches.len == 0) return refuse(diag, p.key, .operand_empty_array);
     for (branches) |b| if (b != .doc) return refuse(diag, p.key, .branch_not_document);
     return branches;
+}
+
+/// A pattern the regex engine would not answer exactly is refused here, before
+/// any document is read.
+fn validate_regex(
+    diag: *FilterDiagnostic,
+    operator: []const u8,
+    pattern: []const u8,
+    options: []const u8,
+) FilterError!void {
+    if (pattern.len > regex_max_len) return refuse(diag, operator, .regex_too_long);
+    diag.detail = regex_refusal(pattern, options) orelse return;
+    return refuse(diag, operator, .regex_unsupported);
 }
 
 fn refuse(diag: *FilterDiagnostic, operator: []const u8, kind: FilterDiagnostic.Kind) FilterError {
@@ -520,7 +555,9 @@ fn apply_expected(
     // Bare BSON regex value: {field: /re/} behaves like {$regex: "re"}.
     if (expected == .regex) {
         for (candidates) |a| {
-            if (a == .string and regex_match(expected.regex.pattern, expected.regex.options, a.string)) return true;
+            if (a != .string) continue;
+            const r = expected.regex;
+            if (try regex_match(gpa, r.pattern, r.options, a.string)) return true;
         }
         return false;
     }
@@ -1098,6 +1135,11 @@ fn match_operator(
         for (actuals) |a| {
             for (members) |m| {
                 if (bson.compare(a, m) == .eq) return want_in;
+                // A regex member matches by pattern, as mongod's does.
+                if (m == .regex and a == .string) {
+                    const r = m.regex;
+                    if (try regex_match(gpa, r.pattern, r.options, a.string)) return want_in;
+                }
             }
         }
         return !want_in;
@@ -1129,7 +1171,7 @@ fn match_operator(
             else => return false,
         };
         for (actuals) |a| {
-            if (a == .string and regex_match(pattern, flags, a.string)) return true;
+            if (a == .string and try regex_match(gpa, pattern, flags, a.string)) return true;
         }
         return false;
     }
@@ -1139,7 +1181,8 @@ fn match_operator(
             // "not equal to this regex or value".
             if (value == .string) {
                 for (actuals) |a| {
-                    if (a == .string and regex_match(value.string, "", a.string)) return false;
+                    if (a != .string) continue;
+                    if (try regex_match(gpa, value.string, "", a.string)) return false;
                 }
                 return true;
             }
@@ -1278,243 +1321,485 @@ fn collect_from_value(
 }
 
 // ---------------------------------------------------------------------------
-// Regex (subset): ^ $ . * + ? [...] ( ) | and escaped literals
+// Regex: the PCRE subset this server answers exactly
 // ---------------------------------------------------------------------------
+//
+// Literals, `.`, `[...]` (ranges, negation, escapes), `\d \w \s \D \W \S`,
+// `\t \n \r \f \v`, escaped punctuation, `^` and `$`, groups with `|` at any
+// level, and `* + ?` on any atom (their lazy forms too: a yes/no match cannot
+// tell them apart). Options `i`, `m`, `s` and `u`. Anything else is refused by
+// `regex_refusal` before a filter runs -- amendment A6. It used to be read as
+// literal bytes, so `/\d+/` matched "ddd" and `/cat|dog/` matched nothing.
+//
+// The match runs every path at once, one pass over the text carrying the set
+// of live program positions (a Pike VM). Nothing backtracks, so a match costs
+// at most text x program steps and the stack does not grow with the pattern:
+// the backtracking matcher it replaces took seconds on a 27-byte string and a
+// 200 KB pattern overflowed the stack and took the server down.
 
-pub fn regex_match(pattern: []const u8, options: []const u8, text: []const u8) bool {
-    // Bound recursion depth: deeply nested groups would overflow the stack.
-    var depth: usize = 0;
-    var max_depth: usize = 0;
-    var ri: usize = 0;
-    while (ri < pattern.len) : (ri += 1) {
-        if (pattern[ri] == '\\') {
-            ri += 1;
-            continue;
+/// mongod's limit on a pattern's length.
+pub const regex_max_len = 32764;
+/// Thread steps one match may take: microseconds for any ordinary pattern and
+/// text, and the bound on a 32 KB pattern against a 16 MB string, which would
+/// otherwise take hours. PCRE stops at the same order of work.
+pub const regex_step_limit = 10_000_000;
+/// Groups nest at most this deep: compiling them is the one recursion here.
+const regex_max_depth = 256;
+
+const RegexInst = union(enum) {
+    byte: u8,
+    set: u32,
+    split: [2]u32,
+    jmp: u32,
+    bol,
+    eol,
+    match,
+};
+
+const ByteSet = std.StaticBitSet(256);
+
+const RegexFlags = struct {
+    case_insensitive: bool = false,
+    multiline: bool = false,
+    dot_all: bool = false,
+};
+
+/// Null for an option this engine does not implement.
+fn regex_flags(options: []const u8) ?RegexFlags {
+    var flags: RegexFlags = .{};
+    for (options) |o| switch (o) {
+        'i' => flags.case_insensitive = true,
+        'm' => flags.multiline = true,
+        's' => flags.dot_all = true,
+        'u' => {}, // UTF-8 mode: mongod's default, and bytes are what is compared.
+        else => return null,
+    };
+    return flags;
+}
+
+const no_exit = std.math.maxInt(u32);
+
+/// Two passes over one pattern: the first only counts (`insts == null`), so the
+/// second can write into exactly-sized buffers and cannot fail on memory.
+const RegexCompiler = struct {
+    pattern: []const u8,
+    flags: RegexFlags,
+    i: usize = 0,
+    insts: ?[]RegexInst = null,
+    sets: ?[]ByteSet = null,
+    inst_count: u32 = 0,
+    set_count: u32 = 0,
+    /// The construct the pattern was refused over.
+    refused: []const u8 = "",
+
+    fn unsupported(self: *RegexCompiler, what: []const u8) error{Unsupported} {
+        self.refused = what;
+        return error.Unsupported;
+    }
+
+    fn emit(self: *RegexCompiler, inst: RegexInst) u32 {
+        const pc = self.inst_count;
+        if (self.insts) |insts| insts[pc] = inst;
+        self.inst_count += 1;
+        return pc;
+    }
+
+    fn patch(self: *RegexCompiler, pc: u32, inst: RegexInst) void {
+        if (self.insts) |insts| insts[pc] = inst;
+    }
+
+    fn emit_set(self: *RegexCompiler, set: ByteSet) void {
+        if (self.sets) |sets| sets[self.set_count] = set;
+        _ = self.emit(.{ .set = self.set_count });
+        self.set_count += 1;
+    }
+
+    fn compile(self: *RegexCompiler) error{Unsupported}!void {
+        try self.alternation(0);
+        if (self.i < self.pattern.len) return self.unsupported("an unmatched )");
+        _ = self.emit(.match);
+    }
+
+    /// Branches separated by `|`, each entered through its own split. The exit
+    /// jumps are chained through their own targets until the end is known.
+    fn alternation(self: *RegexCompiler, depth: usize) error{Unsupported}!void {
+        if (depth > regex_max_depth) return self.unsupported("groups nested deeper than 256");
+        var last_exit: u32 = no_exit;
+        while (true) {
+            const fork = self.emit(.{ .jmp = 0 });
+            try self.sequence(depth);
+            if (self.i < self.pattern.len and self.pattern[self.i] == '|') {
+                self.i += 1;
+                last_exit = self.emit(.{ .jmp = last_exit });
+                self.patch(fork, .{ .split = .{ fork + 1, self.inst_count } });
+            } else {
+                self.patch(fork, .{ .jmp = fork + 1 });
+                break;
+            }
         }
-        if (pattern[ri] == '(') {
-            depth += 1;
-            max_depth = @max(max_depth, depth);
-        } else if (pattern[ri] == ')') {
-            depth -|= 1;
+        const insts = self.insts orelse return;
+        var exit = last_exit;
+        while (exit != no_exit) {
+            const next = insts[exit].jmp;
+            insts[exit] = .{ .jmp = self.inst_count };
+            exit = next;
         }
     }
-    if (max_depth > 256) return false;
 
-    const case_insensitive = std.mem.indexOfScalar(u8, options, 'i') != null;
-    const dot_all = std.mem.indexOfScalar(u8, options, 's') != null;
-
-    const anchored = pattern.len > 0 and pattern[0] == '^';
-    const start_pattern = if (anchored) pattern[1..] else pattern;
-
-    var p: usize = 0;
-    if (anchored) {
-        if (match_here(start_pattern, &p, text, 0, case_insensitive, dot_all) == null) return false;
-        return p == start_pattern.len;
+    fn sequence(self: *RegexCompiler, depth: usize) error{Unsupported}!void {
+        while (self.i < self.pattern.len) {
+            const c = self.pattern[self.i];
+            if (c == '|' or c == ')') return;
+            const entry = self.emit(.{ .jmp = 0 });
+            const assertion = try self.atom(depth);
+            try self.quantify(entry, assertion);
+        }
     }
-    var t: usize = 0;
-    while (t <= text.len) : (t += 1) {
-        p = 0;
-        if (match_here(start_pattern, &p, text, t, case_insensitive, dot_all) != null and p == start_pattern.len) return true;
+
+    fn quantify(self: *RegexCompiler, entry: u32, assertion: bool) error{Unsupported}!void {
+        const p = self.pattern;
+        if (self.i < p.len and p[self.i] == '{') return self.unsupported("{n,m}");
+        if (self.i >= p.len or !is_quantifier(p[self.i])) {
+            self.patch(entry, .{ .jmp = entry + 1 });
+            return;
+        }
+        if (assertion) return self.unsupported("a quantifier on ^ or $");
+        const q = p[self.i];
+        self.i += 1;
+        if (self.i < p.len and p[self.i] == '?') {
+            self.i += 1;
+        } else if (self.i < p.len and p[self.i] == '+') {
+            return self.unsupported("a possessive quantifier");
+        }
+        if (self.i < p.len and (is_quantifier(p[self.i]) or p[self.i] == '{')) {
+            return self.unsupported("a quantifier with nothing to repeat");
+        }
+        const end = self.inst_count;
+        switch (q) {
+            '*' => {
+                self.patch(entry, .{ .split = .{ entry + 1, end + 1 } });
+                _ = self.emit(.{ .jmp = entry });
+            },
+            '+' => {
+                self.patch(entry, .{ .jmp = entry + 1 });
+                _ = self.emit(.{ .split = .{ entry + 1, end + 1 } });
+            },
+            '?' => self.patch(entry, .{ .split = .{ entry + 1, end } }),
+            else => unreachable,
+        }
+    }
+
+    /// True when the atom was an assertion, which nothing may quantify.
+    fn atom(self: *RegexCompiler, depth: usize) error{Unsupported}!bool {
+        const p = self.pattern;
+        const c = p[self.i];
+        self.i += 1;
+        switch (c) {
+            '(' => {
+                if (self.i < p.len and p[self.i] == '?') return self.unsupported("(?...)");
+                try self.alternation(depth + 1);
+                if (self.i >= p.len) return self.unsupported("an unclosed (");
+                self.i += 1;
+            },
+            '*', '+', '?' => return self.unsupported("a quantifier with nothing to repeat"),
+            '{' => return self.unsupported("{n,m}"),
+            '^' => {
+                _ = self.emit(.bol);
+                return true;
+            },
+            '$' => {
+                _ = self.emit(.eol);
+                return true;
+            },
+            '.' => {
+                var set: ByteSet = .full;
+                if (!self.flags.dot_all) set.unset('\n');
+                self.emit_set(set);
+            },
+            '[' => self.emit_set(try self.class()),
+            '\\' => {
+                if (self.i >= p.len) return self.unsupported("a trailing \\");
+                const e = p[self.i];
+                self.i += 1;
+                if (shorthand(e)) |set| {
+                    self.emit_set(set);
+                } else {
+                    const escape = p[self.i - 2 .. self.i];
+                    const b = escaped_byte(e) orelse return self.unsupported(escape);
+                    _ = self.emit(.{ .byte = b });
+                }
+            },
+            else => _ = self.emit(.{ .byte = c }),
+        }
+        return false;
+    }
+
+    /// The body of `[...]`, with `self.i` just past the `[`.
+    fn class(self: *RegexCompiler) error{Unsupported}!ByteSet {
+        const p = self.pattern;
+        var set: ByteSet = .empty;
+        var negated = false;
+        if (self.i < p.len and p[self.i] == '^') {
+            negated = true;
+            self.i += 1;
+        }
+        var first = true;
+        while (true) {
+            if (self.i >= p.len) return self.unsupported("an unclosed [");
+            const c = p[self.i];
+            if (c == ']' and !first) {
+                self.i += 1;
+                break;
+            }
+            first = false;
+            if (c == '[' and self.i + 1 < p.len and p[self.i + 1] == ':') {
+                return self.unsupported("[:class:]");
+            }
+            self.i += 1;
+            var lo = c;
+            if (c == '\\') {
+                if (self.i >= p.len) return self.unsupported("a trailing \\");
+                const e = p[self.i];
+                self.i += 1;
+                if (shorthand(e)) |s| {
+                    set.setUnion(s);
+                    continue;
+                }
+                const escape = p[self.i - 2 .. self.i];
+                lo = escaped_byte(e) orelse return self.unsupported(escape);
+            }
+            if (self.i + 1 < p.len and p[self.i] == '-' and p[self.i + 1] != ']') {
+                self.i += 1;
+                var hi = p[self.i];
+                self.i += 1;
+                if (hi == '\\') {
+                    if (self.i >= p.len) return self.unsupported("a trailing \\");
+                    self.i += 1;
+                    const escape = p[self.i - 2 .. self.i];
+                    hi = escaped_byte(escape[1]) orelse return self.unsupported(escape);
+                }
+                if (hi < lo) return self.unsupported("a range out of order");
+                set.setRangeValue(.{ .start = lo, .end = @as(usize, hi) + 1 }, true);
+            } else {
+                set.set(lo);
+            }
+        }
+        if (self.flags.case_insensitive) {
+            var letter: u8 = 'a';
+            while (letter <= 'z') : (letter += 1) {
+                const upper = std.ascii.toUpper(letter);
+                if (set.isSet(letter) or set.isSet(upper)) {
+                    set.set(letter);
+                    set.set(upper);
+                }
+            }
+        }
+        if (negated) set.toggleAll();
+        return set;
+    }
+};
+
+fn is_quantifier(c: u8) bool {
+    return c == '*' or c == '+' or c == '?';
+}
+
+/// `\d \w \s` and their complements, as PCRE defines them over ASCII.
+fn shorthand(e: u8) ?ByteSet {
+    var set: ByteSet = .empty;
+    switch (std.ascii.toLower(e)) {
+        'd' => set.setRangeValue(.{ .start = '0', .end = '9' + 1 }, true),
+        'w' => {
+            set.setRangeValue(.{ .start = '0', .end = '9' + 1 }, true);
+            set.setRangeValue(.{ .start = 'a', .end = 'z' + 1 }, true);
+            set.setRangeValue(.{ .start = 'A', .end = 'Z' + 1 }, true);
+            set.set('_');
+        },
+        's' => for (" \t\n\x0b\x0c\r") |b| set.set(b),
+        else => return null,
+    }
+    if (std.ascii.isUpper(e)) set.toggleAll();
+    return set;
+}
+
+/// The byte an escape stands for, or null for an escape this engine does not
+/// implement (`\b`, back-references, `\x`, `\p`, ...).
+fn escaped_byte(e: u8) ?u8 {
+    return switch (e) {
+        't' => '\t',
+        'n' => '\n',
+        'r' => '\r',
+        'f' => 0x0c,
+        'v' => 0x0b,
+        else => if (std.ascii.isAlphanumeric(e)) null else e,
+    };
+}
+
+/// Null when this engine answers `pattern` exactly; otherwise the construct it
+/// does not implement, which the filter is refused over.
+pub fn regex_refusal(pattern: []const u8, options: []const u8) ?[]const u8 {
+    if (pattern.len > regex_max_len) return "a pattern longer than 32764 bytes";
+    const flags = regex_flags(options) orelse return "an option other than i, m, s and u";
+    var sizing: RegexCompiler = .{ .pattern = pattern, .flags = flags };
+    sizing.compile() catch return sizing.refused;
+    return null;
+}
+
+/// Whether `pattern` matches anywhere in `text`. A pattern `regex_refusal`
+/// refuses matches nothing; validation keeps one from getting this far.
+pub fn regex_match(
+    gpa: std.mem.Allocator,
+    pattern: []const u8,
+    options: []const u8,
+    text: []const u8,
+) error{ OutOfMemory, RegexTooComplex }!bool {
+    if (pattern.len > regex_max_len) return false;
+    const flags = regex_flags(options) orelse return false;
+    var sizing: RegexCompiler = .{ .pattern = pattern, .flags = flags };
+    sizing.compile() catch return false;
+    const n: usize = sizing.inst_count;
+
+    // Small programs -- nearly all of them -- never touch the allocator.
+    var stack_bytes: [16 * 1024]u8 align(16) = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&stack_bytes);
+    const need = n * @sizeOf(RegexInst) + sizing.set_count * @sizeOf(ByteSet) +
+        (5 * n + 1) * @sizeOf(u32) + 64;
+    const alloc = if (need <= stack_bytes.len) fixed.allocator() else gpa;
+
+    const insts = try alloc.alloc(RegexInst, n);
+    defer alloc.free(insts);
+    const sets = try alloc.alloc(ByteSet, sizing.set_count);
+    defer alloc.free(sets);
+    var program: RegexCompiler = .{
+        .pattern = pattern,
+        .flags = flags,
+        .insts = insts,
+        .sets = sets,
+    };
+    program.compile() catch unreachable; // the sizing pass accepted it
+    const scratch = try alloc.alloc(u32, 5 * n + 1);
+    defer alloc.free(scratch);
+    return regex_run(insts, sets, flags, text, scratch);
+}
+
+/// The Pike VM: `scratch` holds the current and next thread lists, a
+/// generation mark per instruction, and the follow stack.
+fn regex_run(
+    insts: []const RegexInst,
+    sets: []const ByteSet,
+    flags: RegexFlags,
+    text: []const u8,
+    scratch: []u32,
+) error{RegexTooComplex}!bool {
+    const n = insts.len;
+    var current = scratch[0..n];
+    var next = scratch[n .. 2 * n];
+    const mark = scratch[2 * n .. 3 * n];
+    const stack = scratch[3 * n ..];
+    @memset(mark, 0);
+    var vm: RegexVm = .{
+        .insts = insts,
+        .flags = flags,
+        .text = text,
+        .mark = mark,
+        .stack = stack,
+    };
+
+    var generation: u32 = 1;
+    var current_len: usize = 0;
+    if (vm.follow(current, &current_len, 0, 0, generation)) return true;
+    var steps: usize = 0;
+    for (text, 0..) |c, pos| {
+        steps += current_len + 1;
+        if (steps > regex_step_limit) return error.RegexTooComplex;
+        generation += 1;
+        var next_len: usize = 0;
+        for (current[0..current_len]) |pc| {
+            const consumes = switch (insts[pc]) {
+                .byte => |b| chars_eq(b, c, flags.case_insensitive),
+                .set => |s| sets[s].isSet(c),
+                else => unreachable,
+            };
+            if (consumes and vm.follow(next, &next_len, pc + 1, pos + 1, generation)) return true;
+        }
+        // Unanchored: a new attempt starts at every position.
+        if (vm.follow(next, &next_len, 0, pos + 1, generation)) return true;
+        std.mem.swap([]u32, &current, &next);
+        current_len = next_len;
     }
     return false;
 }
 
-/// Match `pattern[p..]` against `text[t..]`, returning the new text
-/// position on success (null on failure). Backtracks via recursion.
-fn match_here(
-    pattern: []const u8,
-    p: *usize,
+const RegexVm = struct {
+    insts: []const RegexInst,
+    flags: RegexFlags,
     text: []const u8,
-    t: usize,
-    ci: bool,
-    dot_all: bool,
-) ?usize {
-    var pos = t;
-    while (p.* < pattern.len) {
-        const c = pattern[p.*];
-        switch (c) {
-            '$' => {
-                if (p.* + 1 == pattern.len) {
-                    p.* += 1;
-                    return if (pos == text.len) pos else null;
-                }
-                if (pos >= text.len) return null;
-                if (!chars_eq(c, text[pos], ci)) return null;
-                p.* += 1;
-                pos += 1;
-            },
-            '^' => {
-                if (pos != 0) return null;
-                p.* += 1;
-            },
-            '(' => {
-                const end = find_group_end(pattern, p.*) orelse return null;
-                const inner = pattern[p.* + 1 .. end - 1];
-                var parts: [8][]const u8 = undefined;
-                var nparts: usize = 0;
-                var seg_start: usize = 0;
-                var depth: usize = 0;
-                var i: usize = 0;
-                while (i < inner.len) : (i += 1) {
-                    const ic = inner[i];
-                    if (ic == '\\') {
-                        i += 1;
-                        continue;
-                    }
-                    if (ic == '(') depth +|= 1;
-                    if (ic == ')') depth -|= 1;
-                    if (ic == '|' and depth == 0) {
-                        if (nparts < parts.len) parts[nparts] = inner[seg_start..i];
-                        nparts += 1;
-                        seg_start = i + 1;
-                    }
-                }
-                if (nparts < parts.len) parts[nparts] = inner[seg_start..];
-                nparts += 1;
-                if (nparts == 1) {
-                    var gp: usize = 0;
-                    const after = match_here(parts[0], &gp, text, pos, ci, dot_all) orelse return null;
-                    if (gp != parts[0].len) return null;
-                    p.* = end;
-                    pos = after;
-                } else {
-                    var matched = false;
-                    for (parts[0..nparts]) |part| {
-                        var gp: usize = 0;
-                        const after = match_here(part, &gp, text, pos, ci, dot_all) orelse continue;
-                        if (gp == part.len) {
-                            p.* = end;
-                            pos = after;
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (!matched) return null;
-                }
-            },
-            ')' => return null, // unbalanced
-            '\\' => {
-                if (p.* + 1 >= pattern.len) return null;
-                const lit = pattern[p.* + 1];
-                if (pos >= text.len or !chars_eq(lit, text[pos], ci)) return null;
-                p.* += 2;
-                pos += 1;
-            },
-            else => {
-                var element_end: usize = undefined;
-                if (c == '[') {
-                    var close = p.* + 1;
-                    if (close < pattern.len and pattern[close] == '^') close += 1;
-                    while (close < pattern.len and pattern[close] != ']') close += 1;
-                    if (close >= pattern.len) return null;
-                    element_end = close + 1;
-                } else {
-                    element_end = p.* + 1;
-                }
-                const element = pattern[p.*..element_end];
+    mark: []u32,
+    stack: []u32,
 
-                var q_end = element_end;
-                var min: usize = 1;
-                var max: usize = 1;
-                if (element_end < pattern.len and (pattern[element_end] == '*' or pattern[element_end] == '+' or pattern[
-                    element_end
-                ] == '?')) {
-                    switch (pattern[element_end]) {
-                        '*' => {
-                            min = 0;
-                            max = std.math.maxInt(usize);
-                        },
-                        '+' => {
-                            min = 1;
-                            max = std.math.maxInt(usize);
-                        },
-                        '?' => {
-                            min = 0;
-                        },
-                        else => {},
-                    }
-                    q_end = element_end + 1;
-                }
-
-                // Greedy: consume as many as possible, then backtrack.
-                var consumed: usize = 0;
-                var pos_cur = pos;
-                while (max == std.math.maxInt(usize) or consumed < max) {
-                    if (element_matches(element, text, pos_cur, ci, dot_all)) {
-                        pos_cur += 1;
-                        consumed += 1;
-                    } else break;
-                }
-                var attempt = consumed;
-                while (attempt >= min) : (attempt -= 1) {
-                    p.* = q_end;
-                    if (match_here(pattern, p, text, pos_cur - (consumed - attempt), ci, dot_all)) |after| {
-                        return after;
-                    }
-                    if (attempt == 0) break;
-                }
-                return null;
-            },
+    /// Add every consuming instruction reachable from `start` without
+    /// consuming. True when that reaches `match`. Each instruction is visited
+    /// once per generation and pushes at most two, which bounds the stack.
+    fn follow(
+        vm: *RegexVm,
+        list: []u32,
+        len: *usize,
+        start: u32,
+        pos: usize,
+        generation: u32,
+    ) bool {
+        var top: usize = 0;
+        vm.stack[top] = start;
+        top += 1;
+        while (top > 0) {
+            top -= 1;
+            const pc = vm.stack[top];
+            if (vm.mark[pc] == generation) continue;
+            vm.mark[pc] = generation;
+            switch (vm.insts[pc]) {
+                .jmp => |to| {
+                    vm.stack[top] = to;
+                    top += 1;
+                },
+                .split => |to| {
+                    vm.stack[top] = to[1];
+                    vm.stack[top + 1] = to[0];
+                    top += 2;
+                },
+                .bol => if (vm.at_line_start(pos)) {
+                    vm.stack[top] = pc + 1;
+                    top += 1;
+                },
+                .eol => if (vm.at_line_end(pos)) {
+                    vm.stack[top] = pc + 1;
+                    top += 1;
+                },
+                .match => return true,
+                .byte, .set => {
+                    list[len.*] = pc;
+                    len.* += 1;
+                },
+            }
         }
+        return false;
     }
-    return pos;
-}
+
+    fn at_line_start(vm: *const RegexVm, pos: usize) bool {
+        return pos == 0 or (vm.flags.multiline and vm.text[pos - 1] == '\n');
+    }
+
+    /// PCRE's `$`: the end, or a newline that ends the text -- or, under `m`,
+    /// any newline.
+    fn at_line_end(vm: *const RegexVm, pos: usize) bool {
+        const text = vm.text;
+        if (pos == text.len) return true;
+        if (text[pos] != '\n') return false;
+        return vm.flags.multiline or pos + 1 == text.len;
+    }
+};
 
 fn chars_eq(a: u8, b: u8, ci: bool) bool {
     if (ci) return std.ascii.toLower(a) == std.ascii.toLower(b);
     return a == b;
-}
-
-fn in_range(lo: u8, hi: u8, c: u8, ci: bool) bool {
-    if (ci) {
-        const l = std.ascii.toLower(c);
-        return l >= std.ascii.toLower(lo) and l <= std.ascii.toLower(hi);
-    }
-    return c >= lo and c <= hi;
-}
-
-fn find_group_end(pattern: []const u8, open: usize) ?usize {
-    var depth: usize = 1;
-    var i = open + 1;
-    while (i < pattern.len) : (i += 1) {
-        if (pattern[i] == '\\') {
-            i += 1;
-            continue;
-        }
-        if (pattern[i] == '(') depth += 1;
-        if (pattern[i] == ')') {
-            depth -= 1;
-            if (depth == 0) return i + 1;
-        }
-    }
-    return null;
-}
-
-fn element_matches(element: []const u8, text: []const u8, t: usize, ci: bool, dot_all: bool) bool {
-    if (t >= text.len) return false;
-    if (element[0] == '.') {
-        return dot_all or text[t] != '\n';
-    }
-    if (element[0] == '[') {
-        var negated = false;
-        var i: usize = 1;
-        if (i < element.len and element[i] == '^') {
-            negated = true;
-            i += 1;
-        }
-        var matched = false;
-        while (i < element.len and element[i] != ']') {
-            if (i + 2 < element.len and element[i + 1] == '-') {
-                if (in_range(element[i], element[i + 2], text[t], ci)) matched = true;
-                i += 3;
-            } else {
-                if (chars_eq(element[i], text[t], ci)) matched = true;
-                i += 1;
-            }
-        }
-        return matched != negated;
-    }
-    return chars_eq(element[0], text[t], ci);
 }
 
 // ---------------------------------------------------------------------------
@@ -2047,35 +2332,93 @@ test "regex filter" {
 }
 
 test "regex engine basics" {
-    try testing.expect(regex_match("abc", "", "xabcx"));
-    try testing.expect(regex_match("^abc", "", "abc"));
-    try testing.expect(!regex_match("^abc", "", "xabc"));
-    try testing.expect(regex_match("a.c", "", "abc"));
-    try testing.expect(regex_match("a*b", "", "aaab"));
-    try testing.expect(regex_match("a+b", "", "aab"));
-    try testing.expect(regex_match("colou?r", "", "color"));
-    try testing.expect(regex_match("colou?r", "", "colour"));
-    try testing.expect(regex_match("[0-9]+", "", "abc123def"));
-    try testing.expect(!regex_match("^[0-9]+$", "", "abc123"));
-    try testing.expect(regex_match("(ab|cd)e", "", "cde"));
-    try testing.expect(regex_match("a\\.b", "", "a.b"));
-    try testing.expect(regex_match("^foo$", "", "foo"));
-    try testing.expect(!regex_match("^foo$", "", "foobar"));
-    try testing.expect(regex_match("hello", "i", "HELLO"));
-    try testing.expect(regex_match("^a+$", "", "aaaa"));
-    try testing.expect(!regex_match("^a+$", "", "aaab"));
+    try testing.expect(try regex_match(testing.allocator, "abc", "", "xabcx"));
+    try testing.expect(try regex_match(testing.allocator, "^abc", "", "abc"));
+    try testing.expect(!try regex_match(testing.allocator, "^abc", "", "xabc"));
+    try testing.expect(try regex_match(testing.allocator, "a.c", "", "abc"));
+    try testing.expect(try regex_match(testing.allocator, "a*b", "", "aaab"));
+    try testing.expect(try regex_match(testing.allocator, "a+b", "", "aab"));
+    try testing.expect(try regex_match(testing.allocator, "colou?r", "", "color"));
+    try testing.expect(try regex_match(testing.allocator, "colou?r", "", "colour"));
+    try testing.expect(try regex_match(testing.allocator, "[0-9]+", "", "abc123def"));
+    try testing.expect(!try regex_match(testing.allocator, "^[0-9]+$", "", "abc123"));
+    try testing.expect(try regex_match(testing.allocator, "(ab|cd)e", "", "cde"));
+    try testing.expect(try regex_match(testing.allocator, "a\\.b", "", "a.b"));
+    try testing.expect(try regex_match(testing.allocator, "^foo$", "", "foo"));
+    try testing.expect(!try regex_match(testing.allocator, "^foo$", "", "foobar"));
+    try testing.expect(try regex_match(testing.allocator, "hello", "i", "HELLO"));
+    try testing.expect(try regex_match(testing.allocator, "^a+$", "", "aaaa"));
+    try testing.expect(!try regex_match(testing.allocator, "^a+$", "", "aaab"));
 }
 
 test "regex hostile input does not crash" {
     // Escaped paren inside a group used to underflow the alternation scan.
     // Pattern is: "(" ++ "\" ++ "))" — a group containing an escaped ')'.
     const hostile = "(" ++ "\\" ++ "))";
-    try testing.expect(regex_match(hostile, "", ")"));
-    try testing.expect(!regex_match(hostile, "", "x"));
-    try testing.expect(regex_match("a" ++ "\\" ++ "|b", "", "a|b"));
+    try testing.expect(try regex_match(testing.allocator, hostile, "", ")"));
+    try testing.expect(!try regex_match(testing.allocator, hostile, "", "x"));
+    try testing.expect(try regex_match(testing.allocator, "a" ++ "\\" ++ "|b", "", "a|b"));
     // Deeply nested groups must be rejected, not blow the stack.
     const deep = @as([300]u8, @splat('(')) ++ "x" ++ @as([300]u8, @splat(')'));
-    try testing.expect(!regex_match(deep, "", "x"));
+    try testing.expect(!try regex_match(testing.allocator, deep, "", "x"));
+}
+
+test "regex: the syntax that used to be read as literal bytes" {
+    const gpa = testing.allocator;
+    try testing.expect(try regex_match(gpa, "\\d+", "", "abc123"));
+    try testing.expect(!try regex_match(gpa, "\\d", "", "ddd"));
+    try testing.expect(try regex_match(gpa, "cat|dog", "", "hotdog"));
+    try testing.expect(!try regex_match(gpa, "^cat|dog$", "", "xcatx"));
+    try testing.expect(try regex_match(gpa, "^(ab)+$", "", "abab"));
+    try testing.expect(!try regex_match(gpa, "^(ab)+$", "", "aba"));
+    try testing.expect(try regex_match(gpa, "(a|ab)c", "", "abc"));
+    try testing.expect(try regex_match(gpa, "^\\w+@\\w+\\.com$", "", "me@ex.com"));
+    try testing.expect(try regex_match(gpa, "[\\d_]+$", "", "a_9"));
+    try testing.expect(try regex_match(gpa, "[^a-c]", "i", "aBd"));
+    try testing.expect(!try regex_match(gpa, "^[^a-c]+$", "i", "aBC"));
+    try testing.expect(try regex_match(gpa, "^foo$", "", "foo\n"));
+    try testing.expect(try regex_match(gpa, "^b$", "m", "a\nb\nc"));
+    try testing.expect(!try regex_match(gpa, "^b$", "", "a\nb\nc"));
+    try testing.expect(try regex_match(gpa, "a.c", "s", "a\nc"));
+    try testing.expect(!try regex_match(gpa, "a.c", "", "a\nc"));
+    try testing.expect(try regex_match(gpa, "", "", ""));
+    try testing.expect(try regex_match(gpa, "a*?b", "", "aab"));
+}
+
+test "regex: what the engine does not implement is refused, not guessed" {
+    const refused = [_][]const u8{
+        "a{2}", "\\bword", "(?i)a", "(a)\\1", "[[:alpha:]]", "a*+", "*a", "a)", "(a", "[a",
+    };
+    for (refused) |p| {
+        try testing.expect(regex_refusal(p, "") != null);
+    }
+    try testing.expect(regex_refusal("a", "x") != null);
+    try testing.expect(regex_refusal("^(cat|dog)s?\\d*$", "imsu") == null);
+    const long: [regex_max_len + 1]u8 = @splat('a');
+    try testing.expect(regex_refusal(&long, "") != null);
+}
+
+test "regex: no input costs exponential time or a deep stack" {
+    const gpa = testing.allocator;
+    // Took seconds with backtracking; each extra `a?` doubled it.
+    var nasty: [1 + 80 + 40 + 1]u8 = undefined;
+    nasty[0] = '^';
+    for (0..40) |i| nasty[1 + 2 * i ..][0..2].* = "a?".*;
+    @memset(nasty[81..121], 'a');
+    nasty[121] = '$';
+    var text: [40]u8 = @splat('a');
+    try testing.expect(try regex_match(gpa, &nasty, "", &text));
+    text[39] = 'b';
+    try testing.expect(!try regex_match(gpa, &nasty, "", &text));
+    // 100,000 `a*` overflowed the stack and took the server down.
+    const many = try gpa.alloc(u8, 16000 * 2);
+    defer gpa.free(many);
+    for (0..16000) |i| many[2 * i ..][0..2].* = "a*".*;
+    try testing.expect(try regex_match(gpa, many, "", "aaaa"));
+    // Program x text is the cost, and past the budget the query is refused.
+    const literal: [regex_max_len]u8 = @splat('a');
+    try testing.expectError(error.RegexTooComplex, regex_match(gpa, &literal, "", &literal));
+    try testing.expect(try regex_match(gpa, literal[0..100], "", &literal));
 }
 
 test "long array values are not truncated" {

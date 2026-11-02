@@ -191,6 +191,10 @@ pub const Log = struct {
     redo_enabled: bool = false,
     /// Disposable snapshot reconstruction; never a recoverable native WAL.
     snapshot_builder: bool = false,
+    /// An fsync of this file failed. The kernel may already have dropped the
+    /// dirty pages, so a later fsync that succeeds proves nothing: every
+    /// commit after this fails until the process restarts and replays.
+    sync_failed: bool = false,
     // Reused record-framing buffer. Appends are single-writer (the engine's
     // exclusive lock), so one buffer avoids a realloc cycle per record.
     scratch: std.ArrayListUnmanaged(u8),
@@ -759,7 +763,9 @@ pub const Log = struct {
             try buf.appendNTimes(self.gpa, 0, StmtKey.encoded_len);
             key.write(buf.items[at..]);
         }
-        if (buf.items.len > std.math.maxInt(u32)) return error.LogTooLarge;
+        // Nothing is written that replay would refuse: a record past this
+        // bound made the next open fail.
+        if (buf.items.len - 4 > max_record_payload) return error.LogTooLarge;
         const total: u32 = @intCast(buf.items.len);
         std.mem.writeInt(u32, buf.items[0..4], total, .little);
         std.mem.writeInt(u64, buf.items[4..12], record_hash(buf.items[12..]), .little);
@@ -779,7 +785,6 @@ pub const Log = struct {
     /// empty. Blocks fall back to raw when compression does not help.
     fn seal_block(self: *Log) !void {
         if (self.block.items.len == 0) return;
-        defer self.block.clearRetainingCapacity();
 
         var codec: u8 = codec_raw;
         var payload: []const u8 = self.block.items;
@@ -804,6 +809,11 @@ pub const Log = struct {
         try self.file.writePositionalAll(self.io, payload, self.end_pos + block_header_len);
         self.end_pos += total;
         self.log_bytes += total;
+        // Cleared only once written. The block holds every concurrent writer's
+        // records: dropping it on a failed write let the next commit leader
+        // seal an empty block, fsync and acknowledge records that never
+        // reached the file. Kept, the next commit rewrites it at the same spot.
+        self.block.clearRetainingCapacity();
     }
 
     /// The log's only commit point: seal the open block, then one fsync.
@@ -827,16 +837,28 @@ pub const Log = struct {
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         self.block.clearRetainingCapacity();
         try self.file.setLength(self.io, self.header_bytes);
-        try self.file.sync(self.io);
+        // Before the sync: once the length is set, the next block belongs at
+        // the header whether or not the sync succeeds. Left at the old end, a
+        // failed sync made the next commit write past a zero-filled hole that
+        // the next open reads as a torn tail, dropping every write after it.
         self.end_pos = self.header_bytes;
         self.log_bytes = 0;
         self.data_bytes = 0;
+        try self.sync_file();
     }
 
     pub fn sync(self: *Log) !void {
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         try self.seal_block();
-        try self.file.sync(self.io);
+        try self.sync_file();
+    }
+
+    fn sync_file(self: *Log) !void {
+        if (self.sync_failed) return error.LogSyncFailed;
+        self.file.sync(self.io) catch |err| {
+            self.sync_failed = true;
+            return err;
+        };
     }
 
     fn read_cstring(bytes: []const u8, idx: *usize) ?[]const u8 {
@@ -1366,4 +1388,54 @@ test "Log.create discards a leftover file; Log.open keeps it" {
     defer reopened.close();
     try reopened.replay(@ptrCast(&ctx), Ctx.apply, 0);
     try testing.expectEqualSlices(u8, &[_]u8{9}, seen.items);
+}
+
+test "a failed block write keeps the records for the next commit" {
+    // Group commit shares one block between writers. Dropping it on a failed
+    // write let the next leader fsync an empty block and acknowledge records
+    // that were never written.
+    //
+    // Mutation check: put `defer self.block.clearRetainingCapacity();` back at
+    // the top of `seal_block` and the replay below sees nothing.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var log = try Log.open(gpa, io, tmp.path);
+    defer log.close();
+
+    const doc_bytes = [_]u8{
+        0x0E, 0x00, 0x00, 0x00, // len 14
+        0x10, '_', 'i', 'd', 0, 0x2A, 0x00, 0x00, 0x00, // _id: 42
+        0x00,
+    };
+    try log.append_upsert("db1", "coll1", &doc_bytes, 1, null);
+
+    // A handle that cannot write stands in for a full disk.
+    const writable = log.file;
+    log.file = try std.Io.Dir.cwd().openFile(io, tmp.path, .{ .mode = .read_only });
+    try testing.expect(std.meta.isError(log.sync()));
+    log.file.close(io);
+    log.file = writable;
+    try testing.expect(!log.sync_failed);
+
+    try log.sync();
+    var count: usize = 0;
+    const Ctx = struct {
+        count: *usize,
+        gpa: std.mem.Allocator,
+        fn apply(ctx: *anyopaque, record: Record, doc: *bson.Document) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try testing.expectEqual(@as(u64, 1), record.seq);
+            self.count.* += 1;
+            doc.deinit();
+            self.gpa.destroy(doc);
+        }
+    };
+    var ctx = Ctx{ .count = &count, .gpa = gpa };
+    try log.replay(@ptrCast(&ctx), Ctx.apply, 0);
+    try testing.expectEqual(@as(usize, 1), count);
 }

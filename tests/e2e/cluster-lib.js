@@ -50,6 +50,10 @@ function rawCommand(port, db, command, timeoutMs = 10000) {
     sock.on('error', (e) => { clearTimeout(timer); reject(e); });
   });
 }
+// A set started with --auth makes its first login with these (`--bootstrap-user`):
+// there is no unauthenticated replSetInitiate or createUser.
+const BOOTSTRAP_USER = 'mfdb_bootstrap';
+const BOOTSTRAP_PASSWORD = 'local_bootstrap_password';
 const BIN = process.env.MULTIFORADB_BIN || path.join(ROOT, 'zig-out', 'bin', 'multiforadb');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -74,8 +78,12 @@ class Cluster {
     this.extraArgs = extraArgs;
     this.clients = [];
     // `user:password@` for a set started with --auth, once a user exists.
+    // Until then a set with --auth logs in as its --bootstrap-user.
     this.credentials = '';
   }
+
+  auth() { return this.extraArgs.includes('--auth'); }
+  creds() { return this.credentials || (this.auth() ? `${BOOTSTRAP_USER}:${BOOTSTRAP_PASSWORD}@` : ''); }
 
   host(i) { return `127.0.0.1:${this.ports[i]}`; }
   raw(i, db, command) { return rawCommand(this.ports[i], db, command); }
@@ -85,8 +93,12 @@ class Cluster {
     fs.mkdirSync(path.dirname(this.dbPath(i)), { recursive: true });
     const out = fs.openSync(this.logs[i], 'a');
     const args = ['--port', String(this.ports[i]), '--db', this.dbPath(i), '--repl-set', this.name,
-      '--key-file', this.keyFile, '--ttl-sweep-secs', '1', ...this.extraArgs];
-    const child = spawn(BIN, args, { stdio: ['ignore', out, out] });
+      '--key-file', this.keyFile, '--ttl-sweep-secs', '1', ...this.extraArgs,
+      ...(this.auth() ? ['--bootstrap-user', BOOTSTRAP_USER] : [])];
+    const child = spawn(BIN, args, {
+      stdio: ['ignore', out, out],
+      env: { ...process.env, MULTIFORADB_BOOTSTRAP_PASSWORD: BOOTSTRAP_PASSWORD },
+    });
     this.procs[i] = child;
     live.add(child);
     child.on('exit', () => { live.delete(child); if (this.procs[i] === child) this.procs[i] = null; });
@@ -129,7 +141,7 @@ class Cluster {
   async startAll() { await Promise.all(this.ports.map((_, i) => this.start(i))); }
 
   async direct(i, timeout = 5000) {
-    const c = new MongoClient(`mongodb://${this.credentials}${this.host(i)}/?directConnection=true&authSource=admin`, {
+    const c = new MongoClient(`mongodb://${this.creds()}${this.host(i)}/?directConnection=true&authSource=admin`, {
       serverSelectionTimeoutMS: timeout, connectTimeoutMS: timeout,
     });
     await c.connect();
@@ -138,7 +150,7 @@ class Cluster {
 
   async client(opts = {}) {
     const hosts = this.ports.map((_, i) => this.host(i)).join(',');
-    const c = new MongoClient(`mongodb://${this.credentials}${hosts}/?replicaSet=${this.name}&authSource=admin`, {
+    const c = new MongoClient(`mongodb://${this.creds()}${hosts}/?replicaSet=${this.name}&authSource=admin`, {
       serverSelectionTimeoutMS: 15000, heartbeatFrequencyMS: 500, ...opts,
     });
     await c.connect();

@@ -42,10 +42,14 @@ async function focused(url) {
 async function run(binary, label, auth, round) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'multiforadb-authz-bench-'));
     let log = '';
+    // The candidate makes its first user from --bootstrap-user; the pre-P2
+    // baseline predates the flag and still takes an unauthenticated createUser.
+    const bootstrap = auth && label !== 'baseline';
     const server = spawn(binary, [
         '--db', path.join(directory, 'data.log'), '--port', String(port), '--repl-set', '',
         ...(auth ? ['--auth'] : []),
-    ]);
+        ...(bootstrap ? ['--bootstrap-user', 'authz_bench'] : []),
+    ], { env: { ...process.env, MULTIFORADB_BOOTSTRAP_PASSWORD: 'local_bench_password' } });
     const exited = once(server, 'exit');
     server.stdout.on('data', (data) => { log += data; });
     server.stderr.on('data', (data) => { log += data; });
@@ -57,7 +61,7 @@ async function run(binary, label, auth, round) {
             const client = new MongoClient(url.toString(), options);
             try {
                 await client.connect();
-                if (auth) await client.db('admin').command({
+                if (auth && !bootstrap) await client.db('admin').command({
                     createUser: 'authz_bench', pwd: 'local_bench_password',
                     roles: label === 'baseline' ? [] : ['root'],
                 });

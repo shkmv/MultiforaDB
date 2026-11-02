@@ -427,19 +427,25 @@ function open(port) {
     fs.rmSync(sdDir, { recursive: true, force: true });
 
     // ---- the startup gate ------------------------------------------------
-    // `--auth` with no users yet lets the first client create the first account
-    // without credentials. That is meant to be a localhost-only concession, and
-    // it stops being one the moment a proxy fronts the server, so the dangerous
-    // combination is refused at startup instead. All four cases, because only
-    // testing the refusal would pass against a server that refuses to start at
-    // all.
+    // `--auth` with no users used to let a loopback client create the first
+    // account without credentials -- and behind a TLS gateway on the same host
+    // every client is loopback. So the first user is named at startup with
+    // `--bootstrap-user`, and `--auth` with no users and no bootstrap user is
+    // refused on any bind. Both directions, because only testing the refusal
+    // would pass against a server that refuses to start at all.
     const base = PORT + 200;
     const refused = await startExits(['--port', String(base), '--bind', '0.0.0.0', '--auth']);
     ok('--auth with no users refuses a network bind', refused.code === 1);
-    ok('the refusal names the remedy', /127\.0\.0\.1/.test(refused.out), refused.out.slice(0, 120));
-
-    ok('--auth with no users starts on loopback',
-        (await startExits(['--port', String(base + 1), '--bind', '127.0.0.1', '--auth'])).code === 'running');
+    ok('the refusal names the remedy', /--bootstrap-user/.test(refused.out), refused.out.slice(0, 120));
+    ok('--auth with no users refuses loopback too',
+        (await startExits(['--port', String(base + 1), '--bind', '127.0.0.1', '--auth'])).code === 1);
+    const bootstrapEnv = { ...process.env, MULTIFORADB_BOOTSTRAP_PASSWORD: 'local_bootstrap' };
+    ok('--bootstrap-user starts on a network bind', (await start_exits(BIN,
+        ['--port', String(base + 1), '--bind', '0.0.0.0', '--auth', '--bootstrap-user', 'admin'],
+        1500, bootstrapEnv)).code === 'running');
+    const noPassword = await startExits(['--port', String(base + 1), '--auth', '--bootstrap-user', 'admin']);
+    ok('--bootstrap-user without its password refuses to start', noPassword.code === 1 &&
+        /MULTIFORADB_BOOTSTRAP_PASSWORD/.test(noPassword.out), noPassword.out.slice(0, 120));
 
     // A network bind is the *recommended* shape behind a gateway, so it starts
     // -- but it has to say what crosses in clear, because a supported

@@ -1921,8 +1921,17 @@ loopback — so the hole closed by the `getpeername` work reopens through exactl
 the deployment being recommended. Detecting the proxy is not available: the
 MongoDB wire protocol carries no forwarded-for. So the dependency on the address
 is removed instead — the plan is `--bootstrap-user` at startup, and the shipped
-stopgap is a **refusal to start** with `--auth`, an empty user table and a
-non-loopback bind. Ten lines, and it closes the window rather than narrowing it.
+stopgap was a **refusal to start** with `--auth`, an empty user table and a
+non-loopback bind. That did not close the window: the recommended gateway runs on
+the same host and forwards to loopback, which the refusal allowed.
+**`--bootstrap-user` landed (2026-11-02)** for the standalone server: with
+`--auth` and no users it creates the named user (root on `admin`, password from
+`MULTIFORADB_BOOTSTRAP_PASSWORD`) before listening, refuses to start without
+it, and no unauthenticated `createUser` remains. A replica set member, whose
+first user is a replicated write it cannot make before the set exists, takes the
+same flag as a *login*: root on `admin` while the set has no users, held by the
+server rather than the Engine so it works before `replSetInitiate`. Neither
+`replSetInitiate` nor `createUser` is accepted unauthenticated any more.
 
 **Why in-process TLS was deferred rather than built.** Three reasons, in order of
 weight. The only pure-Zig candidate, `ianic/tls.zig`, declares

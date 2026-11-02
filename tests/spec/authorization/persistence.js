@@ -19,7 +19,10 @@ async function main() {
     const clients = [];
     async function start() {
         let log = '';
-        server = spawn(bin, ['--db', path.join(directory, 'data.log'), '--port', String(port), '--auth']);
+        server = spawn(bin, ['--db', path.join(directory, 'data.log'), '--port', String(port), '--auth',
+            '--bootstrap-user', 'roles_root'], {
+            env: { ...process.env, MULTIFORADB_BOOTSTRAP_PASSWORD: 'local_roles_test' },
+        });
         exited = once(server, 'exit');
         server.stderr.on('data', (chunk) => { log += chunk; });
         server.stdout.on('data', (chunk) => { log += chunk; });
@@ -47,8 +50,7 @@ async function main() {
     }
     try {
         await start();
-        const anonymous = await connect('');
-        await anonymous.db('admin').command({ createUser: 'roles_root', pwd: 'local_roles_test', roles: ['root'] });
+        // roles_root is the --bootstrap-user.
         let root = await connect('roles_root');
         await root.db('admin').command({
             createUser: 'roles_reader', pwd: 'local_roles_test', roles: [{ role: 'read', db: 'roles_gate' }],

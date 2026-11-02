@@ -53,7 +53,9 @@ pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     std.mem.writeInt(i32, out[12..16], original, .little);
     std.mem.writeInt(u32, out[0..4], @intCast(out.len), .little);
 
-    switch (@as(Compressor, @fromBackingInt(@intCast(id)))) {
+    // The id is the client's byte: an unknown one is refused, never cast.
+    const compressor = std.enums.fromInt(Compressor, id) orelse return error.UnsupportedCompressor;
+    switch (compressor) {
         .noop => {
             if (payload.len != size) return error.InvalidMessage;
             @memcpy(out[16..], payload);
@@ -176,6 +178,7 @@ pub const Message = struct {
     }
 
     fn parse_msg(gpa: std.mem.Allocator, bytes: []const u8) !Message {
+        if (bytes.len < 21) return error.InvalidMessage; // header, flags, one section kind
         const flags: u32 = std.mem.readInt(u32, bytes[16..20], .little);
 
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -267,7 +270,7 @@ pub const Message = struct {
         if (idx >= bytes.len) return error.InvalidMessage;
         idx += 1;
         // numberToSkip + numberToReturn
-        if (idx + 8 > bytes.len) return error.InvalidMessage;
+        if (idx + 8 + 4 > bytes.len) return error.InvalidMessage; // and the body's length
         idx += 8;
         const doc_len: u32 = std.mem.readInt(u32, bytes[idx..][0..4], .little);
         if (doc_len < 5 or doc_len > bytes.len - idx) return error.InvalidMessage;
@@ -432,10 +435,11 @@ pub const Reply = struct {
     }
 
     /// Ready this reply for the next request on the same connection. The
-    /// arena keeps its pages instead of handing them back and asking the
-    /// allocator for fresh ones on every single command.
+    /// arena keeps up to a megabyte of pages instead of handing them back and
+    /// asking for fresh ones on every command -- and no more, or one large
+    /// reply pinned its peak for the life of a pooled connection.
     pub fn reset(self: *Reply) void {
-        _ = self.arena.reset(.retain_capacity);
+        _ = self.arena.reset(.{ .retain_with_limit = 1 << 20 });
         // Resetting the arena invalidated every allocation made from it,
         // including the pairs buffer — so drop it rather than reusing the
         // (now dangling) capacity. Regrowing it just bumps the arena
@@ -790,6 +794,20 @@ test "a message survives a compression round trip, and a lie about its size does
     defer testing.allocator.free(wrong);
     wrong[24] = @backingInt(Compressor.snappy);
     try testing.expectError(error.UnsupportedCompressor, decompress(testing.allocator, wrong));
+    // An id no compressor has: one unauthenticated packet used to crash the server.
+    wrong[24] = 7;
+    try testing.expectError(error.UnsupportedCompressor, decompress(testing.allocator, wrong));
+}
+
+test "frames too short for their own fields are refused, not read past" {
+    var msg: [16]u8 = .{ 16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xDD, 0x07, 0, 0 };
+    try testing.expectError(error.InvalidMessage, Message.parse(testing.allocator, &msg));
+    // OP_QUERY: flags, "a\0", numberToSkip + numberToReturn, and no body length.
+    var query: [16 + 4 + 2 + 8]u8 = @splat(0);
+    std.mem.writeInt(u32, query[0..4], query.len, .little);
+    std.mem.writeInt(i32, query[12..16], op_code_query, .little);
+    query[20] = 'a';
+    try testing.expectError(error.InvalidMessage, Message.parse(testing.allocator, &query));
 }
 
 test "reject non-OP_MSG non-OP_QUERY opcodes" {

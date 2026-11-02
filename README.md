@@ -77,15 +77,20 @@ document, every query, and the `pwd` field of `createUser`.
 
 Two things to know before binding to a network address:
 
-- **Create the first user on loopback.** With `--auth` and no users yet, the
-  first client may create the first account without credentials — that is
-  mongod's localhost exception and it is restricted to loopback here too. The
-  server *refuses to start* in the one combination where that would be
-  dangerous (`--auth`, no users, a network bind), so the order is: start on
-  loopback, create the user, restart bound where you want it.
-- **A gateway on loopback makes every client look local.** The loopback check
-  above reads the peer address, and behind a proxy that address is the proxy's.
-  Until `--bootstrap-user` lands, create users with the gateway bypassed.
+- **Name the first user at startup.** With `--auth` and no users yet, start
+  with `--bootstrap-user NAME` and the password in
+  `MULTIFORADB_BOOTSTRAP_PASSWORD` (never on the command line): the server
+  creates that user, root on `admin`, before it listens. Without it the server
+  *refuses to start*. There is no unauthenticated `createUser` on a standalone
+  server — mongod's localhost exception reads the peer address, and behind a
+  gateway on the same host every client is loopback.
+- **A replica set bootstraps the same way.** Start its members with `--auth`
+  and `--bootstrap-user NAME` (same password variable). A member cannot create
+  the user at startup — it has no data before `replSetInitiate`, and users are
+  replicated writes — so that credential *logs in* as root on `admin` for as long
+  as the set has no users: connect with it, run `replSetInitiate`, create the
+  first real user (it must hold `root`), and the bootstrap login stops working.
+  There is no unauthenticated `replSetInitiate` either.
 - **Use `directConnection=true` through a gateway to this single node.** Its
   discovery reply names the backend listener. A gateway with another hostname
   or port does not rewrite that BSON; direct connection keeps the driver on the
