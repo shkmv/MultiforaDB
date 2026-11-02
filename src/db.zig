@@ -17,6 +17,7 @@
 //! nothing else detects (see `assert_indexes_cover_every_document`).
 
 const std = @import("std");
+const atomic = @import("atomic.zig");
 const builtin = @import("builtin");
 const bson = @import("bson.zig");
 const storage = @import("storage.zig");
@@ -1030,7 +1031,7 @@ pub const Engine = struct {
     /// member holds applied writes the set has not committed, 0 otherwise.
     /// Version history at and above it is kept, so a `majority` read can be
     /// served as of the commit point (docs/P4_CLUSTER_DESIGN_REVIEW.md §5).
-    majority_floor: std.atomic.Value(u64) = .init(0),
+    majority_floor: atomic.Value(u64) = .init(0),
     /// The same question in bytes, about the *data file* rather than the log.
     /// Once a checkpoint truncates the log, the log no longer holds the garbage
     /// -- the doc slab does, and only a rebuild reclaims it. These are what

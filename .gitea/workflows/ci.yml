@@ -82,6 +82,18 @@ jobs:
         working-directory: tests/e2e
         run: npm ci
 
+      # The deterministic simulator's fixed seeds, each run twice to prove the
+      # run is reproducible (tests/sim/README.md). Random seeds run on the
+      # schedule in vopr.yml. Building the module also keeps the wasm target
+      # compiling, which nothing else here did -- it was broken for a week.
+      - name: Simulator smoke (VOPR)
+        timeout-minutes: 10
+        run: |
+          set -eu
+          zig build sim wasm
+          node web/tools/shim-test.js
+          node tests/sim/cfo.js --smoke
+
       - name: Replication journal crash fixture
         run: |
           set -eu

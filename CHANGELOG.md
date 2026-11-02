@@ -14,6 +14,12 @@ features this engine does not implement, and `buildInfo` answers it.
 ## [Unreleased]
 
 ### Added
+- A deterministic simulator and a continuous fuzzing orchestrator, after
+  TigerBeetle's VOPR and CFO (`tests/sim/`). The engine runs as the wasm
+  module on a simulated clock and disk and is crashed mid-I/O with unsynced
+  writes lost or torn. Each seed draws its own fault profile and workload, and
+  every reply and recovery is checked against a model. `zig build vopr`,
+  `tests/sim/cfo.js`, a smoke gate in CI and a nightly random-seed run.
 - Replica sets of MultiforaDB members (P4). `--repl-set NAME --key-file FILE`
   makes a server a member and `replSetInitiate` creates the set: Raft elections
   over a retained replication journal, authenticated peer replication, rollback
@@ -33,6 +39,16 @@ features this engine does not implement, and `buildInfo` answers it.
   the spec runner.
 
 ### Fixed
+- A power loss before the first checkpoint could leave a database that refused
+  to open: the data file's or the log's header had not reached the disk while
+  later bytes had (`InvalidDataFile`, `InvalidLog`). Found by the simulator.
+- A torn append after an earlier torn append was refused as interior log
+  corruption, because recovery left the first one's bytes behind. Replay now
+  cuts the log at its last valid block.
+- An upsert that violated a unique index failed the whole `update` command
+  (`ok: 0`) instead of reporting the statement in `writeErrors`.
+- `zig build wasm` compiles again (64-bit atomics on wasm32), and the browser
+  shim provides `proc_exit`.
 - A full disk no longer kills the server. The data file is mmap'd and was grown
   with `ftruncate`, which leaves a hole; filling the hole on first write with no
   space left is SIGBUS, uncatchable, in the middle of a `memcpy` -- and the next

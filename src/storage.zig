@@ -339,7 +339,16 @@ pub const Log = struct {
     fn open_header(self: *Log) !void {
         var hdr: [materialized_header_len]u8 = @splat(0);
         const n = try self.file.readPositionalAll(self.io, hdr[0..self.header_bytes], 0);
-        if (n == 0) {
+        // A header of zeroes was never synced -- every fsync of this file covers
+        // the header, written first -- so nothing after it was ever acknowledged
+        // either: a power loss kept a later block and lost the header. Start
+        // over, as for an empty file. Found by the simulator (tests/sim).
+        const never_synced = n > 0 and std.mem.allEqual(u8, hdr[0..n], 0);
+        if (never_synced) {
+            try self.file.setLength(self.io, 0);
+            @memset(&hdr, 0);
+        }
+        if (n == 0 or never_synced) {
             self.header_created = true;
             write_file_header(hdr[0..file_header_len], codec_lz4);
             if (self.identity) |identity| {
@@ -438,6 +447,14 @@ pub const Log = struct {
             }
             pos += total;
             self.end_pos = pos;
+        }
+        // Past the last valid block is an append no fsync covered. Leaving it
+        // for later appends to overwrite let it outlive them: the next torn
+        // append then had these bytes after it and read as interior corruption,
+        // and the database refused to open. Found by the simulator (tests/sim).
+        if (self.end_pos < try self.file.length(self.io)) {
+            try self.file.setLength(self.io, self.end_pos);
+            try self.file.sync(self.io);
         }
     }
 
@@ -1317,6 +1334,96 @@ test "torn tail truncates cleanly and appends overwrite it" {
     ctx.seen = &seen;
     try log3.replay(@ptrCast(&ctx), Ctx.apply, 0);
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 3 }, seen.items);
+}
+
+test "recovery cuts a torn tail, so the next torn append is a tail too" {
+    // The simulator's shape (tests/sim): a power loss keeps a later block of an
+    // unsynced append and loses its header; the next append is torn as well,
+    // with the first one's leftovers after it -- which read as interior
+    // corruption while recovery left them in the file.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    const path = tmp.path;
+    const dir = std.Io.Dir.cwd();
+    const doc_bytes = [_]u8{ 0x0E, 0, 0, 0, 0x10, '_', 'i', 'd', 0, 42, 0, 0, 0, 0 };
+
+    var log = try Log.open(gpa, io, path);
+    try log.append_upsert("db", "c", &doc_bytes, 1, null);
+    try log.sync();
+    const first_end = log.end_pos;
+    for (2..4) |seq| {
+        try log.append_upsert("db", "c", &doc_bytes, seq, null);
+        try log.sync();
+    }
+    log.close();
+
+    var f = try dir.openFile(io, path, .{ .mode = .read_write });
+    try f.writePositionalAll(io, &[_]u8{ 0, 0, 0, 0 }, first_end); // the second block's length
+    f.close(io);
+
+    var seen: std.ArrayListUnmanaged(u8) = .empty;
+    defer seen.deinit(gpa);
+    const Ctx = struct {
+        seen: *std.ArrayListUnmanaged(u8),
+        gpa: std.mem.Allocator,
+        fn apply(ctx: *anyopaque, record: Record, doc: *bson.Document) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.seen.append(self.gpa, @intCast(record.seq));
+            doc.deinit();
+            self.gpa.destroy(doc);
+        }
+    };
+    var ctx = Ctx{ .seen = &seen, .gpa = gpa };
+    var log2 = try Log.open(gpa, io, path);
+    try log2.replay(@ptrCast(&ctx), Ctx.apply, 0);
+    try testing.expectEqualSlices(u8, &[_]u8{1}, seen.items);
+    try testing.expectEqual(first_end, try log2.file.length(io));
+    try log2.append_upsert("db", "c", &doc_bytes, 4, null);
+    try log2.sync();
+    log2.close();
+
+    f = try dir.openFile(io, path, .{ .mode = .read_write });
+    try f.writePositionalAll(io, &[_]u8{0xFF}, first_end + block_header_len + 2); // torn payload
+    f.close(io);
+
+    seen.clearRetainingCapacity();
+    var log3 = try Log.open(gpa, io, path);
+    defer log3.close();
+    try log3.replay(@ptrCast(&ctx), Ctx.apply, 0);
+    try testing.expectEqualSlices(u8, &[_]u8{1}, seen.items);
+}
+
+test "a log header of zeroes is a create that never synced" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    // The header lost, a block of the unacknowledged append kept.
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, tmp.path, .{});
+        defer f.close(io);
+        var bytes: [file_header_len + 40]u8 = @splat(0);
+        @memset(bytes[file_header_len..], 0xAB);
+        try f.writePositionalAll(io, &bytes, 0);
+    }
+    var log = try Log.open(gpa, io, tmp.path);
+    defer log.close();
+    const Ctx = struct {
+        fn apply(_: *anyopaque, _: Record, _: *bson.Document) anyerror!void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var unused: u8 = 0;
+    try log.replay(@ptrCast(&unused), Ctx.apply, 0);
+    try testing.expectEqual(@as(u64, file_header_len), log.end_pos);
 }
 
 test "Log.create discards a leftover file; Log.open keeps it" {

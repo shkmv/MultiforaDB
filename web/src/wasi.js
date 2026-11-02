@@ -1,4 +1,4 @@
-// A WASI preview1 shim: exactly the 27 imports the module asks for, and no more.
+// A WASI preview1 shim: exactly the 28 imports the module asks for, and no more.
 //
 // The import list is not guessed. It comes from the module itself --
 // `WebAssembly.Module.imports()` on web/public/multiforadb.wasm -- so this file
@@ -348,6 +348,13 @@ export class WASI {
             path_create_directory(_dirfd, path_ptr, path_len) {
                 self.fs.mkdir(self.#str(path_ptr, path_len));
                 return E.SUCCESS;
+            },
+
+            /// Linked since P4: `repl_node.zig` exits the process when a member
+            /// cannot continue. A module has no process to end, so the call
+            /// unwinds out of wasm instead -- the instance is dead either way.
+            proc_exit(code) {
+                throw new Error(`the engine exited with code ${code}`);
             },
 
             // -- present because the linker needs them, unused by the engine ---

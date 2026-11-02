@@ -514,14 +514,27 @@ pub const Pager = struct {
         // be reached: a rejected header returns from the middle of this function.
         errdefer self.unpublished.deinit(gpa);
 
-        if (created) {
-            try self.grow_to(page_first_data);
-            try self.write_header();
-        } else {
+        if (!created) {
             // Mapped, not backed: the file may be tens of GB and backing it here
             // would walk every extent of it at every open. The first reservation
             // backs what it needs, and nothing stores into a page before one.
             try self.extend_mapping(@max(page_first_data, self.file_pages));
+            // The zero-length case above, one step later: the create's size
+            // change reached the disk and its header did not -- nothing is
+            // synced until the first checkpoint, and a power loss keeps either.
+            // Found by the simulator (tests/sim, seed 34). Sound because a
+            // checkpoint syncs the header before it publishes a watermark, so an
+            // all-zero header *and* watermark pair means no checkpoint ever
+            // existed and the log is the whole truth.
+            if (self.page_zero(page_header) and !self.watermark_attempted()) {
+                created = true;
+                self.fresh = true;
+            }
+        }
+        if (created) {
+            try self.grow_to(page_first_data);
+            try self.write_header();
+        } else {
             try self.read_header();
             // Everything already in the file is allocated until a watermark
             // narrows it down.
@@ -1332,11 +1345,17 @@ pub const Pager = struct {
     /// Whether either slot holds anything at all. A never-checkpointed file has
     /// both slots as written by create: all zeroes.
     fn watermark_attempted(self: *const Pager) bool {
-        for ([_]u32{ page_watermark_a, page_watermark_b }) |p| {
-            if (p >= self.mapped_pages) continue;
-            for (self.page(p)) |byte| if (byte != 0) return true;
-        }
-        return false;
+        return !self.page_zero(page_watermark_a) or !self.page_zero(page_watermark_b);
+    }
+
+    /// Whether page `p` holds only zeroes. A page past the end of the file
+    /// counts as zero -- it was never written -- and is not read: the mapping
+    /// always covers the first pages, and under `.mmap` touching one past EOF
+    /// is SIGBUS.
+    fn page_zero(self: *const Pager, p: u32) bool {
+        if (p >= self.file_pages or p >= self.mapped_pages) return true;
+        for (self.page(p)) |byte| if (byte != 0) return false;
+        return true;
     }
 
     fn read_slot(self: *const Pager, p: u32) ?Watermark {
@@ -2830,6 +2849,44 @@ test "a created file is identifiable before it has ever been synced" {
         .reserve_bytes = 64 << 20,
     });
     try testing.expect(!tp.pg().fresh);
+}
+
+test "a create whose header never reached the disk opens as fresh, and only then" {
+    // The power-loss twin of the test above: the size change landed and the
+    // header page did not. Found by the simulator (tests/sim, seed 34) as
+    // `InvalidDataFile` after a crash before the first checkpoint.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tp = try TmpPager.init(io, 64 << 20);
+    defer tp.deinit();
+    const path = try testing.allocator.dupe(u8, tp.path);
+    defer testing.allocator.free(path);
+    tp.close();
+
+    const zeroes: [page_size]u8 = @splat(0);
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, &zeroes, 0);
+    }
+    tp.pager = try Pager.open(testing.allocator, io, path, .{ .uuid = 7, .reserve_bytes = 64 << 20 });
+    try testing.expect(tp.pg().fresh);
+    try tp.pg().publish(.{ .generation = 1, .seq = 1 });
+    tp.close();
+
+    // A zero header beside a watermark is damage, not an unfinished create: a
+    // checkpoint existed, so the log alone is no longer the whole truth.
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, &zeroes, 0);
+    }
+    try testing.expectError(Error.InvalidDataFile, Pager.open(testing.allocator, io, path, .{
+        .uuid = 7,
+        .reserve_bytes = 64 << 20,
+    }));
 }
 
 test "disposable reuse promotes and reuses pages without a publication" {

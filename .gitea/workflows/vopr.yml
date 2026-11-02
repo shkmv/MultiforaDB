@@ -1,0 +1,64 @@
+# Continuous simulation: the CFO (tests/sim/cfo.js) on fresh random seeds.
+#
+# TigerBeetle runs its simulator around the clock on spare machines; this is the
+# same idea at the scale of one runner: every night, as many random seeds as fit
+# in the budget, against main. A seed that fails is reproducible from the log
+# alone -- `node tests/sim/vopr.js --seed N --verbose` at the recorded commit --
+# so the job keeps the log as an artifact and goes red, and nothing else is
+# needed to start debugging.
+#
+# On demand too (workflow_dispatch), for a longer soak before a release.
+
+name: VOPR
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+env:
+  ZIG_VERSION: "0.17.0"
+
+jobs:
+  cfo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/multiforadb-zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}
+
+      # Keep this pin in step with ci.yml and mise.toml.
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -eu
+          ZIG_DIR="$RUNNER_TEMP/multiforadb-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 \
+              "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              -o "$RUNNER_TEMP/zig.tar.xz"
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          test "$("$ZIG_DIR/zig" version)" = "$ZIG_VERSION"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Random seeds
+        run: |
+          set -eu
+          zig build sim
+          node tests/sim/cfo.js --minutes 60 --out zig-out/sim/seeds.jsonl
+
+      # v3: the artifact protocol Gitea's runner implements.
+      - name: Keep the seed log
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: vopr-seeds
+          path: zig-out/sim/seeds.jsonl

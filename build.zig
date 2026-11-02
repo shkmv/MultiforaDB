@@ -53,27 +53,11 @@ pub fn build(b: *std.Build) void {
     // schedule in a tab and because std.heap.WasmAllocator is defined only for
     // single-threaded builds. Reactor rather than command exec model: the module
     // has no main to run, it exports functions and waits to be called.
-    const wasm_mod = b.createModule(.{
-        .root_source_file = b.path("src/wasm.zig"),
-        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
-        // ReleaseSmall, not ReleaseFast: src/assert.zig is always on regardless
-        // of mode, and outside ReleaseFast the pager also arms its stable-image
-        // check -- which is a no-op under buffer backing, so the better
-        // assertion messages cost nothing here.
-        .optimize = .small,
-        .single_threaded = true,
-    });
-    const wasm = b.addExecutable(.{
-        .name = "multiforadb",
-        .root_module = wasm_mod,
-    });
-    // Reactor, and *not* `entry = .disabled` on top of it. The reactor model is
-    // already the no-main model; disabling the entry as well strips the
-    // `_initialize` export that reactor exists to provide, and a WASI host then
-    // refuses to service any import ("wasi.start() has not been called") because
-    // nothing ever told it the instance was live.
-    wasm.rdynamic = true;
-    wasm.wasi_exec_model = .reactor;
+    // ReleaseSmall, not ReleaseFast: src/assert.zig is always on regardless
+    // of mode, and outside ReleaseFast the pager also arms its stable-image
+    // check -- which is a no-op under buffer backing, so the better
+    // assertion messages cost nothing here.
+    const wasm = add_wasm(b, .small);
     const install_wasm = b.addInstallFileWithDir(
         wasm.getEmittedBin(),
         .{ .custom = "../web/public" },
@@ -81,6 +65,24 @@ pub fn build(b: *std.Build) void {
     );
     const wasm_step = b.step("wasm", "Build the WebAssembly module for the browser playground");
     wasm_step.dependOn(&install_wasm.step);
+
+    // `zig build vopr [-- --seed N ...]`: the deterministic simulator
+    // (tests/sim/README.md). The same module as `wasm`, built ReleaseSafe so an
+    // overflow or out-of-bounds access traps the run instead of corrupting it
+    // quietly, as TigerBeetle requires of its own VOPR.
+    const install_sim_wasm = b.addInstallFileWithDir(
+        add_wasm(b, .safe).getEmittedBin(),
+        .{ .custom = "sim" },
+        "multiforadb.wasm",
+    );
+    const sim_step = b.step("sim", "Build the simulator's ReleaseSafe wasm module (zig-out/sim)");
+    sim_step.dependOn(&install_sim_wasm.step);
+    const vopr_run = b.addSystemCommand(&.{ "node", "tests/sim/vopr.js" });
+    vopr_run.addPassthruArgs();
+    vopr_run.stdio = .inherit;
+    vopr_run.step.dependOn(&install_sim_wasm.step);
+    const vopr_step = b.step("vopr", "Run the deterministic simulator (tests/sim)");
+    vopr_step.dependOn(&vopr_run.step);
 
     // `zig build tutorial` — build the module, then serve web/ and open it.
     //
@@ -338,4 +340,28 @@ fn add_repl_apply_probe(b: *std.Build) void {
     const probe = b.addExecutable(.{ .name = "repl-apply-probe", .root_module = module });
     const step = b.step("repl-apply-probe", "Build the test-only live apply crash fixture");
     step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+}
+
+/// The wasm module, built from `src/wasm.zig` at the given optimization mode.
+/// One function because two steps build it: `wasm` (ReleaseSmall, shipped to the
+/// browser) and `vopr` (ReleaseSafe, so a safety check traps the simulation).
+fn add_wasm(b: *std.Build, optimize: std.lang.Optimize) *std.Build.Step.Compile {
+    const wasm_mod = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+        .optimize = optimize,
+        .single_threaded = true,
+    });
+    const wasm = b.addExecutable(.{
+        .name = "multiforadb",
+        .root_module = wasm_mod,
+    });
+    // Reactor, and *not* `entry = .disabled` on top of it. The reactor model is
+    // already the no-main model; disabling the entry as well strips the
+    // `_initialize` export that reactor exists to provide, and a WASI host then
+    // refuses to service any import ("wasi.start() has not been called") because
+    // nothing ever told it the instance was live.
+    wasm.rdynamic = true;
+    wasm.wasi_exec_model = .reactor;
+    return wasm;
 }

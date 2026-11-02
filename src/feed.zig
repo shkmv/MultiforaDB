@@ -15,6 +15,7 @@
 //! the same code for the same reason, with a window that is smaller and
 //! emptied by a restart.
 const std = @import("std");
+const atomic = @import("atomic.zig");
 const bson = @import("bson.zig");
 const assert_mod = @import("assert.zig");
 const assert_msg = assert_mod.assert_msg;
@@ -158,7 +159,7 @@ pub const Feed = struct {
     stamp_index: u64 = 0,
     stamp_ordinal: u64 = 0,
     /// The highest entry a reader may see: committed and applied here.
-    visible_index: std.atomic.Value(u64) = .init(0),
+    visible_index: atomic.Value(u64) = .init(0),
     /// The highest stamp the ring has dropped; a position below it has lost
     /// history.
     dropped_stamp: u64 = 0,

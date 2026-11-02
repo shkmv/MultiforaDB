@@ -8,6 +8,7 @@
 //! -- shuts the socket down once it has passed, which makes the blocked read or
 //! write return and the call fail. That is `server.handshake_monitor`'s shape.
 const std = @import("std");
+const atomic = @import("atomic.zig");
 const bson = @import("bson.zig");
 const wire = @import("wire.zig");
 const meta = @import("repl_meta.zig");
@@ -32,7 +33,7 @@ pub const Client = struct {
     request_id: u32 = 1,
     /// Milliseconds since the epoch past which the call in flight is abandoned;
     /// zero when idle. The socket handle is published beside it.
-    deadline_ms: std.atomic.Value(i64) = .init(0),
+    deadline_ms: atomic.Value(i64) = .init(0),
     handle: std.atomic.Value(i32) = .init(-1),
     out: std.ArrayListUnmanaged(u8) = .empty,
     in: std.ArrayListUnmanaged(u8) = .empty,

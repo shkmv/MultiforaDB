@@ -8628,12 +8628,17 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 if (ctx.retry) |*r| {
                     if (try r.reserve_doc(ctx, reply, id_bytes.len)) return;
                 }
-                ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| switch (err) {
-                    error.DuplicateKey, error.DuplicateKeyIndex => return duplicate_key_error(ctx, reply, db_name, coll_name, new_doc),
-                    error.HashedArray,
-                    error.DocumentTooLarge,
-                    => return refused_document_error(reply, err),
-                    else => return err,
+                // A statement's failure, so a writeError beside `ok: 1` as on the
+                // matched path below -- not the command error `findAndModify`
+                // answers. Found by the simulator (tests/sim, seed 3).
+                ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| {
+                    try write_errors.append(reply.arena_alloc(), switch (err) {
+                        error.DuplicateKey, error.DuplicateKeyIndex => try dup_key_write_error(ctx, reply, si, db_name, coll_name, new_doc),
+                        error.HashedArray, error.DocumentTooLarge => try refused_document_write_error(reply, si, err),
+                        else => return err,
+                    });
+                    if (ordered) break;
+                    continue;
                 };
                 const id = new_doc.get("_id") orelse bson.Value.null;
                 const u = try reply.arena_alloc().alloc(bson.Pair, 2);
@@ -8680,12 +8685,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             else
                 ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen)) catch |err| switch (err) {
                 error.DuplicateKey, error.DuplicateKeyIndex => {
-                    const e = try reply.arena_alloc().alloc(bson.Pair, 5);
-                    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
-                    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.duplicate_key) } };
-                    e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, copy) } };
-                    put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, copy));
-                    try write_errors.append(reply.arena_alloc(), .{ .doc = e });
+                    try write_errors.append(
+                        reply.arena_alloc(),
+                        try dup_key_write_error(ctx, reply, si, db_name, coll_name, copy),
+                    );
                     break;
                 },
                 error.HashedArray, error.DocumentTooLarge => {
@@ -17429,6 +17432,25 @@ fn render_dup_key(
     }
     try out.append(arena, '}');
     return out.toOwnedSlice(arena);
+}
+
+/// One statement's duplicate key, as an entry in a write command's `writeErrors`.
+fn dup_key_write_error(
+    ctx: *Context,
+    reply: *wire.Reply,
+    si: usize,
+    db_name: []const u8,
+    coll_name: []const u8,
+    doc: *const bson.Document,
+) !bson.Value {
+    const e = try reply.arena_alloc().alloc(bson.Pair, 5);
+    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(si) } };
+    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.duplicate_key) } };
+    e[2] = .{ .key = "errmsg", .value = .{
+        .string = try duplicate_key_message(ctx, reply, db_name, coll_name, doc),
+    } };
+    put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, doc));
+    return .{ .doc = e };
 }
 
 fn duplicate_key_error(

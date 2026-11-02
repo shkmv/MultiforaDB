@@ -76,7 +76,19 @@ zig build tutorial                 # build the module, serve web/, open a browse
 node web/tools/lessons-test.js     # every tutorial lesson, against the real engine
 
 zig-out/bin/multiforadb --version  # "multiforadb 0.0.1", one line, opens nothing
+
+zig build vopr                     # the deterministic simulator, one random seed (tests/sim)
+zig build vopr -- --seed N --verbose   # reproduce a failing seed exactly
+zig build sim && node tests/sim/cfo.js --smoke   # the simulator's CI gate (fixed seeds)
 ```
+
+**The simulator** (`tests/sim/README.md`) is the TigerBeetle-style VOPR. It
+runs the engine as the wasm module on a simulated clock and a simulated disk,
+crashes it mid-I/O while unsynced writes are lost or torn, and checks every
+reply and every recovery against a model. A failing seed reproduces exactly.
+`tests/sim/cfo.js` runs random seeds continuously (nightly in
+`.gitea/workflows/vopr.yml`). Like `zig build test`, **`node tests/sim/vopr.js`
+does not rebuild the module**: run `zig build sim` after changing `src/`.
 
 ## Shipping (install.sh, tools/release.sh)
 
@@ -176,6 +188,8 @@ Which suites to run for a given change:
 - anything touching the pager's growth or what a write reserves → diskfull.js
 - anything touching replication, the write path in cluster mode, sessions or
   the feed → cluster.js, and the two upstream suites with `--topology replicaset`
+- anything touching the log, the pager, checkpoint, compaction, recovery or the
+  CRUD write path → `zig build sim && node tests/sim/cfo.js --minutes 10`
 - everything → all of the above
 
 `tests/e2e/README.md` has the full matrix, ports, and harness docs

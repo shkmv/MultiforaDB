@@ -1,6 +1,7 @@
 //! Bounded received-image sessions. Authentication and Raft contact belong to
 //! the Node; this module owns tokens, staged Generations and worker lifetimes.
 const std = @import("std");
+const atomic = @import("atomic.zig");
 const generation = @import("repl_snapshot_generation.zig");
 const archive = @import("repl_snapshot.zig");
 const journal = @import("repl_journal.zig");
@@ -18,7 +19,7 @@ pub fn now_ms(io: std.Io) i64 {
 pub const Permit = struct {
     io: std.Io,
     valid: *const std.atomic.Value(bool),
-    deadline_ms: *const std.atomic.Value(i64),
+    deadline_ms: *const atomic.Value(i64),
 
     pub fn allows(self: Permit, now: i64) bool {
         return self.valid.load(.acquire) and now <= self.deadline_ms.load(.acquire);
@@ -89,7 +90,7 @@ pub const Session = struct {
     phase: Phase = .receiving,
     offset: u64 = 0,
     absolute_ms: i64,
-    deadline_ms: std.atomic.Value(i64),
+    deadline_ms: atomic.Value(i64),
     valid: std.atomic.Value(bool) = .init(true),
     worker_busy: bool = false,
     failure: ?anyerror = null,

@@ -25,7 +25,7 @@
 /// per 8 MiB growth chunk.
 const min_capacity = 64 * 1024;
 
-class MemoryFile {
+export class MemoryFile {
     constructor() {
         this.data = new Uint8Array(min_capacity);
         this.size = 0;
