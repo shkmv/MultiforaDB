@@ -87,10 +87,9 @@ atomics do not exist on wasm32 (`src/atomic.zig`), and the shim lacked
 - **The `.mmap` backing.** The wasm build uses `.buffer`: same pager, same
   checkpoint protocol, writes through `pwrite`. A native simulator needs the
   pager's mmap/msync behind an interface first.
-- **Replica sets (P4), transactions, change streams, sessions.** The model is
-  single-node CRUD plus indexes. A cluster VOPR, with simulated network and
-  multiple members, is the larger half of TigerBeetle's and the natural next
-  step. It needs the peer transport to stop being a socket.
+- **Transactions, change streams, sessions.** Neither VOPR's model has them:
+  this one is single-node CRUD plus indexes, the cluster one below is
+  majority writes and linearizable reads of a key-value workload.
 - **Torn writes inside one multi-block group commit.** Possible in the fault
   model: block N torn, block N+1 of the same unsynced batch intact. The log
   refuses that file as interior corruption. Telling the two cases apart needs a
@@ -102,3 +101,49 @@ atomics do not exist on wasm32 (`src/atomic.zig`), and the shim lacked
   spec corpora's job (`tests/spec/`).
 - **Directory entries.** File creation and removal are durable immediately
   (`SimFS` says so where it does it).
+
+## The cluster VOPR (`src/vopr_cluster.zig`)
+
+The replica set, natively and on the production code path: each member is
+`repl_node.Node.init` plus `server.Server.serve`, exactly what `--repl-set`
+runs. What changes is the `std.Io` underneath, `src/sim_io.zig`:
+
+| | |
+|---|---|
+| Scheduling | Every fiber of every member runs on one OS thread; the next one to run is drawn from the seed. Mutexes, conditions, groups, futures and cancelation are `std.Io`'s, over a futex that wakes a seeded choice of waiter. |
+| Time | Virtual. `sleep` and every timeout jump the clock; a task switch costs 1-50 µs of it. An hour of election timeouts takes a second. |
+| Network (`sim_net.zig`) | TCP-shaped streams on 127.0.0.1: seeded latency, in-order delivery, arbitrary short reads, FIN, reset. Partitions either `reset` every connection across the cut or `blackhole` it (bytes held until it heals, a SYN times out). A crashed member's peers see a reset. |
+| Disk (`sim_disk.zig`) | Per-member files with a page cache: a crash keeps what was synced plus a seeded subset of unsynced writes, some torn at sector granularity. Creates, renames and deletes are durable at once (a shortcut, said where it is taken). |
+| Swarm | Per seed: 3 or 5 members, 1-4 clients, keys, ops, a client's think time, election and heartbeat timeouts, latency, partition mode, crash, partition, persist and tear probabilities, read share. Half the seeds pad each value with 8-64 KB of incompressible bytes and set the snapshot threshold to its minimum, so the journal compacts and a lagging member is sent a snapshot. |
+| Checks | Election safety (two leaders in one term) after every task switch. Every acknowledged `w: majority` write is in the history; a linearizable read must return the last acknowledged value or a later unacknowledged one. After the workload faults stop: a `w: <all>` write must land, every member must show it, and every member's documents must be identical and allowed by the history. |
+
+```sh
+zig build vopr-cluster                          # build, one random seed
+zig build vopr-cluster -- --seed 38 --verbose   # reproduce, with every member's log as it happens
+zig-out/bin/vopr-cluster --seed 38 --check-determinism
+node tests/sim/cfo.js --cluster --smoke         # CI: seeds 1..16 and 38, twice each
+node tests/sim/cfo.js --cluster --minutes 30
+```
+
+Exit codes: 0 passed, 1 a safety violation, 3 the set did not converge once
+faults stopped, 4 nondeterminism, 64 bad arguments. A failing run prints the
+last 200 log lines, tagged with member and virtual time; with `--verbose` it
+also prints every task's state and where it blocked, as raw addresses for
+`addr2line -fipe zig-out/bin/vopr-cluster` (symbolizing in-process exhausts
+memory).
+
+**What it found:** an initiator that lost its majority, or crashed, before its
+first append reached anybody left the set without a leader forever. A member
+that never joined refuses to vote, and only a leader's append made it join. 9
+of the first 300 seeds. `Node.seed_peer` now answers that refusal with entry 1,
+the initial config, which every history of the cluster begins with, the way
+mongod spreads a config by heartbeat.
+
+Mutation-checked: electing on one vote goes red in 7 of 60 seeds ("two
+leaders in term 2"), committing on the leader alone in 1 of 100 (a member
+holding a value the history does not allow). A voter granting twice in one
+term was not caught in 100 seeds: pre-vote makes two candidates in one term
+rare, and no unit test pins that rule either -- a gap worth closing.
+
+Not covered: the `.mmap` pager (members run on `.buffer`), TLS, DNS (members
+are addressed by IP), reconfiguration, transactions and change streams.

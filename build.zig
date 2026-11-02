@@ -75,7 +75,7 @@ pub fn build(b: *std.Build) void {
         .{ .custom = "sim" },
         "multiforadb.wasm",
     );
-    const sim_step = b.step("sim", "Build the simulator's ReleaseSafe wasm module (zig-out/sim)");
+    const sim_step = b.step("sim", "Build both simulators: the ReleaseSafe wasm module (zig-out/sim) and zig-out/bin/vopr-cluster");
     sim_step.dependOn(&install_sim_wasm.step);
     const vopr_run = b.addSystemCommand(&.{ "node", "tests/sim/vopr.js" });
     vopr_run.addPassthruArgs();
@@ -83,6 +83,25 @@ pub fn build(b: *std.Build) void {
     vopr_run.step.dependOn(&install_sim_wasm.step);
     const vopr_step = b.step("vopr", "Run the deterministic simulator (tests/sim)");
     vopr_step.dependOn(&vopr_run.step);
+
+    // `zig build vopr-cluster [-- --seed N ...]`: replica sets on the
+    // deterministic Io (src/sim_io.zig). ReleaseSafe for the reason above.
+    const vopr_cluster = b.addExecutable(.{
+        .name = "vopr-cluster",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/vopr_cluster.zig"),
+            .target = target,
+            .optimize = .safe,
+        }),
+    });
+    const vopr_cluster_install = b.addInstallArtifact(vopr_cluster, .{});
+    const vopr_cluster_run = b.addRunArtifact(vopr_cluster);
+    vopr_cluster_run.addPassthruArgs();
+    vopr_cluster_run.stdio = .inherit;
+    const vopr_cluster_step = b.step("vopr-cluster", "Run the replica-set simulator (src/vopr_cluster.zig)");
+    vopr_cluster_step.dependOn(&vopr_cluster_install.step);
+    vopr_cluster_step.dependOn(&vopr_cluster_run.step);
+    sim_step.dependOn(&vopr_cluster_install.step);
 
     // `zig build tutorial` — build the module, then serve web/ and open it.
     //
@@ -237,6 +256,15 @@ pub fn build(b: *std.Build) void {
     // content type that makes it loadable.
     const serve_tests = b.addTest(.{ .root_module = serve_mod });
     test_help.dependOn(&b.addRunArtifact(serve_tests).step);
+
+    // The simulated Io is its own root: the cluster VOPR's foundation, and
+    // nothing in src/lib.zig reaches it.
+    const sim_io_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/sim_io_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_help.dependOn(&b.addRunArtifact(sim_io_tests).step);
 
     // The C gate joins `zig build test` for the reason serve.zig's tests did:
     // a surface nothing runs is a surface that rots, and this one is compiled

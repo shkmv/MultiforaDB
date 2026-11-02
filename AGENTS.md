@@ -80,6 +80,8 @@ zig-out/bin/multiforadb --version  # "multiforadb 0.0.1", one line, opens nothin
 zig build vopr                     # the deterministic simulator, one random seed (tests/sim)
 zig build vopr -- --seed N --verbose   # reproduce a failing seed exactly
 zig build sim && node tests/sim/cfo.js --smoke   # the simulator's CI gate (fixed seeds)
+zig build vopr-cluster -- --seed N --verbose      # the replica-set simulator, native
+node tests/sim/cfo.js --cluster --smoke          # its CI gate (after zig build sim)
 ```
 
 **The simulator** (`tests/sim/README.md`) is the TigerBeetle-style VOPR. It
@@ -89,6 +91,15 @@ reply and every recovery against a model. A failing seed reproduces exactly.
 `tests/sim/cfo.js` runs random seeds continuously (nightly in
 `.gitea/workflows/vopr.yml`). Like `zig build test`, **`node tests/sim/vopr.js`
 does not rebuild the module**: run `zig build sim` after changing `src/`.
+
+**The cluster simulator** (`src/vopr_cluster.zig`, same README) runs real
+members (`repl_node.Node` + `server.Server.serve`) on `src/sim_io.zig`, a
+deterministic `std.Io`: seeded scheduling of every fiber on one thread,
+virtual time, a simulated network (`sim_net.zig`) and disk (`sim_disk.zig`).
+Engine code sees it only through `@import("root").multifora_simulated_io`
+(`repl_peer.zig`, `server.zig`) and the pager's backing override. A failing
+run with `--verbose` prints where every task blocked as raw addresses; do not
+symbolize in-process, it loads gigabytes of debug info.
 
 ## Shipping (install.sh, tools/release.sh)
 
@@ -190,6 +201,8 @@ Which suites to run for a given change:
   the feed → cluster.js, and the two upstream suites with `--topology replicaset`
 - anything touching the log, the pager, checkpoint, compaction, recovery or the
   CRUD write path → `zig build sim && node tests/sim/cfo.js --minutes 10`
+- anything touching replication, elections, the peer client or the server's
+  accept loop → `zig build sim && node tests/sim/cfo.js --cluster --minutes 10`
 - everything → all of the above
 
 `tests/e2e/README.md` has the full matrix, ports, and harness docs

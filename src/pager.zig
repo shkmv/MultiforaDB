@@ -87,7 +87,12 @@ const assert_msg = @import("assert.zig").assert_msg;
 /// It is not a deployment. A browser tab is a demonstration surface; nothing
 /// about `.buffer` is a durability guarantee.
 const Backing = enum { mmap, buffer };
-const backing: Backing = if (builtin.cpu.arch.isWasm()) .buffer else .mmap;
+/// The cluster simulator (src/vopr_cluster.zig) runs native but on a simulated
+/// disk that has no mmap, so a build root may name the backing itself.
+const root = @import("root");
+const backing: Backing = if (@hasDecl(root, "multifora_pager_backing"))
+    root.multifora_pager_backing
+else if (builtin.cpu.arch.isWasm()) .buffer else .mmap;
 
 /// Test-only: record which pages have been written since the last sync, so a
 /// test can simulate the one failure a `kill -9` cannot produce -- writeback
@@ -164,7 +169,9 @@ const block_chunk_pages: u32 = 256;
 /// far more than a lesson needs, and reaching the end of it produces
 /// `DatabaseTooLarge` from `grow_to`, which is the existing honest failure rather
 /// than a new one.
-pub const default_reserve_bytes: usize = switch (backing) {
+pub const default_reserve_bytes: usize = if (@hasDecl(root, "multifora_reserve_bytes"))
+    root.multifora_reserve_bytes
+else switch (backing) {
     .mmap => 64 << 30,
     .buffer => 256 << 20,
 };

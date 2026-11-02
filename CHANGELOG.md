@@ -20,6 +20,13 @@ features this engine does not implement, and `buildInfo` answers it.
   writes lost or torn. Each seed draws its own fault profile and workload, and
   every reply and recovery is checked against a model. `zig build vopr`,
   `tests/sim/cfo.js`, a smoke gate in CI and a nightly random-seed run.
+- A replica-set simulator (`zig build vopr-cluster`, `src/vopr_cluster.zig`).
+  Members run the production `Node` and `Server` on a deterministic `std.Io`
+  (`src/sim_io.zig`): one thread, seeded scheduling, virtual time, a simulated
+  network with resets and blackhole partitions, and a simulated disk that loses
+  or tears unsynced writes on a crash. It checks election safety, majority
+  writes against linearizable reads, and convergence once faults stop.
+  `cfo.js --cluster` runs it in the CI smoke and nightly.
 - Replica sets of MultiforaDB members (P4). `--repl-set NAME --key-file FILE`
   makes a server a member and `replSetInitiate` creates the set: Raft elections
   over a retained replication journal, authenticated peer replication, rollback
@@ -39,6 +46,11 @@ features this engine does not implement, and `buildInfo` answers it.
   the spec runner.
 
 ### Fixed
+- A replica set whose initiator lost its majority, or crashed, before its first
+  append reached another member never elected a primary again: a member that
+  had not joined refused to vote, and only a leader's append let it join. A
+  candidate now sends such a member the initial config itself. Found by the
+  replica-set simulator.
 - A power loss before the first checkpoint could leave a database that refused
   to open: the data file's or the log's header had not reached the disk while
   later bytes had (`InvalidDataFile`, `InvalidLog`). Found by the simulator.

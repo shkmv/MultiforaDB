@@ -6,6 +6,8 @@
 //   node tests/sim/cfo.js --minutes 30          random seeds until the budget is spent
 //   node tests/sim/cfo.js --count 200 --jobs 8  a fixed number of random seeds
 //   node tests/sim/cfo.js --smoke               fixed seeds, short runs: the CI gate
+//   node tests/sim/cfo.js --cluster ...         the same, for the replica-set VOPR
+//                                               (zig-out/bin/vopr-cluster)
 //
 // Every result is appended to the log (default zig-out/sim/seeds.jsonl), one JSON
 // object per seed: {commit, seed, exit, ok, ms, summary, command}. Failures are
@@ -24,12 +26,14 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const vopr = fileURLToPath(new URL('./vopr.js', import.meta.url));
+const vopr_cluster = `${root}/zig-out/bin/vopr-cluster`;
 
 function parse_args(argv) {
     const cli = {
         minutes: null,
         count: null,
         smoke: false,
+        cluster: false,
         jobs: Math.max(1, Math.floor(availableParallelism() / 2)),
         timeout_s: 600,
         out: `${root}/zig-out/sim/seeds.jsonl`,
@@ -41,6 +45,7 @@ function parse_args(argv) {
         if (arg === '--minutes') cli.minutes = Number(value());
         else if (arg === '--count') cli.count = Number(value());
         else if (arg === '--smoke') cli.smoke = true;
+        else if (arg === '--cluster') cli.cluster = true;
         else if (arg === '--jobs') cli.jobs = Number(value());
         else if (arg === '--timeout') cli.timeout_s = Number(value());
         else if (arg === '--out') cli.out = value();
@@ -67,10 +72,12 @@ function commit() {
 
 /// One seed, in its own process: a trap must not take the orchestrator with it,
 /// and a hang must be killable.
-function run_seed(seed, args, timeout_s) {
+function run_seed(seed, args, timeout_s, cluster) {
     return new Promise((resolve) => {
         const started = Date.now();
-        const child = spawn(process.execPath, [vopr, '--seed', String(seed), ...args], { cwd: root });
+        const child = cluster
+            ? spawn(vopr_cluster, ['--seed', String(seed), ...args], { cwd: root })
+            : spawn(process.execPath, [vopr, '--seed', String(seed), ...args], { cwd: root });
         let out = '';
         child.stdout.on('data', (d) => (out += d));
         child.stderr.on('data', (d) => (out += d));
@@ -100,8 +107,12 @@ async function main() {
 
     // Smoke: a fixed set, short enough for every push. The same seeds every
     // time, so a red smoke run is a regression rather than bad luck.
+    // The cluster's list also keeps seed 38, the initiator that lost its
+    // majority before anyone joined (fixed by Node.seed_peer).
     const smoke_seeds = Array.from({ length: 16 }, (_, i) => BigInt(i + 1));
-    const args = cli.smoke ? ['--ops', '300', '--check-determinism', ...cli.extra] : cli.extra;
+    if (cli.cluster) smoke_seeds.push(38n);
+    const smoke_args = cli.cluster ? ['--check-determinism'] : ['--ops', '300', '--check-determinism'];
+    const args = cli.smoke ? [...smoke_args, ...cli.extra] : cli.extra;
     const deadline = cli.minutes === null ? Infinity : Date.now() + cli.minutes * 60_000;
     let issued = 0;
     const next_seed = () => {
@@ -112,7 +123,7 @@ async function main() {
         return randomBytes(8).readBigUInt64LE();
     };
 
-    console.log(`cfo: commit ${sha}, ${cli.jobs} jobs, ` +
+    console.log(`cfo: ${cli.cluster ? 'cluster, ' : ''}commit ${sha}, ${cli.jobs} jobs, ` +
         (cli.smoke ? `smoke (${smoke_seeds.length} seeds)` :
             cli.count !== null ? `${cli.count} seeds` : `${cli.minutes} minutes`) +
         `, log ${cli.out}`);
@@ -120,8 +131,9 @@ async function main() {
     const results = [];
     const worker = async () => {
         for (let seed = next_seed(); seed !== null; seed = next_seed()) {
-            const r = await run_seed(seed, args, cli.timeout_s);
-            const command = `node tests/sim/vopr.js --seed ${seed}${args.length ? ` ${args.join(' ')}` : ''}`;
+            const r = await run_seed(seed, args, cli.timeout_s, cli.cluster);
+            const tool = cli.cluster ? 'zig-out/bin/vopr-cluster' : 'node tests/sim/vopr.js';
+            const command = `${tool} --seed ${seed}${args.length ? ` ${args.join(' ')}` : ''}`;
             const record = { commit: sha, seed: r.seed, exit: r.exit, ok: r.ok, ms: r.ms, summary: r.summary, command };
             appendFileSync(cli.out, `${JSON.stringify(record)}\n`);
             results.push(record);

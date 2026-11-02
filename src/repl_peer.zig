@@ -13,6 +13,10 @@ const bson = @import("bson.zig");
 const wire = @import("wire.zig");
 const meta = @import("repl_meta.zig");
 
+/// Under the cluster simulator (src/vopr_cluster.zig) sockets are the
+/// simulated network's: no descriptor reaches the OS.
+const simulated = @hasDecl(@import("root"), "multifora_simulated_io");
+
 pub const Error = error{
     PeerUnreachable,
     PeerAuthFailed,
@@ -68,6 +72,11 @@ pub const Client = struct {
         if (deadline == 0 or now_ms < deadline) return;
         const fd = self.handle.load(.acquire);
         if (fd < 0) return;
+        if (simulated) {
+            const s: std.Io.net.Stream = .{ .socket = .{ .handle = fd, .address = undefined } };
+            s.shutdown(self.io, .both) catch {};
+            return;
+        }
         _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
     }
 
@@ -96,8 +105,15 @@ pub const Client = struct {
         else
             std.Io.net.IpAddress.resolve(self.io, name, port) catch return error.PeerUnreachable;
         const remaining = @max(1, deadline_ms - now(self.io));
-        const fd = try connect_bounded(address, remaining);
-        const stream: std.Io.net.Stream = .{ .socket = .{ .handle = fd, .address = address } };
+        const stream: std.Io.net.Stream = if (simulated)
+            // The simulated network has no file descriptors to poll; its
+            // connect takes the timeout itself.
+            address.connect(self.io, .{ .mode = .stream, .timeout = .{ .duration = .{
+                .raw = .fromMilliseconds(remaining),
+                .clock = .awake,
+            } } }) catch |err| return if (err == error.Timeout) error.PeerTimeout else error.PeerUnreachable
+        else
+            .{ .socket = .{ .handle = try connect_bounded(address, remaining), .address = address } };
         self.stream = stream;
         self.handle.store(stream.socket.handle, .release);
         try self.authenticate(arena);

@@ -142,8 +142,17 @@ pub const Server = struct {
         // unlimited limit the pool spawns a thread per live connection.
         var threaded: std.Io.Threaded = std.Io.Threaded.init(self.gpa, .{ .async_limit = .unlimited });
         defer threaded.deinit();
-        const io = threaded.io();
+        // **The server had no signal handler at all**, so `systemctl stop` was
+        // an abrupt stop: recovery handled it -- the log is a WAL and the crash
+        // suites exercise exactly this -- but every ordinary restart paid a
+        // full replay for a shutdown that could have checkpointed.
+        install_shutdown_handlers();
+        return self.serve(threaded.io(), true);
+    }
 
+    /// Everything `run` does on a given Io: what the cluster simulator calls,
+    /// with its own Io and no process signals to watch.
+    pub fn serve(self: *Server, io: std.Io, watch_shutdown: bool) !void {
         var addr = try std.Io.net.IpAddress.parse(self.bind_ip, self.port);
         var listener = try addr.listen(io, .{ .reuse_address = true });
         defer listener.deinit(io);
@@ -189,12 +198,7 @@ pub const Server = struct {
         // reason the second one already gives: an unrelated sweep failing must
         // not stop this one, and the cadences have nothing to do with each other.
         if (self.handshake_timeout_ms > 0) group.async(io, handshake_monitor, .{ io, self });
-        // **The server had no signal handler at all**, so `systemctl stop` was
-        // an abrupt stop: recovery handled it -- the log is a WAL and the crash
-        // suites exercise exactly this -- but every ordinary restart paid a
-        // full replay for a shutdown that could have checkpointed.
-        install_shutdown_handlers();
-        group.async(io, shutdown_monitor, .{ io, self });
+        if (watch_shutdown) group.async(io, shutdown_monitor, .{ io, self });
         if (self.node) |n| try n.start(&group, io);
 
         while (true) {
@@ -503,6 +507,9 @@ fn handshake_monitor(io: std.Io, server: *Server) error{Canceled}!void {
 /// privileges. The connection still serves; it just cannot create the first
 /// user.
 fn peer_of(stream: std.Io.net.Stream, buf: []u8) struct { desc: []const u8, loopback: bool } {
+    // A simulated socket is no descriptor, and getpeername on one is
+    // `unreachable` in std.posix.
+    if (@hasDecl(@import("root"), "multifora_simulated_io")) return .{ .desc = "sim", .loopback = true };
     var addr: std.posix.sockaddr.storage = undefined;
     var len: std.posix.socklen_t = @sizeOf(@TypeOf(addr));
     std.posix.getpeername(stream.socket.handle, @ptrCast(&addr), &len) catch {

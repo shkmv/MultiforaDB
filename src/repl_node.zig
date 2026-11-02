@@ -3134,6 +3134,11 @@ pub const Node = struct {
             .{ .key = "$db", .value = .{ .string = "admin" } },
         }, self.rpc_timeout_ms());
         try peer_mod.expect_ok(reply);
+        if (reply.get("reason")) |reason| {
+            if (reason == .string and std.mem.eql(u8, reason.string, "not initialized")) {
+                return self.seed_peer(slot, arena);
+            }
+        }
         const term: u64 = @intCast(int_field(reply, "term") orelse return error.PeerProtocol);
         const granted = switch (reply.get("granted") orelse return error.PeerProtocol) {
             .bool => |b| b,
@@ -3154,6 +3159,33 @@ pub const Node = struct {
         {
             self.votes += 1;
         }
+    }
+
+    /// A member that never joined cannot vote, and only a leader's append
+    /// makes it join: an initiator that loses its majority (or crashes) before
+    /// its first append lands would leave the set without a leader forever.
+    /// Entry 1, the initial config, is a prefix of every history this cluster
+    /// can have, so any member holding it may deliver the term-1 leader's
+    /// first append itself -- mongod spreads a config by heartbeat likewise.
+    fn seed_peer(self: *Node, slot: usize, arena: std.mem.Allocator) !void {
+        const built = try self.build_entries(arena, 1);
+        // Compacted past entry 1: a majority joined and elections work.
+        if (built.prev.position.index != 0 or built.entries.len == 0) return;
+        var prev: [3]bson.Pair = undefined;
+        put_anchor(&prev, built.prev);
+        const reply = try self.peers[slot].client.call(arena, &.{
+            .{ .key = "mfReplAppend", .value = .{ .int32 = 1 } },
+            .{ .key = "setName", .value = .{ .string = self.options.set_name } },
+            .{ .key = "term", .value = .{ .int64 = 1 } },
+            .{ .key = "leader", .value = .{ .int32 = @intCast(self.self_index) } },
+            .{ .key = "cluster", .value = .{ .binary = .{ .subtype = 4, .data = &self.meta.?.cluster } } },
+            .{ .key = "prev", .value = .{ .doc = &prev } },
+            .{ .key = "entries", .value = .{ .array = built.entries[0..1] } },
+            .{ .key = "commit", .value = .{ .int64 = 0 } },
+            .{ .key = "$db", .value = .{ .string = "admin" } },
+        }, self.rpc_timeout_ms());
+        try peer_mod.expect_ok(reply);
+        std.log.info("seeded member {d} with the initial config", .{slot});
     }
 
     fn term_now(self: *Node) u64 {
