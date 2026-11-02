@@ -1,0 +1,56 @@
+Snapshot-based journal implementation: storage foundations only
+Date: 2026-10-29 through 2026-10-30
+Parent: acc382b, with the progress documentation edits already in the worktree
+
+Scope implemented:
+  src/repl_journal.zig: version-two nonzero-base header; exclusive create_after;
+    protected recovery from the exact base; anchor/replay/sparse lookup/suffix
+    truncation after the base; copy_tail preserves original indices and bytes.
+    Legacy version-one genesis format remains unchanged.
+  src/repl_snapshot.zig: immutable framed archive; cluster/snapshot identity,
+    exact base, sequence/clock and whole-body checksum; bounded borrowed frames;
+    complete validation before exposure; pending-file refusal and I/O fencing.
+  docs/REPLICATION_SNAPSHOT_DESIGN_REVIEW.md: protocol and remaining integration.
+
+Observed verification:
+  zig test src/repl_journal.zig -O ReleaseFast       24/24, before seventh new test
+  zig test src/repl_journal.zig -O ReleaseSafe       25/25, all seven new tests
+  zig test src/repl_snapshot.zig -O ReleaseSafe      30/30, includes imported journal tests
+  zig build test                                  exit 0, including archive module
+  zig build test -Doptimize=safe                    exit 0, including archive module
+  zig build                                       exit 0, server rebuilt after journal changes
+  node tests/e2e/cluster.js                         81 pass / 0 fail
+  node tests/e2e/e2e6.js                            72/72; E2E6_OK
+  e2e2.js crash-a; SIGKILL; restart; crash-b         1/1 then 3/3; E2E2_OK
+  zig build fmt; git diff --check                   pass
+
+The cluster/lifecycle/crash pair exercise the existing genesis-journal server
+paths. The archive codec was added after the cluster run and is not invoked by
+the server yet. The full unit gates include both modules. This is not a live
+snapshot compaction, snapshot recovery or snapshot-transfer pass.
+
+The crash pair used a disposable database on port 27020, checked the port was
+unoccupied, and killed/restarted only the server owned by the test. Networking
+and Zig cache access used approved execution outside the restricted sandbox.
+
+Invariant mutations, each restored before the successful checks:
+  omit copy_tail's committed-base guard:
+    focused test RED, expected SnapshotNotCommitted but operation succeeded.
+  start the tail checksum chain at zero instead of the base checksum:
+    focused test RED, always-on assertion 'tail copying changed an anchor'.
+  omit Reader.open's complete-body validation:
+    every-byte corruption test RED (TestExpectedError).
+
+Coverage added includes every torn-header/tail byte cut, every archive byte cut
+and single-byte corruption, wrong/missing protected bases before tail repair,
+impossible checksummed bases, sparse lookup after a nonzero origin, protected
+suffix replacement, capacity refusal and target fsync failure without modifying
+source history. Archive framing tests do not claim BSON/Engine semantic import.
+
+Remaining objective:
+  committed Engine snapshot export/import, representation/scale comparison,
+  durable snapshot+tail generation publication and old-prefix retirement,
+  recovery/rollback integration, authenticated bounded snapshot transfer and
+  concurrent catch-up, repeated live compaction, crash/mutation gates for those
+  protocols, full upstream replica-set/scorecard/benchmark and tens-of-GB evidence.
+  No active journal prefix is retired by the implementation at this point.

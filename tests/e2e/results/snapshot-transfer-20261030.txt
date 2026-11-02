@@ -1,0 +1,92 @@
+Authenticated snapshot transfer: integration and invariant gates
+Date: 2026-10-30
+Parent: acc382b; snapshot implementation remains uncommitted in the worktree
+
+This supersedes the two failures recorded by snapshot-transfer-review-20261030.txt
+for the restored source at this slice. Automatic retention and scale gates are
+not claimed here.
+
+Corrections:
+  The compacted-peer fixture now contains two members and sends from peer slot 1,
+  while explicitly asserting that self slot 0 and out-of-range slot 2 are refused.
+  Its existing exact-base, checksum and retired-entry assertions remain intact.
+  Node.nominate_captured blocks cancellation while finishing its small durable
+  voter update, then restores prior protection. Actual I/O failures still fence.
+  A real concurrent task injects Canceled at an unprotected voter fsync, so removing
+  protection deterministically fails; this does not suppress uncertain disk errors.
+  Mutation-only unexpected successes now close returned Nodes/prepared pins before
+  failing instead of printing an uninitialized Node or masking the first error
+  with a cleanup assertion.
+
+15 focused runtime mutations went RED and were restored:
+  1. Receiver token check removed.
+  2. Receiver leader/cluster/term authority binding removed.
+  3. Idle renewal no longer capped by absolute lifetime.
+  4. Expiry frees a busy validation worker (always-on ownership assertion).
+  5. Higher observed term no longer revokes publication permit.
+  6. Validated bytes no longer bound to offered base/image identity.
+  7. Both late publication permit checks removed.
+  8. Cleanup ignores the selected generation UUID.
+  9. Missing-selector cleanup ignores surviving root voter/journal authority.
+ 10. Prepared release deletes the active archive.
+ 11. Prepared release ignores another pin of the same base.
+ 12. Sender acknowledges queued/validating/installing as installed.
+ 13. Sender ignores crossed receiver tokens.
+ 14. AppendEntries accepts self-origin member authority.
+ 15. Voter nomination is cancelable through fsync.
+  Each selects exactly one test and must fail at runtime. A first version of
+  mutation 9 left an unused parameter; its compile error was rejected and the
+  corrected mutation rerun. Cases 9/11 were rerun after test cleanup improvements;
+  they fail explicitly with TestUnexpectedMemberOpen/FileNotFound. No empty test
+  selection, compile error or subprocess timeout counts as a successful mutation.
+  Local transcript: /tmp/mfdb-snapshot-transfer-mutations.log.
+
+Restored-source observed gates:
+  zig test src/repl_member_storage_test.zig
+    -O ReleaseSafe --test-filter 'snapshot member'   9/9
+  zig test src/repl_node.zig
+    -O ReleaseSafe --test-filter 'snapshot nomination'
+                                                    2/2
+  zig build test --summary all                      11/11 steps succeeded;
+                                                    549 pass / 1 skip;
+                                                    format check, CAPI SMOKE OK
+  zig build test -Doptimize=safe --summary all        11/11 steps succeeded;
+                                                    549 pass / 1 skip;
+                                                    format check, CAPI SMOKE OK
+  zig build                                        exit 0; server rebuilt
+  zig build repl-generation-probe                   exit 0
+  node tests/e2e/generation-crash.js                 32/32
+  node tests/e2e/cluster.js                          81/81
+  node tests/e2e/cluster-snapshot.js                  60/60
+  node tests/e2e/cluster-snapshot-transfer.js         60/60
+  node tests/e2e/e2e6.js                             72/72; E2E6_OK
+  owned crash-a; SIGKILL; restart; crash-b           1/1 and 3/3; E2E2_OK
+  upstream retryable writes, three members,
+    --no-csot                                      109 pass / 1 fail / 32 skip;
+                                                    35/35 files, 0 errored
+  upstream transactions, three members              132 pass / 15 fail / 111 skip;
+                                                    44/44 files, 0 errored
+  The upstream counts match the recorded baseline; no fresh mongod run or verbose
+  failing-case-list comparison is claimed. Runner exit 0 is not its score.
+  Rebuilt server SHA-256 for these member/lifecycle/spec gates:
+    b75c81e48309a1824c4aa3738dbb2da41093055a9add1d3dcc135316a9a17866
+
+Three live protocol mutations also went RED and were restored:
+  Source-tail retirement guard removed: the source base advances while the
+  receiver is paused rebuilding, then catch-up fails (12 pass / 2 fail).
+  Engine-free clock epilogue changed to blocking Engine entry: hello cannot
+  connect during paused rebuild (8 pass / 1 fail; 1000 ms driver assertion).
+  Peer-key gate bypassed: all four ordinary-client RPC probes and SCRAM-root
+  probe reach malformed-command parsing instead of Unauthorized (55 / 5).
+  Each mutated server was built, the owned live gate exited nonzero with its
+  specific assertion, then source and rebuilt server were restored. Script-level
+  compile failures and subprocess timeouts do not count. The source-tail gate
+  was tightened to observe a changed base directly instead of only waiting for
+  a refusal log. Local transcript: /tmp/mfdb-snapshot-live-mutations.log.
+
+Remaining work at this slice (automatic policy follows in later evidence):
+  Automatic compaction/backpressure/public configuration, sustained space bounds,
+  representation comparison, tens-of-GB creation/recovery/resync/temporary-space
+  and foreground latency/throughput, scorecard and benchmark gates remain open.
+  Small SIGKILL gates measure process recovery, not power loss. Durable stream
+  history remains separate; unavailable tokens retain explicit 286 semantics.

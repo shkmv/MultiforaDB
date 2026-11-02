@@ -193,7 +193,7 @@ pub const Server = struct {
         // full replay for a shutdown that could have checkpointed.
         install_shutdown_handlers();
         group.async(io, shutdown_monitor, .{ io, self });
-        if (self.node) |n| n.start(&group, io);
+        if (self.node) |n| try n.start(&group, io);
 
         while (true) {
             const stream = listener.accept(io) catch |err| switch (err) {
@@ -345,7 +345,17 @@ fn cursor_monitor(io: std.Io, server: *Server) error{Canceled}!void {
         // half that matters sooner: an open transaction pins a slab snapshot,
         // so an abandoned one costs disk for as long as it survives.
         _ = server.engine.sessions.abort_expired_transactions(io, now_ms);
+        // A member may locally expire only never-journaled intents. IDs with
+        // canonical history stay until the leader's ordered retirement.
         _ = server.engine.sessions.sweep(io, now_ms);
+        if (server.node) |node| {
+            _ = node.reap_sessions(now_ms) catch |err| {
+                if (err != error.NotWritablePrimary) {
+                    std.log.warn("session retirement deferred: {s}", .{@errorName(err)});
+                }
+                continue;
+            };
+        }
     }
 }
 

@@ -1,0 +1,122 @@
+Automatic snapshot-based journal retention and public policy
+Date: 2026-10-30
+Parent: acc382b; all snapshot work remains uncommitted in the worktree
+
+Implementation:
+  repl_snapshot_policy.zig drives Node's existing committed-prefix builder once
+  per second without test commands. Default floor 256 MiB; scale with current
+  immutable image bytes, clamp to journal headroom, and allow earlier work under
+  pressure only with reclaimable committed bytes. Zero disables automatic jobs.
+  Require nominated C beyond B and an applier covering it; private reconstruction
+  still imports only committed state. Failed/deferred jobs back off to one minute.
+  The hard write reservation/refusal cap remains, now shared with policy math.
+
+  A due job defers replacement source leases while existing transfers continue.
+  Append/refusal traffic maintains contact during private work. Keep retirement
+  priority after SnapshotTransferPinned; otherwise an unreachable peer repeatedly
+  replaces expired leases and can starve retirement indefinitely. Other errors
+  release priority. Idle and absolute expiry, term loss and match/catch-up still
+  bound each source handle and required tail.
+
+  CLI/config: --repl-snapshot-threshold (256m; zero disables), --repl-snapshot-max
+  (128g; >=1m), --repl-snapshot-idle-ms (30000; 1000..3600000), and
+  --repl-snapshot-lifetime-ms (3600000; >=idle, <=604800000). Sender and receiver
+  both use effective settings; getCmdLineOpts reports replication.multifora.
+  Reject malformed/overflowing sizes, invalid leases and impossible journal
+  bounds before storage. The CLI journal minimum is write reservation + 1 MiB,
+  68,419,584 bytes (66m suffices), rather than accepting 64m and refusing every
+  write. An existing larger image is refused under a tighter limit without reset.
+
+  Successful startup prunes durably named but unselected archive candidates after
+  opening the selected member state. Unknown names/active/prepared pins retain
+  their prior protection. A focused fixture leaves a real unpublished image,
+  reopens twice, and checks active journal/voter bytes exactly. Cleanup errors are
+  deferred for an otherwise usable member. Active archive validation is currently
+  repeated by this startup reap; account for that pass in large startup timings.
+  Member write epilogues no longer attempt the standalone Engine rewrite, which
+  is deliberately refused for replication materializations and previously emitted
+  a warning on every write once garbage crossed the standalone trigger.
+
+Invariant mutations:
+  Seven focused runtime REDs, restored:
+    1 zero threshold ignored;
+    2 image-size amortization removed;
+    3 headroom clamp removed;
+    4 failed-job delay removed;
+    5 lifetime shorter than idle accepted;
+    6 replacement lease allowed while retirement has priority;
+    7 startup archive reap omitted.
+  Each selected exactly one test; compile errors/empty selections do not count.
+  Two additional real-server REDs, with source and server restored after each:
+    Clearing retirement priority on transfer-pin deferral: the live workload
+    cannot make progress before its explicit deadline and hits the protected
+    journal cap (15 pass / 1 fail). No history is discarded to hide the stall.
+    Re-enabling unsupported standalone rewrites in member epilogues: every other
+    retention check passes, but its explicit maintenance assertion fails (53 / 1).
+  Local transcripts: /tmp/mfdb-snapshot-retention-mutations.log,
+    /tmp/mfdb-snapshot-retention-live-mutations.log,
+    /tmp/mfdb-snapshot-retention-maintenance-mutation.log.
+
+Final observed restored-source verification:
+  zig build fmt; zig build                         exit 0; server rebuilt
+  zig build test --summary all                      11/11 steps succeeded;
+                                                    555 pass / 1 skip;
+                                                    format check, CAPI SMOKE OK
+  zig build test -Doptimize=safe --summary all        11/11 steps succeeded;
+                                                    555 pass / 1 skip;
+                                                    format check, CAPI SMOKE OK
+  zig build repl-generation-probe                   exit 0
+  node tests/e2e/cluster-snapshot-retention.js        54 pass / 0 fail
+  node tests/e2e/cluster-snapshot-transfer.js         60 pass / 0 fail
+  node tests/e2e/cluster-snapshot.js                  60 pass / 0 fail
+  node tests/e2e/cluster.js                          81 pass / 0 fail
+  node tests/e2e/generation-crash.js                 32 pass / 0 fail
+  node tests/e2e/e2e6.js                             72/72; E2E6_OK
+  owned crash-a; SIGKILL; restart; crash-b           1/1 and 3/3; E2E2_OK
+  node tests/e2e/limits.js                           65/65; LIMITS_OK
+  upstream retryable writes, three members,
+    --no-csot                                      109 pass / 1 fail / 32 skip;
+                                                    35/35 files, 0 errored
+  upstream transactions, three members              132 pass / 15 fail / 111 skip;
+                                                    44/44 files, 0 errored
+  Counts match the recorded upstream baseline. No new mongod run or verbose
+  failing-case-list comparison is claimed; runner exit 0 is not its score.
+  node --check new retention/transfer gates;
+    git diff --check                               pass
+  New module/test source lines <=100; new functions <=70. Existing oversized
+  dispatch/parser/view functions are not claimed to have been refactored.
+  CI now includes generation-crash, cluster and all three snapshot live gates.
+  YAML parses (16 steps); no hosted CI run/push is claimed.
+  Final rebuilt server SHA-256:
+    bb5436df6bd41769eb241215943c98918cb38a360b115fd1d18f7f155e4864ce
+
+Small live retention measurements (sampled, per-member maxima):
+  128 live rows, 16 KiB pad each; 145 acknowledged update rounds.
+  Update payload:                304,087,040 bytes (>2 x 128 MiB journal cap)
+  Peak retained journal:          68,076,128 bytes
+  Peak apparent member files:    601,961,424 bytes
+  Peak allocated member files:   549,638,144 bytes
+  Peak immutable image names:    2
+  Peak storage generation dirs:  1
+  Observed distinct bases:       9 / 2 / 15
+  Temporary write refusals retried: 74
+  State/index retention, source expiry, peer contact, catching up the lagging
+  member, restart/election, disabling jobs and preserving tighter-limit authority
+  all pass. This bounds the replication journal in the small workload; the larger
+  materialization/MVCC/temporary footprint is disclosed, not equated to live data.
+  It is not proof of a whole-member 1.3x space bound or of production throughput.
+
+Limits and next work (full objective remains active):
+  No fresh representation A/B, tens-of-GB run, foreground latency/throughput,
+  compatibility scorecard refresh or benchmark-parity measurement in this slice.
+  Measure live data, native materialization/WAL/MVCC, retained tail, pinned/deleted
+  inodes and temporary generations separately. Audit follower checkpoint draining:
+  Node's applier has no checkpoint drain and cluster_ttl_sweep drains only on a
+  writable primary; a bounded replication journal alone does not prove bounded
+  native follower WAL. Verify file-by-file under sustained writes before claiming
+  whole-member operational bounds. Tail copy still holds the publication gate;
+  measure its pause and prepare a protected prefix off-lock if needed. Compare
+  persistent committed COW pinning against immutable images on one harness.
+  Process SIGKILL gates do not simulate power loss. Durable stream history remains
+  separate; unavailable tokens still answer 286 and unavailable retries owe 217.
+  These implemented/passing slices do not close the full snapshot objective.

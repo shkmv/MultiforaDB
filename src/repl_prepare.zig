@@ -74,6 +74,7 @@ const Change = struct {
 
 /// Whether every operation is a document action, the only kind a Plan prepares.
 pub fn supports(view: outcome.View) !bool {
+    if (view.session_update != null) return false;
     var iterator = view.operations();
     while (try iterator.next()) |operation| {
         switch (operation.action) {
@@ -287,6 +288,7 @@ pub const Plan = struct {
             history.last_use_ms,
             statements,
             history.commit_reply,
+            if (view.explicit_retirement) .retained else .legacy,
         );
     }
 

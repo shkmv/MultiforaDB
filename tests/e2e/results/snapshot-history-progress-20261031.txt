@@ -1,0 +1,124 @@
+Snapshot journal: session epoch recovery and lifetime-history investigation
+Date: 2026-10-31 (Europe/Moscow)
+HEAD: acc382b; snapshot changes remain uncommitted
+
+Implementation:
+  A valid expired session ID reused with a lower txnNumber failed private recovery
+  with StaleReplicationHistory. Recovery checked an unlocked old row before
+  Table.entry could apply that ID's recorded expiry. Table.restore_replicated now
+  validates the floor/exact statements and restores statements/commit reply under
+  the session mutex. Existing per-ID recorded expiry semantics are preserved;
+  no global current-wall sweep or on-disk format change was introduced.
+  The native restore methods share the extracted statement/commit helpers.
+
+  Prepared live apply builds a fresh replacement when that recorded epoch expired,
+  retaining the previous row/reply until durable publication. Discarding the
+  preparation leaves the old logical state readable. Unexpired floors, conflicting
+  statements and busy ownership remain refused.
+
+Focused observed evidence:
+  Before the fix, actual runtime failures:
+    expired-ID lower txnNumber: StaleReplicationHistory
+    different expired IDs with capacity 2: TooManySessions
+    backwards-time unexpired floor control: passes
+    .zig-cache/snapshot-scale/history-expiry-probe-20261031.log
+  After strict restore fix: expired-ID case/control pass; capacity case remains RED.
+    .zig-cache/snapshot-scale/history-expiry-probe-fixed-20261031.log
+  Focused ReleaseSafe session validation: 1/1 passes.
+    .zig-cache/snapshot-scale/history-session-unit-20261031.log
+  Prepared expiry/discard/publication: 1/1 passes.
+    .zig-cache/snapshot-scale/history-prepared-unit-20261031.log
+  Whole live Gate application plus checkpoint/reopen: 1/1 passes; document, exact
+    reply, new txnNumber and materialization identity survive without rebuild.
+    .zig-cache/snapshot-scale/history-apply-unit-20261031.log
+  Two integration regressions now live in repl_recovery_test.zig; two session
+    cases and the live apply case are part of the normal unit gate.
+
+Mutation evidence:
+  Three runtime REDs, then restored session unit GREEN:
+    recorded expiry omitted: StaleReplicationHistory
+    unexpired floor check omitted: TestExpectedError
+    exact statement check omitted: TestExpectedError
+    .zig-cache/snapshot-scale/history-epoch-mutations-20261031.log
+  Two prepared-path runtime REDs, then restored unit GREEN:
+    recorded expiry omitted: StaleReplicationHistory
+    expired old epoch copied into candidate: TestExpectedEqual (expected 0, got 99)
+    .zig-cache/snapshot-scale/history-prepared-mutations-20261031.log
+  Every selection ran exactly one test; compiler failures are not counted as REDs.
+  An initial prepared-test compile used an undeclared allocator name; it was
+    corrected before the passing run and both prepared mutations above.
+
+Open lifetime-history failure, now reproduced at the real default capacity:
+  zig test src/repl_snapshot_history_probe.zig -O ReleaseSafe \
+    --test-filter 'default session capacity'
+  Exit 1; 1 selected / 1 runtime failure: TooManySessions.
+  The actual Table checkout/reserve/record/checkin/sweep path accepts 4,097 distinct
+  identities at simulated idle-timeout intervals while keeping only one live row.
+  Those valid resolved histories are appended/synced to the retained journal.
+  Private recovery with the default 4,096-row capacity then fails.
+  .zig-cache/snapshot-scale/history-default-capacity-probe-20261031.log
+  This diagnostic is deliberately not imported by lib.zig. Its RED is a known
+  completion gap, not an accepted restriction or a passing compatibility result.
+  No statement about production wall-clock throughput follows from simulated time.
+
+  A global replay-time sweep is not a proven repair: cached retries update live
+  last_use_ms without necessarily journaling that refresh. Durable retirement,
+  pending decisions across native checkpoints/crashes, ID reuse, leadership and
+  exact/incomplete reply boundaries need one consistent rule. Raising capacity
+  simply moves the lifetime-history failure. The design review records these
+  requirements; the full snapshot objective remains open.
+
+Build isolation and scale observation:
+  An isolated final ReleaseFast build succeeds, 3/3 steps:
+    .zig-cache/snapshot-scale/history-epoch-build-20261031/bin/multiforadb
+    SHA-256 5f6d79c16b80e505bf3dd28af41173c7dd03cb1c34baa229cbf3a6b247c4a3ba
+  The ongoing 20 GiB job still uses the original Fast binary, unchanged:
+    SHA-256 6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b
+  Original exec session 6272 and native PID/start identity 1094925/105148966 were
+  re-polled live. No scale job was restarted or default server overwritten.
+  The load completes at 21,474,889,566 actual BSON bytes / 327,431 rows in
+  1,102.616 s. All three members pass the initial count/sum/index/payload checks.
+  Its first paired foreground baseline runs for 10.005 s. Member 0's first
+  snapshot publishes base 5349 from genesis in 817.883 s. Later phases remain
+  unaccepted while the run is active. Logs show repeated elections during the
+  first snapshot round; investigate quorum stability under the workload.
+  Focused compilers, the isolated build, fsync-heavy diagnostic and broader unit
+  tests overlap the first-snapshot round. These timings are descriptive and must
+  not be used as a controlled representation comparison or benchmark-parity gate.
+  Whole-fixture accounting continues to measure only its owned files/processes.
+  The status inspector checks native PID/start/parent identities and now defaults
+  to concise phase fields; --full-phase includes the original detailed entry.
+
+Broader checks are recorded separately as they finish; the 2026-10-30 gates apply
+to the prior server hash and do not certify this new source. No hosted CI, fresh
+mongod comparison, scorecard/benchmark refresh, commit or publication is claimed.
+
+Newer-source broader verification so far:
+  zig build test --summary all: exit 0; 11/11 steps succeeded;
+    562 pass / 1 skip (563 total); format and CAPI SMOKE OK.
+    .zig-cache/snapshot-scale/history-tests-fast-20261031.log
+  The log includes expected fault-test warnings and a "failed command" label.
+    Local Zig 0.17 Maker.zig prints its diagnostic block even for successful steps
+    with stderr (lines 2857ff), labels that condition "w" (3164ff), and prints a
+    stored command unconditionally in that block (3357ff). The observed process
+    exits 0 and the authoritative summary reports zero failing tests.
+  zig build test -Doptimize=safe --summary all: exit 0; 11/11 steps succeeded;
+    562 pass / 1 skip (563 total); format and CAPI SMOKE OK.
+    .zig-cache/snapshot-scale/history-tests-safe-20261031.log
+  Both runs include the five new normal regression cases. Fresh live cluster,
+    snapshot lifecycle, crash and upstream gates for the new binary remain pending;
+    the current 20 GiB run exercises the prior 6b5e8e... binary, not this fix.
+  git diff --check, focused zig fmt --check and status-inspector Python parsing pass.
+  After shortening one test title and wrapping a diagnostic assertion to meet the
+    100-column limit, the two focused ReleaseSafe recovery regressions pass 2/2:
+    .zig-cache/snapshot-scale/history-recovery-final-20261031.log
+
+Read-only I/O observation during the same live scale run:
+  .zig-cache/snapshot-scale/20g-status-threads-20261031.json verifies the original
+  harness and all three member identities before sampling owned thread waits.
+  Member 0: one btrfs_sync_log; member 1: one write_all_supers and one
+  btrfs_sync_log; member 2: one folio_wait_bit. Host I/O pressure at that sample:
+    some avg10/60/300: 17.25 / 14.96 / 15.51 percent
+    full avg10/60/300: 16.80 / 14.35 / 14.75 percent
+  These are sampled waits/host contention, not proof of the election cause or a
+  clean snapshot performance measurement. Broader tests/compilers overlap.

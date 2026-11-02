@@ -1,0 +1,112 @@
+Replication bulk-load liveness investigation
+Date: 2026-10-31; HEAD acc382b; snapshot work remains uncommitted
+
+Scope:
+  P4 replication is implemented, including Raft, prepared follower application,
+  authenticated peers, failover, rollback and resync. Claude co-author trailers
+  are present on cd311ec (members) and 7102b8e (prepared application).
+  Existing current-source cluster gate is 81/81. This investigation concerns
+  operational acceptance of the snapshot work; it does not reopen P4's scope.
+
+Reduced workload:
+  tests/e2e/cluster-load-liveness.js; three real members on the project btrfs
+  filesystem; no snapshot creation (threshold zero), TTL disabled; deterministic
+  ~64 KiB documents, bucket index, 64 documents / ~4 MiB per batch; majority writes.
+  Shared cluster harness: election 1,000 ms, heartbeat 200 ms. Server production
+  default election interval is 10,000 ms. Neither setting was changed here.
+  Binary: .zig-cache/snapshot-scale/disposable-build-20261031/bin/multiforadb
+  SHA-256 0de8dfb66b7edebd59ab08175552084276c3afa440111cef25617ddc7f74ccf4
+
+Run: load-baseline-256m-b64-20261031.json
+  SHA-256 2f4e58f3f709f99a7fe842697c37e5c30cdffecb3d45c371bb878bb81c38b735
+  2026-10-31T03:14:07.841Z through 2026-10-31T03:14:41.605Z; terminal complete
+  Requested 256 MiB; acknowledged rows 4093;
+  7 pass / 0 fail; elections [1, 0, 0]; rollbacks [0, 0, 0].
+  Batch latency p50/p95/max (ms): 443.453, 1196.612, 1354.563.
+Run: load-baseline-1g-b64-20261031.json
+  SHA-256 9d98ca6c2c28067ccca8fac3111413f5fe4bea492cd293a19ed933d7a573e8c9
+  2026-10-31T03:18:02.234Z through 2026-10-31T03:19:56.819Z; terminal failed
+  Requested 1024 MiB; acknowledged rows 9600;
+  1 pass / 3 fail; elections [3, 3, 4]; rollbacks [1, 0, 0].
+  Batch latency p50/p95/max (ms): 477.760, 1280.365, 9177.295.
+  Failure: Server selection timed out after 5000 ms
+
+Interpretation of the uninstrumented runs:
+  The 256 MiB control passes, while the 1 GiB attempt reproduces elections and
+  rollback. In the latter, the first primary steps down at 03:18:11.889Z, with
+  roughly 110 MiB acknowledged then; final acknowledged load is 9,600 rows.
+  Therefore a deterministic dataset-size threshold is not established. This is
+  a timing-sensitive failure before snapshots, with no compiler/heavy project
+  gates overlapping either run. The disposable builder does not execute.
+  /proc samples show filesystem waits around the first RPC timeout. Max sampled
+  descriptors: [47,16,16], with the first member's increase during rollback.
+  These samples alone do not attribute the delay to a particular code operation.
+  This new harness is diagnostic evidence; no invariant mutation check or CI
+  registration is claimed for it. Full report and member logs are retained.
+
+Timing-only isolated build:
+  Source copy: .zig-cache/snapshot-scale/liveness-timing-source-20261031/
+  Original production sources were not edited for instrumentation. The copied
+  Node logs >=200 ms handle_append ledger waits/sync/total, send_append build/
+  total and timer-loop gaps. Copied peer Client logs watchdog expiry and socket
+  write/reply phases. Deadlines and protocol behavior are unchanged.
+  Source-manifest SHA-256
+    769c7367da29d48b0567922f38ff9cfcf5c20296422f74d5965b2f4c70210f1c
+  ReleaseFast build: 3/3 steps pass, 51 seconds, isolated prefix:
+    .zig-cache/snapshot-scale/liveness-timing-build-20261031/bin/multiforadb
+  Binary SHA-256
+    ec97dc1ffabe15f8bbc45138f8aaa53d3d496a89f4b60932760a030d1cf87bcf
+  Same workload, 1 GiB, original unmodified JS harness and shared cluster helper.
+
+First observed timed failure (UTC):
+  03:23:53.538 leader watchdog shuts down both RPC sockets, 502/510 ms elapsed;
+    both calls are awaiting reply length, not blocked on socket write.
+  03:23:54.027 follower 2 finishes journal sync: 989 ms, total append 996 ms.
+  03:23:54.057 follower 1 finishes journal sync: 1,000 ms, total append 1,020 ms.
+  03:23:54.094 leader steps down after lost majority contact; timer gap 556 ms.
+  03:23:55.329 follower 1 is elected primary in term 2.
+  Additional timer gaps exceed 1 second, and a preceding follower ledger wait
+  took 939 ms. Durable commit nomination shares the timer and journal lock.
+
+What this establishes:
+  At least one election follows a measured journal-sync delay longer than the
+  configured 500 ms bulk/heartbeat RPC deadline. Both sockets are closed before
+  durable replies can arrive. Timer/ledger delays also exist; the precise full
+  contribution of each and a production fix remain open. No native snapshot
+  build, default-10-second deployment result or performance A/B is established.
+  Do not label an election-timeout increase a completed fix. A candidate should
+  address/control the measured coupling, be compared on the same harness and
+  preserve the original election, partition and durability gates.
+
+Baseline artifacts (relative to .zig-cache/snapshot-scale):
+  load-baseline-1g-b64-20261031.json.member-0.log
+    77696bddbeb622e163948607723968b8e65bb44c07b6517247bac070f168aeb2
+  load-baseline-1g-b64-20261031.json.member-1.log
+    2f9f777d25002b49bc8ad0fa5093305fa9484e255e4d37f8837ea15284df82fe
+  load-baseline-1g-b64-20261031.json.member-2.log
+    34a1fe2d4ce3dad78aead960e92a4f8208cd65846d86c1f14e340fcab8e3fb21
+
+Timing-run terminal result:
+  2026-10-31T03:23:45.130Z through 2026-10-31T03:26:48.942Z; 5 pass / 2 fail.
+  All 16372 requested rows acknowledged; exact count matches on all
+  three members. Elections [3, 4, 4], rollbacks [1, 1, 0]; the
+  liveness assertions fail. This is not a lifecycle/scale acceptance pass.
+  Owned fixture removed: True.
+  Report: .zig-cache/snapshot-scale/load-timing-1g-b64-20261031.json
+  SHA-256 b9adc0a083dd70f34d729ef312dff57f23c5dd57e713eef0d727c6efa6d0c197
+  Member 0 full log: load-timing-1g-b64-20261031.json.member-0.log
+    SHA-256 897637a07e121d79c116504628a4d165d5cca56554bbdc288534eb801b5f9df3
+    Maximum logged delays (ms): {"handle_append ledger wait": 32991, "handle_append sync": 1156, "send_append total": 939, "timer gap": 1187}
+  Member 1 full log: load-timing-1g-b64-20261031.json.member-1.log
+    SHA-256 08363fe75c924897b1a07113e5c8d90489cd40eeb3bcc0f1bd2859c575771812
+    Maximum logged delays (ms): {"handle_append ledger wait": 22872, "handle_append sync": 1106, "send_append total": 1077, "timer gap": 23025}
+  Member 2 full log: load-timing-1g-b64-20261031.json.member-2.log
+    SHA-256 f404b2d0fe8a8d196a6bf1c6d7597de7dd5318345fe5f2c0ada6f8b43ae8f3bc
+    Maximum logged delays (ms): {"handle_append ledger wait": 453, "handle_append sync": 1040, "send_append total": 1370, "timer gap": 1239}
+  Very long ledger/timer waits during the ensuing rollbacks are secondary
+  amplification; they are not attributed to the initial fsync by this run.
+
+Review checks:
+  node --check tests/e2e/cluster-load-liveness.js and git diff --check pass.
+  No production Zig edit or fresh broad regression pass was made in this slice.
+  Previous Fast/Safe and live gates remain the evidence for production code.

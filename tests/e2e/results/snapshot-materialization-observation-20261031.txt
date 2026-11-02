@@ -1,0 +1,78 @@
+Native materialization and private builder observation
+Date: 2026-10-31T04:03:48.528139+00:00
+
+Pending original clean 2 GiB lifecycle, exec 20976; PID 1188922/start 107335159.
+Binary SHA-256 aff732f4e873a07a3f8a6e2adaea07160ae009b30cdfef65e180e90d7bf44e9c
+Report .zig-cache/snapshot-scale/contact-history-2g-20261031.json
+This is an intermediate observation, not a completed lifecycle/space gate.
+
+Completed load: 32744 rows, 2147547984 BSON bytes, 304880 ms.
+Load batch latency (ms): {"count": 512, "max": 1616.140320999999, "p50": 482.3182620000007, "p95": 1150.699391000002}
+
+Per-member settled load (before the first snapshot):
+  Member 0: native data {"allocated": 2165309440, "bytes": 2295300096, "files": 1}
+    {"allocTailBytes": 2164879360, "deadBytes": 830017, "freeReadyBytes": 6496256, "liveBytes": 2147548019, "reclaimedBytes": 14708736, "slabBytes": 2148378036}
+  Member 1: native data {"allocated": 4280287232, "bytes": 4653084672, "files": 1}
+    {"allocTailBytes": 4266151936, "deadBytes": 8837397, "freeReadyBytes": 2066296832, "liveBytes": 2147548019, "reclaimedBytes": 2116055040, "slabBytes": 2156385416}
+  Member 2: native data {"allocated": 4280287232, "bytes": 4653084672, "files": 1}
+    {"allocTailBytes": 4266151936, "deadBytes": 456981, "freeReadyBytes": 2028384256, "liveBytes": 2147548019, "reclaimedBytes": 2124435456, "slabBytes": 2148005000}
+
+Current recorded per-member maxima (these do not necessarily coincide):
+  Member 0: {"builderData": {"allocated": 2172649472, "bytes": 2295300096}, "builderOther": {"allocated": 4096, "bytes": 128}, "builderWal": {"allocated": 4096, "bytes": 80}, "image": {"allocated": 2153545728, "bytes": 2153543474}, "journal": {"allocated": 2152099840, "bytes": 2152099839}, "nativeData": {"allocated": 2249195520, "bytes": 2295300096}, "nativeWal": {"allocated": 37855232, "bytes": 37854479}, "stagedImages": {"allocated": 2153545728, "bytes": 2153543474}}
+  Member 1: {"builderData": {"allocated": 2172649472, "bytes": 2295300096}, "builderOther": {"allocated": 4096, "bytes": 128}, "builderWal": {"allocated": 4096, "bytes": 80}, "image": {"allocated": 2153545728, "bytes": 2153543474}, "journal": {"allocated": 2152239104, "bytes": 2152238479}, "nativeData": {"allocated": 4399824896, "bytes": 4653084672}, "nativeWal": {"allocated": 42061824, "bytes": 42060170}, "stagedImages": {"allocated": 2153545728, "bytes": 2153543474}}
+  Member 2: {"builderData": {"allocated": 2172649472, "bytes": 2295300096}, "builderOther": {"allocated": 4096, "bytes": 128}, "builderWal": {"allocated": 4096, "bytes": 80}, "image": {"allocated": 2153545728, "bytes": 2153543474}, "journal": {"allocated": 2152361984, "bytes": 2152359135}, "nativeData": {"allocated": 4433379328, "bytes": 4653084672}, "nativeWal": {"allocated": 42061824, "bytes": 42060170}, "stagedImages": {"allocated": 2153545728, "bytes": 2153543474}}
+
+Source audit and follow-up, not a measured causal A/B:
+  repl_prepare.Plan.collect sums every changed post-image in a collection.
+  Plan.reserve passes that sum to Engine.reserve_resolved_slab; Collection
+  slab_reserve requires the complete batch to fit one contiguous append region.
+  A ~4 MiB batch can force abandonment of the remainder of an 8 MiB extent.
+  A primary reserves one document at a time and can use a different layout.
+  The follower has ~2 GiB free-ready space after this load, while its slab
+  byte count is near live bytes. It is not enough to count reclaimed bytes:
+  apparent and allocated file space must be checked, including fragmentation.
+  A same-harness candidate must measure whether prepared batch reservation
+  geometry explains the gap. Do not shrink the workload or weaken publication
+  reservations; all prepared publication must remain infallible after redo.
+  Fixing initial-load packing alone would not establish the churn bound.
+  Alternating replacement churn can leave holes smaller than a new document,
+  requiring further defragmentation/representation work even with page reuse.
+
+  Private reconstruction uses an 80-byte marker, no copied journal, and no
+  native checkpoint/redo. Its observed data-file peak is near live data on
+  the completed first member, unlike the followers. Check the final report
+  before asserting all members or all snapshot rounds have the same bound.
+
+Full objective remains open: current lifecycle, legacy/history 217/capture
+fault safety, whole-member/default-job space and costs, actual persistent-COW
+representation A/B, scorecard and benchmark evidence.
+
+First snapshot round completed on all three members:
+  {"elapsedMs": 76106.57620399998, "from": "0", "member": 0, "to": "1278"}
+  {"elapsedMs": 78220.59239800001, "from": "0", "member": 1, "to": "1784"}
+  {"elapsedMs": 77931.16504200001, "from": "0", "member": 2, "to": "2260"}
+  Foreground: {"completed": 699, "elapsedMs": 233785.220133, "errors": [], "label": "first snapshots", "latencyMs": {"count": 699, "max": 10552.75594599999, "p50": 103.11943900003098, "p95": 1059.0863849999732}, "operationsPerSecond": 2.9899238266745014}
+  Snapshot-round foreground maximum 10,552.756 ms still requires cost
+  investigation. This is a clean workload measurement, not benchmark parity.
+
+Packing geometry: document 65586 B, batch 4197504 B; two batches
+  require 8395008 B, exceeding one 8,388,608-byte extent. A large prepared
+  extent rounded to 4 KiB for one batch would be 4198400 B,
+  before any additional checkpoint/alignment headroom. This calculation is
+  not an executed implementation or an accepted space bound.
+
+Updated pending observation 2026-10-31T04:08:42.188327+00:00:
+  {"batchLatencyMs": {"count": 512, "max": 1963.7222210000036, "p50": 617.9663469999796, "p95": 1400.5511870000046}, "completedReplacementRows": 32744, "elapsedMs": 389993, "name": "50% churn", "started": 1793419326581}
+  Aggregate sampled peak: {"allocated": 24275578880, "bytes": 24865491530, "rss": 8816877568, "unlinkedAllocated": 0}
+  Lease: {"errors": 0, "intervalMs": 60000, "lastSuccessAt": 1793419684469, "maxGapMs": 63833, "renewed": 16, "startedAt": 1793418769142, "timeoutMs": 1800000}
+  Original session 20976/harness 1188922/start 107335159 remains live.
+  No completed lifecycle or 20 GiB acceptance is claimed.
+
+Both churn rounds completed (2026-10-31T04:10:01.756358+00:00):
+  {"batchLatencyMs": {"count": 512, "max": 1963.7222210000036, "p50": 617.9663469999796, "p95": 1400.5511870000046}, "completedReplacementRows": 32744, "elapsedMs": 389993, "name": "50% churn", "started": 1793419326581}
+  Member 0: {"engine": {"allocTailBytes": 2450354176, "compactions": 0, "deadBytes": 242349789, "freeReadyBytes": 15863808, "liveBytes": 2147548040, "oldestSnapshotWritesBehind": 0, "reclaimedBytes": 1935278080, "reclamationHeld": false, "slabBytes": 2389897829, "slabRuns": 298, "untrackedOps": 0}, "nativeData": {"allocated": 2458910720, "bytes": 2582212608, "files": 1}}
+  Member 1: {"engine": {"allocTailBytes": 4375203840, "compactions": 0, "deadBytes": 33229865, "freeReadyBytes": 2112159744, "liveBytes": 2147548040, "oldestSnapshotWritesBehind": 0, "reclaimedBytes": 6298664960, "reclamationHeld": false, "slabBytes": 2180777905, "slabRuns": 516, "untrackedOps": 0}, "nativeData": {"allocated": 4402970624, "bytes": 4653084672, "files": 1}}
+  Member 2: {"engine": {"allocTailBytes": 4408758272, "compactions": 0, "deadBytes": 8068554, "freeReadyBytes": 2217136128, "liveBytes": 2147548040, "oldestSnapshotWritesBehind": 0, "reclaimedBytes": 6365708288, "reclamationHeld": false, "slabBytes": 2155616594, "slabRuns": 514, "untrackedOps": 0}, "nativeData": {"allocated": 4436525056, "bytes": 4653084672, "files": 1}}
+  Original session 20976 is live in post-churn snapshots, failure None.
+  Sampled aggregate peak so far: {"allocated": 28195627008, "bytes": 29009404242, "rss": 8816877568, "unlinkedAllocated": 0}
+  Restart, rollback, resync, promoted history and auth phases remain pending.

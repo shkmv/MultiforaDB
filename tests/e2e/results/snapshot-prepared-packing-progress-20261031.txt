@@ -1,0 +1,117 @@
+Prepared follower packing candidate (not yet accepted)
+Date: 2026-10-31; HEAD acc382b
+
+The private-reuse Fast 2 GiB comparison remains the original job 2746,
+harness PID/start 1207480 / 107763963. Load and first snapshot round have
+completed, then both churn rounds; post-churn measurement is in progress.
+This is not a terminal 89/89 result. The original process and report are live.
+
+Candidate source is isolated at:
+  .zig-cache/snapshot-scale/prepared-packing-source-20261031/
+Production src/db.zig, src/repl_apply_test.zig and src/repl_prepare.zig match
+private-reuse-source-manifest-20261031.json; they were not changed here.
+The candidate changes only db.zig and repl_apply_test.zig. Large whole-batch
+reservations request page-rounded bytes plus system-page headroom instead of
+rounding to the collection's normal growth extent. Small and ordinary document
+requests retain the original lazy growth calculation. All pages, cleanup and
+window bookkeeping still precede publication; skip accounting remains after
+the last fallible run-bookkeeping operation. Functions split to keep new code
+under 70 lines. zig fmt --check passes for both candidate files.
+
+Four staged focused cases:
+  - Real durable follower application of eight 64-document/64 KiB batches,
+    checkpoint after each, then two native reopens. Every document, the unique
+    secondary index, exact retry outcome, identity/anchor and reservations are
+    checked. Both alloc-tail and actual file length must be <= 1.3x live bytes
+    for this initial-load fixture. This is not a fragmented-churn bound.
+  - A large checkpoint-frozen batch denies allocations/resizes and additional
+    mapped capacity at journal durability, then checks whole publication.
+  - Repeated native growth FileTooBig and cancellation failures preserve the
+    entry, indexes/history, old cursor, durable anchor and WAL, followed by retry.
+    These are injected growth errors, not a real ENOSPC experiment.
+  - Allocation failure sweeps across large-run preparation with a nonempty old
+    extent preserve its cursor, accounting, documents and WAL; retry charges the
+    unused old tail exactly once. Optional free-list allocation failure may
+    legitimately fall back to the allocation tail.
+
+Original verifier exec 1699 is waiting behind that exact original pilot. It
+checks native PID/start identity and requires the pilot's terminal complete
+89/0 report without cleanup timeouts before starting any compiler. It then
+queues focused Safe/Fast controls, three mutations (old extent selection,
+early skip charging, allocation during publication), and a restored Safe run.
+No build or runtime result for the candidate is claimed at this checkpoint.
+Status: .zig-cache/snapshot-scale/prepared-packing-verifier-20261031.json
+Launched controller source is frozen alongside it. Its runtime-RED classifier
+requires an actual test FAIL; if broken accounting also panics during deferred
+cleanup before that FAIL can print, inspect the runtime assertion and rerun
+that case explicitly. Compile errors/timeouts are never accepted as RED.
+
+A passing density fixture alone will not close native fragmented churn, live
+pins/MVCC, legacy migration/capture/217 safety, persistent-COW comparison,
+20 GiB lifecycle, default/concurrent peaks, scorecard or benchmark acceptance.
+No production adoption, commit, release or milestone completion claimed.
+
+Candidate SHA-256:
+  src/db.zig: 039e6a87f24afb94a7cced168795c210876840c086b23f46e04c056d5804be75
+  src/repl_apply_test.zig: 99d6ef4e29049b5cfe567000697f3f637322ad6b397d14a9da11082ec3f4800f
+  src/repl_prepare.zig: 35005d821915f82e47c4f04ca3f6bab08cc5c7aa0a0c92859bc86aa85e0badb9
+
+Focused verification and production adoption:
+  The initial Safe control passed density, publication and growth/cancellation,
+  but the bookkeeping sweep's failure-count assumption was wrong: its old run
+  list had spare capacity, so only the window map had to allocate. The fixture
+  now shrinks the run list precisely before arming failures. Both bookkeeping
+  allocations are exercised; two failures preserve old cursor/accounting and
+  both retry successfully. The original failed control is preserved as
+  prepared-packing-focused-safe-initial-20261031.log.
+
+  Focused Fast and Safe each pass 5/5 (root registration + four real cases).
+  Three distinct mutations execute and go RED, then the restored Safe control
+  passes 5/5: old extent choice; charging old-tail garbage before reservation;
+  allocating during publication. The early-accounting mutation first disagrees
+  with the saved accounting and then hits the expected Engine cleanup invariant
+  at runtime (ABRT); it is not a compile failure or timeout. Other mutations
+  return actual test FAILs. No invalid compile result is counted as RED.
+  Original corrected verifier exec 24520 exits 0. Earlier exec 1699 stopped at
+  the initial control failure and never began its mutations. Original scale
+  exec 2746 was already terminal before either verifier compiled anything.
+
+  Same fixed 512-document fixture, 33,570,304 live bytes:
+    old policy alloc tail 63,078,400 B, file length 75,497,472 B;
+    candidate alloc tail 33,816,576 B, file length 41,943,040 B;
+    after two native reopens alloc tail <=33,824,768 B, same file length.
+  Every stored document and unique secondary index, retry outcome, identity,
+  anchor and reservation count passes. The <=1.3x bound is for this initial-load
+  fixture; mixed/fragmented churn and whole-member scale remain owed.
+
+  Verified db.zig and repl_apply_test.zig are now adopted into the root worktree.
+  The public Engine reservation and ordinary per-document fast path retain
+  upfront allocation and lazy normal growth semantics. Combined root Fast/Safe,
+  server builds and live/crash/storage/scale gates remain pending at this point.
+  Logs: .zig-cache/snapshot-scale/prepared-packing-*-20261031.log.
+  Combined source: packing-capture-source-manifest-20261031.json.
+
+Verified candidate SHA-256:
+  src/db.zig: 039e6a87f24afb94a7cced168795c210876840c086b23f46e04c056d5804be75
+  src/repl_prepare.zig: 35005d821915f82e47c4f04ca3f6bab08cc5c7aa0a0c92859bc86aa85e0badb9
+  src/repl_apply_test.zig: 11647ff1d4fce9e0b8db50a09a12afc136c5b7ae2adad81dc4bdd50c03daac58
+
+Combined root verification checkpoint:
+  Full Fast and Safe each 619 pass / 1 skip (620 total), 11/11 steps;
+  format and C API smoke included. Server builds Fast/Safe each 3/3.
+  Original Fast worker 95701 and Safe worker 21993 are terminal exit 0.
+  Fast binary SHA-256 b585fd63dbe7c811bb1cf1fbedcb46d53024b930ef4b6f0f7c0875eb70ea13fe
+  Safe binary SHA-256 015736ae5ff29d8f6096309e6713788ea873ebcf1ec054051d373f47c849ccab
+  Source manifest: packing-capture-source-manifest-20261031.json.
+  The exact CI lifetime probe command also passes locally (original exec
+  87288 exit 0): DEFAULT_CAPACITY_OK, 4,097 lifetime IDs at capacity 4,096,
+  exact anchor 8,199. One test passed; this is the v2 producer gate, not
+  legacy over-capacity migration or hosted CI. Broad live/crash/upstream
+  verification is still running as original exec 87983.
+
+Terminal broad regression checkpoint:
+  Original exec 87983 exits 0, all listed current-source live/crash/storage gates
+  pass, upstream totals and every per-file score match the preceding run.
+  Details: snapshot-packing-capture-gates-20261031.txt. The current Safe/Fast
+  lifecycle measurements are now owned by original scale controller 49210;
+  pending is not a completed scale comparison. The full objective remains open.

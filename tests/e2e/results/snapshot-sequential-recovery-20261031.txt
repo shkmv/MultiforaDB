@@ -1,0 +1,133 @@
+Snapshot journal: sequential private recovery
+Date: 2026-10-31 (Europe/Moscow)
+HEAD: acc382b; snapshot work remains uncommitted
+
+Problem and change:
+  Context.finish previously called journal.anchor(index) and journal.read(index)
+  for every unapplied entry. Each searches from its preceding 64 KiB sparse
+  boundary, revalidating the intervening small entries twice per target entry.
+  The work is especially visible in counter-write tails during snapshot building.
+  This was a code-derived hypothesis, then measured below; no attribution of the
+  ongoing 20 GiB run's entire latency or build time is made.
+
+  Journal.replay_after now validates one exact retained/base anchor, then reads
+  the suffix sequentially with the existing complete frame validator. It checks
+  the final scan against the known tail. Callback failures propagate and do not
+  poison a sound journal; frame-read failures poison it without repair.
+  Ordinary replay uses this same path from the base. Context.finish consumes
+  each borrowed payload through its existing redo/fsync/apply protocol before
+  the next journal read. Durability, history and publication policy are unchanged.
+  Validation of already surviving native WAL frames in Context.replay still
+  uses per-record journal lookups; this change does not optimize that path.
+
+Same-file traversal A/B:
+  zig test src/repl_recovery_lookup_probe.zig -O ReleaseSafe \
+    --test-filter 'recovery traversal A/B'
+  The diagnostic is intentionally not imported by lib.zig. It owns a temporary
+  journal of 2,048 entries with deterministic 128-byte payloads, syncs once, then
+  alternates point/sequential measurement order over three rounds. Both paths
+  hash ordered index/term/checksum/kind/payload and assert exactly 2,048 entries.
+  Before production integration, generic sequential replay measured:
+    point:      1,872,864 reads / 129,851,904 bytes / 304.263-307.111 ms
+    sequential:     6,144 reads /     425,984 bytes /   1.073-1.102 ms
+  After integration, replay_after measured on the same diagnostic:
+    point:      1,872,864 reads / 129,851,904 bytes / 304.940-309.813 ms
+    sequential:     6,144 reads /     425,984 bytes /   1.061-1.087 ms
+  Ordered digest in every measured path: 8138341788125214455.
+  Read-count/byte reduction: 304.828125x on this fixture.
+  Logs: .zig-cache/snapshot-scale/recovery-traversal-before-20261031.log
+        .zig-cache/snapshot-scale/recovery-traversal-after-20261031.log
+  This measures traversal only. It excludes Engine replay, redo fsync, images,
+  fresh-process cache state and end-to-end cost. It is not benchmark parity or
+  the required committed-COW/immutable-image representation comparison.
+
+Focused verification:
+  zig test src/lib.zig -O ReleaseSafe --test-filter 'sequential suffix'
+    6/6 pass: lib registration, four journal cases and real checkpoint recovery.
+    Exact checksum/term, retired base, strict suffix/empty tail, corrupt payload,
+    no repair, callback failure/retry and bounded recovery read count are covered.
+    .zig-cache/snapshot-scale/recovery-sequential-focused-safe-20261031.log
+  Initial compilation found a missing fixture.append term argument in the new
+  test; corrected before this passing run. It is not counted as a runtime result.
+
+Invariant mutations, each one selected runtime test:
+  exact starting anchor ignored            TestUnexpectedError
+  validated suffix restarts at base        TestExpectedEqual
+  later payload hash ignored               TestExpectedError
+  callback failure swallowed               TestExpectedError
+  recovery restores per-entry rescans      TestUnexpectedResult
+  All five runtime RED; sources restored and byte identity verified by runner.
+  .zig-cache/snapshot-scale/recovery-sequential-mutations-20261031.log
+  Compiler errors, empty selections and timeouts do not count as mutation REDs.
+
+Broader verification:
+  Full Fast/Safe units completed: each 584 pass / 1 skip (585 total), all 11/11
+  steps, format and C API smoke pass. Fast test runtime 12 minutes, Safe 13 minutes
+  under overlapping scale I/O. Both original exec invocations exited zero.
+    .zig-cache/snapshot-scale/recovery-sequential-tests-fast-20261031.log
+    .zig-cache/snapshot-scale/recovery-sequential-tests-safe-20261031.log
+  These cover the sequential-recovery source identified below, before subsequent
+  live session producer/admission integration. They are not its regression gates.
+  No default server or active scale harness was replaced or restarted.
+
+  Isolated ReleaseFast server build completed: 3/3 steps, SHA-256
+    90b764c4064de1857c6db937d576c9d024ee90f0d24c9d337dce163d607f8cea
+    .zig-cache/snapshot-scale/recovery-sequential-build-20261031/bin/multiforadb
+  Fresh runtime gates on that server:
+    cluster.js                       81 pass / 0 fail
+    cluster-snapshot.js              60 pass / 0 fail
+    cluster-snapshot-transfer.js     60 pass / 0 fail
+    cluster-snapshot-retention.js    54 pass / 0 fail
+    cluster-checkpoint.js            32 pass / 0 fail
+    e2e2.js crash-a / SIGKILL / crash-b: committed 50 docs, exact content,
+      continued writes pass on an owned fresh standalone server.
+    Upstream three-member retryable writes: 109 pass / 1 fail / 32 skip,
+      35/35 files, zero files errored, --no-csot.
+    Upstream three-member transactions: 132 pass / 15 fail / 111 skip,
+      44/44 files, zero files errored, CSOT enabled.
+  Both MULTIFORADB_BIN and MFDB_BIN named the isolated binary for upstream runs.
+  Totals match the earlier recorded runs; no fresh mongod or failing-case-list
+  comparison is claimed. run.js exits zero when it ran, so the actual totals,
+  file counts and SPEC_RUNNER_OK were inspected rather than trusting exit zero.
+
+  Lifecycle e2e6.js initially failed 1 check (71/72): the sampled WAL peak equalled
+  the final size (~3.0 MB), failing its compaction-size-drop assertion. A fresh-file
+  repeat on this server passed 72/72 (peak 2,992,582, final 17,109 bytes). A fresh
+  unchanged-default-binary control also passed 72/72 (peak 3,066,681, final 17,109).
+  Both use the same original harness with E2E6_PEAK=1; no test was weakened. This
+  does not establish why the first observation failed or prove its timing stable.
+  No product fix is attributed to the successful repeat.
+
+  Five current-source test-only crash probes were rebuilt, 15/15 build steps.
+  journal-crash.js passes 21/21; snapshot-crash.js passes 7/7; the received-image
+  generation crash gate passes 32/32. All four build/crash commands exit zero.
+  All raw logs share .zig-cache/snapshot-scale/recovery-sequential-*20261031.log.
+
+  At 2026-10-31 03:15 Moscow, full Fast/Safe invocations remain live (exec
+  sessions 15770 / 54766). Both have completed C API smoke; no final unit summary
+  exists yet. Native test processes 1122883 / 1122995 were sampled in Btrfs
+  log/superblock I/O waits, with host IO pressure elevated. Do not restart these
+  invocations from report age or an observation timeout; inspect their original
+  handles/process identity and await terminal summaries. Do not count them green.
+  The original 20 GiB job is also live in post-churn snapshots, failure null;
+  it keeps server/harness/helper hashes from its launch record. These overlapping
+  workloads are not a clean performance or tens-of-GB acceptance comparison.
+  Superseded observation: both unit invocations subsequently completed as above;
+  the scale job remains separate and unaccepted.
+
+  Source SHA-256 at this update:
+    src/repl_journal.zig
+      4c0371216a33d07e7b380f43e666188c97d7950f89e61eda324060931b0f54f9
+    src/repl_recovery.zig
+      6e726ab7ded87c95eabc608c502a3c9b045566aba868edbb30260007471d7064
+    src/repl_recovery_test.zig
+      a7384a6e7b4d6994ee17eae8ed86399edd72f351ee8a50312ea9d051d632d6ea
+    src/repl_recovery_lookup_probe.zig
+      449fec7bc247db3ff4c53e1cb231946af5d26e4564e9664d3b2f46e9a1635a13
+
+Remaining objective:
+  Durable session producer/admission/lease integration, bounded legacy history
+  recovery and distinct migration-history 217 still remain open. So do the full
+  current-server tens-of-GB lifecycle, whole-member bounds, default/concurrent
+  job costs, representation A/B, scorecard and benchmark parity. This traversal
+  improvement does not close any of those wider gates by itself.

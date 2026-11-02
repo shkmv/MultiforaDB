@@ -1,0 +1,48 @@
+Retry-command capture payload: reserve before execution
+Date: 2026-10-31; HEAD acc382b; adopted into uncommitted worktree
+
+Code review found Retry.record appended to its fresh history list after the
+statement had executed and swallowed allocation failure. The in-memory session
+could answer the retry while the command journal payload silently lacked it.
+Retry.take_room now reserves this request-owned list along with the table's
+admission; Retry.record asserts capacity and appends infallibly. No new long-lived
+allocation is added. Image/codec/wire versions and incomplete-error codes do not
+change in this step.
+
+Two focused tests, plus root registration: 3/3 on Fast and Safe. The first arms
+allocation/resize denial after admission and records 64 distinct statements,
+checking every journal-payload entry against the session row. The second denies
+payload admission and checks that it fails before statement/table recording.
+Running both tests against the actual pre-fix functions gives two runtime FAILs;
+restoring the candidate passes 3/3 Safe. Original verifier exec 74040 exits 0.
+Logs: .zig-cache/snapshot-scale/retry-capture-reserve-*-20261031.log.
+The isolated candidate commands.zig is adopted after verifying its hash and the
+unchanged root baseline. Source SHA-256:
+  bab293dd7c5d74e0e52fa722bc099400af6612ed8eb87415145f55e2c8308d6e
+
+This removes one allocation-loss path. It does not yet fix log_session/capture
+allocation failure, a command splitting before final history, missing statement
+provenance on partial outcomes, the distinct migration 217 boundary or legacy
+capacity/migration. Full Fast/Safe and server builds for the combined packing/
+reservation root are running; live/crash/storage/upstream gates remain pending.
+No completed snapshot objective or milestone claimed.
+
+Combined root verification checkpoint:
+  Full Fast and Safe each 619 pass / 1 skip (620 total), 11/11 steps;
+  format and C API smoke included. Server builds Fast/Safe each 3/3.
+  Original Fast worker 95701 and Safe worker 21993 are terminal exit 0.
+  Fast binary SHA-256 b585fd63dbe7c811bb1cf1fbedcb46d53024b930ef4b6f0f7c0875eb70ea13fe
+  Safe binary SHA-256 015736ae5ff29d8f6096309e6713788ea873ebcf1ec054051d373f47c849ccab
+  Source manifest: packing-capture-source-manifest-20261031.json.
+  The exact CI lifetime probe command also passes locally (original exec
+  87288 exit 0): DEFAULT_CAPACITY_OK, 4,097 lifetime IDs at capacity 4,096,
+  exact anchor 8,199. One test passed; this is the v2 producer gate, not
+  legacy over-capacity migration or hosted CI. Broad live/crash/upstream
+  verification is still running as original exec 87983.
+
+Terminal broad regression checkpoint:
+  Original exec 87983 exits 0, all listed current-source live/crash/storage gates
+  pass, upstream totals and every per-file score match the preceding run.
+  Details: snapshot-packing-capture-gates-20261031.txt. The current Safe/Fast
+  lifecycle measurements are now owned by original scale controller 49210;
+  pending is not a completed scale comparison. The full objective remains open.

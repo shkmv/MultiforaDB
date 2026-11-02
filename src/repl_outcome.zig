@@ -6,6 +6,7 @@ const std = @import("std");
 const bson = @import("bson.zig");
 const journal = @import("repl_journal.zig");
 const session = @import("session.zig");
+const repl_sessions = @import("repl_sessions.zig");
 const authz = @import("authz.zig");
 const scram = @import("scram.zig");
 const cursor = @import("cursor.zig");
@@ -78,6 +79,8 @@ pub const Batch = struct {
     operations: []const Operation,
     history: ?History = null,
     statements: []const session.Session.Recorded = &.{},
+    /// Retained epochs end only with explicit session-retirement metadata.
+    explicit_retirement: bool = false,
 };
 
 pub fn encode(output: []u8, scratch: []u8, batch: Batch) Error![]const u8 {
@@ -88,7 +91,7 @@ pub fn encode(output: []u8, scratch: []u8, batch: Batch) Error![]const u8 {
     const header = writer.take(header_len);
     @memset(header, 0);
     @memcpy(header[0..8], magic);
-    put(u16, header, 8, version);
+    put(u16, header, 8, if (batch.explicit_retirement) repl_sessions.version else version);
     header[10] = @intCast(@backingInt(batch.kind));
     header[11] = @backingInt(if (batch.history) |h| h.mode else HistoryMode.none);
     put(u32, header, 12, @intCast(len));
@@ -124,6 +127,8 @@ pub const View = struct {
     statement_count: u32,
     operation_bytes: []const u8,
     statement_bytes: []const u8,
+    session_update: ?repl_sessions.Update = null,
+    explicit_retirement: bool = false,
 
     pub fn operations(self: View) OperationIterator {
         return .{ .reader = .{ .bytes = self.operation_bytes }, .remaining = self.operation_count };
@@ -140,7 +145,25 @@ pub fn open(kind: journal.Kind, bytes: []const u8, scratch: []u8) Error!View {
     var reader: Reader = .{ .bytes = bytes };
     const header = try reader.take(header_len);
     if (!std.mem.eql(u8, header[0..8], magic)) return error.InvalidOutcome;
-    if (get(u16, header, 8) != version) return error.UnsupportedOutcomeVersion;
+    const encoded_version = get(u16, header, 8);
+    if (encoded_version == repl_sessions.version and get(u32, header, 40) != 0) {
+        const update = try repl_sessions.open(kind, bytes);
+        return .{
+            .kind = kind,
+            .cluster_time = update.cluster_time,
+            .wall_ms = update.wall_ms,
+            .history = null,
+            .operation_count = 0,
+            .statement_count = 0,
+            .operation_bytes = &.{},
+            .statement_bytes = &.{},
+            .session_update = update,
+            .explicit_retirement = true,
+        };
+    }
+    if (encoded_version != version and encoded_version != repl_sessions.version) {
+        return error.UnsupportedOutcomeVersion;
+    }
     if (header[10] != @backingInt(kind) or get(u32, header, 12) != bytes.len or
         !zero(header[40..64]))
     {
@@ -176,6 +199,7 @@ pub fn open(kind: journal.Kind, bytes: []const u8, scratch: []u8) Error!View {
         .statement_count = nstmts,
         .operation_bytes = bytes[operations_at..statements_at],
         .statement_bytes = bytes[statements_at..],
+        .explicit_retirement = encoded_version == repl_sessions.version,
     };
 }
 
@@ -805,6 +829,8 @@ test "outcome rejects every cut trailing bytes unknown versions kinds and reserv
         output[offset] = saved;
     }
     output[8] = 2;
+    try testing.expect((try open(.outcome, bytes, &scratch)).explicit_retirement);
+    output[8] = 3;
     try testing.expectError(error.UnsupportedOutcomeVersion, open(.outcome, bytes, &scratch));
     output[8] = 1;
     put(u64, &output, 24, 0);

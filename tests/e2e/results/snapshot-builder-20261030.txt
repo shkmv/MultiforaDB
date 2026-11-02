@@ -1,0 +1,97 @@
+Snapshot journal: protected-prefix builder and publication invariant gates
+Date: 2026-10-30
+Parent: acc382b; snapshot implementation remains uncommitted in the worktree
+
+Implemented:
+  repl_snapshot_builder.Source.capture records the exact protected committed
+  end offset and voter snapshot while the owner serializes ledger operations.
+  It opens independent read-only handles for the journal and optional immutable
+  base archive, without copying or scanning the whole archive under the lock.
+  Source.build uses those handles outside live locks. It exclusively creates
+  a private scratch ledger, copies only through the captured commit, validates
+  the base archive, reconstructs a private Engine and exports a committed image.
+  Neither the live Engine nor its memory-only session intent is an input.
+  Config and applied operation time come from durable history, independently of
+  a base clock advanced by gossip. Owned handles survive journal replacement
+  and archive unlink. Each Source allows one build attempt. Scratch/output
+  ownership is exclusive; failed scratch cleanup prevents reuse/accumulation.
+  Journal.protected_prefix_end captures exact byte boundaries; Reader.open_file
+  consumes an owned handle for off-lock validation and rewind allows a second
+  immutable archive pass without reopening a retired pathname.
+
+Focused builder gate:
+  zig test src/repl_snapshot_builder_test.zig -O ReleaseSafe --test-filter 'snapshot builder'
+    7 pass / 0 fail
+  Final options-pointer signature: the same seven cases pass in ReleaseFast
+    and ReleaseSafe.
+  Cases cover:
+    committed capture followed by foreground append/commit/term-vote advancement;
+    memory-only live session txn 99 and gossip 10000 excluded from the image;
+    suffix replacement and another publisher replacing the journal pathname;
+    a pinned base whose name is pruned before this builder starts copying;
+    refusal to reuse existing scratch/output or build twice;
+    no advancement, mismatched protection and a fenced owner;
+    base clock 1000 preserved while applied operation time remains 4;
+    corrupt pinned image refused off-lock, scratch removed, live authority intact.
+
+Runtime mutations, each restored before the regression gates:
+  copy through the live durable tail instead of the captured commit:
+    RED, SnapshotNotCommitted.
+  export the Engine clock instead of the reconstructed applied time:
+    RED, expected 4 / found 1000.
+  omit the journal's pre-repair base validator:
+    RED, missing/corrupt/wrong-image gate accepted the missing base.
+  omit fencing on uncertain active publication:
+    RED, expected LedgerFenced / found a usable voter snapshot.
+  omit the post-active-rename directory fsync:
+    RED, expected actual injected InputOutput / publication succeeded.
+  omit active archive retention during pruning:
+    RED, expected one removed archive / found two.
+  omit prepared-candidate retention during pruning:
+    RED, expected zero removed archives / found one.
+  All seven produced runtime failures, not compiler errors, and were restored.
+
+Observed regression gates after mutation restoration:
+  zig build                                  exit 0, server rebuilt
+  zig build test                             exit 0; CAPI SMOKE OK
+  zig build test --summary all                 11/11 steps succeeded;
+                                              502 pass / 1 skip (503 total)
+  zig build test -Doptimize=safe               exit 0; CAPI SMOKE OK
+  node tests/e2e/cluster.js                    81 pass / 0 fail
+  node tests/e2e/e2e6.js                       72/72; E2E6_OK
+  e2e2 crash-a; owned server SIGKILL; restart;
+    e2e2 crash-b                             1/1, 3/3; E2E2_OK
+  zig build repl-snapshot-probe;
+    node tests/e2e/snapshot-crash.js           7 pass / 0 fail
+  upstream retryable-writes, three members,
+    --no-csot                                109 pass / 1 fail / 32 skip,
+                                              35/35 files; 0 files errored
+  upstream transactions, three members         132 pass / 15 fail / 111 skip,
+                                              44/44 files; 0 files errored
+  zig build fmt; git diff --check              pass
+  Snapshot source line widths and function lengths pass (<=100 columns, <=70 lines).
+
+The upstream counts match the recorded P4 baseline; no new mongod run or verbose
+failing-case comparison is claimed. The spec runner exits zero even when cases
+fail, so the observed counts, not its exit alone, are the compatibility evidence.
+Final line-width corrections only reflowed test code; the server was refreshed
+again before the transactions suite. A final API style correction passes
+BuildOptions by const pointer rather than copying the struct; the focused
+ReleaseFast/ReleaseSafe builder checks cover that final signature separately.
+
+Scope still open:
+  The builder API is synchronous for an owner to schedule outside live locks;
+  running members do not schedule it or invoke the Store. Deterministic library
+  interleavings are not running-cluster concurrent-compaction evidence. Member
+  startup/config/rollback, bounded background scheduling, automatic compaction,
+  authenticated snapshot-plus-tail transfer, interrupted installation and
+  lagging-member concurrent catch-up remain open. Do not let a missing image
+  reach Node's old FileNotFound ledger-recreation fallback or reset a voter.
+  Before publication, a member must also ensure its live applied position covers
+  the selected base, so its applier never needs retired entries.
+  The current Store copies the retained tail under the owner lock: measure the
+  foreground pause and, if needed, prepare a protected tail prefix off-lock.
+  Representation A/B, repeated compaction, tens-of-GB resource/latency/throughput,
+  scorecard and benchmark evidence remain required for the full objective.
+  Server regression gates still exercise genesis journals. SIGKILL cases test
+  process recovery, not simulated power loss. No snapshot objective closure.

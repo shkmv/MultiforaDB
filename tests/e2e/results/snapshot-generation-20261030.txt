@@ -1,0 +1,118 @@
+Snapshot journal: received-image generation installation and member adoption
+Date: 2026-10-30
+Parent: acc382b; snapshot implementation remains uncommitted in the worktree
+
+Storage protocol:
+  Generation accepts ordered chunks <=256 KiB with exact-byte retry comparison.
+  A dedicated bounded retry buffer avoids overwriting a caller's Store buffer.
+  Length/chunk limits precede storage mutation. Full framing/config validation
+  and private Engine restoration precede publication. Received files, a based
+  journal and a copied receiver voter live in an exclusive g-uuid directory.
+  Fsync that directory and its root entry before replacing member.meta. Metadata
+  v2 independently selects storage and Engine UUIDs; v1 remains readable.
+  Preserve the receiver's identity, term/vote and monotonic state generation;
+  never regress commit or replace its anchor at an equal index. Fence the old
+  ledger once pointer installation is attempted, including uncertain failures.
+  Native startup follows the pointer; rebuilding Engine files preserves storage.
+
+Member adoption:
+  prepare_received_snapshot privately validates without acquiring Engine locks.
+  install_received_snapshot serializes with local compaction/initiation/join,
+  drains Engine borrowers, and rechecks static config, receiver/leader identity,
+  current term and commit under ownership. It nominates the volatile committed
+  point before publication, so a lagging disk nomination cannot allow a committed
+  branch to be replaced. Existing config/peer allocations remain in place.
+  First config adoption binds empty outbound clients once, without overwriting
+  Client structs/atomics while a running timer can be reading their deadlines.
+  A new receiver rechecks that standalone files have not appeared. The check
+  propagates file-open errors instead of treating every access error as absence.
+  Swap ledger/Store handles, reset old majority-read point caches and rebuild
+  before serving. Uncertain pointer I/O or rebuild failure exits for recovery.
+  A stale timer nomination skips points covered by the installed base rather
+  than trying to read a retired entry. Expected standalone-file refusals log a
+  warning; startup/request handling still returns ExistingStandaloneDatabase.
+
+Focused verification:
+  Generation-specific ReleaseSafe gate passed 21/21 before adding the final
+  pointer-temp durability case; final aggregate verification below includes it.
+  Tests cover copied votes/commits, fresh receivers, chunks/bounds, reused IDs,
+  stale terms, protected branches, semantic archive validation, real directory
+  fsync faults, native reopen/rebuild/compaction and live handle adoption.
+  A real reader holds the old Engine during private validation, blocks adoption,
+  then a new reader waits through pointer publication and rebuild before seeing
+  the complete image/history. A newly adopted member receives a following entry
+  through handle_append and its running background applier advances data/time
+  while retaining the original retry reply. Its background group starts before
+  validation/adoption, including the timer and peer workers of the fresh member.
+
+18 runtime invariant mutations went RED and were restored:
+  1. Omit private Engine validation: semantically invalid archive accepted.
+  2. Zero the copied vote: exact receiver vote mismatch.
+  3. Skip committed transition validation: conflicting protected branch accepted.
+  4. Omit immediate old-ledger fence: old authority remains usable.
+  5. Omit pre-pointer root fsync: injected failure occurs after pointer attempt.
+  6. Omit post-rename root fsync: injected failure incorrectly reports success.
+  7. Exclude storage UUID from encode/decode checksum: byte corruption accepted.
+  8. Clear storage UUID during Engine rebuild: selected directory lost.
+  9. Compare chunk retries in the caller's Store buffer: mismatching alias accepted.
+ 10. Skip volatile commit nomination: a known committed branch is replaced.
+ 11. Ignore same-term leader conflict: a different known leader installs.
+ 12. Ignore static config equality: mismatched member config validates.
+ 13. Remove exclusive Engine barrier: adoption crosses an existing borrower.
+ 14. Skip covered-point nomination recheck: JournalPositionMissing below new B.
+ 15. Skip late standalone-file check: an existing file is overwritten.
+ 16. Omit Engine rebuild: adoption returns without a serving Engine.
+ 17. Retain majority-read point caches: old point_head 17 survives the switch.
+ 18. Remove chunk cap: an oversized 262145-byte chunk is written.
+  The nomination mutation initially selected zero tests from an importing root;
+  that empty selection was rejected by the harness and rerun in repl_node.zig,
+  where it failed at runtime. The first 13 and remaining 5 all produced runtime
+  failures; no compile error, empty selection or timeout counted as a RED.
+
+Final observed gates (restored source, including first-config client binding):
+  zig build                                       exit 0; server rebuilt
+  zig build test --summary all                     11/11 steps succeeded;
+                                                   536 pass / 1 skip,
+                                                   format check, CAPI SMOKE OK
+  zig build test -Doptimize=safe --summary all       11/11 steps succeeded;
+                                                   536 pass / 1 skip,
+                                                   format check, CAPI SMOKE OK
+  zig build repl-generation-probe                  exit 0
+  node tests/e2e/generation-crash.js                32 pass / 0 fail
+    Seven pauses plus a successful control, each through storage publication
+    and member adoption, for existing and new receivers. Pauses: receiving,
+    image_synced, image_durable, generation_durable, pointer_synced,
+    pointer_installed and pointer_durable. Each fixture reopens twice through
+    native Node.init. The pre-directory-sync rename case permits old or new;
+    process SIGKILL normally retains the visible rename, not a power-loss model.
+  node tests/e2e/cluster.js                         81 pass / 0 fail
+  node tests/e2e/cluster-snapshot.js                 60 pass / 0 fail
+  node tests/e2e/e2e6.js                            72/72; E2E6_OK
+  owned e2e2 crash-a; SIGKILL; restart; crash-b      1/1 and 3/3; E2E2_OK
+  upstream retryable-writes, three members,
+    --no-csot                                     109 pass / 1 fail / 32 skip;
+                                                   35/35 files, 0 files errored
+  upstream transactions, three members              132 pass / 15 fail / 111 skip;
+                                                   44/44 files, 0 files errored
+  Upstream totals match the recorded baseline. No fresh mongod run or verbose
+  failing-case-list comparison is claimed. The specification runner's zero exit
+  status is not its compatibility result; counts above are the evidence.
+  node --check tests/e2e/generation-crash.js;
+    zig build fmt; git diff --check                pass
+  New Zig/JS source lines <=100 columns and new functions <=70 lines.
+
+Limits and next required work:
+  These are storage/member owner APIs. No production transfer coordinator or peer
+  command invokes them yet. New-member pre-pointer crashes remain uninitialized
+  and do not adopt orphan candidates; retry/resume and safe cleanup of those
+  candidates are still required. No automatic orphan deletion is implemented.
+  Still owed: authenticated bounded sessions and async validation/status polling;
+  source image/tail leases, cleanup, interrupted/leader-changing transfer and
+  wiped/behind-window catch-up under writes; automatic thresholds/backpressure
+  and public configuration; representation comparison, tens-of-GB live/tail/temp
+  space and creation/recovery/resync measurements, foreground throughput/latency,
+  scorecard and benchmark gates. Tail copying still holds the publication lock;
+  measure and move a protected prefix off-lock if needed. Normal operation still
+  retains genesis history unless compaction is explicitly test-triggered.
+  A durable stream window remains separate; unavailable history still owes 286.
+  The full snapshot-based journal objective remains open.

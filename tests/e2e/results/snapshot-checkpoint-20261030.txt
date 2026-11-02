@@ -1,0 +1,114 @@
+Snapshot journal: native member WAL maintenance and restart fixes
+Date: 2026-10-30
+HEAD: acc382b; snapshot implementation remains uncommitted in the worktree
+
+Final rebuilt ReleaseFast server SHA-256:
+  6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b
+Separate ReleaseSafe server SHA-256:
+  7f49da64c9bc63591b8e2ce364ddf712fb662cf0e36370494da4bf1452c27e38
+  /tmp/mfdb-snapshot-checkpoint-safe-20261030/bin/multiforadb
+The Safe build used its own installation prefix; the default server remains Fast.
+
+Implementation:
+  Node.start launches checkpoint_main through Group.concurrent on every member.
+  Independently of TTL or role, it borrows the Engine, defers stopping/rollback,
+  checks retained sealed WAL bytes under log_lock, claims the checkpoint flag and
+  uses the existing gated Engine checkpoint protocol. Failed I/O rearms the flag
+  with bounded retry delays. Voter and replication-journal authority are unchanged.
+
+  The first live gates diagnosed two failures recorded in
+  replication-progress-review-20261030.txt:
+  - A leader marked a transaction committed without retaining its local canonical
+    commit reply. Checkpoints refused InvalidCommitReply, retaining ~172 MB of WAL
+    after 160 MiB of resolved update payload. Followers restored complete history.
+    The leader now reserves reply room before applying writes, with gate cleanup
+    already armed. It publishes the owned reply and committed state under the
+    session mutex before releasing the cluster gate; that step cannot allocate.
+  - A snapshot base could advance beyond the last native checkpoint while the
+    native WAL was below its threshold. Restart safely rebuilt a nonempty old
+    materialization (SnapshotTargetNotEmpty), changing its Engine generation.
+    Successful local prefix retirement now requests a native checkpoint regardless
+    of WAL size. This remains asynchronous: a crash before maintenance can still
+    rebuild from the committed image and tail. A native checkpoint never certifies B.
+
+  Eligibility now uses end_pos minus header_bytes, including replayed bytes. The
+  since-open log_bytes counter starts at zero and missed old retained WAL. The
+  strengthened I/O test explicitly clears that counter; the old calculation gives
+  TestExpectedError (expected NoSpaceLeft, found void), and the corrected one passes.
+
+Invariant evidence:
+  Six deliberate mutations all produce runtime REDs, then restore source/server:
+    actual-byte recheck removed                 focused TestExpectedError
+    failed-I/O rearm removed                    focused TestUnexpectedResult
+    post-retirement checkpoint request removed  focused TestUnexpectedResult
+    committed reply state left open             focused TestExpectedEqual
+    checkpoint worker launch removed            live 29 pass / 3 fail;
+                                                both follower WAL bounds fail
+    leader's local commit-reply publish removed live 31 pass / 1 fail;
+                                                primary InvalidCommitReply
+  Focused mutations each select and execute exactly one test. Build failures,
+  empty selections and timeouts do not count as REDs. Transcript:
+    /tmp/mfdb-snapshot-checkpoint-mutations.log
+  The additional recovered-WAL counter regression above was reproduced before its
+  fix, then the strengthened focused test passed on the final source.
+
+Final observed verification on restored source:
+  zig build fmt; zig build                         exit 0
+  zig build test --summary all                      557 pass / 1 skip (558 total)
+  zig build test -Doptimize=safe --summary all        557 pass / 1 skip (558 total)
+    Both: 11/11 build steps succeeded, format check, CAPI SMOKE OK.
+  zig build repl-generation-probe                   exit 0
+  node tests/e2e/cluster-checkpoint.js               32 pass / 0 fail
+  same gate --binary <separate Safe server>          32 pass / 0 fail
+  node tests/e2e/cluster.js                          81 pass / 0 fail
+  node tests/e2e/cluster-snapshot.js                 60 pass / 0 fail
+  node tests/e2e/cluster-snapshot-transfer.js         60 pass / 0 fail
+  node tests/e2e/cluster-snapshot-retention.js        54 pass / 0 fail
+  node tests/e2e/generation-crash.js                 32 pass / 0 fail
+  node tests/e2e/e2e6.js                             72/72; E2E6_OK
+  owned crash-a; SIGKILL; restart; crash-b           1/1 and 3/3; E2E2_OK
+  node tests/e2e/limits.js                           65/65; LIMITS_OK
+  upstream retryable writes, three members,
+    --no-csot                                      109 pass / 1 fail / 32 skip;
+                                                    35/35 files, 0 errored
+  upstream transactions, three members              132 pass / 15 fail / 111 skip;
+                                                    44/44 files, 0 errored
+  Counts match the recorded baseline. No new mongod or verbose failing-case-list
+  comparison is claimed; the spec runner's exit 0 is not its score.
+  node --check checkpoint gate; git diff --check    pass
+  CI YAML parses (16 steps); snapshot job includes the new checkpoint gate.
+  No hosted CI run, commit or publication is claimed.
+
+Final Fast small-fixture measurements:
+  128 live rows, incompressible 16 KiB pads; 80 majority update rounds.
+  Resolved update payload: 167,772,160 bytes.
+  Settled native WAL:      80 / 80 / 80 bytes.
+  Settled repl journal:   96 / 96 / 96 bytes.
+  Settled native data:    84,934,656 / 153,022,464 / 153,022,464 apparent bytes.
+  Native data allocated:  76,546,048 / 141,557,760 / 141,557,760 bytes.
+  Settled image bytes:    2,130,404 per member; temporary bytes 0 per member.
+  Total file allocation:  78,696,448 / 143,708,160 / 143,708,160 bytes.
+  Sampled per-member peak allocation: 327,720,960 / 393,056,256 / 399,097,856.
+  All three Engine generations, data/indexes, retry and committed-transaction
+  replies, credentials and root grant survive the gate's restarts.
+  The Safe gate also settles every native WAL at 80 bytes and preserves generations.
+  Concurrent correctness tests/compilers ran during these gates; their timings are
+  not controlled performance comparisons. Peaks are sampled and not simultaneous.
+
+  The automatic-retention gate acknowledges 304,087,040 update payload bytes:
+  peak journal 68,076,128; per-member apparent/allocated peaks 294,179,930 /
+  279,203,840 bytes; image names/storage directories 1 / 1; bases 8 / 2 / 10.
+  Backpressure retries: 206. This is correctness/space evidence for its small
+  workload, not a throughput result or a whole-member 1.3x space bound.
+
+Remaining full-objective work:
+  The native WAL gaps found by the live gate are fixed. Whole-member sustained
+  space, native materialization/MVCC and pinned/deleted inode accounting still
+  need large measurements. Compare committed COW pinning versus immutable images
+  on one harness; measure tens-of-GB creation/recovery/rollback/resync, temporary
+  disk and foreground latency/throughput. Tail copy still holds the publication
+  gate; measure its pause and prepare a protected prefix off-lock if needed.
+  Refresh compatibility scorecard and benchmark-parity evidence. These results do
+  not close the full snapshot objective. Process SIGKILL is not simulated power
+  loss. Durable change-stream history remains separate; unavailable tokens answer
+  286 and unavailable exact retry replies still require incomplete-history 217.

@@ -1491,6 +1491,29 @@ pub const Pager = struct {
         try self.free_pending.append(self.gpa, .{ .first = first, .pages = pages });
     }
 
+    /// Only the disposable Engine owner may use this: no durable root has ever
+    /// referenced these pages. Ordinary publication keeps its two-generation delay.
+    pub fn recycle_disposable(self: *Pager, force: bool) !bool {
+        self.alloc_lock.lockUncancelable(self.io);
+        defer self.alloc_lock.unlock(self.io);
+        if (self.generation != 0 or self.loaded.generation != 0 or self.loaded.seq != 0 or
+            self.stable_pages != 0 or self.free_hold.items.len != 0)
+        {
+            return error.PublishedPager;
+        }
+        var pages: u64 = 0;
+        for (self.free_pending.items) |extent| pages += extent.pages;
+        // Amortize free-list sorting rather than sorting all earlier holes for
+        // every small outcome. This does not bound fragmented live slab space.
+        const minimum_pages = 32 * 1024 * 1024 / page_size;
+        if (pages == 0 or (!force and pages < minimum_pages)) return false;
+        try self.free_ready.ensureUnusedCapacity(self.gpa, self.free_pending.items.len);
+        self.free_ready.appendSliceAssumeCapacity(self.free_pending.items);
+        self.free_pending.clearRetainingCapacity();
+        self.coalesce_free_ready();
+        return true;
+    }
+
     /// Whether any page of `[first, first+pages)` has been handed to the free
     /// list. A consumer that still claims one is claiming a page the pager is
     /// about to give to somebody else, and the symptom is a document quietly
@@ -2810,4 +2833,71 @@ test "a created file is identifiable before it has ever been synced" {
         .reserve_bytes = 64 << 20,
     });
     try testing.expect(!tp.pg().fresh);
+}
+
+test "disposable reuse promotes and reuses pages without a publication" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try TmpPager.init(threaded.io(), 64 << 20);
+    defer env.deinit();
+    const pager = env.pg();
+    const victim = try pager.alloc_pages(4);
+    try testing.expectEqual(victim + 4, try pager.alloc_pages(4));
+    try pager.free_pages(victim, 4);
+    try pager.free_pages(victim + 4, 4);
+    try testing.expect(!try pager.recycle_disposable(false));
+    try testing.expectEqual(@as(u32, 0), pager.free_ready_pages());
+    try testing.expect(try pager.recycle_disposable(true));
+    try testing.expectEqual(@as(u32, 8), pager.free_ready_pages());
+    try testing.expectEqual(victim, try pager.alloc_pages(8));
+    @memset(pager.page_mut(victim), 0x73);
+    try testing.expectEqual(@as(u8, 0x73), pager.page(victim)[0]);
+    try testing.expectEqual(@as(u64, 0), pager.loaded.generation);
+    try testing.expectEqual(@as(u64, 0), pager.loaded.seq);
+    try testing.expectEqual(@as(u64, 0), pager.generation);
+}
+
+test "disposable reuse refuses a published root before changing either free list" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try TmpPager.init(threaded.io(), 64 << 20);
+    defer env.deinit();
+    const pager = env.pg();
+    const victim = try pager.alloc_pages(2);
+    @memset(pager.page_mut(victim), 0x54);
+    try pager.publish(.{ .seq = 7 });
+    try pager.free_pages(victim, 2);
+    const pending = pager.free_pending.items.len;
+    for ([_]bool{ false, true }) |force| {
+        try testing.expectError(error.PublishedPager, pager.recycle_disposable(force));
+        try testing.expectEqual(@as(u32, 0), pager.free_ready_pages());
+        try testing.expectEqual(pending, pager.free_pending.items.len);
+        try testing.expectEqual(@as(u8, 0x54), pager.page(victim)[0]);
+    }
+    try pager.publish(.{ .seq = 8 });
+    try testing.expectEqual(@as(u32, 0), pager.free_ready_pages());
+    try pager.publish(.{ .seq = 9 });
+    try testing.expect(pager.free_ready_pages() >= 2);
+}
+
+test "disposable reuse leaves queues intact when free-list reservation fails" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try TmpPager.init(threaded.io(), 64 << 20);
+    defer env.deinit();
+    const pager = env.pg();
+    const victim = try pager.alloc_pages(8);
+    try pager.free_pages(victim, 8);
+    const allocator = pager.gpa;
+    defer pager.gpa = allocator;
+    var failing = testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    pager.gpa = failing.allocator();
+    try testing.expectError(error.OutOfMemory, pager.recycle_disposable(true));
+    try testing.expectEqual(@as(usize, 1), pager.free_pending.items.len);
+    try testing.expectEqual(@as(u32, 0), pager.free_ready_pages());
+    try testing.expectEqual(victim, pager.free_pending.items[0].first);
+    try testing.expectEqual(@as(u32, 8), pager.free_pending.items[0].pages);
+    pager.gpa = allocator;
+    try testing.expect(try pager.recycle_disposable(true));
+    try testing.expectEqual(victim, try pager.alloc_pages(8));
 }

@@ -4,8 +4,11 @@ const bson = @import("bson.zig");
 const materialization = @import("materialization.zig");
 const ledger_mod = @import("repl_ledger.zig");
 const fixture = @import("repl_recovery_fixture.zig");
+const session = @import("session.zig");
 const outcome = @import("repl_outcome.zig");
 const redo = @import("repl_redo.zig");
+const repl_sessions = @import("repl_sessions.zig");
+const recovery = @import("repl_recovery.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
 const identity: materialization.Identity = .{
@@ -100,6 +103,342 @@ fn append_batch(env: *Fixture, index: u64, input: outcome.Batch) !void {
     const bytes = try outcome.encode(&output, &scratch, input);
     try env.ledger.append(.{ .index = index, .term = 2 }, input.kind, bytes);
     try env.ledger.sync();
+}
+
+fn append_retry(env: *Fixture, index: u64, id: u8, txn: i64, time_ms: i64) !void {
+    try append_batch(env, index, .{
+        .cluster_time = index,
+        .wall_ms = time_ms,
+        .operations = &.{},
+        .history = .{
+            .mode = .retry,
+            .session_id = @splat(id),
+            .txn_number = txn,
+            .last_use_ms = time_ms,
+        },
+        .statements = &.{.{ .stmt_id = 0, .outcome = .{ .n = 1, .doc = fixture.post8 } }},
+    });
+}
+
+fn append_session_update(
+    env: *Fixture,
+    index: u64,
+    mode: repl_sessions.Mode,
+    time_ms: i64,
+    ids: []const session.Id,
+) !void {
+    var buffer: [4096]u8 = undefined;
+    const bytes = try repl_sessions.encode(&buffer, .{
+        .mode = mode,
+        .cluster_time = 0,
+        .wall_ms = time_ms,
+        .ids = ids,
+    });
+    try env.ledger.append(.{ .index = index, .term = 2 }, .outcome, bytes);
+    try env.ledger.sync();
+}
+
+const JournalReads = struct {
+    io: std.Io,
+    calls: u32 = 0,
+
+    fn read(
+        userdata: ?*anyopaque,
+        file: std.Io.File,
+        data: []const []u8,
+        offset: u64,
+    ) std.Io.File.ReadPositionalError!usize {
+        const self: *JournalReads = @ptrCast(@alignCast(userdata.?));
+        self.calls += 1;
+        return self.io.vtable.fileReadPositional(self.io.userdata, file, data, offset);
+    }
+};
+
+test "redo recovery: sequential suffix bounds journal reads across a checkpoint" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    for (1..5) |index| try fixture.append(&env.ledger, index, 2);
+    {
+        var engine = try env.open();
+        defer engine.deinit();
+        try engine.checkpoint();
+    }
+    for (5..133) |index| {
+        try env.ledger.append(.{ .index = index, .term = 2 }, .noop, "barrier");
+    }
+    try env.ledger.sync();
+    const io = env.ledger.journal.io;
+    var reads: JournalReads = .{ .io = io };
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = JournalReads.read;
+    env.ledger.journal.io = .{ .userdata = &reads, .vtable = &vtable };
+    defer env.ledger.journal.io = io;
+    var engine = try env.open();
+    defer engine.deinit();
+    try testing.expectEqual(@as(u64, 132), engine.applied.position.index);
+    try expect_image(&engine, "a", fixture.post100);
+    try expect_image(&engine, "b", fixture.post7);
+    const retry = engine.sessions.map.get(fixture.retry_id).?;
+    try testing.expectEqualSlices(u8, fixture.post8, retry.at(0).outcome.doc);
+    try testing.expect(reads.calls <= 3 * 128 + 100);
+}
+
+fn append_retained_statement(
+    env: *Fixture,
+    index: u64,
+    txn: i64,
+    time_ms: i64,
+    stmt_id: i32,
+) !void {
+    try append_batch(env, index, .{
+        .cluster_time = index,
+        .wall_ms = time_ms,
+        .operations = &.{},
+        .explicit_retirement = true,
+        .history = .{
+            .mode = .retry,
+            .session_id = @splat(10),
+            .txn_number = txn,
+            .last_use_ms = time_ms,
+        },
+        .statements = &.{.{ .stmt_id = stmt_id, .outcome = .{ .n = 1, .doc = fixture.post8 } }},
+    });
+}
+
+test "session metadata epochs preserve old replies even without an intervening touch" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    try append_retained_statement(&env, 1, 7, 1, 0);
+    try append_retained_statement(&env, 2, 7, session.default_idle_timeout_ms + 2, 1);
+    for (0..3) |iteration| {
+        var engine = try env.open();
+        defer engine.deinit();
+        const row = engine.sessions.map.get(@splat(10)).?;
+        try testing.expectEqual(@as(usize, 2), row.count());
+        try testing.expectEqual(@as(i32, 0), row.at(0).stmt_id);
+        try testing.expectEqual(@as(i32, 1), row.at(1).stmt_id);
+        if (iteration == 1) try engine.checkpoint();
+    }
+}
+
+test "session metadata epochs refuse a lower floor without explicit retirement" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    try append_retained_statement(&env, 1, 7, 1, 0);
+    try append_retained_statement(&env, 2, 0, session.default_idle_timeout_ms + 2, 0);
+    try expect_error(error.StaleReplicationHistory, env.open());
+}
+
+test "session metadata dispatch cannot be mistaken for an empty prepared document outcome" {
+    var buffer: [4096]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
+    for ([_]repl_sessions.Mode{ .touch, .retire }) |mode| {
+        const bytes = try repl_sessions.encode(&buffer, .{
+            .mode = mode,
+            .cluster_time = 7,
+            .wall_ms = 8,
+            .ids = &.{@splat(10)},
+        });
+        const view = try outcome.open(.outcome, bytes, &scratch);
+        try testing.expectEqual(mode, view.session_update.?.mode);
+        try testing.expectEqual(@as(u64, 7), view.cluster_time);
+        try testing.expect(view.history == null);
+        var operations = view.operations();
+        var statements = view.statements();
+        try testing.expect((try operations.next()) == null);
+        try testing.expect((try statements.next()) == null);
+        try testing.expect(!try @import("repl_prepare.zig").supports(view));
+    }
+}
+
+test "session metadata: explicit retirement bounds recovery and survives checkpoints" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    try append_retry(&env, 1, 10, 7, 1);
+    try append_retry(&env, 2, 11, 8, 1);
+    try append_session_update(&env, 3, .retire, 2, &.{@splat(10)});
+    try append_retry(&env, 4, 12, 9, 2);
+    for (0..3) |iteration| {
+        var engine = try db.Engine.open_recovery_options(
+            gpa,
+            env.io,
+            env.path,
+            identity,
+            &env.ledger,
+            .{ .session_capacity = 2 },
+        );
+        defer engine.deinit();
+        try testing.expect(!engine.sessions.map.contains(@splat(10)));
+        try testing.expectEqual(@as(u32, 2), engine.sessions.live(env.io));
+        for ([_]u8{ 11, 12 }) |id| {
+            const row = engine.sessions.map.get(@splat(id)).?;
+            try testing.expectEqualSlices(u8, fixture.post8, row.at(0).outcome.doc);
+        }
+        if (iteration == 1) try engine.checkpoint();
+    }
+}
+
+test "session metadata: leases retain exact replies without inventing session intent" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    const timeout = session.default_idle_timeout_ms;
+    try append_retry(&env, 1, 10, 7, 1);
+    try append_session_update(&env, 2, .touch, timeout, &.{ @splat(10), @splat(99) });
+    try append_session_update(&env, 3, .touch, timeout - 1, &.{@splat(10)});
+    {
+        var engine = try env.open();
+        defer engine.deinit();
+        try testing.expect(!engine.sessions.map.contains(@splat(99)));
+        try testing.expectEqual(timeout, engine.sessions.map.get(@splat(10)).?.last_use_ms);
+    }
+    try append_batch(&env, 4, .{
+        .cluster_time = 4,
+        .wall_ms = timeout + 1,
+        .operations = &.{},
+        .history = .{
+            .mode = .retry,
+            .session_id = @splat(10),
+            .txn_number = 7,
+            .last_use_ms = timeout + 1,
+        },
+        .statements = &.{.{ .stmt_id = 1, .outcome = .{ .n = 1, .doc = fixture.post100 } }},
+    });
+    var engine = try env.open();
+    defer engine.deinit();
+    const row = engine.sessions.map.get(@splat(10)).?;
+    try testing.expectEqual(@as(u32, 1), engine.sessions.live(env.io));
+    try testing.expectEqual(@as(usize, 2), row.count());
+    try testing.expectEqual(@as(i64, 7), row.txn_number);
+    try testing.expectEqualSlices(u8, fixture.post8, row.at(0).outcome.doc);
+    try testing.expectEqualSlices(u8, fixture.post100, row.at(1).outcome.doc);
+}
+
+test "session metadata: retirement validates every owner before redo or deletion" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    try append_retry(&env, 1, 10, 7, 1);
+    try append_retry(&env, 2, 11, 8, 1);
+    var engine = try env.open();
+    defer engine.deinit();
+    const held = try engine.sessions.checkout(env.io, @splat(11), 8, 1);
+    var checked_out = true;
+    defer if (checked_out) engine.sessions.checkin(env.io, held, 1);
+    try append_session_update(&env, 3, .retire, 2, &.{ @splat(10), @splat(11) });
+    var context = try recovery.Context.init(gpa, &env.ledger, identity, .{});
+    defer context.deinit(gpa);
+    const anchor = try env.ledger.journal.anchor(3);
+    const entry = try env.ledger.journal.read(3);
+    const before_seq = engine.seq;
+    const before_wal = engine.log.end_pos;
+    try testing.expectError(error.SessionBusy, context.redo_entry(
+        &engine,
+        anchor,
+        entry.kind,
+        entry.payload,
+    ));
+    try testing.expect(engine.sessions.map.contains(@splat(10)));
+    try testing.expectEqual(before_seq, engine.seq);
+    try testing.expectEqual(before_wal, engine.log.end_pos);
+    try testing.expect(!engine.replication_fenced);
+    engine.sessions.checkin(env.io, held, 1);
+    checked_out = false;
+    try context.redo_entry(&engine, anchor, entry.kind, entry.payload);
+    try testing.expectEqual(@as(u32, 0), engine.sessions.live(env.io));
+    try testing.expectEqualDeep(anchor, engine.applied);
+}
+
+fn session_sync_failure(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    try file.sync(threaded.io());
+    return error.NoSpaceLeft;
+}
+
+test "session metadata: uncertain native fsync never publishes retirement" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = try Fixture.init(io);
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    try append_retry(&env, 1, 10, 7, 1);
+    {
+        var engine = try env.open();
+        defer engine.deinit();
+        try append_session_update(&env, 2, .retire, 2, &.{@splat(10)});
+        var context = try recovery.Context.init(gpa, &env.ledger, identity, .{});
+        defer context.deinit(gpa);
+        const anchor = try env.ledger.journal.anchor(2);
+        const entry = try env.ledger.journal.read(2);
+        var vtable = io.vtable.*;
+        vtable.fileSync = session_sync_failure;
+        engine.io = .{ .userdata = io.userdata, .vtable = &vtable };
+        engine.log.io = engine.io;
+        defer {
+            engine.io = io;
+            engine.log.io = io;
+        }
+        try testing.expectError(error.NoSpaceLeft, context.redo_entry(
+            &engine,
+            anchor,
+            entry.kind,
+            entry.payload,
+        ));
+        try testing.expect(engine.replication_fenced);
+        try testing.expect(engine.sessions.map.contains(@splat(10)));
+        try testing.expectEqual(@as(u64, 1), engine.applied.position.index);
+    }
+    var recovered = try env.open();
+    defer recovered.deinit();
+    try testing.expectEqual(@as(u32, 0), recovered.sessions.live(io));
+    try testing.expectEqual(@as(u64, 2), recovered.applied.position.index);
+}
+
+test "redo recovery: session expiry permits a lower transaction number after idle timeout" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    try append_retry(&env, 1, 10, 99, 1);
+    try append_retry(&env, 2, 10, 0, session.default_idle_timeout_ms + 1);
+    for (0..3) |iteration| {
+        var engine = try env.open();
+        defer engine.deinit();
+        const row = engine.sessions.map.get(@splat(10)).?;
+        try testing.expectEqual(@as(i64, 0), row.txn_number);
+        try testing.expectEqualSlices(u8, fixture.post8, row.at(0).outcome.doc);
+        if (iteration == 1) try engine.checkpoint();
+    }
+}
+
+test "redo recovery: session expiry: unexpired transaction floors survive backwards wall time" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Fixture.init(threaded.io());
+    defer env.deinit();
+    try env.ledger.save_term_vote(2, @splat(1));
+    const timeout = session.default_idle_timeout_ms;
+    try append_retry(&env, 1, 10, 99, timeout + 1);
+    try append_retry(&env, 2, 10, 0, timeout);
+    try expect_error(error.StaleReplicationHistory, env.open());
 }
 
 fn credential(allocator: std.mem.Allocator, stored: []const u8) ![]const u8 {

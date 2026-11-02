@@ -1,0 +1,117 @@
+Snapshot builder: read the protected journal prefix without a scratch copy
+Date: 2026-10-31 (Europe/Moscow)
+HEAD: acc382b; snapshot work remains uncommitted
+
+Problem and change:
+  The failed older-binary 20 GiB job's preserved inventory includes a 21.6 GB
+  copied builder journal, in addition to its pinned source, native scratch WAL,
+  native scratch data and portable output. Source.capture already opens an
+  independent read-only descriptor under the ledger lock and captures the exact
+  protected committed C and end offset. Appends and branch repair cannot modify
+  that prefix; a pathname switch leaves the captured inode pinned.
+
+  Journal.open_prefix now derives a read-only view from that captured handle.
+  It validates header/base, every frame, the term ceiling and exact final anchor.
+  All reads stay inside the captured prefix, including partial-frame refusals.
+  It does not repair/truncate, sync or close the borrowed source descriptor.
+  Mutation APIs refuse ReadOnlyJournal before IO; ledger voter changes refuse
+  before altering state. Sparse boundaries are allocated from captured bytes.
+
+  Source.build uses this view throughout private Engine recovery and export.
+  Only its tiny captured voter copy is written into the scratch ledger. Its
+  existing private native WAL/data and the portable output remain. This does
+  not certify a live native checkpoint as committed C or implement persistent
+  COW pins. Pinned/deleted original inodes still count toward whole-member space.
+
+Focused evidence:
+  Four prefix Safe tests pass: corrupt/later suffix excluded; every interior
+  genesis cut and partial based headers stay within the read bound; wrong
+  anchor/term/current checksum refused; based prefix and borrowed ownership.
+    .zig-cache/snapshot-scale/prefix-view-focused-safe-20261031.log
+    (The final full gate additionally includes the partial-based-header checks.)
+  Builder focused Safe: 10/10, including one lib registration, seven existing
+  builder cases and two new IO/voter checks. Existing cases cover foreground
+  advancement, suffix replacement, source pathname replacement, pruned base
+  names, corruption, and private scratch/output ownership.
+    .zig-cache/snapshot-scale/prefix-view-builder-safe-20261031.log
+
+  Same-fixture copy/view A/B, using the same instrumented builder test and
+  temporarily reinstating the prior copy path:
+    Captured bytes:                   2,103,793 on both paths
+    Scratch journal creations:       copy 1; view 0
+    Scratch journal bytes written:   copy 2,103,793; view 0
+    Portable body checksum:          15168164950581634006 on both paths
+    Engine sequence:                 69 on both paths
+    One observed build time:         copy 383.6 ms; view 452.0 ms
+  This measures redundant journal IO removal, not a time improvement, large-scale
+  acceptance, benchmark parity or committed-COW versus portable representation.
+
+  Thirteen initial runtime invariant mutations fail, restored: scan past C;
+  header/payload read bounds; anchor/term validation; five mutation API guards;
+  borrowed descriptor ownership; voter preflight; reinstated journal copying.
+    .zig-cache/snapshot-scale/prefix-view-mutations-20261031.log
+  Follow-up runtime REDs cover the based-header bound and recheck voter preflight
+  with a direct durable-state witness (generation changed 2 -> 3 when broken).
+    .zig-cache/snapshot-scale/prefix-view-extra-mutations-20261031.log
+  Sources restored after every case. An initial header-bound mutation did not
+  compile (unused capture), was corrected, and is not counted as a runtime RED.
+    .zig-cache/snapshot-scale/prefix-view-mutations-initial-20261031.log
+
+Current server:
+  .zig-cache/snapshot-scale/prefix-view-build-20261031/bin/multiforadb
+  SHA-256 19fe9e9a7a430464ab24418af136b655cd16d8b233dad69c16d8630a0024cf3b
+  ReleaseFast isolated build and five crash probes built successfully.
+  Default zig-out/bin/multiforadb was not replaced.
+
+Completed current-source live gates:
+  Cluster 81/81; local snapshot 60/60; transfer 60/60; retention 54/54;
+  native checkpoint 32/32; lifecycle e2e6 72/72.
+  e2e2 concurrent 2/2; crash-a 1/1, owned server SIGKILL, crash-b 3/3.
+  Journal/prepared-apply crash 21/21; snapshot crash 7/7; generation crash 32/32.
+  Three-member upstream retryable writes 109 pass / 1 fail / 32 skip,
+    35/35 files, zero files errored.
+  Three-member upstream transactions 132 pass / 15 fail / 111 skip,
+    44/44 files, zero files errored.
+  Scores were inspected, not inferred from run.js exit zero. No new reference
+  mongod run, failing-case comparison, scorecard or benchmark-parity claim.
+  Logs: .zig-cache/snapshot-scale/prefix-view-{cluster,local,transfer,retention,
+    checkpoint,lifecycle,crash-pair,journal-crash,snapshot-crash,generation-crash,
+    upstream-retryable,upstream-transactions}-20261031.log
+
+  Full Fast and Safe: each 602 pass / 1 skip (603 total), format and C API
+  smoke pass.
+    .zig-cache/snapshot-scale/prefix-view-tests-fast-20261031.log
+    .zig-cache/snapshot-scale/prefix-view-tests-safe-20261031.log
+  Native-v3/v4 process upgrade repeat: 9 pass / 0 fail.
+    .zig-cache/snapshot-scale/prefix-view-upgrade-20261031.log
+
+  Three-member 128 MiB lifecycle: 82 pass / 0 fail, terminal exit zero.
+    Loaded BSON 134,254,542 bytes, two 50% churn rounds, both image rounds,
+    restart, losing-branch rollback, wiped-member image/tail resync and auth.
+    Peak allocated fixture 2,174,873,600 bytes; apparent 2,285,583,987 bytes;
+    peak aggregate native RSS 1,027,223,552 bytes. All 438 samples contain
+    zero builderJournal files/bytes on all members. Unlinked allocated peak zero
+    at this sampling interval; this does not prove no transient unlinked inode.
+    First per-member image creation 12.7 / 15.5 / 19.6 seconds;
+    post-churn 31.0 / 38.6 / 47.7 seconds. Reopen phase 2.458 seconds,
+    rollback phase 78.451 seconds, wiped resync phase 108.501 seconds.
+    First/post-churn snapshot counter maxima 1,104.6 / 1,610.7 ms; no recorded
+    foreground errors. Rollback/resync counter maxima 790.0 / 1,094.7 ms.
+    Compilers, other gates and the 4,097-ID probe overlap this small lifecycle;
+    costs are descriptive, not a clean performance or old/new comparison.
+    Report .zig-cache/snapshot-scale/prefix-view-128m-20261031.json
+    SHA-256 b893063fe949402965fed519310189991625f2fb39b52332a4cac62f9cd99573
+    .zig-cache/snapshot-scale/prefix-view-128m-20261031.log
+    The harness removed its own fixture after completing normally.
+  Current 4,097-ID lifetime repeat: PASS, all 1 selected tests passed, terminal
+    exit zero. Capacity stays 4,096; private recovery and native checkpoint
+    reopen retain the final exact reply at anchor 8,199. Forced local leadership
+    is this probe's scope; the real cluster gate is recorded separately above.
+    .zig-cache/snapshot-scale/prefix-view-default-capacity-20261031.log
+
+Still open:
+  Legacy over-capacity recovery/migration, distinct snapshot incomplete-history
+  217 and capture faults; prompt abort/full failure-log retention in the scale
+  harness; native scratch WAL/data and whole-member costs; complete current
+  20 GiB lifecycle; default/concurrent-job peaks; actual committed-COW/image A/B;
+  scorecard and benchmark parity. Goal acceptance remains open.

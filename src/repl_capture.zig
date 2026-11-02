@@ -27,6 +27,9 @@ pub const Capture = struct {
     /// Encoded-size estimate: operation headers plus every variable field.
     bytes: usize = 0,
     sink: Sink,
+    /// Members emitting durable leases/retirements retain epochs until one of
+    /// those decisions. Reset keeps this writer policy across command flushes.
+    explicit_retirement: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, sink: Sink) Capture {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa), .sink = sink };
@@ -125,6 +128,7 @@ pub const Capture = struct {
             .operations = self.operations.items,
             .history = self.history,
             .statements = self.statements.items,
+            .explicit_retirement = self.explicit_retirement,
         };
     }
 };

@@ -1,0 +1,129 @@
+Snapshot journal: live durable session epochs and identity provenance
+Date: 2026-10-31 (Europe/Moscow)
+HEAD: acc382b; snapshot work remains uncommitted
+
+Implemented:
+  Member Capture opts into version-two retained history, preserving the mode on
+  reset/mid-command flush. The leader journals idle retirement before ID reuse or
+  capacity admission; rows stay present through journal and native redo fsync.
+  A retry/transaction checkout waits for prior owners without holding the cluster
+  gate, then durably touches only existing canonical history. Unknown touches do
+  not create canonical rows/floors. Repeated commits wait for the lease's write
+  concern. Metadata uses preceding applied operation time rather than gossip.
+  Backward wall time cannot move a member's in-memory lease backwards.
+
+  Native framing reservations now take the Engine log lock. Preparation errors
+  precede journal advancement. Cancellation is deferred across journal/native
+  persistence and restored afterwards; normal shutdown cannot abandon the middle
+  of a retirement as though storage failed. Uncertain native sync still fences.
+  Follower metadata ownership/resource failures defer before redo instead of
+  rebuilding; expired former-primary transactions may be aborted before retry.
+  Batches fit the retained file's actual payload limit: 4,092 IDs at 64 KiB,
+  at most 4,096 at the normal limit. Capacity and budgets were not raised.
+
+Additional runtime failure found and fixed:
+  After real step_down, two local-only transaction intents filled a capacity-two
+  follower. Applying a new canonical ID deferred at TooManySessions; its monitor
+  could not remove those expired intents because all local reaping was disabled.
+  A focused test failed at runtime (expected two expired rows removed, found zero):
+    .zig-cache/snapshot-scale/session-live-local-intent-before-20261031.log
+
+  A sticky per-ID canonical_id marker now distinguishes these local-only intents
+  from epochs with journaled history. A higher memory-only transaction can empty
+  statements but does not clear the marker. Only never-journaled expired intents
+  retain local reaping, on every role; canonical IDs require ordered retirement.
+  Leader durable capture, private recovery, prepared publication and portable
+  history restoration set the marker. Busy/waiting/open owners remain protected.
+
+  Native member catalog v4 stores one strictly validated boolean per session.
+  The reader also accepts v3 and conservatively treats its rows as canonical.
+  Standalone catalogs v1/v2, pager major format and portable image layout remain
+  unchanged. This marker certifies an ID's provenance, not the current in-memory
+  floor or reply: working checkpoints still are not certified committed bases.
+  Older unproven/over-capacity history needs its own migration; no downgrade or
+  complete legacy migration is claimed by this native-reader compatibility.
+
+Verification completed before full v4 gates:
+  Live focused Safe tests: 14/14 (one lib registration, twelve new live/provenance
+    cases and the existing portable-base lease case with added provenance checks).
+    .zig-cache/snapshot-scale/session-live-provenance-focused-safe-20261031.log
+  Nine initial controller mutations, each one selected runtime failure, restored:
+    local sweep, eager checkout expiry, capture epoch mode, missing lease,
+    legacy expiry policy, ownership after redo, missing follower deferral,
+    waiter holding the gate, backward checkin lease.
+    .zig-cache/snapshot-scale/session-live-mutations-20261031.log
+  Further controller mutations: retirement absent from journal, envelope omitted
+    from frame sizing, ignoring a retained payload bound, missing cancellation
+    protection. All four runtime RED, restored; compiler errors/empty selections/
+    timeouts are not counted. The payload-bound negative reached real default
+    capacity before failing InvalidPayloadSize, not a compiler rejection.
+    session-live-retirement-journal-mutation-20261031.log
+    session-live-frame-mutations-20261031.log
+    session-live-cancellation-mutation-20261031.log
+  Eight v4 provenance mutations, each one selected runtime failure, restored:
+    forgotten sticky identity, omitted leader/prepared/portable publication,
+    lost native checkpoint flag, invalid boolean accepted, unsafe v3 assumption,
+    local deletion of canonical IDs.
+    .zig-cache/snapshot-scale/session-live-provenance-mutations-20261031.log
+  These are dated stages, not a claim that each older mutation was rerun against
+    every later source edit. The restored v4 focused run above covers the result.
+
+  Initial lifetime probe wrongly expected eager deletion before capacity despite
+    not running a monitor; expected one row, observed two. The assertion now
+    measures the actual admission contract: live rows never exceed 4,096, reach
+    that real limit, then the periodic path removes remaining idle rows.
+    Initial log: session-live-default-capacity-initial-20261031.log
+  Positive lifetime gate before v4: 4,097 IDs / capacity 4,096 / final anchor 8199;
+    private recovery and checkpoint reopen preserve the final exact reply.
+    .zig-cache/snapshot-scale/session-live-default-capacity-20261031.log
+  Final v4 repeat: PASS, 4,097 IDs / capacity 4,096 / final anchor 8199.
+    .zig-cache/snapshot-scale/session-live-default-capacity-v4-20261031.log
+  Default-capacity probe is now in CI's snapshot step; no hosted CI run is claimed.
+
+  Pre-provenance isolated server SHA-256:
+    bea2268b54f8b998deffc6cf595f70e7a11a0c423a7fb40e3c1b69f954eaf997
+  That server passes cluster 81, local snapshot 60, transfer 60 and retention 54;
+    upstream three-member retryable writes 109/1/32 (35/35 files, 0 errored),
+    transactions 132/15/111 (44/44 files, 0 errored). Actual scores were inspected,
+    not just run.js exit zero. No fresh mongod/failing-case-list comparison.
+  Those live gates predate native v4/provenance; only the cluster gate has been
+    refreshed for the final v4 source below.
+
+Final native-v4 verification completed:
+  Full Fast: 596 pass / 1 skip (597 total), format and C API lifecycle pass.
+    .zig-cache/snapshot-scale/session-live-tests-fast-20261031.log
+  Full Safe: 596 pass / 1 skip (597 total), format and C API lifecycle pass.
+    .zig-cache/snapshot-scale/session-live-tests-all-safe-20261031.log
+  Isolated ReleaseFast server build: 3/3 steps succeeded.
+    .zig-cache/snapshot-scale/session-live-v4-build-20261031/bin/multiforadb
+    SHA-256 720bf95eb783a8d20fa9d137471c386efc38acf4943fb82a2a0fa59b603da38b
+    .zig-cache/snapshot-scale/session-live-v4-build-20261031.log
+  Fresh real cluster: 81 pass / 0 fail, including crash/restart, rollback,
+    wiped resync, prepared-apply deferral, change streams and replicated auth.
+    .zig-cache/snapshot-scale/session-live-v4-cluster-20261031.log
+  Native v3 -> v4 process upgrade: 9 pass / 0 fail, using preserved old server
+    bea2268b54f8b998deffc6cf595f70e7a11a0c423a7fb40e3c1b69f954eaf997.
+    The old server writes a real v3 checkpoint; the new server retains its
+    Engine generation, exact retry result without executing again, and index.
+    Clean shutdown writes v4; a further --auth restart preserves credentials,
+    read access and Unauthorized (13) for a write by the read-only user.
+    .zig-cache/snapshot-scale/session-live-v4-upgrade-20261031.log
+  Upgrade negative control: deleting only the owned old checkpoint yields
+    8 pass / 1 fail, precisely the unchanged Engine-generation assertion.
+    Other data/auth assertions still pass through journal rebuild, proving why
+    checking those alone would not establish native catalog compatibility.
+    .zig-cache/snapshot-scale/session-live-v4-upgrade-negative-20261031.log
+  Upgrade harness initially used unsupported fsync and failed before upgrade.
+    It now uses the existing clean-shutdown checkpoint path; production source
+    was not changed for that harness correction. No downgrade is claimed.
+  Snapshot local/transfer/retention/checkpoint, dedicated crash/lifecycle and
+    upstream suites have not yet been refreshed for this final v4 source.
+
+Remaining objective:
+  No-retirement legacy replay/migration and distinct incomplete-history 217;
+  retry-capture allocation/partial-flush safety; full current-source regressions;
+  completed tens-of-GB lifecycle; whole-member/native/MVCC/pinned/temp bounds;
+  default automatic/concurrent-job costs; actual committed-COW/immutable-image A/B;
+  compatibility scorecard and benchmark parity. This is not full goal acceptance.
+  The new lease path covers claimed retry/transaction sessions; it is not a claim
+  that every unrelated refreshSessions/implicit-LSID compatibility gap was closed.

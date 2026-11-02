@@ -5,23 +5,79 @@ const materialization = @import("materialization.zig");
 const assert = @import("assert.zig").assert;
 
 pub const meta_name = "member.meta";
-const meta_temporary = "member.meta.multifora-tmp";
+pub const meta_temporary = "member.meta.multifora-tmp";
 pub const meta_len = 80;
+pub const generation_meta_len = 96;
+pub const storage_name_len = 34;
 const magic = "MFMEMB01";
 const version = 1;
+
+pub const Phase = enum { file_synced, renamed, durable };
+pub const Observer = struct {
+    context: *anyopaque,
+    observe: *const fn (*anyopaque, Phase) anyerror!void,
+};
 
 /// The member's cluster, its own identity and the Engine generation that is
 /// the current materialization of the journal. A rollback installs a new
 /// generation; nothing else changes this file.
-pub const Meta = materialization.Identity;
+pub const Meta = struct {
+    cluster: [16]u8,
+    member: [16]u8,
+    generation: [16]u8,
+    /// Null selects legacy root files. Independent of the Engine generation.
+    storage: ?[16]u8 = null,
+
+    pub fn engine_identity(self: *const Meta) materialization.Identity {
+        return .{ .cluster = self.cluster, .member = self.member, .generation = self.generation };
+    }
+
+    pub fn validate(self: *const Meta) !void {
+        try self.engine_identity().validate();
+        if (self.storage) |value| {
+            if (!materialization.uuid_valid(value)) return error.InvalidStorageGeneration;
+        }
+    }
+};
 
 pub fn encode(meta: Meta) [meta_len]u8 {
+    assert(meta.storage == null);
     var bytes: [meta_len]u8 = @splat(0);
     @memcpy(bytes[0..8], magic);
     std.mem.writeInt(u32, bytes[8..12], version, .little);
-    @memcpy(bytes[16..64], &meta.encode());
+    @memcpy(bytes[16..64], &meta.engine_identity().encode());
     std.mem.writeInt(u64, bytes[72..80], std.hash.XxHash3.hash(0, bytes[0..72]), .little);
     return bytes;
+}
+
+pub fn encode_generation(meta: *const Meta) [generation_meta_len]u8 {
+    var bytes: [generation_meta_len]u8 = @splat(0);
+    @memcpy(bytes[0..8], magic);
+    std.mem.writeInt(u32, bytes[8..12], 2, .little);
+    std.mem.writeInt(u32, bytes[12..16], generation_meta_len, .little);
+    @memcpy(bytes[16..64], &meta.engine_identity().encode());
+    @memcpy(bytes[64..80], &meta.storage.?);
+    std.mem.writeInt(u64, bytes[88..96], std.hash.XxHash3.hash(0, bytes[0..88]), .little);
+    return bytes;
+}
+
+pub fn decode_generation(bytes: *const [generation_meta_len]u8) !Meta {
+    if (!std.mem.eql(u8, bytes[0..8], magic) or
+        std.mem.readInt(u32, bytes[8..12], .little) != 2 or
+        std.mem.readInt(u32, bytes[12..16], .little) != generation_meta_len or
+        !std.mem.allEqual(u8, bytes[80..88], 0) or
+        std.mem.readInt(u64, bytes[88..96], .little) != std.hash.XxHash3.hash(0, bytes[0..88]))
+    {
+        return error.CorruptMemberMeta;
+    }
+    const value: Meta = .{
+        .cluster = bytes[16..32].*,
+        .member = bytes[32..48].*,
+        .generation = bytes[48..64].*,
+        .storage = bytes[64..80].*,
+    };
+    value.validate() catch return error.CorruptMemberMeta;
+    return value;
 }
 
 pub fn decode(bytes: *const [meta_len]u8) !Meta {
@@ -49,25 +105,70 @@ pub fn load(io: std.Io, dir: std.Io.Dir) !?Meta {
         else => return err,
     };
     defer file.close(io);
-    var bytes: [meta_len]u8 = undefined;
-    if ((try file.stat(io)).size != meta_len) return error.CorruptMemberMeta;
-    if (try file.readPositionalAll(io, &bytes, 0) != meta_len) return error.CorruptMemberMeta;
-    return try decode(&bytes);
+    const size = (try file.stat(io)).size;
+    if (size != meta_len and size != generation_meta_len) return error.CorruptMemberMeta;
+    var bytes: [generation_meta_len]u8 = undefined;
+    if (try file.readPositionalAll(io, bytes[0..@intCast(size)], 0) != size) {
+        return error.CorruptMemberMeta;
+    }
+    const value = if (size == meta_len)
+        try decode(bytes[0..meta_len])
+    else
+        try decode_generation(&bytes);
+    // Adopt a previously uncertain rename before this pointer can authorize
+    // serving or retirement of any unselected storage generation.
+    try file.sync(io);
+    try sync_dir(io, dir);
+    return value;
 }
 
 /// Temporary file, fsync, rename, directory fsync: a crash leaves the old
 /// identity or the new one, never neither.
 pub fn install(io: std.Io, dir: std.Io.Dir, meta: Meta) !void {
+    return install_observed(io, dir, &meta, null);
+}
+
+pub fn install_observed(
+    io: std.Io,
+    dir: std.Io.Dir,
+    meta: *const Meta,
+    observer: ?Observer,
+) !void {
     try meta.validate();
-    const bytes = encode(meta);
+    var bytes: [generation_meta_len]u8 = undefined;
+    const len: usize = if (meta.storage != null) generation_meta_len else meta_len;
+    if (meta.storage != null) {
+        bytes = encode_generation(meta);
+    } else @memcpy(bytes[0..meta_len], &encode(meta.*));
     {
         const file = try dir.createFile(io, meta_temporary, .{ .read = true });
         defer file.close(io);
-        try file.writePositionalAll(io, &bytes, 0);
+        try file.writePositionalAll(io, bytes[0..len], 0);
         try file.sync(io);
     }
+    if (observer) |value| try value.observe(value.context, .file_synced);
     try dir.rename(meta_temporary, dir, meta_name, io);
+    if (observer) |value| try value.observe(value.context, .renamed);
     try sync_dir(io, dir);
+    if (observer) |value| try value.observe(value.context, .durable);
+}
+
+pub fn storage_name(buffer: *[storage_name_len]u8, uuid: [16]u8) ![]const u8 {
+    if (!materialization.uuid_valid(uuid)) return error.InvalidStorageGeneration;
+    @memcpy(buffer[0..2], "g-");
+    @memcpy(buffer[2..], &std.fmt.bytesToHex(uuid, .lower));
+    return buffer;
+}
+
+/// Owned path. UUID encoding cannot introduce separators or traversal.
+pub fn storage_path(
+    gpa: std.mem.Allocator,
+    root: []const u8,
+    storage: ?[16]u8,
+) ![]u8 {
+    const uuid = storage orelse return gpa.dupe(u8, root);
+    var buffer: [storage_name_len]u8 = undefined;
+    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, try storage_name(&buffer, uuid) });
 }
 
 pub fn sync_dir(io: std.Io, dir: std.Io.Dir) !void {
@@ -154,6 +255,55 @@ test "member meta round-trips and refuses damage" {
     try testing.expectEqual(meta, try decode(&bytes));
     bytes[20] ^= 1;
     try testing.expectError(error.CorruptMemberMeta, decode(&bytes));
+}
+
+test "member generation metadata preserves the independent pointer and checks every byte" {
+    const value: Meta = .{
+        .cluster = @splat(1),
+        .member = @splat(2),
+        .generation = @splat(3),
+        .storage = @splat(4),
+    };
+    const bytes = encode_generation(&value);
+    try testing.expectEqualDeep(value, try decode_generation(&bytes));
+    for (0..bytes.len) |index| {
+        var damaged = bytes;
+        damaged[index] ^= 1;
+        try testing.expectError(error.CorruptMemberMeta, decode_generation(&damaged));
+    }
+    var invalid = bytes;
+    @memset(invalid[64..80], 0);
+    std.mem.writeInt(u64, invalid[88..96], std.hash.XxHash3.hash(0, invalid[0..88]), .little);
+    try testing.expectError(error.CorruptMemberMeta, decode_generation(&invalid));
+    var name: [storage_name_len]u8 = undefined;
+    try testing.expectEqualStrings("g-04040404040404040404040404040404", try storage_name(
+        &name,
+        value.storage.?,
+    ));
+}
+
+test "member metadata loads both formats and refuses every generation-file cut" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var value: Meta = .{ .cluster = @splat(1), .member = @splat(2), .generation = @splat(3) };
+    try install(io, tmp.dir, value);
+    try testing.expectEqualDeep(value, (try load(io, tmp.dir)).?);
+    value.storage = @splat(4);
+    try install(io, tmp.dir, value);
+    try testing.expectEqualDeep(value, (try load(io, tmp.dir)).?);
+    value.generation = @splat(5);
+    try install(io, tmp.dir, value);
+    try testing.expectEqualDeep(value, (try load(io, tmp.dir)).?);
+    const bytes = encode_generation(&value);
+    for (0..bytes.len) |len| {
+        const file = try tmp.dir.createFile(io, meta_name, .{});
+        try file.writePositionalAll(io, bytes[0..len], 0);
+        file.close(io);
+        try testing.expectError(error.CorruptMemberMeta, load(io, tmp.dir));
+    }
 }
 
 test "peer proofs bind role, set and both nonces" {

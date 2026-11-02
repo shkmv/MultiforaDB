@@ -1,0 +1,112 @@
+Snapshot journal: member recovery, live local compaction and crash gates
+Date: 2026-10-30
+Parent: acc382b; implementation remains uncommitted in the worktree
+
+Implemented:
+  repl_member_storage.zig: component inventory, snapshot-aware ledger opening,
+    config from a retired base, owned reader reuse, exact applied/committed times
+    from durable outcomes, and checksum-validated compacted-peer retry floors.
+  repl_snapshot_store.zig: open_with_archive retains the reader already checked
+    before tail repair; prune_published uses the exact prepared/installed base
+    instead of rescanning a multi-GB image while holding the write gate.
+  repl_node.zig: snapshot-aware startup and rebuild/rollback, safe missing-file
+    handling, startup resource cleanup, one serialized snapshot job and a
+    group-concurrent worker. Building and full image validation occur outside
+    foreground Engine locks. Publication checks that the live applier covers B,
+    preserves voter state, and fences/exits on uncertain publication.
+  The worker is requested only with mfSnapshotNow behind --enable-test-commands.
+    Three test-only pauses expose actual member publication boundaries.
+    Automatic thresholds/configuration are not enabled yet.
+  Append refusals advertise an exact base; retry floors require a matching local
+    anchor. Batches clamp to the local base instead of reading retired entry 1.
+  Startup never deletes a surviving journal/state to handle FileNotFound. Only
+    an identity-only directory without Engine files or other evidence may create
+    a missing ledger. A partial ledger or missing image fails closed.
+
+Bug exposed and fixed:
+  Nomination previously ran only after applier work. A writable primary could
+  continue committing client writes while its durable nominated C never caught
+  up; the live gate timed out waiting for C to cover its fixture tail.
+  Nomination now runs on the timer at the existing one-second cadence and
+  rechecks the captured index under ledger ownership before persisting it.
+  The live gate then passes, including after a burst with no final apply work.
+
+Focused gate:
+  zig test src/repl_member_storage_test.zig -O ReleaseSafe --test-filter 'snapshot member'
+    9 pass / 0 fail
+  Covers image config, catalog/UUIDs/data/history, exact times after checkpoint
+  gossip, missing materialization, losing-suffix rebuild, missing-image refusal
+  before any tail repair, either missing ledger component preserving its survivor,
+  identity-only initialization versus other artifacts, live publication excluding
+  memory-only session intent, exact peer boundaries and a live applier behind B.
+  Store focused gate remains 11/11, including prepared-handle pruning checks.
+
+Six invariant mutations, all runtime RED and restored before final gates:
+  restore config by reading retired entry 1:
+    JournalPositionMissing.
+  use the checkpoint/gossiped Engine clock as applied time:
+    expected 4 / found 1000.
+  bypass pre-repair image validation in member ledger opening:
+    journal's appended 'bad' tail was truncated before missing-image refusal;
+    exact byte comparison failed (360 expected / 357 found).
+  ignore surviving artifacts when recreating an identity-only ledger:
+    expected IncompleteReplicationLedger / startup succeeded.
+  permit retirement ahead of the live applied anchor:
+    expected SnapshotApplyBehind / publication succeeded.
+  ignore checksum while raising a compacted peer's retry floor:
+    expected CommittedAnchorMismatch / returned 6.
+
+Final observed gates from restored source:
+  zig build                                    exit 0; rebuilt server
+  zig build test --summary all                   11/11 steps succeeded;
+                                                511 pass / 1 skip, CAPI SMOKE OK
+  zig build test -Doptimize=safe --summary all     11/11 steps succeeded;
+                                                511 pass / 1 skip, CAPI SMOKE OK
+  node tests/e2e/cluster-snapshot.js              60 pass / 0 fail
+  node tests/e2e/cluster.js                       81 pass / 0 fail
+  node tests/e2e/e2e6.js                          72/72; E2E6_OK
+  owned-server e2e2 crash-a; SIGKILL; restart;
+    e2e2 crash-b                                1/1, 3/3; E2E2_OK
+  upstream retryable-writes, three members,
+    --no-csot                                   109 pass / 1 fail / 32 skip,
+                                                 35/35 files, 0 files errored
+  upstream transactions, three members            132 pass / 15 fail / 111 skip,
+                                                 44/44 files, 0 files errored
+  zig build fmt; git diff --check                 pass
+  Final scenario-helper refactor of cluster-snapshot.js:
+    rerun 60 pass / 0 fail; subsequent line wrapping passes node --check.
+  New member/storage and gate functions are <=70 lines, source lines <=100 columns.
+
+The new live gate proves:
+  Three compaction cycles on all three members while majority writes continue;
+  exact term/vote retention, protected base and one active archive pathname;
+  full-cluster restart without entry 1, catalog/index and retry/transaction
+  results; authentication and a separate --auth set preserving read grants and
+  write refusal; failover and catch-up of members still within retained history;
+  live rollback rebuilding the losing member from image plus the winning tail,
+  with majority reads and index listings agreeing on every member.
+  Real-member SIGKILL after archive_durable, journal_installed and journal_durable
+  preserves exact voter/commit bytes, selects the expected pathname generation,
+  recovers acknowledged documents and accepts a new majority write after restart.
+  The pre-directory-fsync rename is visible after process kill; this is not
+  simulated power-loss evidence. Earlier unit fsync faults cover error ordering.
+
+Disclosure:
+  The upstream totals match the recorded baseline; no new mongod run or verbose
+  failing-case-list comparison is claimed. The runner exits zero even with case
+  failures, so the observed counts are the compatibility evidence.
+  listCollections does not expose info.uuid here. The initial live gate assumed
+  that field and failed before compaction; it now checks the public catalog while
+  focused Engine/member cases assert the exact UUID. No UUID wire change made.
+
+Remaining full objective:
+  Authenticated bounded image transfer and a durable received-image installation
+  protocol, preserving existing votes and commits through interrupted switches;
+  wiped/behind-window resync with concurrent writes and leader changes; automatic
+  thresholds/backpressure, public configuration and transfer-aware retention;
+  representation comparison, tens-of-GB space/recovery/latency/throughput evidence,
+  scorecard and benchmark gates. The current publication still copies its tail
+  under the owner lock; measure and prepare a protected tail prefix off-lock if
+  needed. Normal members still retain all history unless explicitly test-triggered.
+  A durable change-stream window remains separate; missing history still owes 286.
+  This stage does not close the snapshot-based journal objective.

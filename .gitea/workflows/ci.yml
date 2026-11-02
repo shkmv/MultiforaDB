@@ -101,6 +101,26 @@ jobs:
           node tests/spec/authorization/run.js --security --replicaset
           node tests/spec/authorization/persistence.js
 
+      - name: Snapshot journal and replica-set recovery
+        timeout-minutes: 15
+        run: |
+          set -eu
+          zig test src/repl_session_lifetime_probe.zig -O ReleaseSafe \
+            --test-filter 'session lifetime:'
+          zig build repl-generation-probe
+          zig build repl-snapshot-probe
+          node tests/e2e/snapshot-crash.js
+          node tests/e2e/snapshot-metrics-test.js
+          node tests/e2e/snapshot-scale-test.js abort
+          node tests/e2e/snapshot-history-lease-test.js
+          node tests/e2e/generation-crash.js
+          node tests/e2e/cluster.js
+          node tests/e2e/cluster-heartbeat.js
+          node tests/e2e/cluster-snapshot.js
+          node tests/e2e/cluster-snapshot-transfer.js
+          node tests/e2e/cluster-snapshot-retention.js
+          node tests/e2e/cluster-checkpoint.js
+
       # The rest need a server on 27020, which is what the recipes in AGENTS.md
       # say too.
       - name: e2e (against a running server)

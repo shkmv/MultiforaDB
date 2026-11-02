@@ -1,0 +1,60 @@
+Private disposable page reuse: completed clean 2 GiB comparison
+Date: 2026-10-31; HEAD acc382b; worktree implementation remains uncommitted
+
+Original exec 2746 is terminal exit 0, 89 pass / 0 fail. Fixture removed.
+Start 2026-10-31T05:04:16.578Z; end 2026-10-31T05:36:10.351Z.
+Report .zig-cache/snapshot-scale/private-reuse-history-2g-20261031.json
+Report SHA-256 513687e2b6dc05272b199a2e0460075c4198580646b462238e6b8d608b94da68
+Binary SHA-256 0936511c28938fe829794ac5d54ecbfc551d3d532d42c606932ebb4c2368ce04
+Frozen launch sources and harness hashes remain in the preceding evidence.
+No heavy project compiler/gate overlapped this run. The queued packing verifier
+started only after the original harness process exited and this report completed.
+
+Same workload as completed contact baseline: three members, 2 GiB live BSON,
+64 KiB documents, batch64, 6 GiB journal, two 50% replacement rounds, 24 GiB
+reserve, 1,000/200-ms election/heartbeat and unchanged 500-ms append RPC timeout.
+Automatic retention disabled, one forced snapshot job at a time. This is not
+20 GiB acceptance or default/concurrent policy measurement.
+
+Load: 32,744 rows / 2,147,547,984 BSON bytes, 355.106 s.
+First snapshot builds: 87.243 / 78.093 / 86.730 s.
+First snapshot foreground: 646 completed, no errors, 2.539 ops/s;
+  p50 100.415 ms / p95 1,109.357 ms / maximum 17,917.745 ms.
+Both churn rounds: 32,744 replacements, 413.572 s.
+Post-churn builds: 123.442 / 127.130 / 127.262 s.
+Post-churn foreground: 954 completed, no errors;
+  p50 100.424 ms / p95 1,687.260 ms / maximum 21,270.108 ms.
+Native reopen: 24.257 s, all three Engine generation identities unchanged.
+Rollback/reconvergence: 151.681 s (phase 155.427 s).
+Wiped install/catchup: 234.699 s (phase 236.130 s). Receiver member 0 explicitly
+  promoted, with exact retry/commit history and n:1 verified on that member.
+Authenticated restart: 56.557 s; credentials/read grant retained, writes denied.
+History keeper: 31 renewals, zero errors, maximum gap 65,442 ms, below half of
+  the advertised 1,800,000-ms lease; stopped before authenticated restart.
+
+Sampled peaks (one-second observer; not continuous upper bounds):
+  allocated fixture files 28,709,277,696 B
+  apparent fixture files 29,330,611,256 B
+  aggregate RSS           8,826,462,208 B
+  open unlinked files     2,156,007,424 B
+The unlinked peak is one retired-image-sized inode during post-churn snapshots;
+it is included in the sampler's fixture allocation, not ignored as freed space.
+No cleanup timeout is reported. The harness retained the 24 GiB reserve.
+
+Preceding contact baseline (same harness/workload):
+  allocated peak 30,778,159,104 B -> 28,709,277,696 B (about 6.7% reduction).
+  post-churn private builder data-file maximum:
+    apparent 4,653,084,672 B -> 2,295,300,096 B
+    allocated current maximum 2,247,098,368 B.
+  post-churn write maximum 17,853.207 ms -> 21,270.108 ms.
+Snapshot durations/foreground cost have not improved in this pair. These are
+single measured runs, not statistical throughput parity. Native follower files
+remain larger than the primary; private reuse does not solve their layout.
+The fixed small A/B fixture proved identical image checksum/seq; do not claim
+identical large-run archive checksums, since foreground writes and anchors differ.
+
+This closes the pending private-reuse 2 GiB correctness/comparison observation.
+It does not close fragmentation/live native bounds, legacy history/capture/217,
+persistent-COW representation A/B, 20 GiB lifecycle, default/concurrent peaks,
+scorecard or benchmark evidence. The isolated follower-packing candidate remains
+under focused/mutation verification and is not adopted into production yet.

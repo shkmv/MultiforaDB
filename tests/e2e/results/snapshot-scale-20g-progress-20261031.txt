@@ -1,0 +1,119 @@
+20 GiB snapshot measurement: launch record, NOT a completed gate
+Date: 2026-10-31 (Europe/Moscow)
+
+Command:
+  node tests/e2e/cluster-snapshot-scale.js --size 20g --journal 48g \
+    --doc-size 64k --batch 64 --timeout-ms 3600000 \
+    --report .zig-cache/snapshot-scale/20g-20261031.json
+
+Report: .zig-cache/snapshot-scale/20g-20261031.json
+Native host harness PID: 1094925; /proc start ticks: 105148966
+Binary SHA-256:
+  6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b
+Harness SHA-256:
+  57c7443b3236c025d2b6da99a3def8ddfb71a6119ebf307f89e1afbd8ac03c7f
+Accounting helper SHA-256:
+  c53991c6f7687dbd522da8eb9ceadad0b70d8536b2f852ba388187afa8168d27
+
+The original exec process was polled and confirmed live after startup; do not
+restart merely because an observation times out or a report remains "running".
+Verify the original job handle or the PID/start identity in its process namespace.
+An in-sandbox PID probe returned ESRCH while the original exec continued emitting
+live progress; that probe is not evidence of termination.
+
+At the recorded observation the run was loading, had completed 47,808 rows, and
+the report's actual-loaded-byte total was not yet final. Its scope is three members,
+20 GiB requested live BSON, serial forced snapshot jobs, automatic scheduling
+disabled, a 24 GiB reserve and two 50% churn rounds. The driver and server are the
+same versions as the successful 2 GiB pilot. The current harness adds paired
+foreground baselines, Engine counters, observer timing and asynchronous report
+writes; its process/binary/harness hashes are captured in the JSON itself.
+
+No creation/restart/rollback/resync outcome or 20 GiB pass is claimed here. Inspect
+runStatus, failure, pass/fail counts, actual bsonBytes and every phase after the
+job terminates. A scope marker or report file alone does not prove completion.
+The full snapshot objective also still owes default automatic/concurrent-job
+space/cost, pinned-committed-COW comparison, compatibility scorecard and benchmark
+parity evidence. The measured pilot costs, including multi-second write pauses,
+remain in snapshot-scale-pilot-20261031.txt rather than being hidden by green checks.
+
+Later verified observation, same original job (2026-10-31 Moscow):
+  The load completes: 21,474,889,566 BSON bytes / 327,431 rows; 1,102.616 s.
+  All three initial count/sum/index/sampled-payload checks pass. The first paired
+  foreground baseline takes 10.005 s. Member 0 publishes base 5349 from genesis
+  in 817.883 s; the first snapshot round remains active at this observation.
+  No final lifecycle score or complete 20 GiB result is claimed.
+  Repeated elections are visible in member logs during this round. Focused Zig
+  compilers, the isolated history-fix build, an fsync-heavy diagnostic and unit
+  gates overlap it. Treat these timings as descriptive, not a clean comparison.
+  The original process and all child identities remain verified. The running
+  binary/harness/helper hashes above are unchanged; no scale job was restarted.
+  A separate session-history investigation is recorded in
+  snapshot-history-progress-20261031.txt. Its fix has fresh Fast/Safe unit gates,
+  but the scale process keeps the original binary. Different expired IDs still
+  exhaust private reconstruction's table at the real default capacity, and the
+  scale harness's fixed history-seed expectations need an idle-age audit.
+
+First snapshot round complete, same original process/binary:
+  Member 0: base 0 -> 5349; 817.883 s.
+  Member 1: base 0 -> 16143; 1,119.477 s.
+  Member 2: base 0 -> 28369; 1,442.645 s.
+  Whole round: 3,389.821 s; 35,165 completed counter writes / 0 recorded errors.
+  Foreground baseline: 223 completions / 0 errors in 10.004 s, 22.291 calls/s;
+    p50 23.065 ms, p95 36.642 ms, maximum 72.396 ms.
+  During snapshots: 10.380 calls/s; p50 40.357 ms, p95 260.378 ms,
+    maximum 103,187.268 ms (103.2 s). These are driver-call latencies; internal
+    driver retry attempts are not separately counted by this probe.
+  First-round sampled peak allocated fixture bytes: 258,549,948,416.
+  The largest synchronous observer call in that phase was 602.106 ms; the largest
+    gap between consecutive samples was 4,275 ms. These do not explain the entire
+    103-second call by observer blocking alone. They do not isolate a server cause.
+  Compilers, full unit tests and the fsync-heavy diagnostic overlap this round.
+    Treat paired costs as descriptive under contention, not a clean A/B or parity
+    result. Zero recorded errors does not establish acceptable foreground cost.
+  The job has entered its two 50% churn rounds. Later lifecycle phases and the
+    complete gate remain unaccepted until its original process terminates.
+
+Observation at 2026-10-31 02:57 Moscow, same original process/binary:
+  Both churn rounds complete: 327,430 replacement rows in 2,247.751 seconds.
+  The job is running post-churn snapshots; report failure remains null.
+  Sampled peak allocated fixture bytes so far: 280,477,736,960 across three members.
+  Post-churn foreground baseline: 180 completions / 0 errors in 10.042 seconds;
+    17.924 calls/s; p50 30.731 ms, p95 61.259 ms, maximum 271.404 ms.
+  Harness PID/start and all three child parent identities match. Server, harness
+    and helper SHA-256s match the launch record. Original exec session 6272 is live.
+  This partial observation does not accept post-churn snapshots, restart, rollback,
+    resync, authentication, the full lifecycle, or a current-source scale gate.
+
+TERMINAL RESULT -- same original exec session 6272, no restart:
+  Exited 1; runStatus failed; 23 pass / 1 fail.
+  Ended 2026-10-31T01:04:12.011Z (04:04:12 Moscow).
+  Failure: free-space guard, 25,591,353,344 < 25,769,803,776 bytes (24 GiB reserve).
+  Peak allocated fixture bytes: 355,710,803,968 across three members;
+    apparent 357,076,679,027; peak sampled native RSS 11,278,794,752.
+  Post-churn snapshots spent 4,881.297 seconds in that phase, with no completed
+    member creation recorded. This includes waiting after the guard stopped the
+    members; it is not a successful creation duration. All restart/rollback/
+    wiped-resync/authentication phases were unreached, not passing or skipped.
+  The original harness eventually recorded its failure and removed its own
+    fixture. No external termination, restart or reserve reduction was used.
+  The report is .zig-cache/snapshot-scale/20g-20261031.json, final SHA-256:
+    9d32972b95b63a87a7904a22b73b918e9c8541e9bba04747396a2bdf84cd01ac
+  A quiescent partial observation preserved before automatic cleanup:
+    snapshot-scale-20g-guard-observation-20261031.json
+  Its live harness / absent members / reserve breach observation is superseded
+    by the terminal result here; it was not itself a terminal report.
+  Member 0 held about 43.4 GB native data + 21.5 GB native WAL alongside its
+    ~43.4 GB builder data, ~21.5 GB builder WAL and ~21.6 GB copied builder journal,
+    in addition to its active journal/image. This identifies large file classes,
+    not an isolated explanation of the election/rebuild/connection-limit events.
+  Terminal log tails include repeated elections, Engine rollback reconstruction
+    and member 0 refusing connections at 1024. Full logs were in the disposable
+    fixture; the final gate output retained its last 30 lines per member.
+
+  The measured server remains 6b5e8ee6..., predating session-history recovery,
+    sequential traversal and live retirement/provenance changes. Compilers and
+    other gates overlapped. This is a failed descriptive scale run on that binary;
+    it is neither current-source acceptance nor a clean performance comparison.
+  A future run must address peak space, foreground disruption, history-seed age
+    and prompt bounded failure reporting before repeating the full lifecycle.

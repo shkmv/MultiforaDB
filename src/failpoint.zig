@@ -18,6 +18,15 @@ pub const Name = enum {
     onPrimaryTransactionalWrite,
     failGetMoreAfterCursorCheckout,
     mfPreparedApplyNoSpace,
+    mfReplPauseJournal,
+    mfReplPauseNomination,
+    mfSnapshotNow,
+    mfSnapshotPauseArchive,
+    mfSnapshotPauseJournalRename,
+    mfSnapshotPauseJournalDurable,
+    mfSnapshotPauseSend,
+    mfSnapshotPauseReceive,
+    mfSnapshotPauseReceiveRebuild,
 };
 const name_count = @typeInfo(Name).@"enum".field_names.len;
 

@@ -1,0 +1,234 @@
+{
+  "observedAt": "2026-10-31T00:39:05.146Z",
+  "kind": "partial-scale-observation",
+  "reportFile": ".zig-cache/snapshot-scale/20g-20261031.json",
+  "reportSha256AtObservation": "058239e6ee68891d7fded5c6b8dcc1b6ca75f54158c355184e5e6cb7330e0a77",
+  "runStatusAtObservation": "running",
+  "reportedFailureAtObservation": null,
+  "reportAgeSeconds": 522.7230480957031,
+  "harness": {
+    "pid": 1094925,
+    "startTicks": "105148966",
+    "identity": "matched",
+    "state": "S"
+  },
+  "freeBytes": 25531473920,
+  "reserveBytes": 25769803776,
+  "phase": {
+    "name": "post-churn snapshots",
+    "started": 1793403770452,
+    "creation": []
+  },
+  "reportedPeak": {
+    "bytes": 356887306728,
+    "allocated": 355336884224,
+    "unlinkedAllocated": 0,
+    "rss": 11278794752
+  },
+  "serverSha256": "6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b",
+  "harnessSha256": "57c7443b3236c025d2b6da99a3def8ddfb71a6119ebf307f89e1afbd8ac03c7f",
+  "metricsSha256": "c53991c6f7687dbd522da8eb9ceadad0b70d8536b2f852ba388187afa8168d27",
+  "members": [
+    {
+      "member": 0,
+      "originalPid": 1094933,
+      "alive": false,
+      "files": {
+        "base": "5349",
+        "generation": "41ca258458f84cc0b554c23c433f504e",
+        "classes": {
+          "serverLog": {
+            "bytes": 70354,
+            "allocated": 73728,
+            "files": 1
+          },
+          "nativeData": {
+            "bytes": 43613798400,
+            "allocated": 43376443392,
+            "files": 1
+          },
+          "nativeWal": {
+            "bytes": 21533378036,
+            "allocated": 21533380608,
+            "files": 1
+          },
+          "image": {
+            "bytes": 21534812777,
+            "allocated": 21534814208,
+            "files": 1
+          },
+          "metadata": {
+            "bytes": 208,
+            "allocated": 8192,
+            "files": 2
+          },
+          "journal": {
+            "bytes": 21567332769,
+            "allocated": 21567336448,
+            "files": 1
+          },
+          "builderOther": {
+            "bytes": 128,
+            "allocated": 4096,
+            "files": 1
+          },
+          "builderJournal": {
+            "bytes": 21566592092,
+            "allocated": 21566595072,
+            "files": 1
+          },
+          "builderData": {
+            "bytes": 43613798400,
+            "allocated": 43376443392,
+            "files": 1
+          },
+          "builderWal": {
+            "bytes": 21533282633,
+            "allocated": 21533286400,
+            "files": 1
+          }
+        },
+        "named": {
+          "bytes": 194963065797,
+          "allocated": 194488385536,
+          "files": 11
+        },
+        "namespaceBytes": 194963065797,
+        "unlinked": {
+          "bytes": 0,
+          "allocated": 0,
+          "files": 0
+        },
+        "total": {
+          "bytes": 194963065797,
+          "allocated": 194488385536,
+          "files": 11
+        },
+        "process": {
+          "running": false
+        }
+      }
+    },
+    {
+      "member": 1,
+      "originalPid": 1094953,
+      "alive": false,
+      "files": {
+        "base": "16143",
+        "generation": "37982b1167d440e89f694992c296137c",
+        "classes": {
+          "serverLog": {
+            "bytes": 9182,
+            "allocated": 12288,
+            "files": 1
+          },
+          "nativeData": {
+            "bytes": 43613798400,
+            "allocated": 43178262528,
+            "files": 1
+          },
+          "nativeWal": {
+            "bytes": 24063619,
+            "allocated": 24064000,
+            "files": 1
+          },
+          "image": {
+            "bytes": 21534812777,
+            "allocated": 21534814208,
+            "files": 1
+          },
+          "metadata": {
+            "bytes": 208,
+            "allocated": 8192,
+            "files": 2
+          },
+          "journal": {
+            "bytes": 21565667805,
+            "allocated": 21565669376,
+            "files": 1
+          }
+        },
+        "named": {
+          "bytes": 86738351991,
+          "allocated": 86302830592,
+          "files": 7
+        },
+        "namespaceBytes": 86738351991,
+        "unlinked": {
+          "bytes": 0,
+          "allocated": 0,
+          "files": 0
+        },
+        "total": {
+          "bytes": 86738351991,
+          "allocated": 86302830592,
+          "files": 7
+        },
+        "process": {
+          "running": false
+        }
+      }
+    },
+    {
+      "member": 2,
+      "originalPid": 1094963,
+      "alive": false,
+      "files": {
+        "base": "28369",
+        "generation": "5070432e0e2f4679abfeae0ea51b99dc",
+        "classes": {
+          "serverLog": {
+            "bytes": 10242,
+            "allocated": 12288,
+            "files": 1
+          },
+          "nativeData": {
+            "bytes": 27227934720,
+            "allocated": 26772242432,
+            "files": 1
+          },
+          "nativeWal": {
+            "bytes": 5051933065,
+            "allocated": 5051936768,
+            "files": 1
+          },
+          "image": {
+            "bytes": 21534812777,
+            "allocated": 21534814208,
+            "files": 1
+          },
+          "metadata": {
+            "bytes": 208,
+            "allocated": 8192,
+            "files": 2
+          },
+          "journal": {
+            "bytes": 21560570227,
+            "allocated": 21560573952,
+            "files": 1
+          }
+        },
+        "named": {
+          "bytes": 75375261239,
+          "allocated": 74919587840,
+          "files": 7
+        },
+        "namespaceBytes": 75375261239,
+        "unlinked": {
+          "bytes": 0,
+          "allocated": 0,
+          "files": 0
+        },
+        "total": {
+          "bytes": 75375261239,
+          "allocated": 74919587840,
+          "files": 7
+        },
+        "process": {
+          "running": false
+        }
+      }
+    }
+  ],
+  "conclusion": "Harness still live; original members absent. Reserve breach is observed; final run failure/cleanup is not yet reported. No completed lifecycle pass."
+}

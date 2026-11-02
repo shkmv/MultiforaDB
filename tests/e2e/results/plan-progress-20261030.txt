@@ -1,0 +1,56 @@
+Plan progress review against code
+Date: 2026-10-30
+HEAD: acc382b; snapshot implementation remains uncommitted in the worktree
+
+Scope of this review:
+  Inspected PLAN.md, README.md, ROADMAP.md, replication member/peer dispatch,
+  snapshot worker, received-generation installer, metadata selection and tests.
+  Updated PLAN.md and this evidence record; no implementation changes made.
+
+Findings:
+  P4 is complete for MultiforaDB members. Existing committed evidence and the
+  fresh cluster gate support this; snapshot compaction is its active follow-up.
+  Local image recovery, rollback and test-triggered live journal compaction are
+  connected to the member. The trigger remains mfSnapshotNow behind test commands.
+  The newer Generation API accepts bounded chunks, privately restores images,
+  preserves the receiver's voter authority and atomically selects a complete
+  storage directory through member.meta v2. Native startup follows that pointer;
+  Engine rebuild preserves the independent storage UUID. Legacy metadata loads.
+  The installer is exported by lib.zig and exercised by tests, but production
+  member/peer code does not invoke it. There is no snapshot-transfer peer RPC,
+  live receiver adoption, transfer lease/orphan cleanup or automatic retention.
+  Normal members retain genesis journals and refuse writes near their cap.
+
+Fresh observed verification:
+  zig build                                      exit 0; server rebuilt
+  zig test src/repl_meta.zig -O ReleaseSafe        5 pass / 0 fail
+  zig test src/repl_snapshot_generation_test.zig
+    -O ReleaseSafe                               295 pass / 1 skip / 0 fail
+    Includes 12 generation-specific cases plus imported dependency tests.
+    Generation cases cover copied term/vote and advancing commits, new-member
+    identity, ordered exact-byte chunk retries, stale terms/reused generations,
+    pre/post-pointer failure handling, protected commit conflicts, equal anchors,
+    archive semantics/applied time, injected directory-sync faults and rebuild.
+  node tests/e2e/cluster-snapshot.js               60 pass / 0 fail
+  node tests/e2e/cluster.js                        81 pass / 0 fail
+  zig build test --summary all                    11/11 steps succeeded;
+                                                  525 pass / 1 skip;
+                                                  format check, CAPI SMOKE OK
+  zig build test -Doptimize=safe --summary all     11/11 steps succeeded;
+                                                  525 pass / 1 skip;
+                                                  format check, CAPI SMOKE OK
+
+Recommended next major step:
+  Finish authenticated snapshot-plus-tail initial sync and live adoption for
+  wiped/behind-window members. Prove recovery through interruptions and leader
+  changes while writes continue. Then enable bounded transfer retention, cleanup,
+  automatic compaction/backpressure and public configuration. Close tens-of-GB,
+  representation-comparison, foreground latency/throughput and regression gates.
+
+Limits of this evidence:
+  No fresh mongod/reference comparison, upstream specification run, scorecard,
+  benchmark, tens-of-GB run or generation-specific mutation/process-crash campaign
+  was performed in this documentation review. Earlier dated evidence remains
+  applicable only to the implementation slices it records. The live snapshot gate
+  covers local publication SIGKILL boundaries, not remote generation installation
+  or simulated power loss. This review does not close the snapshot objective.

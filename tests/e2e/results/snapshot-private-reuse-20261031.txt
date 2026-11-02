@@ -1,0 +1,116 @@
+Disposable reconstruction: reclaim and reuse private pages
+Date: 2026-10-31; HEAD acc382b; implementation remains uncommitted
+
+Preceding clean lifecycle:
+  The original contact candidate's 2 GiB run is terminal 89/89, not pending.
+  Report SHA-256 8cbd1f977c5e53fe6911c2e86686cda81e7a71294fca96bc515ca8e3bf2989af.
+  Full details: snapshot-contact-scale-2g-20261031.txt. Sampled allocated peak
+  30,778,159,104 bytes; post-churn snapshot foreground maximum 17,853.207 ms.
+  This is not tens-of-GB or operating-cost acceptance.
+
+Change under verification:
+  Only disposable restoring Engines with committed_seq zero, a header-only
+  scratch marker and no entry currently being applied can recycle. Reconstruction
+  invokes collection/recycling after whole outcomes, and once at the validated
+  captured end. The native committed sequence and watermark remain zero.
+  Reclaim dead slab windows with the existing ownership/pin rules, then promote
+  already-retired pager pages without a checkpoint. Pager refuses any loaded or
+  published root, stable image or held generation. Normal checkpoint publication
+  and its two-generation free-list delay are unchanged.
+  Collection and free-list work is amortized at 32 MiB; the final call is forced.
+  Reserve ready-list capacity before moving pending pages, then coalesce. An
+  allocation failure of that reservation propagates and leaves both lists intact.
+  The existing slab collector conservatively keeps garbage on its own allocation
+  failure. No unconditional space guarantee under allocation faults is claimed.
+  The Engine remains non-servable and non-reopenable; no native redo, source
+  journal write, checkpoint or durable-root pin is introduced.
+
+Focused measurement:
+  A fixed protected prefix includes a secondary index, exact retry/transaction
+  history and 96 replacements of a ~1 MiB document. Another collection remains
+  intact. The final document, both indexes and retained retry image are checked.
+  The same portable image is exported before the allocation assertion.
+    Without reuse: alloc tail 116,961,280 B; data-file length 120,913,920 B.
+    With reuse:    alloc tail  41,463,808 B; data-file length  50,331,648 B.
+    Portable body checksum: 15391595044133047651 on both paths.
+    Logical Engine sequence: 102 on both paths; exact committed anchor retained.
+    Scratch WAL stays 80 B, committed_seq and watermark generation remain zero.
+  This is a fixture space/identity A/B, not a throughput benchmark or a proof of
+  fragmented-churn/default-job/whole-member bounds. The unit allocation threshold
+  is 48 MiB of alloc tail for this fixture; the actual file length is measured
+  separately rather than hidden by that counter.
+
+Verification so far:
+  18 focused Safe tests pass: root registration, existing builder gates, three
+  pager tests and two Engine/reconstruction tests. The new cases cover private
+  mode/root/entry-boundary refusal, exact data/history, free-run coalescing,
+  reuse without publication and allocation-failure queue preservation.
+  Ten distinct runtime REDs, all restored:
+    omit source recycling; omit slab collection; remove Engine private-owner,
+    restoring, committed-sequence, header-only or between-entry guards; remove
+    published-pager guard; omit coalescing; destroy the pending queue before
+    capacity reservation. Both space REDs retain the identical image/sequence.
+  Restored full focused control passes. A metadata-only repeat also measures
+  actual file length on both paths and restores the source.
+    .zig-cache/snapshot-scale/private-reuse-mutations-final-20261031.log
+    .zig-cache/snapshot-scale/private-reuse-focused-safe-restored-20261031.log
+    .zig-cache/snapshot-scale/private-reuse-file-size-repeat-20261031.log
+  An initial implementation's space test failed because slab windows had not
+  yet been reclaimed into the pager queue; both required steps are connected.
+  An initial mutation-script anchor was ambiguous, and a first file-size repeat
+  used an invalid optional unwrap. Sources were restored; these script/compiler
+  stops are not runtime REDs or product results and are not counted twice.
+
+Remaining verification:
+  Current rebuilt server, full Fast/Safe, live/network/crash/storage gates and
+  current-scale measurements are pending. The preceding 2 GiB run predates this
+  private-reuse change. Whole-member native packing/fragmentation, append retry
+  cost, legacy history/217/capture faults, the actual persistent-COW representation
+  comparison, 20 GiB lifecycle, default/concurrent peaks, scorecard and benchmarks
+  remain part of the full active snapshot goal.
+
+Broader current-source verification:
+  Full Fast/Safe each pass 613 tests / 1 skip (614 total), 11/11 build steps;
+  format and C API pass. Fast and Safe server builds each pass 3/3 steps.
+  Fast live: heartbeat 14; cluster 81; local snapshots 60; transfer 60; retention
+  54; checkpoint 32; lifecycle e2e6 72. Upgrade v3 -> v4 9/9. Each has zero failures.
+  e2e2 concurrent 2/2, crash-a 1/1, owned SIGKILL/restart, crash-b 3/3.
+  Current rebuilt probes: journal/prepared crash 21; snapshot crash 7; received
+  generation crash 32. These are process-kill, not power-loss simulations.
+  Diskfull: 16/16, DISKFULL_OK, against the isolated current server. The harness
+  now honors MFDB_BIN like sibling suites, preserving the older default binary.
+  Upstream three-member retryable 109/1/32 (35/35 files); transactions 132/15/111
+  (44/44 files); zero file errors. No fresh mongod case-list or benchmark claim.
+  Logs: .zig-cache/snapshot-scale/private-reuse-{name}-20261031.log.
+  Source manifest: .zig-cache/snapshot-scale/private-reuse-source-manifest-20261031.json.
+  Fast SHA-256 0936511c28938fe829794ac5d54ecbfc551d3d532d42c606932ebb4c2368ce04
+
+Safe extended lifecycle:
+  128 MiB, three members, 89 pass / 0 fail, including all snapshot rounds,
+  restart, rollback, wiped resync, exact history on the promoted receiver and
+  authenticated restart/roles. Owned fixture removed.
+  Report: .zig-cache/snapshot-scale/private-reuse-safe-128m-20261031.json
+  SHA-256 7e1194d73590fbf53454f0289cfcb010b0f2af26304d5f66c06a26983542eb37
+  Safe binary SHA-256 84561da0697115ca6418acc6276278c380029f7da1c02bed53cd9ed0ea8ac752
+  Sampled peaks: {"allocated": 2152030208, "bytes": 2240443416, "rss": 1556156416, "unlinkedAllocated": 0}
+  This Safe run is not a Fast performance A/B or tens-of-GB acceptance.
+
+Clean Fast 2 GiB comparison started:
+  Original exec 2746; PID/start 1207480 / 107763963, confirmed live.
+  Report: .zig-cache/snapshot-scale/private-reuse-history-2g-20261031.json
+  Binary SHA-256 0936511c28938fe829794ac5d54ecbfc551d3d532d42c606932ebb4c2368ce04
+  Same 2 GiB/64 KiB/batch64/three-member/6 GiB journal/two 50% rounds,
+  1,000-ms election, 200-ms heartbeat, 24 GiB reserve and serial forced jobs.
+  All five launch hashes match. Frozen launch JS copies are under
+  .zig-cache/snapshot-scale/private-reuse-history-2g-sources-20261031/.
+  No competing compiler or heavy project gate was running at launch. Preserve
+  the original handle; current pending is not a completed lifecycle comparison.
+
+Terminal clean Fast 2 GiB result:
+  Original exec 2746 exits 0: 89/89, fixture removed, no cleanup timeout.
+  Report SHA-256 513687e2b6dc05272b199a2e0460075c4198580646b462238e6b8d608b94da68.
+  Allocated peak 28,709,277,696 B; post-churn scratch maximum 2,295,300,096
+  apparent bytes, but foreground maximum 21,270.108 ms. Earlier descriptions
+  of a pending comparison above are superseded. Full scope/costs are recorded
+  in snapshot-private-reuse-scale-2g-20261031.txt. Operating-cost acceptance
+  and the full snapshot objective remain open.

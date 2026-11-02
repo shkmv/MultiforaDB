@@ -1,0 +1,45 @@
+Clean 2 GiB snapshot lifecycle after independent contact
+Date: 2026-10-31; HEAD acc382b; uncommitted implementation
+
+Terminal: 89 pass / 0 fail; complete; original exec 20976.
+Harness PID/start: 1188922 / 107335159
+Started 2026-10-31T03:52:48.533Z; ended 2026-10-31T04:24:21.472Z
+Report: .zig-cache/snapshot-scale/contact-history-2g-20261031.json
+SHA-256 8cbd1f977c5e53fe6911c2e86686cda81e7a71294fca96bc515ca8e3bf2989af
+Binary SHA-256 aff732f4e873a07a3f8a6e2adaea07160ae009b30cdfef65e180e90d7bf44e9c
+All five launch hashes match the frozen JS/binary records.
+Owned fixture removed: True
+
+Completed load, both snapshot rounds, two replacement rounds, restart, losing
+branch rollback, wiped resync, exact history on the promoted receiver, and
+authenticated restart/role enforcement. This is the 89-check three-member gate,
+with unchanged 1,000-ms election/200-ms heartbeat, ~4 MiB batches, 6 GiB journal,
+24 GiB reserve, serial forced jobs and automatic retention disabled. No compiler
+or competing heavy project gate overlapped this runtime.
+
+Sampled aggregate peaks: {"allocated": 30778159104, "bytes": 31680048117, "rss": 8816877568, "unlinkedAllocated": 0}
+Lease controller: {"errors": 1, "intervalMs": 60000, "lastError": {"at": 1793420113498, "message": "no primary within 2000 ms"}, "lastSuccessAt": 1793420539702, "maxGapMs": 124718, "renewed": 29, "startedAt": 1793418769142, "stoppedAt": 1793420576986, "timeoutMs": 1800000}
+
+Phases:
+{"batchLatencyMs": {"count": 512, "max": 1616.140320999999, "p50": 482.3182620000007, "p95": 1150.699391000002}, "bsonBytes": 2147547984, "completedRows": 32744, "elapsedMs": 304880, "name": "load", "started": 1793418769206}
+{"elapsedMs": 10044, "foreground": {"completed": 111, "elapsedMs": 10043.312066000013, "errors": [], "label": "first foreground baseline", "latencyMs": {"count": 111, "max": 103.74877999996534, "p50": 69.12317800003802, "p95": 95.25421499996446}, "operationsPerSecond": 11.052130937539252}, "name": "first foreground baseline", "started": 1793419080582}
+{"creation": [{"elapsedMs": 76106.57620399998, "from": "0", "member": 0, "to": "1278"}, {"elapsedMs": 78220.59239800001, "from": "0", "member": 1, "to": "1784"}, {"elapsedMs": 77931.16504200001, "from": "0", "member": 2, "to": "2260"}], "elapsedMs": 235894, "foreground": {"completed": 699, "elapsedMs": 233785.220133, "errors": [], "label": "first snapshots", "latencyMs": {"count": 699, "max": 10552.75594599999, "p50": 103.11943900003098, "p95": 1059.0863849999732}, "operationsPerSecond": 2.9899238266745014}, "name": "first snapshots", "started": 1793419090654}
+{"batchLatencyMs": {"count": 512, "max": 1963.7222210000036, "p50": 617.9663469999796, "p95": 1400.5511870000046}, "completedReplacementRows": 32744, "elapsedMs": 389993, "name": "50% churn", "started": 1793419326581}
+{"elapsedMs": 10120, "foreground": {"completed": 100, "elapsedMs": 10076.767741999938, "errors": [], "label": "post-churn foreground baseline", "latencyMs": {"count": 100, "max": 182.39134999993257, "p50": 77.06597400002647, "p95": 118.33343899995089}, "operationsPerSecond": 9.923817096944717}, "name": "post-churn foreground baseline", "started": 1793419716600}
+{"creation": [{"elapsedMs": 121832.18724800006, "from": "1278", "member": 0, "to": "4424"}, {"elapsedMs": 124833.96228799992, "from": "1784", "member": 1, "to": "5126"}, {"elapsedMs": 120249.13845500001, "from": "2260", "member": 2, "to": "5846"}], "elapsedMs": 371734, "foreground": {"completed": 1055, "elapsedMs": 369622.973899, "errors": [], "label": "post-churn snapshots", "latencyMs": {"count": 1055, "max": 17853.207152999938, "p50": 94.82502700004261, "p95": 1094.3092009997927}, "operationsPerSecond": 2.854259812022075}, "name": "post-churn snapshots", "started": 1793419726764}
+{"elapsedMs": 30434, "generations": [{"after": "9440df1ceb004331a85380e200d06641", "before": "9440df1ceb004331a85380e200d06641", "member": 0}, {"after": "5f6780f7cce24e6491695b553a1544c3", "before": "5f6780f7cce24e6491695b553a1544c3", "member": 1}, {"after": "d49d3dd59a4348e2a6e8983d9663a089", "before": "d49d3dd59a4348e2a6e8983d9663a089", "member": 2}], "name": "restart", "openMs": 23654.74735599989, "started": 1793420098532}
+{"elapsedMs": 170923, "foreground": {"completed": 1411, "elapsedMs": 167461.27646000008, "errors": [], "label": "rollback", "latencyMs": {"count": 1411, "max": 2399.8191700000316, "p50": 69.78645500005223, "p95": 169.36306399991736}, "operationsPerSecond": 8.425828524823364}, "name": "rollback", "rebuildMs": 167461.4275049998, "started": 1793420129010}
+{"elapsedMs": 276960, "foreground": {"completed": 2111, "elapsedMs": 275182.87085399986, "errors": [], "label": "resync", "latencyMs": {"count": 2111, "max": 14874.734338999959, "p50": 69.64884199993685, "p95": 117.61998099996708}, "operationsPerSecond": 7.671262362547287}, "historyCheckedOnPromotedMember": 2, "installAndCatchupMs": 275183.08115700004, "name": "wiped resync", "started": 1793420299976, "target": 2}
+{"elapsedMs": 83908, "name": "authentication restart", "started": 1793420576986}
+
+Interpretation:
+  Correctness/lifecycle passes at 2 GiB. A tens-of-GB lifecycle is not accepted.
+  Snapshot write latency, resync/rollback/reopen duration and whole-member
+  footprint remain operational-cost work. These are not benchmark-parity scores.
+  The measured source is frozen as aff732f4...; subsequent candidates must name
+  and gate their own binary. The default zig-out server was not replaced.
+  Source copies: .zig-cache/snapshot-scale/contact-history-2g-sources-20261031/.
+  Source manifest: .zig-cache/snapshot-scale/contact-verified-source-manifest-20261031.json.
+  Partial observations in snapshot-materialization-observation-20261031.txt are
+  superseded by this terminal result for lifecycle status, not promoted to
+  representation/default-job/whole-member bound acceptance.

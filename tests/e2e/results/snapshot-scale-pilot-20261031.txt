@@ -1,0 +1,109 @@
+Snapshot journal: measurement harness and whole-member pilots
+Date: 2026-10-31 (Europe/Moscow)
+HEAD: acc382b; snapshot work remains uncommitted
+Server: ReleaseFast, Zig 0.17.0
+SHA-256: 6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b
+Node: v26.8.2; mongodb driver: 7.5.0
+
+Implementation in this slice:
+  cluster-snapshot-scale.js: opt-in three-member load/index/churn/snapshot,
+    SIGKILL restart, losing-branch rollback, wiped-member resync and authenticated
+    restart. Majority counter writes continue during background operations.
+    The default requested size is 20 GiB. Jobs are forced serially, automatic
+    scheduling disabled, and each phase reports its actual scope and parameters.
+  snapshot-metrics.js: native WAL/data, active journal/image, builder journal/
+    WAL/data, validation, staged images, metadata and other temporary files.
+    Named inode allocation is deduplicated; deleted open inodes are added through
+    /proc/<pid>/fd. Apparent size and allocated blocks are separate. RSS and
+    file/anonymous residency are sampled; permission failures are not zeroes.
+  Scratch is on the project disk, not the 7.7 GiB /tmp tmpfs. A configurable
+    reserve guard stops owned children if free space falls below its threshold.
+    Reports survive fixture cleanup. One-member runs explicitly omit rollback/
+    resync and cannot close the corresponding multi-member gates.
+
+Measurement-invariant verification:
+  node tests/e2e/snapshot-metrics-test.js passes.
+  Three deliberate helper mutations produce runtime AssertionErrors, then the
+  restored helper passes: omit deleted open inodes, count hardlinks twice, and
+  replace allocated blocks with apparent bytes. Transcript:
+    /tmp/mfdb-metrics-mutations.log
+  The harness's small fault tests also exercise an exhausted reserve after child
+  startup and omitted churn revisions. Timeouts/spawn errors are not runtime REDs.
+  node tests/e2e/snapshot-scale-test.js mutations passes three runtime REDs, then
+  restored guard/verifier tests pass: disable the reserve guard, omit the
+  whole-dataset revision check, halve the requested document count. The last
+  mutation fails the actual loaded-byte floor instead of claiming a smaller
+  fixture meets the requested size. Transcript:
+    .zig-cache/snapshot-scale/harness-mutations.log
+  Reserve injection leaves no live owned server; the corrected verifier rejects
+  old row revisions even when sampled payloads are internally consistent.
+  New JS parses; git diff --check passes; CI YAML parses (16 steps) and includes
+  the accounting unit. The expensive scale workload is opt-in, not a CI step.
+
+128 MiB pilot:
+  node tests/e2e/cluster-snapshot-scale.js --size 128m --journal 512m \
+    --doc-size 32k --batch 32 --report .zig-cache/snapshot-scale/pilot-20261031.json \
+    --timeout-ms 120000
+  80 pass / 0 fail, including restart, rollback, resync and authentication.
+  Initial sandboxed attempt could not bind listeners (Unexpected) and is excluded.
+  The complete run used approved local socket access and restored accounting code.
+
+2 GiB whole-member pilot, same server:
+  node tests/e2e/cluster-snapshot-scale.js --size 2g --journal 6g \
+    --doc-size 64k --batch 64 --report .zig-cache/snapshot-scale/2g-20261031.json \
+    --timeout-ms 600000
+  80 pass / 0 fail; no scenario failure. 32,744 live documents with a bucket index.
+  Actual live BSON: 2,147,547,984 bytes. Two 50% churn rounds replace 32,744 rows
+  in total. All members pass count, ID bounds/sum, revision and bucket sums,
+  sampled payload and index checks after load/restart/rollback/resync.
+  Retry and committed-transaction replies, credentials and read-grant refusal pass.
+  All Engine generations survive the first SIGKILL restart unchanged.
+  Fixture directories are cleaned after completion; raw report remains at:
+    .zig-cache/snapshot-scale/2g-20261031.json
+  Raw report SHA-256:
+    e86d1f23346f788e0fb78ce3024eaa3a980471f53d9aa4ba7adbc9d7132ac623
+
+  Timings:
+    initial load                               58.652 s
+    first snapshot round, serial total        297.031 s
+      member 0 / 1 / 2                         75.708 / 95.349 / 122.660 s
+    two 50% churn rounds                      170.367 s
+    post-churn snapshots, serial total        621.430 s
+      member 0 / 1 / 2                        177.223 / 219.946 / 220.254 s
+    full-cluster reopen before verification    39.669 s
+    rollback rebuild and catch-up             120.385 s
+    wiped-member install and catch-up         278.810 s
+    authenticated restart incl. checks         61.746 s
+
+  Sampled peaks over the whole three-member fixture:
+    apparent named + deleted-open bytes       36,935,090,098
+    allocated named + deleted-open bytes      35,747,303,424 (33.29 GiB)
+    total native-process RSS                   8,610,209,792
+    deleted-open allocation observed           0 (sampled, not a universal absence claim)
+  Per-member anonymous RSS maxima: 119,037,952 / 117,481,472 / 172,892,160 bytes.
+  Those three maxima need not occur at the same instant.
+
+  Majority counter-write samples (successful calls; errors recorded separately):
+                      completed    errors    p50 ms    p95 ms       maximum ms
+    first snapshots      3,995       0        35.09     131.73        9,887.86
+    post-churn           7,832       0        39.17     107.04       11,321.97
+    rollback             2,069       0        35.11      80.00          860.06
+    wiped resync         4,157       0        37.85      70.10        3,099.19
+  These measured costs are retained, not hidden by the passing correctness score.
+  An external inventory-only probe during the run took 1.30 / 0.46 / 0.37 ms;
+  that is not a bound on all observer pauses. A later localhost status probe was
+  sandbox-denied and adds no product observation.
+
+Limits and remaining objective:
+  These are 128 MiB/2 GiB pilots, not the required tens-of-GB gate. They use serial
+  forced jobs and one-second sampled peaks, not default automatic/concurrent-job
+  production peaks. Native data includes MVCC; separate per-version bytes are not
+  measured. The first pilots predate paired foreground baselines, per-phase
+  Engine counters, observer timing and asynchronous report writes added afterward;
+  their timings are not controlled parity or pinned-COW comparisons.
+  No server behavior changed in this slice; no new Zig unit/upstream/benchmark
+  parity/scorecard run or hosted CI is claimed. Prior native gate evidence remains
+  in snapshot-checkpoint-20261030.txt for this exact server hash.
+  The full objective remains active: 20 GiB creation/recovery/rollback/resync,
+  sustained whole-member bounds, automatic/concurrent-job peaks, representation
+  comparison, foreground cost investigation, scorecard and benchmark parity.

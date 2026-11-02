@@ -4,6 +4,8 @@ pub fn build(b: *std.Build) void {
     add_repl_journal_probe(b);
     add_repl_recovery_probe(b);
     add_repl_apply_probe(b);
+    add_repl_snapshot_probe(b);
+    add_repl_generation_probe(b);
     const target = b.standardTargetOptions(.{});
     // ReleaseFast by default: a Debug server is 10-200x slower (measured in
     // tests/e2e/compare-run.sh). Devs can still opt into Debug or
@@ -285,6 +287,34 @@ fn add_repl_journal_probe(b: *std.Build) void {
     probe_mod.addImport("mongo", core_mod);
     const probe = b.addExecutable(.{ .name = "repl-journal-probe", .root_module = probe_mod });
     const step = b.step("repl-journal-probe", "Build the test-only replication journal crash fixture");
+    step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+}
+
+fn add_repl_snapshot_probe(b: *std.Build) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/repl_snapshot_probe.zig"),
+        .target = b.resolveTargetQuery(.{}),
+        .optimize = .fast,
+    });
+    const probe = b.addExecutable(.{ .name = "repl-snapshot-probe", .root_module = module });
+    const step = b.step(
+        "repl-snapshot-probe",
+        "Build the test-only snapshot publication crash fixture",
+    );
+    step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+}
+
+fn add_repl_generation_probe(b: *std.Build) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/repl_snapshot_generation_probe.zig"),
+        .target = b.resolveTargetQuery(.{}),
+        .optimize = .fast,
+    });
+    const probe = b.addExecutable(.{ .name = "repl-generation-probe", .root_module = module });
+    const step = b.step(
+        "repl-generation-probe",
+        "Build the test-only received-image generation crash fixture",
+    );
     step.dependOn(&b.addInstallArtifact(probe, .{}).step);
 }
 

@@ -1,4 +1,4 @@
-//! Experimental P4 journal framing, isolated from Engine and server behavior.
+//! P4 journal framing: legacy genesis journals and snapshot-based tails.
 //! See docs/P4_REPLICATION_DESIGN_REVIEW.md §4.1 for the format/failure protocol.
 //! Single owner, one process, no concurrent operations or shared data directory.
 //! Payloads are opaque resolved outcomes: this module does not apply mutations.
@@ -10,6 +10,7 @@ const assert_msg = @import("assert.zig").assert_msg;
 const Hash = std.hash.XxHash3;
 
 pub const file_header_len = 64;
+pub const based_header_len = 96;
 pub const entry_header_len = 64;
 pub const entry_footer_len = 16;
 pub const payload_bytes_limit = 16 * 1024 * 1024 + 64 * 1024;
@@ -27,6 +28,14 @@ pub const Identity = struct {
 pub const Options = struct {
     payload_bytes_max: u32 = payload_bytes_limit,
     file_bytes_max: u64 = 1024 * 1024 * 1024,
+    /// A member validates its immutable image before journal recovery is
+    /// permitted to truncate any torn suffix. Not retained after opening.
+    validate_base: ?BaseValidator = null,
+};
+
+pub const BaseValidator = struct {
+    context: *anyopaque,
+    validate: *const fn (*anyopaque, Anchor) anyerror!void,
 };
 
 pub const Position = struct {
@@ -37,6 +46,12 @@ pub const Position = struct {
 pub const Anchor = struct {
     position: Position = .{},
     checksum: u64 = 0,
+};
+
+pub const CapturedPrefix = struct {
+    end_offset: u64,
+    committed: Anchor,
+    term_limit: u64,
 };
 
 /// `noop` opens a leader's term (Raft's current-term commit rule) and is also the
@@ -76,11 +91,81 @@ pub const Journal = struct {
     boundary_count: usize = 1,
     identity: Identity,
     protected: Anchor = .{},
+    /// A snapshot supplies this anchor; its outcome is no longer in this file.
+    base: Anchor = .{},
     payload_bytes_max: u32,
     file_bytes_max: u64,
     tail: Scan = .{},
     durable: Position = .{},
     poisoned: bool = false,
+    /// Borrowed read-only handle, bounded at a previously protected commit.
+    /// Its owner pins the inode and keeps the protected prefix immutable.
+    prefix_end: ?u64 = null,
+
+    /// Open no pathname, repair no suffix, write/sync nothing. The source owner
+    /// retains this file until the view closes, including on an opening error.
+    pub fn open_prefix(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        file: std.Io.File,
+        identity: Identity,
+        options: Options,
+        captured: CapturedPrefix,
+    ) !Journal {
+        try validate_options(identity, options);
+        try validate_anchor(captured.committed);
+        if (captured.end_offset < file_header_len or
+            captured.end_offset > options.file_bytes_max)
+        {
+            return error.InvalidJournalPrefix;
+        }
+        const buffer = try gpa.alloc(u8, options.payload_bytes_max);
+        errdefer gpa.free(buffer);
+        const capacity: usize = @intCast(captured.end_offset / sparse_stride_bytes + 2);
+        const boundaries = try gpa.alloc(Scan, capacity);
+        errdefer gpa.free(boundaries);
+        var self: Journal = .{
+            .gpa = gpa,
+            .io = io,
+            .file = file,
+            .buffer = buffer,
+            .boundaries = boundaries,
+            .identity = identity,
+            .protected = captured.committed,
+            .payload_bytes_max = options.payload_bytes_max,
+            .file_bytes_max = options.file_bytes_max,
+            .prefix_end = captured.end_offset,
+        };
+        self.payload_bytes_max = try self.validate_file(identity);
+        self.boundaries[0] = self.initial_scan();
+        if (self.base.position.index > 0) {
+            if (options.validate_base) |validator| {
+                try validator.validate(validator.context, self.base);
+            }
+        }
+        try self.scan_prefix(captured);
+        return self;
+    }
+
+    fn scan_prefix(self: *Journal, captured: CapturedPrefix) !void {
+        if (self.base.position.term > captured.term_limit) {
+            return error.JournalTermAheadOfState;
+        }
+        var scan = self.initial_scan();
+        while (scan.offset < captured.end_offset) {
+            const before = scan;
+            const entry = try self.read_entry(&scan, self.payload_bytes_max) orelse
+                return error.CorruptJournal;
+            if (entry.position.term > captured.term_limit) return error.JournalTermAheadOfState;
+            self.record_boundary(before);
+        }
+        if (scan.offset != captured.end_offset) return error.InvalidJournalPrefix;
+        const actual: Anchor = .{ .position = scan.position, .checksum = scan.checksum };
+        if (!std.meta.eql(actual, captured.committed)) return error.CommittedAnchorMismatch;
+        self.tail = scan;
+        // Durability is supplied by capture's protected, already-synced anchor.
+        self.durable = scan.position;
+    }
 
     /// Parent and ancestors must exist; no directory creation or file locking.
     pub fn open(
@@ -90,7 +175,17 @@ pub const Journal = struct {
         identity: Identity,
         options: Options,
     ) !Journal {
-        return open_internal(gpa, io, path, identity, options, .{}, .keep, std.math.maxInt(u64));
+        return open_internal(
+            gpa,
+            io,
+            path,
+            identity,
+            options,
+            .{},
+            .keep,
+            .{},
+            std.math.maxInt(u64),
+        );
     }
 
     /// Existing files only; verify the saved anchor before any torn-tail repair.
@@ -103,7 +198,17 @@ pub const Journal = struct {
         anchor_value: Anchor,
         term_limit: u64,
     ) !Journal {
-        return open_internal(gpa, io, path, identity, options, anchor_value, .existing, term_limit);
+        return open_internal(
+            gpa,
+            io,
+            path,
+            identity,
+            options,
+            anchor_value,
+            .existing,
+            .{},
+            term_limit,
+        );
     }
 
     pub fn create(
@@ -113,7 +218,35 @@ pub const Journal = struct {
         identity: Identity,
         options: Options,
     ) !Journal {
-        return open_internal(gpa, io, path, identity, options, .{}, .create, std.math.maxInt(u64));
+        return create_after(gpa, io, path, identity, options, .{});
+    }
+
+    /// Create a separate tail, never replace an active journal. The caller must
+    /// durably publish a snapshot covering `base` before installing this file.
+    pub fn create_after(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: Identity,
+        options: Options,
+        base: Anchor,
+    ) !Journal {
+        try validate_anchor(base);
+        const header_len: u64 = if (base.position.index == 0) file_header_len else based_header_len;
+        const minimum = header_len + entry_header_len + @as(u64, options.payload_bytes_max) +
+            entry_footer_len;
+        if (options.file_bytes_max < minimum) return error.InvalidJournalLimit;
+        return open_internal(
+            gpa,
+            io,
+            path,
+            identity,
+            options,
+            base,
+            .create,
+            base,
+            std.math.maxInt(u64),
+        );
     }
 
     fn open_internal(
@@ -124,6 +257,7 @@ pub const Journal = struct {
         options: Options,
         anchor_value: Anchor,
         mode: OpenMode,
+        base: Anchor,
         term_limit: u64,
     ) !Journal {
         try validate_options(identity, options);
@@ -153,11 +287,16 @@ pub const Journal = struct {
             .file_bytes_max = options.file_bytes_max,
         };
         if (created) {
-            const header = encode_file_header(identity, options.payload_bytes_max);
-            try file.writePositionalAll(io, &header, 0);
+            try write_file_header(io, file, identity, options.payload_bytes_max, base);
         }
         const payload_max = try self.validate_file(identity);
         self.payload_bytes_max = payload_max;
+        self.boundaries[0] = self.initial_scan();
+        if (self.base.position.index > 0) {
+            if (options.validate_base) |validator| {
+                try validator.validate(validator.context, self.base);
+            }
+        }
         try self.recover(payload_max, term_limit);
         // Sync even on reopen: a previous creator may have failed directory sync.
         const directory_file: std.Io.File = .{
@@ -170,7 +309,7 @@ pub const Journal = struct {
     }
 
     pub fn close(self: *Journal) void {
-        self.file.close(self.io);
+        if (self.prefix_end == null) self.file.close(self.io);
         self.gpa.free(self.buffer);
         self.gpa.free(self.boundaries);
         self.* = undefined;
@@ -183,9 +322,12 @@ pub const Journal = struct {
         kind: Kind,
         payload: []const u8,
     ) !Anchor {
+        if (self.prefix_end != null) return error.ReadOnlyJournal;
         if (self.poisoned) return error.JournalPoisoned;
         try validate_position(self.tail.position, position);
-        if (payload.len == 0 or payload.len > self.payload_bytes_max) return error.InvalidPayloadSize;
+        if (payload.len == 0 or payload.len > self.payload_bytes_max) {
+            return error.InvalidPayloadSize;
+        }
         const len: u64 = entry_header_len + payload.len + entry_footer_len;
         if (len > self.file_bytes_max - self.tail.offset) return error.JournalFull;
         const header = encode_entry_header(position, kind, payload, self.tail.checksum);
@@ -194,6 +336,7 @@ pub const Journal = struct {
 
     /// Success means complete bytes were written, NOT that they are durable.
     pub fn append(self: *Journal, position: Position, kind: Kind, payload: []const u8) !void {
+        if (self.prefix_end != null) return error.ReadOnlyJournal;
         if (self.poisoned) return error.JournalPoisoned;
         try validate_position(self.tail.position, position);
         if (payload.len == 0 or payload.len > self.payload_bytes_max) {
@@ -224,6 +367,7 @@ pub const Journal = struct {
     }
 
     pub fn sync(self: *Journal) !void {
+        if (self.prefix_end != null) return error.ReadOnlyJournal;
         if (self.poisoned) return error.JournalPoisoned;
         assert_msg(self.durable.index <= self.tail.position.index, "durability exceeds tail");
         errdefer self.poisoned = true;
@@ -232,10 +376,12 @@ pub const Journal = struct {
         assert_msg(self.durable.index == self.tail.position.index, "fsync must cover the tail");
     }
 
-    /// Scalar anchor for a real retained entry; zero denotes the empty prefix.
+    /// Scalar anchor for the snapshot boundary or a retained entry. Zero is
+    /// available only on a genesis journal; entries below the base are absent.
     pub fn anchor(self: *Journal, index: u64) !Anchor {
         if (self.poisoned) return error.JournalPoisoned;
-        if (index == 0) return .{};
+        if (index < self.base.position.index) return error.JournalPositionMissing;
+        if (index == self.base.position.index) return self.base;
         const found = try self.find(index);
         return .{ .position = found.entry.position, .checksum = found.entry.checksum };
     }
@@ -245,7 +391,26 @@ pub const Journal = struct {
         return (try self.find(index)).entry;
     }
 
+    /// Capture a byte boundary under exclusive ledger ownership. Bytes through
+    /// this protected anchor cannot be rewritten/truncated by later appends or
+    /// branch repair. An owned file handle pins them across pathname replacement.
+    pub fn protected_prefix_end(self: *Journal, committed: Anchor) !u64 {
+        if (self.poisoned) return error.JournalPoisoned;
+        if (committed.position.index > self.protected.position.index) {
+            return error.SnapshotNotCommitted;
+        }
+        if (committed.position.index > self.durable.index) return error.AnchorNotDurable;
+        if (!std.meta.eql(try self.anchor(committed.position.index), committed)) {
+            return error.CommittedAnchorMismatch;
+        }
+        return if (committed.position.index == self.base.position.index)
+            self.initial_scan().offset
+        else
+            (try self.find(committed.position.index)).after.offset;
+    }
+
     pub fn protect(self: *Journal, anchor_value: Anchor) !void {
+        if (self.prefix_end != null) return error.ReadOnlyJournal;
         if (self.poisoned) return error.JournalPoisoned;
         try validate_anchor(anchor_value);
         if (anchor_value.position.index < self.protected.position.index) {
@@ -260,13 +425,17 @@ pub const Journal = struct {
 
     /// Remove only an unprotected suffix. Success covers the retained prefix with fsync.
     pub fn truncate_after(self: *Journal, index: u64) !void {
+        if (self.prefix_end != null) return error.ReadOnlyJournal;
         if (self.poisoned) return error.JournalPoisoned;
         if (index < self.protected.position.index) return error.CommittedPrefixProtected;
         if (index == self.tail.position.index) {
             if (self.durable.index < index) try self.sync();
             return;
         }
-        const retained: Scan = if (index == 0) .{} else (try self.find(index)).after;
+        const retained = if (index == self.base.position.index)
+            self.initial_scan()
+        else
+            (try self.find(index)).after;
         errdefer self.poisoned = true;
         try self.file.setLength(self.io, retained.offset);
         try self.file.sync(self.io);
@@ -284,7 +453,9 @@ pub const Journal = struct {
 
     fn find(self: *Journal, index: u64) !Found {
         if (self.poisoned) return error.JournalPoisoned;
-        if (index == 0 or index > self.tail.position.index) return error.JournalPositionMissing;
+        if (index <= self.base.position.index or index > self.tail.position.index) {
+            return error.JournalPositionMissing;
+        }
         var low: usize = 0;
         var high = self.boundary_count;
         while (low < high) {
@@ -293,7 +464,7 @@ pub const Journal = struct {
                 low = middle + 1;
             } else high = middle;
         }
-        assert_msg(low > 0, "a positive index must follow the genesis boundary");
+        assert_msg(low > 0, "a retained index must follow the base boundary");
         var scan = self.boundaries[low - 1];
         errdefer self.poisoned = true;
         while (scan.offset < self.tail.offset) {
@@ -318,14 +489,71 @@ pub const Journal = struct {
         context: *anyopaque,
         apply: *const fn (*anyopaque, Entry) anyerror!void,
     ) !void {
+        try self.replay_after(self.base, context, apply);
+    }
+
+    /// Validate an exact retained/base anchor once, then traverse its suffix
+    /// sequentially. No entry at/below `after` is exposed. Like replay, the
+    /// caller owns this handle exclusively and callbacks cannot reenter it.
+    pub fn replay_after(
+        self: *Journal,
+        after: Anchor,
+        context: *anyopaque,
+        apply: *const fn (*anyopaque, Entry) anyerror!void,
+    ) !void {
         if (self.poisoned) return error.JournalPoisoned;
-        var scan: Scan = .{};
+        const tail = self.tail;
+        var scan = if (after.position.index == self.base.position.index)
+            self.initial_scan()
+        else
+            (try self.find(after.position.index)).after;
+        const actual: Anchor = .{ .position = scan.position, .checksum = scan.checksum };
+        if (!std.meta.eql(actual, after)) return error.CommittedAnchorMismatch;
+        while (scan.offset < tail.offset) {
+            const entry = self.read_entry(&scan, self.payload_bytes_max) catch |err| {
+                self.poisoned = true;
+                return err;
+            } orelse {
+                self.poisoned = true;
+                return error.CorruptJournal;
+            };
+            if (scan.offset > tail.offset) return error.CorruptJournal;
+            try apply(context, entry);
+        }
+        if (!std.meta.eql(scan, tail)) return error.CorruptJournal;
+        assert_msg(scan.offset == tail.offset, "replay must end at a frame boundary");
+        assert_msg(scan.position.index == tail.position.index, "replay must cover its exact tail");
+    }
+
+    /// Copy the durable tail into a fresh file based at a committed anchor.
+    /// Neither handle may be used concurrently. This does not install the file
+    /// or retire any history; snapshot publication owns those operations.
+    pub fn copy_tail(self: *Journal, target: *Journal) !void {
+        if (self.poisoned or target.poisoned) return error.JournalPoisoned;
+        if (!std.meta.eql(self.identity, target.identity)) return error.JournalIdentityMismatch;
+        if (!std.meta.eql(self.tail.position, self.durable)) return error.UndurableJournalTail;
+        if (!std.meta.eql(target.tail.position, target.base.position)) {
+            return error.JournalTargetNotEmpty;
+        }
+        const base = target.base;
+        if (base.position.index > self.protected.position.index) return error.SnapshotNotCommitted;
+        if (!std.meta.eql(try self.anchor(base.position.index), base)) {
+            return error.CommittedAnchorMismatch;
+        }
+        var scan = if (base.position.index == self.base.position.index)
+            self.initial_scan()
+        else
+            (try self.find(base.position.index)).after;
+        const bytes = self.tail.offset - scan.offset;
+        if (bytes > target.file_bytes_max - target.tail.offset) return error.JournalFull;
         while (scan.offset < self.tail.offset) {
             const entry = try self.read_entry(&scan, self.payload_bytes_max) orelse
                 return error.CorruptJournal;
-            try apply(context, entry);
+            try target.append(entry.position, entry.kind, entry.payload);
+            assert_msg(target.tail.checksum == entry.checksum, "tail copying changed an anchor");
         }
-        assert_msg(scan.offset == self.tail.offset, "replay must end at a frame boundary");
+        try target.sync();
+        assert_msg(std.meta.eql(target.durable, self.durable), "tail copying lost entries");
     }
 
     fn validate_file(self: *Journal, identity: Identity) !u32 {
@@ -335,11 +563,14 @@ pub const Journal = struct {
         }
         if (!std.mem.eql(u8, header[0..8], file_magic) or
             get(u64, &header, 56) != Hash.hash(0, header[0..56]) or
-            get(u32, &header, 12) != file_header_len or get(u32, &header, 52) != 0)
+            get(u32, &header, 52) != 0)
         {
             return error.InvalidJournalHeader;
         }
-        if (get(u32, &header, 8) != format_version) return error.UnsupportedJournalVersion;
+        const version = get(u32, &header, 8);
+        if (version != format_version and version != 2) return error.UnsupportedJournalVersion;
+        const expected_len: u32 = if (version == 1) file_header_len else based_header_len;
+        if (get(u32, &header, 12) != expected_len) return error.InvalidJournalHeader;
         if (!std.mem.eql(u8, header[16..32], &identity.cluster) or
             !std.mem.eql(u8, header[32..48], &identity.member))
         {
@@ -347,6 +578,7 @@ pub const Journal = struct {
         }
         const payload_max = get(u32, &header, 48);
         if (payload_max == 0 or payload_max > self.buffer.len) return error.InvalidPayloadSize;
+        if (version == 2) try self.read_base(&header);
         // Honor the stored bound on future appends too, even when opened with a larger buffer.
         return payload_max;
     }
@@ -354,8 +586,15 @@ pub const Journal = struct {
     fn recover(self: *Journal, payload_max: u32, term_limit: u64) !void {
         const file_len = (try self.file.stat(self.io)).size;
         if (file_len > self.file_bytes_max) return error.JournalFull;
-        var scan: Scan = .{};
-        var matched = self.protected.position.index == 0;
+        if (self.base.position.term > term_limit) return error.JournalTermAheadOfState;
+        if (self.protected.position.index < self.base.position.index) {
+            return error.CommittedAnchorMissing;
+        }
+        var scan = self.initial_scan();
+        var matched = self.protected.position.index == self.base.position.index;
+        if (matched and !std.meta.eql(self.protected, self.base)) {
+            return error.CommittedAnchorMismatch;
+        }
         while (scan.offset < file_len) {
             const before = scan;
             const entry = try self.read_entry(&scan, payload_max) orelse break;
@@ -373,7 +612,43 @@ pub const Journal = struct {
         try self.sync();
     }
 
+    fn initial_scan(self: *const Journal) Scan {
+        return .{
+            .offset = if (self.base.position.index == 0) file_header_len else based_header_len,
+            .position = self.base.position,
+            .checksum = self.base.checksum,
+        };
+    }
+
+    fn read_base(self: *Journal, prefix: *const [file_header_len]u8) !void {
+        if (self.prefix_end) |end| {
+            if (end < based_header_len) return error.InvalidJournalPrefix;
+        }
+        var header: [based_header_len]u8 = undefined;
+        @memcpy(header[0..file_header_len], prefix);
+        if (try self.file.readPositionalAll(self.io, header[file_header_len..], file_header_len) !=
+            based_header_len - file_header_len)
+        {
+            return error.InvalidJournalHeader;
+        }
+        if (get(u64, &header, 88) != Hash.hash(0, header[0..88])) {
+            return error.InvalidJournalHeader;
+        }
+        const base: Anchor = .{
+            .position = .{ .index = get(u64, &header, 64), .term = get(u64, &header, 72) },
+            .checksum = get(u64, &header, 80),
+        };
+        validate_anchor(base) catch return error.InvalidJournalHeader;
+        if (base.position.index == 0) return error.InvalidJournalHeader;
+        self.base = base;
+    }
+
     fn read_entry(self: *Journal, scan: *Scan, payload_max: usize) !?Entry {
+        if (self.prefix_end) |end| {
+            if (scan.offset > end or end - scan.offset < entry_header_len) {
+                return error.InvalidJournalPrefix;
+            }
+        }
         var header: [entry_header_len]u8 = undefined;
         if (try self.file.readPositionalAll(self.io, &header, scan.offset) != header.len) {
             return null;
@@ -386,6 +661,11 @@ pub const Journal = struct {
         }
         const len = get(u32, &header, 8);
         if (len == 0 or len > payload_max) return error.CorruptJournal;
+        if (self.prefix_end) |end| {
+            if (entry_header_len + @as(u64, len) + entry_footer_len > end - scan.offset) {
+                return error.InvalidJournalPrefix;
+            }
+        }
         const kind = std.enums.fromInt(Kind, get(u32, &header, 12)) orelse
             return error.CorruptJournal;
         const position: Position = .{
@@ -488,6 +768,42 @@ fn encode_file_header(identity: Identity, payload_max: u32) [file_header_len]u8 
     return bytes;
 }
 
+fn write_file_header(
+    io: std.Io,
+    file: std.Io.File,
+    identity: Identity,
+    payload_max: u32,
+    base: Anchor,
+) !void {
+    if (base.position.index == 0) {
+        const header = encode_file_header(identity, payload_max);
+        try file.writePositionalAll(io, &header, 0);
+        return;
+    }
+    const header = encode_based_header(identity, payload_max, base);
+    try file.writePositionalAll(io, &header, 0);
+}
+
+fn encode_based_header(
+    identity: Identity,
+    payload_max: u32,
+    base: Anchor,
+) [based_header_len]u8 {
+    assert_msg(base.position.index > 0, "a based header needs a nonzero snapshot anchor");
+    assert_msg(base.position.term > 0, "a snapshot anchor needs a real term");
+    var bytes: [based_header_len]u8 = @splat(0);
+    const prefix = encode_file_header(identity, payload_max);
+    @memcpy(bytes[0..file_header_len], &prefix);
+    put(u32, &bytes, 8, 2);
+    put(u32, &bytes, 12, based_header_len);
+    put(u64, &bytes, 56, Hash.hash(0, bytes[0..56]));
+    put(u64, &bytes, 64, base.position.index);
+    put(u64, &bytes, 72, base.position.term);
+    put(u64, &bytes, 80, base.checksum);
+    put(u64, &bytes, 88, Hash.hash(0, bytes[0..88]));
+    return bytes;
+}
+
 fn encode_entry_header(
     position: Position,
     kind: Kind,
@@ -543,6 +859,29 @@ const Fixture = struct {
 
     fn open(self: *Fixture) !Journal {
         return Journal.open(testing.allocator, self.io, self.path, test_identity, test_options);
+    }
+
+    fn create_after(self: *Fixture, base: Anchor) !Journal {
+        return Journal.create_after(
+            testing.allocator,
+            self.io,
+            self.path,
+            test_identity,
+            test_options,
+            base,
+        );
+    }
+
+    fn open_after(self: *Fixture, protected: Anchor) !Journal {
+        return Journal.open_protected(
+            testing.allocator,
+            self.io,
+            self.path,
+            test_identity,
+            test_options,
+            protected,
+            std.math.maxInt(u64),
+        );
     }
 
     fn write(self: *Fixture, bytes: []const u8) !void {
@@ -684,7 +1023,7 @@ test "journal short header identities and future version fail without rewriting"
             test_options,
         ));
     }
-    put(u32, image, 8, 2);
+    put(u32, image, 8, 3);
     put(u64, image, 56, Hash.hash(0, image[0..56]));
     try fixture.write(image);
     try testing.expectError(error.UnsupportedJournalVersion, fixture.open());
@@ -1181,4 +1520,385 @@ test "journal sparse index allocation failure precedes file creation" {
         fixture.path,
         .{},
     ));
+}
+
+const BasedReplay = struct {
+    next: u64,
+    count: u64 = 0,
+
+    fn apply(context: *anyopaque, entry: Entry) !void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        try testing.expectEqual(self.next, entry.position.index);
+        self.next += 1;
+        self.count += 1;
+    }
+};
+
+test "journal sequential suffix starts strictly after an exact anchor" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const image = try fixture.seed();
+    defer testing.allocator.free(image);
+    var log = try fixture.open();
+    defer log.close();
+    const first = try log.anchor(1);
+    var check: BasedReplay = .{ .next = 2 };
+    try log.replay_after(first, &check, BasedReplay.apply);
+    try testing.expectEqual(@as(u64, 1), check.count);
+    const last = try log.anchor(2);
+    check = .{ .next = 3 };
+    try log.replay_after(last, &check, BasedReplay.apply);
+    try testing.expectEqual(@as(u64, 0), check.count);
+    var wrong = first;
+    wrong.checksum ^= 1;
+    try testing.expectError(error.CommittedAnchorMismatch, log.replay_after(
+        wrong,
+        &check,
+        BasedReplay.apply,
+    ));
+    wrong = first;
+    wrong.position.term += 1;
+    try testing.expectError(error.CommittedAnchorMismatch, log.replay_after(
+        wrong,
+        &check,
+        BasedReplay.apply,
+    ));
+    try testing.expectEqual(@as(u64, 0), check.count);
+    try testing.expect(!log.poisoned);
+}
+
+test "journal sequential suffix respects retired snapshot bases" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const base: Anchor = .{ .position = .{ .index = 8000, .term = 4 }, .checksum = 1234 };
+    var log = try fixture.create_after(base);
+    defer log.close();
+    try log.append(.{ .index = 8001, .term = 5 }, .noop, "retained");
+    try log.sync();
+    var check: BasedReplay = .{ .next = 8001 };
+    try log.replay_after(base, &check, BasedReplay.apply);
+    try testing.expectEqual(@as(u64, 1), check.count);
+    check = .{ .next = 8001 };
+    try testing.expectError(error.JournalPositionMissing, log.replay_after(
+        .{},
+        &check,
+        BasedReplay.apply,
+    ));
+    var wrong = base;
+    wrong.checksum ^= 1;
+    try testing.expectError(error.CommittedAnchorMismatch, log.replay_after(
+        wrong,
+        &check,
+        BasedReplay.apply,
+    ));
+    try testing.expectEqual(@as(u64, 0), check.count);
+    try testing.expect(!log.poisoned);
+}
+
+test "journal sequential suffix validates complete later frames without repairing them" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const image = try fixture.seed();
+    defer testing.allocator.free(image);
+    var log = try fixture.open();
+    defer log.close();
+    const first = try log.anchor(1);
+    const second_payload = file_header_len + entry_header_len + "first".len +
+        entry_footer_len + entry_header_len;
+    try log.file.writePositionalAll(log.io, "!", second_payload);
+    const before = try fixture.read();
+    defer testing.allocator.free(before);
+    var check: BasedReplay = .{ .next = 2 };
+    try testing.expectError(error.CorruptJournal, log.replay_after(
+        first,
+        &check,
+        BasedReplay.apply,
+    ));
+    try testing.expectEqual(@as(u64, 0), check.count);
+    try testing.expect(log.poisoned);
+    const after = try fixture.read();
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+}
+
+test "journal sequential suffix preserves callback errors and permits retry" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const image = try fixture.seed();
+    defer testing.allocator.free(image);
+    var log = try fixture.open();
+    defer log.close();
+    const first = try log.anchor(1);
+    const Callback = struct {
+        fn fail(context: *anyopaque, entry: Entry) !void {
+            const count: *u64 = @ptrCast(@alignCast(context));
+            try testing.expectEqual(@as(u64, 2), entry.position.index);
+            count.* += 1;
+            return error.SessionBusy;
+        }
+    };
+    var count: u64 = 0;
+    try testing.expectError(error.SessionBusy, log.replay_after(first, &count, Callback.fail));
+    try testing.expectEqual(@as(u64, 1), count);
+    try testing.expect(!log.poisoned);
+    var check: BasedReplay = .{ .next = 2 };
+    try log.replay_after(first, &check, BasedReplay.apply);
+    try testing.expectEqual(@as(u64, 1), check.count);
+}
+
+test "journal snapshot tail preserves anchors and leaves the original history intact" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var source_fixture = try Fixture.init(threaded.io());
+    defer source_fixture.deinit();
+    const original = try source_fixture.seed();
+    defer testing.allocator.free(original);
+    var source = try source_fixture.open();
+    defer source.close();
+    const base = try source.anchor(1);
+    const last = try source.anchor(2);
+    try source.protect(last);
+    var target_fixture = try Fixture.init(threaded.io());
+    defer target_fixture.deinit();
+    var target = try target_fixture.create_after(base);
+    try source.copy_tail(&target);
+    try testing.expectEqualDeep(last, try target.anchor(2));
+    try testing.expectEqualDeep(base, try target.anchor(1));
+    try testing.expectError(error.JournalPositionMissing, target.anchor(0));
+    try testing.expectError(error.JournalPositionMissing, target.read(1));
+    const copied = try target_fixture.read();
+    defer testing.allocator.free(copied);
+    const original_offset = file_header_len + entry_header_len + "first".len + entry_footer_len;
+    try testing.expectEqualSlices(u8, original[original_offset..], copied[based_header_len..]);
+    target.close();
+    target = try target_fixture.open_after(last);
+    defer target.close();
+    var replay: BasedReplay = .{ .next = 2 };
+    try target.replay(&replay, BasedReplay.apply);
+    try testing.expectEqual(@as(u64, 1), replay.count);
+    try testing.expectError(error.CommittedPrefixProtected, target.truncate_after(1));
+    const unchanged = try source_fixture.read();
+    defer testing.allocator.free(unchanged);
+    try testing.expectEqualSlices(u8, original, unchanged);
+}
+
+test "journal snapshot base supports empty tails truncation and subsequent append" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const base: Anchor = .{ .position = .{ .index = 8000, .term = 4 }, .checksum = 1234 };
+    var log = try fixture.create_after(base);
+    try testing.expectEqualDeep(base.position, log.durable);
+    try testing.expectEqual(@as(u64, based_header_len), log.tail.offset);
+    try testing.expectError(error.InvalidJournalPosition, log.append(
+        .{ .index = 1, .term = 5 },
+        .outcome,
+        "wrong origin",
+    ));
+    try log.append(.{ .index = 8001, .term = 4 }, .outcome, "losing");
+    try log.sync();
+    try log.truncate_after(8000);
+    try testing.expectEqual(@as(u64, based_header_len), log.tail.offset);
+    try log.append(.{ .index = 8001, .term = 5 }, .outcome, "replacement");
+    try log.sync();
+    const last = try log.anchor(8001);
+    log.close();
+    log = try fixture.open_after(base);
+    defer log.close();
+    try testing.expectEqualDeep(last, try log.anchor(8001));
+    try testing.expectEqualStrings("replacement", (try log.read(8001)).payload);
+    try log.truncate_after(8000);
+    var replay: BasedReplay = .{ .next = 8001 };
+    try log.replay(&replay, BasedReplay.apply);
+    try testing.expectEqual(@as(u64, 0), replay.count);
+}
+
+fn check_based_cut(fixture: *Fixture, image: []const u8, base: Anchor, cut: usize) !void {
+    try fixture.write(image[0..cut]);
+    if (cut < based_header_len) {
+        try testing.expectError(error.InvalidJournalHeader, fixture.open_after(base));
+        const unchanged = try fixture.read();
+        defer testing.allocator.free(unchanged);
+        try testing.expectEqual(cut, unchanged.len);
+        return;
+    }
+    var log = try fixture.open_after(base);
+    defer log.close();
+    const expected = base.position.index + @as(u64, if (cut == image.len) 1 else 0);
+    try testing.expectEqual(expected, log.durable.index);
+    try log.append(.{ .index = expected + 1, .term = 6 }, .outcome, "after crash");
+    try log.sync();
+}
+
+test "journal snapshot header and every torn tail cut recover only complete entries" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const base: Anchor = .{ .position = .{ .index = 91, .term = 5 }, .checksum = 981 };
+    var log = try fixture.create_after(base);
+    try log.append(.{ .index = 92, .term = 5 }, .transaction, "whole-txn");
+    try log.sync();
+    log.close();
+    const image = try fixture.read();
+    defer testing.allocator.free(image);
+    for (0..image.len + 1) |cut| try check_based_cut(&fixture, image, base, cut);
+}
+
+test "journal snapshot base identity and protected anchor are checked before tail repair" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const base: Anchor = .{ .position = .{ .index = 91, .term = 5 }, .checksum = 981 };
+    var log = try fixture.create_after(base);
+    try log.append(.{ .index = 92, .term = 5 }, .transaction, "whole-txn");
+    try log.sync();
+    const last = try log.anchor(92);
+    log.close();
+    const image = try fixture.read();
+    defer testing.allocator.free(image);
+    try fixture.write(image[0 .. image.len - 1]);
+    var wrong = base;
+    wrong.checksum ^= 1;
+    try testing.expectError(error.CommittedAnchorMismatch, fixture.open_after(wrong));
+    try testing.expectError(error.CommittedAnchorMissing, fixture.open_after(.{}));
+    try testing.expectError(error.CommittedAnchorMissing, fixture.open_after(last));
+    try testing.expectError(error.JournalTermAheadOfState, Journal.open_protected(
+        testing.allocator,
+        fixture.io,
+        fixture.path,
+        test_identity,
+        test_options,
+        base,
+        4,
+    ));
+    const unchanged = try fixture.read();
+    defer testing.allocator.free(unchanged);
+    try testing.expectEqualSlices(u8, image[0 .. image.len - 1], unchanged);
+}
+
+test "journal snapshot header refuses every flipped byte and impossible checksummed bases" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const base: Anchor = .{ .position = .{ .index = 91, .term = 5 }, .checksum = 981 };
+    const original = encode_based_header(test_identity, test_options.payload_bytes_max, base);
+    for (0..based_header_len) |offset| {
+        var bytes = original;
+        bytes[offset] ^= 1;
+        try fixture.write(&bytes);
+        try testing.expectError(error.InvalidJournalHeader, fixture.open_after(base));
+    }
+    for ([_]usize{ 64, 72 }) |offset| {
+        var bytes = original;
+        put(u64, &bytes, offset, 0);
+        put(u64, &bytes, 88, Hash.hash(0, bytes[0..88]));
+        try fixture.write(&bytes);
+        try testing.expectError(error.InvalidJournalHeader, fixture.open_after(base));
+    }
+}
+
+test "journal snapshot copy rejects uncommitted bases and isolates failed target sync" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var fixture = try Fixture.init(threaded.io());
+    defer fixture.deinit();
+    const image = try fixture.seed();
+    defer testing.allocator.free(image);
+    var source = try fixture.open();
+    defer source.close();
+    var target_fixture = try Fixture.init(threaded.io());
+    defer target_fixture.deinit();
+    const base = try source.anchor(1);
+    var target = try target_fixture.create_after(base);
+    defer target.close();
+    try testing.expectError(error.SnapshotNotCommitted, source.copy_tail(&target));
+    try testing.expectEqualDeep(base.position, target.tail.position);
+    try source.protect(base);
+    var vtable = fixture.io.vtable.*;
+    vtable.fileSync = fail_sync;
+    target.io = .{ .userdata = fixture.io.userdata, .vtable = &vtable };
+    try testing.expectError(error.InputOutput, source.copy_tail(&target));
+    try testing.expect(target.poisoned);
+    try testing.expect(!source.poisoned);
+    try testing.expectEqualDeep(base.position, target.durable);
+    const unchanged = try fixture.read();
+    defer testing.allocator.free(unchanged);
+    try testing.expectEqualSlices(u8, image, unchanged);
+}
+
+test "journal repeated snapshot cuts retain sparse lookup and a replaceable losing suffix" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var first_fixture = try Fixture.init(threaded.io());
+    defer first_fixture.deinit();
+    var second_fixture = try Fixture.init(threaded.io());
+    defer second_fixture.deinit();
+    const options: Options = .{ .payload_bytes_max = 64, .file_bytes_max = 2 * 1024 * 1024 };
+    const base: Anchor = .{ .position = .{ .index = 1000000, .term = 4 }, .checksum = 1234 };
+    var first = try Journal.create_after(
+        testing.allocator,
+        first_fixture.io,
+        first_fixture.path,
+        test_identity,
+        options,
+        base,
+    );
+    defer first.close();
+    for (1000001..1010001) |index| {
+        try first.append(.{ .index = index, .term = 4 }, .outcome, "retained");
+    }
+    try first.sync();
+    const cut = try first.anchor(1008000);
+    try first.protect(cut);
+    var second = try Journal.create_after(
+        testing.allocator,
+        second_fixture.io,
+        second_fixture.path,
+        test_identity,
+        options,
+        cut,
+    );
+    try first.copy_tail(&second);
+    try testing.expect(second.boundary_count > 1);
+    try testing.expect(second.tail.offset < first.tail.offset / 3);
+    for ([_]u64{ 1008001, 1008800, 1009000, 1010000 }) |index| {
+        try testing.expectEqualDeep(try first.anchor(index), try second.anchor(index));
+    }
+    const committed = try second.anchor(1008500);
+    try second.protect(committed);
+    try second.truncate_after(1009000);
+    try second.append(.{ .index = 1009001, .term = 5 }, .outcome, "new branch");
+    try second.sync();
+    second.close();
+    second = try Journal.open_protected(
+        testing.allocator,
+        second_fixture.io,
+        second_fixture.path,
+        test_identity,
+        options,
+        committed,
+        5,
+    );
+    defer second.close();
+    try testing.expectEqualStrings("new branch", (try second.read(1009001)).payload);
+    try testing.expectError(error.JournalPositionMissing, second.read(1009002));
+    var third_fixture = try Fixture.init(threaded.io());
+    defer third_fixture.deinit();
+    var third = try third_fixture.create_after(committed);
+    defer third.close();
+    // This smaller tail fits the ordinary 4 KiB fixture bound only after the cut.
+    try testing.expectError(error.JournalFull, second.copy_tail(&third));
+    try testing.expectEqualDeep(committed.position, third.tail.position);
 }

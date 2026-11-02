@@ -89,6 +89,95 @@ The ordinary suites run against a one-member set as well: start a server with
 `--repl-set NAME --key-file FILE`, send `replSetInitiate: 1`, and run them as
 against a standalone.
 
+`cluster-snapshot.js` exercises snapshot-based journals on real members. It runs
+three compaction cycles on every member while writes continue, then checks full
+restart, failover, losing-branch rollback, indexes, retry/transaction replies and
+authorization. It also kills an owned member at three publication boundaries.
+The real serialized snapshot worker is requested with `mfSnapshotNow` behind
+`--enable-test-commands`; automatic retention has its own gate below.
+Lagging-member image transfer has its own gate below. Neither gate simulates power loss.
+
+```sh
+zig build
+node tests/e2e/cluster-snapshot.js   # self-contained; default ports 29300..29302 and 29320
+```
+
+`SNAPSHOT_PORT` selects another starting port, and `KEEP_CLUSTER=1` retains the
+owned fixture directories. Run this gate with cluster.js for snapshot/member
+changes; the focused member cases are also included in `zig build test`.
+
+`generation-crash.js` gates received-image installation at seven crash boundaries for
+both new and existing receivers, through the storage API and live-member adoption.
+It checks partial input, image/directory durability, the pointer switch and a
+successful control, then reopens each owned member twice. Data, collection UUIDs,
+retry/transaction replies and the receiver's voter remain coherent; unselected
+directories are never adopted. It is a native process-recovery gate, not network
+initial sync or simulated power loss. Focused unit tests additionally inject
+fsync failures and check the reader barrier and subsequent background application.
+
+```sh
+zig build repl-generation-probe
+node tests/e2e/generation-crash.js   # 32 cases; no listening server required
+```
+
+`KEEP_GENERATION_CRASH=1` retains its owned directories under `.zig-cache/tmp`.
+The storage/member crash gate is complemented by the network gate below.
+
+`cluster-snapshot-transfer.js` exercises authenticated snapshot-plus-tail initial
+sync on three live members. It checks wiped and behind-window receivers while
+majority writes continue, interrupted chunks, SIGKILL after durable selection,
+restart, leader changes before adoption, bounded source-tail pinning, responsive
+control polling during Engine rebuild, retry/transaction replies, indexes and
+auth-required grant restoration. Ordinary clients and SCRAM root cannot invoke
+the internal image RPCs. A received/elected member can serve another image.
+
+```sh
+zig build
+node tests/e2e/cluster-snapshot-transfer.js   # default ports 29600..29602
+```
+
+`TRANSFER_PORT` selects another starting port; `KEEP_CLUSTER=1` retains fixtures.
+The fixture uses a 128 MiB journal cap. These are small process/network recovery
+checks, not tens-of-GB or power-loss measurements.
+
+`cluster-snapshot-retention.js` drives automatic compaction without test commands
+while a member is offline, with acknowledged update payload exceeding twice a
+128 MiB journal cap. It then exercises source lease expiry/retirement priority,
+lagging catch-up, restart/election, data/index retention, CLI/config precedence,
+zero-threshold disable and a tighter image limit preserving existing authority.
+The artificial sender pause is enabled only for the transfer-expiry phase; no
+phase invokes `mfSnapshotNow`. It reports sampled journal/apparent/allocated byte
+peaks, including materialization and temporary files, separately from live payload.
+
+```sh
+zig build
+node tests/e2e/cluster-snapshot-retention.js   # default ports 29700..29702
+```
+
+`RETENTION_PORT` selects another starting port; `KEEP_CLUSTER=1` retains fixtures.
+The policy/priority unit gates are included in `zig build test`. This is a small
+correctness/space gate; tens-of-GB and foreground performance measurements remain owed.
+
+`cluster-checkpoint.js` checks native WAL maintenance separately from journal
+retirement. With TTL disabled, three members receive 160 MiB of incompressible
+resolved updates; all native WALs must settle below 40 MiB, and every journal must
+retire a prefix. SIGKILL/restart preserves each Engine generation, data, indexes,
+retry and committed-transaction replies; another restart enables authentication
+and checks the retained user/grant. Failures include maintenance log context.
+
+```sh
+zig build
+node tests/e2e/cluster-checkpoint.js   # default ports 29800..29802
+```
+
+`CHECKPOINT_PORT` selects another starting port; `--binary PATH` selects an exact
+server for the same workload. `CHECKPOINT_ROUNDS` defaults to 80; lowering it below
+the required 160 MiB intentionally fails the workload-size assertion. Measurements
+separate native WAL/data, replication journal/images, temporary files and allocated
+space. Their sampled peaks and small-fixture timings do not replace the large
+space/performance gate. The commit-reply budget, failed-I/O rearming and
+post-retirement checkpoint-request tests are also included in `zig build test`.
+
 Rebuild with `zig build` after any change under `src/` before restarting the
 server: `zig build test` compiles the test binary only and leaves
 `zig-out/bin/multiforadb` stale, so the suites keep running against the old
@@ -98,6 +187,136 @@ rules and report failures that the source no longer explains.
 collection first); `crash-a`/`crash-b` are two halves of one scenario.
 
 ## Multi-GB collections: `big.js`
+
+### Snapshot replication scale and storage accounting (Linux)
+
+`cluster-snapshot-scale.js` is an opt-in measurement harness for the snapshot
+follow-up. Its default is **20 GiB of live BSON on three members**, an index,
+two 50% delete/reinsert churn rounds, repeated snapshot publication, SIGKILL
+restart, losing-branch rollback, wiped-member resync and authenticated restart.
+It checks all-member counts, ID bounds/sums, revision/bucket sums, sampled payloads,
+indexes, exact retry/transaction replies and retained credentials/grants. Majority
+counter writes run during snapshot creation, rollback and resync; reports include
+their completion/error counts and successful-command latency samples.
+Ten-second counter-write baselines precede each snapshot round. Reports include
+process identity, harness/binary hashes, per-phase Engine slab/free-list counters
+and the maximum synchronous observer time; report file writes are asynchronous.
+
+```sh
+zig build
+node tests/e2e/snapshot-metrics-test.js
+node tests/e2e/snapshot-scale-test.js
+node tests/e2e/cluster-snapshot-scale.js --size 20g --journal 48g \
+  --report .zig-cache/snapshot-scale/20g.json
+```
+
+The fixture lives on the project disk under `.zig-cache/snapshot-scale`, rather
+than the often-small `/tmp` tmpfs. The free-space guard defaults to 24 GiB and
+stops this harness's children immediately if crossed. `--keep` retains owned
+fixtures; otherwise they are removed on exit. Reports survive fixture cleanup.
+`--help` lists batch/document sizes, members, port, timeouts, reserve, report and
+binary options. A one-member run explicitly omits rollback/resync and cannot
+close those multi-member gates. Default ports are 29900..29902.
+
+Inspect an existing job without starting another one:
+
+```sh
+python3 tools/snapshot-scale-status.py .zig-cache/snapshot-scale/20g.json
+```
+
+The read-only inspector verifies the harness PID/start time and member parent
+identities in the native PID namespace. `--full-phase` prints the full current
+phase entry; `--threads` adds a bounded inventory of owned thread wait channels.
+A running report or observation timeout is not a completed gate or
+evidence that the process died. Preserve the original job and its binary while
+it may restart members. Concurrent compilers/other workloads must be disclosed
+when interpreting foreground and snapshot timings.
+
+Long-lived session history also has an open diagnostic, separate from the normal
+unit suite: `zig test src/repl_snapshot_history_probe.zig -O ReleaseSafe
+--test-filter 'default session capacity'`. It currently fails at runtime with
+`TooManySessions` after the live table accepts 4,097 different identities over
+simulated idle-timeout intervals. See the snapshot design review and
+`results/snapshot-history-progress-20261031.txt`; this RED must close before the
+full snapshot objective can be accepted. Long runs must also account for the
+advertised idle timeout when judging fixed retry/transaction seed expectations.
+
+The new durable-epoch producer has a separate positive lifetime gate:
+
+```sh
+zig test src/repl_session_lifetime_probe.zig -O ReleaseSafe --test-filter 'session lifetime:'
+```
+
+It uses production admission/capture with 4,097 identities and virtual idle
+intervals at the unchanged 4,096 capacity, then checks private journal recovery
+and checkpoint reopening. It deliberately reaches the capacity before calling
+the periodic reaper. Leadership is forced locally; this is not a quorum test.
+It is now included in the snapshot CI step. Passing it does not repair legacy
+journals that never recorded retirement, or close the 217 migration boundary.
+
+Native catalog compatibility can also be measured with an explicitly retained
+v3-producing server and the new v4 server:
+
+```sh
+node tests/e2e/session-catalog-upgrade.js --old-bin /path/to/v3 --new-bin /path/to/v4
+```
+
+The gate checks the actual checkpoint versions, exact retry/index/auth state,
+and unchanged Engine identity; journal reconstruction cannot masquerade as a
+compatible native open. `--break-checkpoint` is its owned-fixture negative control.
+
+`snapshot-metrics.js` samples native WAL/data, active journal/image, builder
+journal/WAL/data, validation, staged images, metadata and other temporary files.
+It separates apparent bytes from allocated blocks, deduplicates hardlinks and
+adds deleted inodes still held open through `/proc/<pid>/fd`. Permission failures
+are errors, not zero measurements; disappearing files/processes during owned
+transitions are expected. RSS/anonymous/file residency come from `/proc`.
+The accounting unit is mutation-checked for deleted inodes, hardlinks and sparse
+allocation. Named bytes plus unlinked bytes include native materialization and
+MVCC storage; this is not a separate per-version byte measurement.
+`snapshot-scale-test.js mutations` also mutation-checks the reserve guard,
+whole-dataset revision verifier and requested live-data floor on small fixtures.
+Its reserve fault occurs after children start and checks that they are reaped;
+its state fault leaves old revisions after churn and requires snapshot/restart
+verification to reject them. Timeouts and compile/spawn failures do not count.
+
+`snapshot-scale-test.js abort` checks reserve cancellation on three real members,
+including a foreground socket reply that is deliberately withheld. The harness
+cancels driver operations and sleeps, reaps only its children, saves complete
+member logs with byte counts and SHA-256 beside the report (`.json.logs/`), then
+removes its fixture unless `--keep` is set. Failed driver disposal is bounded and
+recorded before exit. SIGTERM/SIGINT use the same abort path. The injected state
+verifier uses one member because its assertion concerns dataset revision sums;
+the full scale harness still defaults to three. The abort gate is included in CI.
+
+The harness currently forces **serial** snapshot jobs with automatic scheduling
+disabled so each creation duration can be attributed. Sampling runs once per
+second, so peaks are observed samples, not absolute upper bounds. These runs do
+not prove automatic/concurrent-job production peaks or select a pinned-COW versus
+portable-image representation. Small pilots do not close the tens-of-GB gate;
+PLAN §3 and the snapshot design review retain the full completion requirements.
+
+`cluster-heartbeat.js` holds the real follower and primary journal locks across
+multiple election intervals. It checks independent peer contact, waits for
+durable replication before majority acknowledgement, and pauses durable commit
+nomination while a real partition must still cause stepdown. The internal
+heartbeat command requires the cluster key. It uses its own three members and
+`--enable-test-commands` for the pauses, and is included in CI.
+
+`cluster-load-liveness.js` reduces the scale run's load-induced elections to
+three members, a bucket index and ~4 MiB majority-write batches on the project
+filesystem. Snapshots and TTL are disabled; election/heartbeat settings stay at
+the shared harness's 1,000/200 ms. It saves batch timings, `/proc` wait samples,
+binary/harness hashes and complete member logs beside `LIVENESS_REPORT`, then
+cleans up its own members. This is an investigation harness, with no invariant
+mutation proof or CI registration claimed. The original 1 GiB attempt reproduces
+elections/rollback before snapshots; the independent-contact candidate passes
+the same workload (see PLAN §3).
+
+```sh
+LIVENESS_MIB=1024 LIVENESS_REPORT="$PWD/.zig-cache/snapshot-scale/load-1g.json" \
+  node tests/e2e/cluster-load-liveness.js
+```
 
 `big.js` is a load harness, not a pass/fail suite: it spawns a server, bulk
 loads up to ~5 GB, and reports insert throughput, the compaction behavior,

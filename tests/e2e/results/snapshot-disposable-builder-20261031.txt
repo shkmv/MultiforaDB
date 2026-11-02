@@ -1,0 +1,175 @@
+Snapshot builder: disposable reconstruction and reliable scale measurements
+Date: 2026-10-31 (Europe/Moscow); HEAD acc382b, work remains uncommitted
+
+Production change:
+  Only Source.build selects disposable reconstruction. Its protected read-only
+  journal view must end at the captured voter's committed anchor. Apply uses
+  the existing validated outcome/session operations and the same logical seq,
+  without a second native redo log. Native committed_seq and pager watermark
+  stay zero. Export explicitly recognizes this private mode and still checks C,
+  descriptor sequence and clock. Real member startup, live apply and received
+  generation validation keep durable native redo.
+
+  An exclusively created, 80-byte file-version-4 scratch marker is fsynced,
+  followed by parent-directory sync, before scratch data may be created.
+  Ordinary, explicit-native and recovery opens refuse it; scratch reopen refuses
+  existing files. This marker is separate from native catalog v4; normal member
+  WAL remains file version 3. Dispatch (including hello), ordinary catalog entry,
+  mutation, commit, redo and checkpoint APIs refuse disposable Engines.
+  No scratch checkpoint is certified as a committed base. Archive finish and
+  Store publication retain their existing durable file/directory protocol.
+  Scratch data, live native materialization/MVCC and pinned source files remain.
+
+Focused verification:
+  13 Safe checks pass (one registration, existing builder interleavings and
+  three new disposable lifecycle/ownership/refusal cases).
+    .zig-cache/snapshot-scale/disposable-builder-focused-safe-20261031.log
+  Same instrumented 2,103,793-byte prefix and fixture, prior native-redo path
+  temporarily restored with one builder mode flag:
+    Native bytes written:          durable 2,105,053; disposable 80
+    Native file sync calls:        durable 71; disposable 1 (marker only)
+    Portable body checksum:        15168164950581634006 on both paths
+    Engine sequence:               69 on both paths
+    One observed build duration:   durable 565.2 ms; disposable 121.3 ms
+  This is fixture IO/identity evidence, not benchmark parity or a large-scale
+  performance result. Both paths already use the prior read-only journal view.
+
+  Nine runtime mutations fail and are restored: restored native redo; scratch
+  marker indistinguishable from native; missing marker file/directory sync;
+  false native committed_seq; ordinary catalog entry; serving hello; native log
+  append; missing logical sequence advancement.
+    .zig-cache/snapshot-scale/disposable-builder-mutations-20261031.log
+  An initial omitted-directory-sync mutation had an unused variable and did
+  not compile; corrected to an actual runtime RED, not counted twice.
+    .zig-cache/snapshot-scale/disposable-builder-mutations-initial-20261031.log
+
+Current isolated server:
+  .zig-cache/snapshot-scale/disposable-build-20261031/bin/multiforadb
+  SHA-256 0de8dfb66b7edebd59ab08175552084276c3afa440111cef25617ddc7f74ccf4
+  Default zig-out server unchanged; crash probes rebuilt from current source.
+  Full Fast and Safe: each 605 pass / 1 skip (606 total), format and C API pass.
+    .zig-cache/snapshot-scale/disposable-tests-{fast,safe}-20261031.log
+  Fresh gates: cluster 81; local snapshots 60; transfer 60; retention 54;
+    checkpoint 32; lifecycle 72; native-v3/v4 catalog upgrade 9.
+  e2e2 concurrent 2/2; crash-a 1/1, owned server SIGKILL, crash-b 3/3.
+  Crash probes: journal/prepared apply 21; snapshot 7; generation 32.
+  Three-member upstream: retryable 109/1/32 across 35/35 files;
+    transactions 132/15/111 across 44/44 files; zero files errored.
+  Actual scores inspected. No fresh mongod/failing-case-list or benchmark claim.
+  Default-capacity probe: 4,097 lifetime IDs at capacity 4,096, final anchor
+    8,199; private recovery/checkpoint reopen retain the exact final reply.
+    .zig-cache/snapshot-scale/disposable-default-capacity-20261031.log
+  Live/crash logs use .zig-cache/snapshot-scale/disposable-*-20261031.log.
+
+Scale harness abort and diagnostics:
+  The reserve now cancels driver operations and sleeps as well as killing only
+  owned servers. Failed disposal is bounded and recorded. SIGTERM/SIGINT use the
+  same abort path. Complete member logs are copied with byte counts/SHA-256 to
+  the report's .logs directory before fixture deletion; begin-of-log sentinels
+  prove they are not merely the former 30-line tails.
+  Positive pending-socket tests stop/report in 0.1-0.4 seconds after detection.
+  Three runtime REDs: omitted cancellation, missing foreground signal and
+    tail-only log copying. Source restored.
+    .zig-cache/snapshot-scale/abort-mutations-20261031.log
+  An initial timing test exposed the uncanceled ten-second baseline sleep; fixed.
+  An initial mutation wrongly passed because repeated samples reset abort.at;
+    now the first detection is preserved independently of cancellation state.
+  An initial external negative-control observation timed out; not counted RED.
+  The original reserve/revision/loaded-byte mutations also fail and are restored,
+    followed by passing reserve and state-verifier tests.
+    .zig-cache/snapshot-scale/abort-original-harness-mutations-20261031.log
+  The state-verifier fault uses one member, since it measures revision sums;
+    the real scale workload still defaults to three. This avoids its former
+    120-second outer observation timeout, which was not a product failure.
+  Abort and history-controller tests added to CI; no hosted CI run claimed.
+
+Long-run history validity:
+  The harness renews the original raw retry and committed-transaction sessions
+  through cached requests every minute. It records the advertised timeout and
+  renewal/gap/error metrics, rejects reexecution, and aborts before a stale
+  fixture can be called snapshot loss. The controller refuses gaps at half the
+  advertised idle timeout; it does not change server expiry or session capacity.
+  The helper's hash is now included in the run's revision record.
+  Controlled history-controller tests cover exact identities, both renewals,
+    deadline expiry, late success, duplicate rejection and timer cancellation.
+    Three runtime mutations (missing commit renewal, ignored budget, accepted
+    reexecution) fail, restored positive passes.
+    .zig-cache/snapshot-scale/history-lease-mutations-20261031.log
+  Raw keepalive stops before the separate authenticated credential/grant phase.
+  The extended workload also checks exact cached replies and no double execution
+  after rollback and on a resynced member explicitly promoted to primary.
+
+Small lifecycle observations:
+  Disposable builder, before the keeper extension: 128 MiB 82/82, loaded BSON
+    134,254,542 bytes; peak allocated fixture 2,001,121,280 bytes; all sampled
+    builderWal maxima are 80 bytes / one allocated 4 KiB block per member.
+    .zig-cache/snapshot-scale/disposable-128m-20261031.json
+    SHA-256 2b6547455b61263e0cfdb3d3b8a2fbd82c9c8c0daa7027c0ec427fba2374c173
+  With the keeper, before promoted-receiver assertions: 128 MiB 82/82; three
+    successful renewal rounds, zero errors, maximum gap 60,131 ms versus the
+    1,800,000-ms advertised timeout. Peak allocated fixture 2,036,826,112 bytes.
+    .zig-cache/snapshot-scale/disposable-history-128m-20261031.json
+    SHA-256 57c41f7e067443be57456f9bffac52749f2d2ce775ca718a9fb03b1b1f02267c
+  With promoted-receiver assertions: 128 MiB 89/89; target member 1 promoted and
+    its exact retry, committed transaction and stored counter checked. Three
+    renewals, zero errors, maximum gap 60,163 ms. Peak allocated 2,062,053,376 B.
+    .zig-cache/snapshot-scale/disposable-history-promote-128m-20261031.json
+    SHA-256 4a477e8540c44fb29057ab0d6d2405d371a9278ca4c9b249a4fb34b40ebdede8
+  A fault on the promoted member's history-data reply fails the added assertion;
+    omitting that assertion makes the fault-test fail at runtime, restored.
+    .zig-cache/snapshot-scale/history-promoted-{fault,mutation}-20261031.log
+  These overlap other work and are correctness/accounting evidence, not a clean
+    performance A/B.
+
+Current clean 2 GiB pilot (FAILED, not accepted):
+  Original exec session 74060; Node PID 1171790 / start ticks 106978874.
+  .zig-cache/snapshot-scale/disposable-history-2g-20261031.json
+  .zig-cache/snapshot-scale/disposable-history-2g-20261031.log
+  Fixture .zig-cache/snapshot-scale/mfdb-cluster-Mrfcmq
+  --size 2g --doc-size 64k --batch 64 --journal 6g --port 30100
+  --timeout-ms 1200000 --reserve 24g, three members, forced serial jobs.
+  No project compiler/heavy gate remained at launch. Binary SHA above;
+  harness SHA 70d1e4ca384e7cb33b6b76de25df2ee27020687a63c6b89f2c8e0ec880be13b4
+  metrics SHA c53991c6f7687dbd522da8eb9ceadad0b70d8536b2f852ba388187afa8168d27
+  lease-helper SHA 148e5296639c8efd027624116d065b2c1f92749c52d46d99b0eaaf2d764aafb4
+  PID/start identity and all four current file hashes verified while loading.
+  The same original handle reached terminal exit 1 at 2026-10-31T03:00:46.614Z,
+  without restart/external termination. 1 pass / 1 fail; failure during load at
+  completedRows 25,600: MongoBulkWriteError, Primary stepped down while waiting
+  for replication. No completed loaded-BSON total or later phase is accepted.
+  The fixture was removed by its own harness. Complete member logs were retained
+  in disposable-history-2g-20261031.json.logs/ and all byte counts/hashes checked:
+    member 0: 3626 B, 83592c449543eabea45ae2bb273b92a79ecc440fbd2376fc2e88719bfee1b76c
+    member 1: 1854 B, 268b08e2d1eeed533d0b3f942aba9a8dd1d92b1b56bc8aaecb6f200e15a57594
+    member 2: 3576 B, 6fba1c3c528796c2e47af0af60f4bfff3d5fe707e5aac662f074dfa4d741bc9c
+  Final report SHA c757ff32b8f98b1b35503373f85ed9844d4e2c0c92f3ea85f0661800bbf19eba
+  Elapsed 440,925 ms; peak allocated 10,542,755,840 B, apparent 10,940,273,486 B,
+  aggregate RSS 5,133,123,584 B. One disposal timeout recorded; bounded exit worked.
+  Five history renewal rounds succeeded, three transient no-primary observations;
+  maximum gap 246,616 ms, within its 900,000-ms validity budget. The failure was
+  not fixture idle expiry or the disk reserve.
+
+  Logs reach term 27 with repeated elections and rollback rebuilds during load.
+  The workload uses the common harness's electionTimeoutMs=1000/heartbeatMs=200;
+  Node's ordinary config default is 10000 ms. cluster-lib.js launch hash:
+    9d6e039ac2c1393a00a998a2760e2c93b45ba48f1b9e293b85a215b1d78aaf13
+  That fifth source was inspected unchanged, though the current JSON manifest
+  hashes only binary/harness/metrics/lease helper. Include it in future manifests.
+  Automatic snapshots were disabled and no forced snapshot phase ran, so this
+  failure does not isolate disposable reconstruction. Bulk append and heartbeat
+  share one peer path; rpc_timeout_ms is max(500,election_timeout/2). Source
+  inspection suggests contention/deadline hypotheses but has not proved a cause.
+  Group.async has weak portable guarantees, but Server.run explicitly selects
+  unlimited async resources; do not claim changing task APIs proves this fault.
+  Reproduce/measure the liveness issue before another large acceptance run.
+  Frozen copies of harness/metrics/lease helper/cluster library are retained in
+    .zig-cache/snapshot-scale/disposable-history-2g-sources-20261031/
+  The server remains at its isolated binary path/hash above. Use another prefix
+  for liveness changes so this measured candidate remains available for A/B.
+
+Still open for the full snapshot goal:
+  Legacy over-capacity recovery/migration, distinct incomplete-history 217 and
+  capture allocation/partial-flush safety; native data/MVCC/pinned/temp bounds;
+  current tens-of-GB lifecycle and foreground costs; automatic/concurrent-job
+  peaks; actual persistent committed-COW/image comparison; scorecard/benchmarks.
+  The older 20 GiB failure at 355.7 GB remains failed, not superseded by a pilot.

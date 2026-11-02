@@ -141,7 +141,7 @@ pub const Gate = struct {
         );
         var plan = try prepare.Plan.init(self.gpa, engine, view);
         defer plan.deinit();
-        try engine.log.reserve_redo(bytes.len);
+        try engine.reserve_redo(bytes.len);
         self.persist(position, kind, owned, bytes, seq) catch |err| {
             engine.replication_fenced = true;
             return err;
@@ -204,7 +204,7 @@ pub const Gate = struct {
             .changes = true,
         });
         defer plan.deinit();
-        try engine.log.reserve_redo(bytes.len);
+        try engine.reserve_redo(bytes.len);
         persist_redo(engine, bytes, seq) catch |err| {
             engine.replication_fenced = true;
             return err;

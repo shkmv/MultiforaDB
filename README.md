@@ -116,6 +116,12 @@ write-ahead log in front of it, and either one alone is not a database.
 Verified end to end — 30,000 documents and their indexes restored by copying the
 pair to a new directory and pointing `--db` at it.
 
+For a real member (`--key-file`), stop the process and also copy the entire
+`mydb.log.repl` directory with that pair. It holds voter authority, retained
+history and snapshot generations; the Engine files alone are not a member backup.
+Keep a restored member's identity and configured address together. Use initial
+sync to populate another member.
+
 **With the server running**, use `mongodump`, which goes over the wire and sees
 a consistent answer per collection:
 
@@ -561,9 +567,44 @@ Clients connect with `?replicaSet=rs0` as to any replica set. What a member does
 What it does not do, each refused rather than ignored: `replSetReconfig`
 (membership is fixed at initiation), arbiters, hidden or delayed members, more
 than 7 members, and converting an existing standalone database (a member starts
-from an empty `--db`; `mongodump`/`mongorestore` moves data in). The journal is
-retained whole, bounded by `--repl-journal-max` (default 64 GiB; writes are
-refused at the bound). Design and measurements: `docs/P4_CLUSTER_DESIGN_REVIEW.md`.
+from an empty `--db`; `mongodump`/`mongorestore` moves data in).
+`--repl-journal-max` bounds the retained journal (default 64 GiB); writes are
+refused near the bound while required history is protected.
+
+**Snapshot retention is implemented in the current worktree; its scale and final
+performance gates are still in progress.** Members automatically replace committed
+journal prefixes with immutable images and retain the following tail. A wiped or
+behind-window member installs an authenticated image, then catches up through
+normal replication. Collection identities, indexes, users/grants and retained
+retry/transaction replies survive. Stale stream tokens still answer 286; this does
+not add a durable stream window.
+
+With `--key-file`, the retention settings are:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--repl-snapshot-threshold` | `256m` | Minimum committed-byte trigger, scaled with image size within journal headroom; `0` disables automatic jobs |
+| `--repl-snapshot-max` | `128g` | Maximum local/received image bytes; at least `1m` |
+| `--repl-snapshot-idle-ms` | `30000` | Idle transfer lease; `1000` to `3600000` ms |
+| `--repl-snapshot-lifetime-ms` | `3600000` | Absolute lease, at least the idle limit and at most seven days |
+
+The config file accepts the same flags. `getCmdLineOpts` reports their effective
+values under `replication.multifora`. Deferred jobs back off up to one minute;
+active transfers retain their required image and tail until catch-up or expiry.
+New transfer leases defer when automatic retirement is due, while peer contact
+continues. A tighter image limit refuses an existing larger image on startup and
+preserves its voter/history.
+
+Every member also runs native Engine WAL checkpoints independently of TTL and
+leadership. Retiring a journal prefix requests a native checkpoint even below
+its byte threshold, so a healthy settled member can reopen its existing Engine
+generation. A crash before that maintenance may still rebuild from image plus
+tail. The native checkpoint is disposable and never certifies committed history.
+The small live gate passes 32 checks on Fast and Safe servers; whole-member space
+and large-scale recovery/cost measurements remain open (PLAN §3).
+
+Design and measurements: `docs/P4_CLUSTER_DESIGN_REVIEW.md`,
+`docs/REPLICATION_SNAPSHOT_DESIGN_REVIEW.md` and PLAN §3.
 
 ## Not (yet) implemented
 

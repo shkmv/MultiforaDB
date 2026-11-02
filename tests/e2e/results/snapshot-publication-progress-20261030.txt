@@ -1,0 +1,50 @@
+Snapshot journal publication: progress verification
+Date: 2026-10-30
+Parent: acc382b; snapshot implementation is uncommitted in the worktree
+
+This check updates PLAN.md from the existing code; it does not implement member
+integration or close the snapshot objective.
+
+Fresh observed checks:
+  zig test src/repl_snapshot_store_test.zig -O ReleaseSafe --test-filter 'snapshot store'
+    11 pass / 0 fail
+  zig build repl-snapshot-probe
+    exit 0
+  node tests/e2e/snapshot-crash.js, after the probe build
+    7 pass / 0 fail
+  git diff --check
+    exit 0
+
+The Store tests cover durable local publication preserving voter/commit state and
+the durable suffix, rollback, uncommitted-base refusal, immutable orphan reuse,
+fencing after uncertain rename, archive validation before torn-tail repair,
+pre-rename failure/retry, wrong-directory refusal, legacy applied-time refusal,
+an actual injected directory-fsync error, repeated publication/pruning with an
+open old reader, and prepared-candidate/unrelated-file retention.
+
+The process gate kills its own fixture at archive_synced, archive_installed,
+archive_durable, tail_synced, journal_installed and journal_durable, plus a
+successful-publication control. Separate recovery processes validate documents,
+retry and committed-transaction replies, applied position, and retained
+term/vote/commit. These are SIGKILL process-recovery cases, not power-loss tests.
+
+Code checks:
+  repl_snapshot_store.zig has archive-first fsync/rename/directory-fsync ordering,
+    exact-tail creation, active-journal rename/directory-fsync, then handle swap.
+    It fences uncertain publication and validates the selected archive before
+    Journal recovery can truncate a torn tail. Archive pruning keeps active and
+    prepared bases; existing owned readers keep their file handles.
+  repl_snapshot.zig v2 carries applied_time separately from cluster_time.
+  repl_node.zig still opens Ledger directly, reads the config from entry 1 and
+    refuses writes near the journal cap; it does not invoke the snapshot Store.
+  cd311ec and 7102b8e confirm the completed cluster/prepared-apply implementation
+    and carry Claude co-author trailers.
+
+Limits of this verification:
+  No new invariant mutations, full Fast/Safe, running-cluster, upstream reference,
+  scorecard or benchmark run is claimed for the Store layer. Earlier dated
+  regression evidence predates these newest changes. The fixture uses a private
+  Engine; automatic member compaction, background committed-prefix construction,
+  snapshot-aware member startup/rollback, authenticated transfer and interrupted
+  installation remain open. Representation A/B and tens-of-GB measurements are
+  still required.

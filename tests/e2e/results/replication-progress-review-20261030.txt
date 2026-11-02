@@ -1,0 +1,85 @@
+Replication and plan progress review against current code
+Date: 2026-10-30
+HEAD: acc382b; existing snapshot implementation is uncommitted
+Server SHA-256:
+  a7d1dcbb112371bb8ca1843a1e262428f77ea80102125a902cd1e1990077b7cc
+
+Scope:
+  Reviewed PLAN, README, ROADMAP, member startup/serving/checkpoint and snapshot
+  workers, policy, peer snapshot commands, publication/recovery modules, CI and
+  recorded gates. Updated PLAN and this evidence record only. Existing source,
+  test and workflow changes were left in place; no implementation fix is claimed.
+
+Code findings:
+  P4 is already implemented for MultiforaDB members. Commits cd311ec (Raft
+  member) and 7102b8e (prepared member apply) both have Claude co-author trailers.
+  The current worktree additionally integrates committed snapshot bases, local
+  prefix retirement, snapshot-aware recovery/rollback, authenticated bounded
+  snapshot transfer, received-generation adoption, cleanup, leases and automatic
+  retention with public configuration. These are follow-up to P4, not unstarted
+  replication features. Their previous small-fixture evidence is recorded in
+  snapshot-transfer-20261030.txt and snapshot-retention-20261030.txt.
+
+  Node.start now also launches checkpoint_main with Group.concurrent. The worker
+  checks actual native WAL bytes on every member role, claims a pending checkpoint,
+  uses Engine.checkpoint and rearms failed I/O with bounded retries independently
+  of TTL. A focused unit covers failed sync, rearming, authority/identity/UUID
+  preservation and reopening. This worker supersedes the earlier plan statement
+  that no follower drain exists; its complete operational behavior is not green.
+
+Fresh observed verification:
+  zig build                                  exit 0; ReleaseFast server rebuilt
+  zig build test --summary all                11/11 steps succeeded;
+                                              556 pass / 1 skip (557 total);
+                                              format check and CAPI SMOKE OK
+  zig build test -Doptimize=safe --summary all 11/11 steps succeeded;
+                                              556 pass / 1 skip (557 total);
+                                              format check and CAPI SMOKE OK
+  node tests/e2e/cluster.js                   exit 0; 81 pass / 0 fail
+  node --check tests/e2e/cluster-checkpoint.js exit 0
+  git diff --check                           exit 0
+
+Native WAL live gate, current source, TTL disabled:
+  node tests/e2e/cluster-checkpoint.js
+  First run: exit 1; 31 pass / 1 fail. Its primary (member 0) retained
+    171,985,716 native WAL bytes. Both followers settled at 80 bytes.
+    This run overlapped cluster.js and the Fast build/test command; its latency
+    measurements are not treated as a controlled performance comparison.
+  Second run, after cluster.js exited: exit 1; 30 pass / 2 fail.
+    Primary WAL bound failed again. Member 2's Engine generation also changed
+    across SIGKILL/restart. The cause of that generation change was not diagnosed
+    here; do not infer data loss or claim checkpoint-only recovery from it.
+    A Safe unit build ran concurrently; timings are descriptive, not parity gates.
+
+  Second-run workload: 128 documents, incompressible 16 KiB pads, 80 update rounds;
+    167,772,160 update payload bytes; primary 0; 5,493 ms write loop.
+  Settled per-member bytes:
+    member    native WAL    native data    data allocated    repl journal
+       0     171,971,784    193,609,728       177,209,344              96
+       1              80   172,118,016       163,577,856              96
+       2      16,985,676   217,792,512       197,132,288              96
+    Each member had 2,130,404 image bytes, zero temporary bytes and 208 metadata
+    bytes at this sample. Total allocated file bytes: 351,330,304 / 165,728,256 /
+    216,264,704. Peaks and settled sizes differ; sparse apparent size is not
+    allocated size. This is a small fixture, not a whole-member space bound.
+  Both runs pass latest-document/index/committed-transaction checks before and
+    after restart, exact retry result, repeated commit and authenticated restart.
+  An intervening sandboxed attempt could not open any listener (ERROR Unexpected)
+    and is excluded from product results. The complete second run used approved
+    local socket access. These failed gates are disclosed, not counted as passes.
+
+Recommended next major step:
+  Finish operational bounds and recovery for snapshot-based replication. First
+  diagnose/fix the primary native WAL bound and explain the follower generation
+  change, mutation-check the checkpoint worker and repeat relevant regressions.
+  Then compare committed COW pinning against immutable images on one harness;
+  measure creation/recovery/rollback/resync and sustained churn at tens-of-GB
+  scale, including each file class, pinned/deleted inodes, temporary generations
+  and foreground latency/throughput. Refresh compatibility/benchmark evidence.
+
+Limits:
+  No source changes, new invariant mutations, fresh mongod comparison, upstream
+  retryable/transaction run, compatibility scorecard refresh, benchmark-parity,
+  representation A/B or tens-of-GB run in this review. No hosted CI run, commit
+  or publication. Earlier passing gates retain their original dated scope.
+  P4 remains complete; the snapshot follow-up and stable v0.1.0 remain open.

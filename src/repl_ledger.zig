@@ -13,6 +13,8 @@ pub const Ledger = struct {
     journal: journal_mod.Journal,
     state: state_mod.Store,
     fenced: bool = false,
+    /// Owned binding for snapshot publication; all component paths share it.
+    directory_path: []u8,
 
     /// Refuses partial/existing initialization; never resets an existing voter/history.
     pub fn create(
@@ -22,15 +24,38 @@ pub const Ledger = struct {
         identity: journal_mod.Identity,
         options: journal_mod.Options,
     ) !Ledger {
+        return create_snapshot(gpa, io, directory, identity, options, &.{});
+    }
+
+    /// A new, unpublished storage generation or private image validator. The
+    /// owner supplies the certified base and retains authority over publication.
+    pub fn create_snapshot(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        directory: []const u8,
+        identity: journal_mod.Identity,
+        options: journal_mod.Options,
+        initial: *const state_mod.Snapshot,
+    ) !Ledger {
+        try initial.validate();
+        const directory_path = try gpa.dupe(u8, directory);
+        errdefer gpa.free(directory_path);
         var paths = try Paths.init(gpa, directory);
         defer paths.deinit(gpa);
         try ensure_absent(io, paths.journal);
         try ensure_absent(io, paths.state);
         try ensure_absent(io, paths.temporary);
-        var log = try journal_mod.Journal.create(gpa, io, paths.journal, identity, options);
+        var log = try journal_mod.Journal.create_after(
+            gpa,
+            io,
+            paths.journal,
+            identity,
+            options,
+            initial.state.committed,
+        );
         errdefer log.close();
-        const store = try state_mod.Store.create(gpa, io, paths.state, identity);
-        return .{ .journal = log, .state = store };
+        const store = try state_mod.Store.create_snapshot(gpa, io, paths.state, identity, initial);
+        return .{ .journal = log, .state = store, .directory_path = directory_path };
     }
 
     pub fn open(
@@ -40,6 +65,8 @@ pub const Ledger = struct {
         identity: journal_mod.Identity,
         options: journal_mod.Options,
     ) !Ledger {
+        const directory_path = try gpa.dupe(u8, directory);
+        errdefer gpa.free(directory_path);
         var paths = try Paths.init(gpa, directory);
         defer paths.deinit(gpa);
         var store = try state_mod.Store.open(gpa, io, paths.state, identity);
@@ -55,10 +82,11 @@ pub const Ledger = struct {
             saved.state.current_term,
         );
         assert(std.meta.eql(log.protected, saved.state.committed));
-        return .{ .journal = log, .state = store };
+        return .{ .journal = log, .state = store, .directory_path = directory_path };
     }
 
     pub fn close(self: *Ledger) void {
+        self.state.gpa.free(self.directory_path);
         self.journal.close();
         self.state.close();
         self.* = undefined;
@@ -120,6 +148,7 @@ pub const Ledger = struct {
     }
 
     fn save_state(self: *Ledger, value: state_mod.State) !void {
+        if (self.journal.prefix_end != null) return error.ReadOnlyJournal;
         try self.healthy();
         self.state.save(value) catch |err| {
             if (self.state.poisoned) self.fenced = true;

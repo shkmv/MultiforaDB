@@ -21,7 +21,27 @@ pub const State = struct {
 pub const Snapshot = struct {
     generation: u64 = 0,
     state: State = .{},
+
+    pub fn validate(self: *const Snapshot) !void {
+        try validate_state(self.state);
+        if ((self.generation == 0) != (self.state.current_term == 0)) {
+            return error.InvalidReplicationState;
+        }
+    }
 };
+
+/// Compute a copy for a new storage generation, preserving exact term/vote.
+/// The owner still proves quorum/leader authority before advancing commit.
+pub fn with_committed(previous: *const Snapshot, committed: *const Anchor) !Snapshot {
+    try previous.validate();
+    var next = previous.*;
+    next.state.committed = committed.*;
+    try validate_transition(previous.state, next.state);
+    if (std.meta.eql(previous.state, next.state)) return next;
+    next.generation = std.math.add(u64, previous.generation, 1) catch
+        return error.GenerationExhausted;
+    return next;
+}
 
 pub const Store = struct {
     gpa: std.mem.Allocator,
@@ -40,9 +60,22 @@ pub const Store = struct {
         path: []const u8,
         identity: journal.Identity,
     ) !Store {
+        return create_snapshot(gpa, io, path, identity, &.{});
+    }
+
+    /// Exclusively create a new generation's voter copy, never overwrite an
+    /// existing current voter. The caller owns storage-generation publication.
+    pub fn create_snapshot(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: journal.Identity,
+        initial: *const Snapshot,
+    ) !Store {
+        try initial.validate();
         var self = try prepare(gpa, io, path, identity);
         errdefer self.close();
-        try self.install(.{}, true);
+        try self.install(initial.*, true);
         return self;
     }
 

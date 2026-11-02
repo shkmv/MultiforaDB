@@ -1,0 +1,40 @@
+P4 progress check against the current implementation
+Date: 2026-10-29
+Commit: acc382b (Record the member apply convergence and its measurements)
+
+Verification performed in this session:
+  zig build                    exit 0 (default ReleaseFast)
+  node tests/e2e/cluster.js     exit 0; cluster: 81 pass / 0 fail
+
+The complete cluster gate ran all 17 sections. It exercised replication and
+driver topology, majority reads/write concern under lag, index commit quorum,
+failover and retryable writes, majority-loss stepdown, transactions, rollback,
+full-cluster restart, wiped-member resync, post-restart snapshots, prepared-apply
+resource deferral, TTL, primary/secondary change events, stream resumption after
+failover, authentication, checkpoint recovery and large outcomes/transactions,
+and refusal to adopt a standalone database.
+
+Environment limitation: the first sandboxed attempt could not start a listener
+and was interrupted. The complete run above used approved local socket access.
+The build also required approved access to Zig's cache outside the workspace.
+This file records the observed result and scope, not a full output transcript.
+
+Code/commit checks:
+  cd311ec (2026-10-25): Raft cluster implementation; Claude co-author trailer.
+  7102b8e (2026-10-26): prepared member apply; Claude co-author trailer.
+  src/main.zig: open_cluster_member enables Node with --key-file.
+  src/repl_node.zig: persistent elections, append transfer, commit tracking,
+    rollback/rebuild, and Gate.apply_durable for supported document entries.
+
+Remaining limits verified in code:
+  src/repl_node.zig: begin_write refuses near the journal bound; the default is
+    64 GiB. read_config_entry expects the config at journal index 1.
+  src/repl_journal.zig: append checks file_bytes_max; truncate_after removes only
+    an unprotected suffix. There is no snapshot-base/prefix-retirement API.
+  src/db.zig: Engine.compact refuses redo-enabled replication materializations
+    with ReplicationCompactionUnsupported.
+  src/repl_commands.zig: replSetReconfig returns CommandNotSupported (115).
+
+No new unit, upstream-reference, mutation or benchmark run is claimed here.
+Those results remain in p4-cluster-20261025.txt and
+p4-member-apply-20261026.txt. No source or test behavior changed for this check.

@@ -27,6 +27,10 @@ const Environment = struct {
     }
 
     fn init_capacity(io: std.Io, capacity: u32) !Environment {
+        return init_limits(io, capacity, 4 * 1024 * 1024);
+    }
+
+    fn init_limits(io: std.Io, capacity: u32, bytes_max: u64) !Environment {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         const directory = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
@@ -36,7 +40,7 @@ const Environment = struct {
         var ledger = try ledger_mod.Ledger.create(gpa, io, directory, .{
             .cluster = identity.cluster,
             .member = identity.member,
-        }, .{ .payload_bytes_max = capacity, .file_bytes_max = 4 * 1024 * 1024 });
+        }, .{ .payload_bytes_max = capacity, .file_bytes_max = bytes_max });
         errdefer ledger.close();
         try fixture.seed(&ledger, 1);
         return .{ .tmp = tmp, .directory = directory, .path = path, .io = io, .ledger = ledger };
@@ -79,6 +83,83 @@ fn history(engine: *db.Engine) !void {
     try testing.expectEqualSlices(u8, fixture.reply, committed.commit_reply());
     try testing.expectEqual(4, engine.applied.position.index);
     try testing.expectEqual(4, engine.clock.now);
+}
+
+test "live apply: recorded session expiry publishes a new epoch and reopens without rebuild" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+        defer gate.deinit();
+        _ = try submit(&gate, 2, .{
+            .cluster_time = 10,
+            .wall_ms = 1,
+            .operations = fixture.batch(2).operations,
+            .history = .{ .mode = .retry, .session_id = fixture.retry_id, .txn_number = 99, .last_use_ms = 1 },
+            .statements = &.{.{ .stmt_id = 0, .outcome = .{ .n = 2, .doc = fixture.post7 } }},
+        });
+        const time_ms = @import("session.zig").default_idle_timeout_ms + 1;
+        _ = try submit(&gate, 3, .{
+            .cluster_time = 11,
+            .wall_ms = time_ms,
+            .operations = fixture.batch(4).operations,
+            .history = .{ .mode = .retry, .session_id = fixture.retry_id, .txn_number = 0, .last_use_ms = time_ms },
+            .statements = &.{.{ .stmt_id = 0, .outcome = .{ .n = 1, .doc = fixture.post100 } }},
+        });
+        try image(&engine, "a", fixture.post100);
+        try testing.expectEqualDeep(identity, engine.log.identity.?);
+        try engine.checkpoint();
+    }
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    try image(&engine, "a", fixture.post100);
+    const row = engine.sessions.map.get(fixture.retry_id).?;
+    try testing.expectEqual(@as(i64, 0), row.txn_number);
+    try testing.expectEqualSlices(u8, fixture.post100, row.at(0).outcome.doc);
+    try testing.expectEqualDeep(identity, engine.log.identity.?);
+}
+
+test "session metadata epochs retain prepared history across idle intervals and reopen" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init(threaded.io());
+    defer env.deinit();
+    {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+        defer gate.deinit();
+        _ = try submit(&gate, 2, .{
+            .cluster_time = 10,
+            .wall_ms = 1,
+            .explicit_retirement = true,
+            .operations = fixture.batch(2).operations,
+            .history = .{ .mode = .retry, .session_id = fixture.retry_id, .txn_number = 7, .last_use_ms = 1 },
+            .statements = &.{.{ .stmt_id = 0, .outcome = .{ .n = 2, .doc = fixture.post7 } }},
+        });
+        const time_ms = @import("session.zig").default_idle_timeout_ms + 2;
+        _ = try submit(&gate, 3, .{
+            .cluster_time = 11,
+            .wall_ms = time_ms,
+            .explicit_retirement = true,
+            .operations = fixture.batch(4).operations,
+            .history = .{ .mode = .retry, .session_id = fixture.retry_id, .txn_number = 7, .last_use_ms = time_ms },
+            .statements = &.{.{ .stmt_id = 1, .outcome = .{ .n = 1, .doc = fixture.post100 } }},
+        });
+        try testing.expectEqual(@as(usize, 2), engine.sessions.map.get(fixture.retry_id).?.count());
+        try engine.checkpoint();
+    }
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    try image(&engine, "a", fixture.post100);
+    const row = engine.sessions.map.get(fixture.retry_id).?;
+    try testing.expectEqual(@as(usize, 2), row.count());
+    try testing.expectEqualSlices(u8, fixture.post7, row.at(0).outcome.doc);
+    try testing.expectEqualSlices(u8, fixture.post100, row.at(1).outcome.doc);
 }
 
 test "live apply: whole transaction, exact earlier reply and checkpoint recovery" {
@@ -860,4 +941,295 @@ test "durable apply: a failed redo fsync fences and reopening applies the entry 
     try image(&recovered, "a", fixture.post7);
     try testing.expectEqual(2, recovered.applied.position.index);
     try testing.expectEqual(1, recovered.get_collection("d", "a").?.doc_count);
+}
+
+fn packing_batch(
+    allocator: std.mem.Allocator,
+    first: i32,
+    count: usize,
+    time: u64,
+) !outcome.Batch {
+    const padding = try allocator.alloc(u8, 65536);
+    @memset(padding, 'x');
+    const operations = try allocator.alloc(outcome.Operation, count);
+    for (operations, 0..) |*operation, i| {
+        const id = first + @as(i32, @intCast(i));
+        operation.* = .{
+            .action = .insert,
+            .ns = .{ .db = "d", .coll = "a" },
+            .collection_id = fixture.coll_a,
+            .cluster_time = time,
+            .key = try row_bytes(allocator, id, null),
+            .post_image = try encode(allocator, &.{
+                .{ .key = "_id", .value = .{ .int32 = id } },
+                .{ .key = "v", .value = .{ .int32 = id } },
+                .{ .key = "pad", .value = .{ .string = padding } },
+            }),
+        };
+    }
+    const statements = try allocator.alloc(@import("session.zig").Session.Recorded, 1);
+    statements[0] = .{ .stmt_id = 0, .outcome = .{ .n = @intCast(count) } };
+    return .{
+        .cluster_time = time,
+        .wall_ms = @intCast(time),
+        .operations = operations,
+        .history = .{
+            .mode = .retry,
+            .session_id = fixture.retry_id,
+            .txn_number = @intCast(time),
+            .last_use_ms = @intCast(time),
+        },
+        .statements = statements,
+    };
+}
+
+fn packing_rows(engine: *db.Engine, count: usize, time: u64) !void {
+    const coll = engine.get_collection("d", "a").?;
+    const secondary = coll.find_index("v_1").?;
+    try testing.expectEqual(count, coll.doc_count);
+    try testing.expectEqual(count, coll.id_index.entry_count);
+    try testing.expectEqual(count, secondary.entry_count);
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    defer key.deinit(gpa);
+    for (0..count) |number| {
+        key.clearRetainingCapacity();
+        const id: i32 = @intCast(number);
+        try bson.encode_key(.{ .int32 = id }, gpa, &key);
+        const off = coll.id_index.lookup_exact(key.items) orelse return error.DocumentMissing;
+        try testing.expectEqual(off, secondary.lookup_exact(key.items).?);
+        var doc = try bson.Document.parse(gpa, coll.doc_bytes(off));
+        defer doc.deinit();
+        try testing.expectEqual(id, doc.get("_id").?.int32);
+        try testing.expectEqual(id, doc.get("v").?.int32);
+        const padding = doc.get("pad").?.string;
+        try testing.expectEqual(65536, padding.len);
+        try testing.expect(std.mem.allEqual(u8, padding, 'x'));
+    }
+    const history_row = engine.sessions.map.get(fixture.retry_id).?;
+    try testing.expectEqual(@as(i64, @intCast(time)), history_row.txn_number);
+    try testing.expectEqual(@as(u32, 64), history_row.at(0).outcome.n);
+    try testing.expectEqual(time, engine.applied.position.index);
+    try testing.expectEqualDeep(identity, engine.log.identity.?);
+    try testing.expectEqual(0, engine.pager.reserved_pages);
+    try testing.expectEqual(0, engine.pager.reserved_retirements);
+}
+
+fn packing_bound(engine: *db.Engine) !void {
+    const live = engine.live_bytes;
+    const allocated = engine.pager.allocated_bytes();
+    const apparent = try engine.pager.file.length(engine.io);
+    std.debug.print("packing: live={d} alloc_tail={d} file={d}\n", .{
+        live, allocated, apparent,
+    });
+    try testing.expect(allocated <= live * 13 / 10);
+    try testing.expect(apparent <= live * 13 / 10);
+}
+
+test "prepared packing: whole batches stay dense across checkpoint and native reopen" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = try Environment.init_limits(threaded.io(), 8 * 1024 * 1024, 64 * 1024 * 1024);
+    defer env.deinit();
+    var seed_arena = std.heap.ArenaAllocator.init(gpa);
+    defer seed_arena.deinit();
+    try seed_unique(&env, seed_arena.allocator());
+    const output = try gpa.alloc(u8, 8 * 1024 * 1024);
+    defer gpa.free(output);
+    const scratch = try gpa.alloc(u8, 8 * 1024 * 1024);
+    defer gpa.free(scratch);
+    {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        var gate = try apply.Gate.init_durable(gpa, &engine, &env.ledger);
+        defer gate.deinit();
+        for (3..11) |number| {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const first: i32 = @intCast((number - 3) * 64);
+            const batch = try packing_batch(arena.allocator(), first, 64, number);
+            const bytes = try outcome.encode(output, scratch, batch);
+            try env.ledger.append(.{ .index = number, .term = 2 }, batch.kind, bytes);
+            try env.ledger.sync();
+            try gate.apply_durable(try env.ledger.journal.anchor(number), batch.kind, bytes);
+            try engine.checkpoint();
+        }
+        try packing_rows(&engine, 512, 10);
+        try packing_bound(&engine);
+    }
+    for (0..2) |_| {
+        var engine = try env.open(gpa);
+        defer engine.deinit();
+        try packing_rows(&engine, 512, 10);
+        try packing_bound(&engine);
+        try engine.checkpoint();
+    }
+}
+
+test "prepared packing: large frozen batch publishes without allocation after durability" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = try Environment.init_limits(io, 8 * 1024 * 1024, 32 * 1024 * 1024);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try seed_unique(&env, arena.allocator());
+    var failing = testing.FailingAllocator.init(gpa, .{});
+    var engine = try env.open(failing.allocator());
+    defer engine.deinit();
+    try engine.checkpoint();
+    var gate = try apply.Gate.init(failing.allocator(), &engine, &env.ledger);
+    defer gate.deinit();
+    const output = try gpa.alloc(u8, 8 * 1024 * 1024);
+    defer gpa.free(output);
+    const scratch = try gpa.alloc(u8, 8 * 1024 * 1024);
+    defer gpa.free(scratch);
+    const batch = try packing_batch(arena.allocator(), 0, 64, 3);
+    const bytes = try outcome.encode(output, scratch, batch);
+    var vtable = io.vtable.*;
+    vtable.fileSync = sync_hook;
+    install_io(&engine, &env.ledger, .{ .userdata = io.userdata, .vtable = &vtable });
+    sync_mode = .deny_after_journal;
+    denied_allocator = &failing;
+    var clamp: Clamp = .{ .pager = engine.pager };
+    publication_clamp = &clamp;
+    defer {
+        clamp.restore();
+        publication_clamp = null;
+        sync_mode = .none;
+        denied_allocator = null;
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+    }
+    _ = try gate.append_apply(.{ .index = 3, .term = 2 }, batch.kind, bytes);
+    try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqual(failing.fail_index, failing.alloc_index);
+    try testing.expectEqual(failing.resize_fail_index, failing.resize_index);
+    try packing_rows(&engine, 64, 3);
+}
+
+var packing_length_error: ?std.Io.File.SetLengthError = null;
+
+fn packing_set_length(
+    userdata: ?*anyopaque,
+    file: std.Io.File,
+    length: u64,
+) std.Io.File.SetLengthError!void {
+    if (packing_length_error) |err| return err;
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
+    return file.setLength(threaded.io(), length);
+}
+
+fn packing_unchanged(engine: *db.Engine, env: *Environment, wal_bytes: u64) !void {
+    const coll = engine.get_collection("d", "a").?;
+    try testing.expectEqual(0, coll.doc_count);
+    try testing.expectEqual(0, coll.id_index.entry_count);
+    try testing.expectEqual(0, coll.find_index("v_1").?.entry_count);
+    try testing.expectEqual(0, engine.sessions.map.count());
+    try testing.expectEqual(2, engine.applied.position.index);
+    try testing.expectEqual(2, env.ledger.journal.durable.index);
+    try testing.expectEqual(wal_bytes, try engine.log.file.length(engine.io));
+    try testing.expectEqual(0, engine.dead_bytes);
+    try testing.expectEqual(0, coll.slab_tail);
+    try testing.expectEqual(0, coll.slab_end);
+    try testing.expectEqual(0, engine.pager.reserved_pages);
+    try testing.expectEqual(0, engine.pager.reserved_retirements);
+    try testing.expect(!engine.replication_fenced);
+}
+
+test "prepared packing: repeated growth and cancellation failures preserve whole entry" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = try Environment.init_limits(io, 12 * 1024 * 1024, 32 * 1024 * 1024);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try seed_unique(&env, arena.allocator());
+    var engine = try env.open(gpa);
+    defer engine.deinit();
+    var gate = try apply.Gate.init(gpa, &engine, &env.ledger);
+    defer gate.deinit();
+    const output = try gpa.alloc(u8, 12 * 1024 * 1024);
+    defer gpa.free(output);
+    const scratch = try gpa.alloc(u8, 12 * 1024 * 1024);
+    defer gpa.free(scratch);
+    const batch = try packing_batch(arena.allocator(), 0, 140, 3);
+    const bytes = try outcome.encode(output, scratch, batch);
+    const wal_bytes = try engine.log.file.length(io);
+    var vtable = io.vtable.*;
+    vtable.fileSetLength = packing_set_length;
+    install_io(&engine, &env.ledger, .{ .userdata = io.userdata, .vtable = &vtable });
+    defer packing_length_error = null;
+    for ([_]std.Io.File.SetLengthError{
+        error.FileTooBig, error.FileTooBig, error.Canceled,
+    }) |err| {
+        packing_length_error = err;
+        try testing.expectError(
+            err,
+            gate.append_apply(.{ .index = 3, .term = 2 }, batch.kind, bytes),
+        );
+        try packing_unchanged(&engine, &env, wal_bytes);
+    }
+    packing_length_error = null;
+    _ = try gate.append_apply(.{ .index = 3, .term = 2 }, batch.kind, bytes);
+    try testing.expectEqual(140, engine.get_collection("d", "a").?.doc_count);
+    try testing.expectEqual(3, engine.applied.position.index);
+    try testing.expectEqual(140, engine.sessions.map.get(fixture.retry_id).?.at(0).outcome.n);
+    try engine.checkpoint();
+}
+
+test "prepared packing: failed run bookkeeping preserves the old cursor and permits retry" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var failures: usize = 0;
+    for (0..16) |fail_at| {
+        var env = try Environment.init(io);
+        defer env.deinit();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        try seed_unique(&env, arena.allocator());
+        var failing = testing.FailingAllocator.init(gpa, .{});
+        var engine = try env.open(failing.allocator());
+        defer engine.deinit();
+        {
+            var gate = try apply.Gate.init(failing.allocator(), &engine, &env.ledger);
+            defer gate.deinit();
+            _ = try submit(&gate, 3, fixture.batch(2));
+        }
+        const coll = engine.get_collection("d", "a").?;
+        // Force both window-map creation and run-list growth to allocate.
+        try coll.slab_runs.shrinkToLen(failing.allocator());
+        const old_tail = coll.slab_tail;
+        const old_end = coll.slab_end;
+        const old_used = coll.slab_used;
+        const old_dead = engine.dead_bytes;
+        const wal_bytes = try engine.log.file.length(io);
+        failing.fail_index = failing.alloc_index + fail_at;
+        if (engine.reserve_resolved_slab(coll, 4 * 1024 * 1024 + 64)) |_| {
+            engine.pager.release_reservation(&coll.hold);
+            if (!failing.has_induced_failure) break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            engine.pager.release_reservation(&coll.hold);
+            failing.fail_index = std.math.maxInt(usize);
+            try testing.expectEqual(old_tail, coll.slab_tail);
+            try testing.expectEqual(old_end, coll.slab_end);
+            try testing.expectEqual(old_used, coll.slab_used);
+            try testing.expectEqual(old_dead, engine.dead_bytes);
+            try testing.expectEqual(wal_bytes, try engine.log.file.length(io));
+            try testing.expectEqual(3, env.ledger.journal.durable.index);
+            try image(&engine, "a", fixture.post7);
+            try image(&engine, "b", fixture.post7);
+            try engine.reserve_resolved_slab(coll, 4 * 1024 * 1024 + 64);
+            engine.pager.release_reservation(&coll.hold);
+            try testing.expectEqual(old_dead + old_end - old_tail, engine.dead_bytes);
+            try testing.expectEqual(0, engine.pager.reserved_pages);
+            try testing.expectEqual(0, engine.pager.reserved_retirements);
+        }
+    }
+    std.debug.print("packing bookkeeping failures={d}\n", .{failures});
+    try testing.expect(failures >= 2 and failures < 16);
 }

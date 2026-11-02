@@ -36,6 +36,16 @@ const usage =
     \\  --repl-journal-max <bytes>
     \\                bound on the retained replication journal; suffixes
     \\                k/m/g (default 64g). At the bound writes are refused.
+    \\  --repl-snapshot-threshold <bytes>
+    \\                automatic journal compaction floor; k/m/g (default 256m,
+    \\                0 disables). Scales with image size within journal headroom.
+    \\  --repl-snapshot-max <bytes>
+    \\                maximum local/received image size; k/m/g (default 128g).
+    \\  --repl-snapshot-idle-ms <n>
+    \\                idle transfer lease (default 30000, range 1000..3600000).
+    \\  --repl-snapshot-lifetime-ms <n>
+    \\                absolute transfer lease (default 3600000, at least idle,
+    \\                at most 604800000). These settings apply with --key-file.
     \\  --ttl-sweep-secs <n>
     \\                seconds between TTL index sweeps (default 60, 0 disables)
     \\  --cursor-timeout-ms <n>
@@ -188,7 +198,7 @@ fn parse_size_suffix(v: []const u8) ?u64 {
         else => {},
     }
     const n = std.fmt.parseInt(u64, num_part, 10) catch return null;
-    return n * mult;
+    return std.math.mul(u64, n, mult) catch null;
 }
 
 /// Everything the CLI can set. Parsed apart from `main` so the option table has
@@ -207,6 +217,7 @@ const Options = struct {
     enable_test_commands: bool = false,
     repl_host: ?[]const u8 = null,
     repl_journal_max: u64 = mongo.repl_node.default_journal_bytes_max,
+    snapshot_policy: mongo.repl_snapshot_policy.Policy = .{},
     compact_threshold: u64 = 16 * 1024 * 1024,
     change_stream_events: usize = mongo.feed.default_capacity,
     change_stream_bytes: usize = mongo.feed.default_max_bytes,
@@ -407,6 +418,7 @@ fn open_cluster_member(
         .key = key,
         .me = me,
         .journal_bytes_max = opts.repl_journal_max,
+        .snapshot_policy = opts.snapshot_policy,
         .engine_settings = .{
             .compact_threshold = opts.compact_threshold,
             .cursor_capacity = opts.max_open_cursors,
@@ -517,8 +529,14 @@ fn parse_args(init: std.process.Init) !?Options {
                 std.debug.print("multiforadb: invalid journal bound '{s}'\n", .{v});
                 return error.InvalidJournalBound;
             };
-            if (o.repl_journal_max < 64 * 1024 * 1024) {
-                std.debug.print("multiforadb: --repl-journal-max must be at least 64m\n", .{});
+            const bound_min = mongo.repl_snapshot_policy.write_reserve_bytes +
+                mongo.repl_snapshot_policy.bytes_min;
+            if (o.repl_journal_max < bound_min or
+                o.repl_journal_max > std.math.maxInt(i64))
+            {
+                std.debug.print("multiforadb: --repl-journal-max must be {d}..2^63-1 bytes\n", .{
+                    bound_min,
+                });
                 return error.InvalidJournalBound;
             }
         } else if (std.mem.eql(u8, arg, "--auth")) {
@@ -551,6 +569,8 @@ fn parse_args(init: std.process.Init) !?Options {
             // No value, and it wins over everything else on the line: main
             // answers it and returns before it opens anything.
             o.version = true;
+        } else if (try parse_snapshot_flag(arg, &it, &o)) {
+            // The shared CLI/config parser handles snapshot policy too.
         } else if (try parse_cursor_flag(arg, &it, &o)) {
             // Handled: one of the cursor-registry flags.
         } else {
@@ -558,7 +578,34 @@ fn parse_args(init: std.process.Init) !?Options {
             return error.UnknownOption;
         }
     }
+    o.snapshot_policy.validate() catch |err| {
+        std.debug.print("multiforadb: invalid replication snapshot policy: {s}\n", .{
+            @errorName(err),
+        });
+        return err;
+    };
     return o;
+}
+
+fn parse_snapshot_flag(arg: []const u8, it: *Tokens, o: *Options) !bool {
+    if (std.mem.eql(u8, arg, "--repl-snapshot-threshold")) {
+        const value = it.next() orelse return error.MissingValue;
+        o.snapshot_policy.threshold_bytes = parse_size_suffix(value) orelse
+            return error.InvalidSnapshotThreshold;
+    } else if (std.mem.eql(u8, arg, "--repl-snapshot-max")) {
+        const value = it.next() orelse return error.MissingValue;
+        o.snapshot_policy.archive_bytes_max = parse_size_suffix(value) orelse
+            return error.InvalidSnapshotLimit;
+    } else if (std.mem.eql(u8, arg, "--repl-snapshot-idle-ms")) {
+        const value = it.next() orelse return error.MissingValue;
+        o.snapshot_policy.transfer_idle_ms = std.fmt.parseInt(i64, value, 10) catch
+            return error.InvalidSnapshotLease;
+    } else if (std.mem.eql(u8, arg, "--repl-snapshot-lifetime-ms")) {
+        const value = it.next() orelse return error.MissingValue;
+        o.snapshot_policy.transfer_life_ms = std.fmt.parseInt(i64, value, 10) catch
+            return error.InvalidSnapshotLease;
+    } else return false;
+    return true;
 }
 
 /// The cursor-registry flags, grouped so `parse_args` stays one flat table of

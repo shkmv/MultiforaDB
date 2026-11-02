@@ -82,6 +82,7 @@ pub const default_txn_lifetime_ms: i64 = 60 * 1000;
 /// Sessions held at once. The same 4096 as the cursor registry, and for the
 /// same reason -- it is a client-driven count, not a data-driven one.
 pub const default_capacity: u32 = 4096;
+pub const HistoryEpoch = enum { legacy, retained };
 
 /// Recorded statements held across every session, in bytes.
 ///
@@ -134,6 +135,10 @@ const Statement = struct {
     incomplete: bool = false,
 };
 
+/// Snapshot/catalog counts are bounded by the table budget, not a single
+/// command's statement limit: one session can retain several commands.
+pub const statement_bytes = @sizeOf(Statement);
+
 pub const Session = struct {
     id: Id,
     /// The highest transaction number this session has been seen at. Anything
@@ -141,6 +146,9 @@ pub const Session = struct {
     /// recorded here.
     txn_number: i64,
     last_use_ms: i64,
+    /// This ID's epoch has canonical journal history. Sticky across memory-only
+    /// higher transaction intents; it does not certify their current floor.
+    canonical_id: bool = false,
     /// A command holds this session right now. A second one waits rather than
     /// failing, which is what mongod does.
     busy: bool = false,
@@ -448,6 +456,8 @@ pub const Session = struct {
     /// Forget everything recorded, which is what a higher transaction number
     /// does. Capacity is kept, so the charge against the budget does not move.
     fn forget(self: *Session) void {
+        // canonical_id survives: an unjournaled higher intent cannot authorize
+        // local deletion of an ID whose earlier history still belongs to the journal.
         self.txn_reply_off = 0;
         self.txn_reply_len = 0;
         self.statements.clearRetainingCapacity();
@@ -532,8 +542,10 @@ pub const CheckoutError = error{
 pub const ReserveError = error{ TooManySessions, OutOfMemory, Canceled };
 
 pub const Table = struct {
-    /// Guards every field below, and `Session.busy`/`waiters`. A **leaf**: no
-    /// catalog, collection or log lock is ever taken while it is held.
+    /// Guards every field below, and `Session.busy`/`waiters`. Normally a leaf.
+    /// Member lease/retirement publication holds the cluster gate first, then
+    /// this mutex through journal/native redo persistence. That path never
+    /// acquires catalog/collection locks; checkpoints also take the gate first.
     ///
     /// It is *not* held while a checked-out session's command runs -- `busy` is
     /// what excludes the second command, and it is set and cleared under this
@@ -554,6 +566,9 @@ pub const Table = struct {
     budget_bytes: u64 = default_budget_bytes,
     used_bytes: u64 = 0,
     idle_timeout_ms: i64 = default_idle_timeout_ms,
+    /// Live members retire rows through ordered journal metadata, never by a
+    /// local timer or checkout. Private/legacy recovery keeps its own policy.
+    durable_retirement: bool = false,
     /// Milliseconds a transaction may stay open; 0 disables the limit.
     txn_lifetime_ms: i64 = default_txn_lifetime_ms,
     gpa: std.mem.Allocator,
@@ -607,7 +622,7 @@ pub const Table = struct {
             s.txn_number = txn;
         }
         s.busy = true;
-        s.last_use_ms = now_ms;
+        s.last_use_ms = if (self.durable_retirement) @max(s.last_use_ms, now_ms) else now_ms;
         return s;
     }
 
@@ -624,7 +639,7 @@ pub const Table = struct {
         defer self.mutex.unlock(io);
         assert_msg(s.busy, "a session was checked in that was not checked out");
         s.busy = false;
-        s.last_use_ms = now_ms;
+        s.last_use_ms = if (self.durable_retirement) @max(s.last_use_ms, now_ms) else now_ms;
         self.idle.broadcast(io);
     }
 
@@ -814,6 +829,23 @@ pub const Table = struct {
         self.write(s, stmt_id, outcome);
     }
 
+    /// Publish a leader's committed reply from room reserved before applying
+    /// its writes. The caller retains the cluster gate until journal durability.
+    pub fn record_commit(self: *Table, io: std.Io, s: *Session, reply: []const u8) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        assert(s.busy);
+        assert(s.txn_state == .open);
+        assert(s.txn_reply_len == 0);
+        assert(reply.len > 0);
+        assert(s.docs.unusedCapacitySlice().len >= reply.len);
+        s.txn_reply_off = @intCast(s.docs.items.len);
+        s.txn_reply_len = @intCast(reply.len);
+        s.docs.appendSliceAssumeCapacity(reply);
+        s.txn_state = .committed;
+        assert(s.footprint() == s.charged);
+    }
+
     /// Note that a statement ran, without knowing what it answered.
     ///
     /// Replay's own entry point, and it is the reason `write` cannot simply be
@@ -887,12 +919,88 @@ pub const Table = struct {
         while (i > 0) {
             i -= 1;
             const s = self.map.values()[i];
+            if (self.durable_retirement and (s.canonical_id or s.txn_state == .open)) continue;
             if (!self.expired(s, now_ms)) continue;
             self.destroy(s);
             self.map.swapRemoveAt(i);
             reaped += 1;
         }
         return reaped;
+    }
+
+    /// An infallible publication after durable history, or while loading a
+    /// private catalog/image. A memory-only intent never calls this.
+    pub fn mark_canonical(self: *Table, io: std.Io, id: Id) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const found = self.map.get(id);
+        assert(found != null);
+        const row = found.?;
+        row.canonical_id = true;
+        assert(row.canonical_id);
+    }
+
+    /// Caller owns the mutex. Admission only scans all rows when this ID needs
+    /// a new epoch or a new ID needs capacity; ordinary cache hits stay O(1).
+    pub fn needs_retirement(self: *const Table, id: Id, now_ms: i64) bool {
+        if (self.map.get(id)) |row| {
+            return row.txn_state != .open and self.expired(row, now_ms);
+        }
+        return self.map.count() >= self.capacity;
+    }
+
+    /// Snapshot eligible IDs without removing anything. The caller keeps the
+    /// mutex through persistence/publication; no unjournaled reap can leak into
+    /// a native checkpoint. Rows owned by commands/transactions stay pinned.
+    pub fn retirement_candidates(self: *const Table, ids: []Id, now_ms: i64) []const Id {
+        assert(ids.len >= self.capacity);
+        var count: usize = 0;
+        for (self.map.values()) |row| {
+            if (row.txn_state == .open or !self.expired(row, now_ms)) continue;
+            ids[count] = row.id;
+            count += 1;
+        }
+        const eligible = ids[0..count];
+        std.mem.sort(Id, eligible, {}, struct {
+            fn less_than(_: void, first: Id, second: Id) bool {
+                return std.mem.order(u8, &first, &second) == .lt;
+            }
+        }.less_than);
+        assert(eligible.len <= self.map.count());
+        return eligible;
+    }
+
+    /// Caller owns the table mutex through persistence and publication. A
+    /// retirement cannot consume a row another command or transaction owns.
+    pub fn validate_retirement(self: *const Table, ids: []const Id) !void {
+        assert(ids.len <= default_capacity);
+        for (ids) |id| {
+            const row = self.map.get(id) orelse continue;
+            if (row.busy or row.waiters != 0 or row.txn_state == .open) return error.SessionBusy;
+        }
+    }
+
+    /// Publish an explicit durable retirement, never an inferred expiry. The
+    /// caller holds the mutex and validated every ID before persisting it.
+    pub fn retire_durable(self: *Table, ids: []const Id) void {
+        assert(ids.len <= default_capacity);
+        for (ids) |id| {
+            const row = self.map.get(id) orelse continue;
+            assert(!row.busy and row.waiters == 0 and row.txn_state != .open);
+            self.destroy(row);
+            assert(self.map.swapRemove(id));
+        }
+    }
+
+    /// A durable lease refresh preserves the canonical history and its floor.
+    /// Unknown IDs stay absent: a read-only intent must not invent history.
+    /// Caller owns the table mutex.
+    pub fn touch_durable(self: *Table, ids: []const Id, now_ms: i64) void {
+        assert(ids.len <= default_capacity);
+        for (ids) |id| {
+            const row = self.map.get(id) orelse continue;
+            row.last_use_ms = @max(row.last_use_ms, now_ms);
+        }
     }
 
     /// Abort every transaction that has been open past `txn_lifetime_ms`, and
@@ -976,6 +1084,45 @@ pub const Table = struct {
         defer self.mutex.unlock(io);
         const s = try self.entry(id, txn, last_use_ms);
         assert_msg(!s.busy, "a session was restored while a command held it");
+        try self.restore_statements(s, txn, last_use_ms, stmts);
+    }
+
+    /// One journal outcome's history, validated and restored under the leaf
+    /// mutex. Legacy records honor recorded per-ID expiry; retained epochs
+    /// require explicit retirement. No wall-clock sweep removes other replies.
+    pub fn restore_replicated(
+        self: *Table,
+        io: std.Io,
+        id: Id,
+        txn: i64,
+        last_use_ms: i64,
+        stmts: []const Session.Recorded,
+        commit_reply: []const u8,
+        epoch: HistoryEpoch,
+    ) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        const s = if (epoch == .retained)
+            self.map.get(id) orelse try self.entry(id, txn, last_use_ms)
+        else
+            try self.entry_policy(id, txn, last_use_ms, true);
+        if (s.busy or s.waiters != 0 or s.txn_state == .open) return error.SessionBusy;
+        if (txn < s.txn_number) return error.StaleReplicationHistory;
+        if (txn == s.txn_number) try validate_repeated(s, stmts);
+        try self.restore_statements(s, txn, last_use_ms, stmts);
+        if (commit_reply.len != 0) try self.restore_commit(s, txn, last_use_ms, commit_reply);
+        s.canonical_id = true;
+    }
+
+    /// Caller owns the table mutex and the row was found with entry().
+    fn restore_statements(
+        self: *Table,
+        s: *Session,
+        txn: i64,
+        last_use_ms: i64,
+        stmts: []const Session.Recorded,
+    ) ReserveError!void {
+        assert(!s.busy);
         if (txn < s.txn_number) return;
         if (txn > s.txn_number) {
             s.forget();
@@ -996,6 +1143,26 @@ pub const Table = struct {
             // do not disagree, one of them simply knows more.
             self.supersede(s, st.stmt_id, st.outcome);
         }
+    }
+
+    /// Reserve a fresh restoring row once before streaming its statements.
+    /// This keeps snapshot import linear rather than reallocating each reply.
+    pub fn reserve_restore(
+        self: *Table,
+        io: std.Io,
+        id: Id,
+        txn: i64,
+        last_use_ms: i64,
+        count: u32,
+        doc_bytes: usize,
+    ) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (self.map.contains(id)) return error.RestoreTargetNotEmpty;
+        const row = try self.entry(id, txn, last_use_ms);
+        assert(!row.busy);
+        assert(row.count() == 0);
+        try self.take_room(row, count, doc_bytes);
     }
 
     /// `note_ran` for replay, which has no session checked out and only the raw
@@ -1035,6 +1202,19 @@ pub const Table = struct {
         defer self.mutex.unlock(io);
         const s = try self.entry(id, txn, last_use_ms);
         assert_msg(!s.busy, "a committed reply was restored over a checked-out session");
+        try self.restore_commit(s, txn, last_use_ms, reply);
+    }
+
+    /// Caller owns the table mutex and the row was found with entry().
+    fn restore_commit(
+        self: *Table,
+        s: *Session,
+        txn: i64,
+        last_use_ms: i64,
+        reply: []const u8,
+    ) !void {
+        assert(!s.busy);
+        assert(reply.len != 0);
         if (txn < s.txn_number) return error.StaleReplicationHistory;
         if (txn > s.txn_number) {
             s.forget();
@@ -1074,15 +1254,20 @@ pub const Table = struct {
         last_use_ms: i64,
         statements: []const Session.Recorded,
         commit_reply: []const u8,
+        epoch: HistoryEpoch,
     ) !Prepared {
         const previous = self.map.get(id);
+        const replaces_expired = epoch == .legacy and
+            (if (previous) |row| self.expired(row, last_use_ms) else false);
         if (previous) |row| {
             if (row.busy or row.waiters != 0 or row.txn_state == .open) return error.SessionBusy;
-            if (txn < row.txn_number) return error.StaleReplicationHistory;
-            if (txn == row.txn_number and row.txn_reply_len != 0) {
-                return error.CommittedHistoryReapplied;
+            if (!replaces_expired) {
+                if (txn < row.txn_number) return error.StaleReplicationHistory;
+                if (txn == row.txn_number and row.txn_reply_len != 0) {
+                    return error.CommittedHistoryReapplied;
+                }
+                if (txn == row.txn_number) try validate_repeated(row, statements);
             }
-            if (txn == row.txn_number) try validate_repeated(row, statements);
         } else if (self.map.count() >= self.capacity) return error.TooManySessions;
         try self.map.ensureUnusedCapacity(self.gpa, @intFromBool(previous == null));
         const budget = self.budget_bytes - self.used_bytes +
@@ -1090,12 +1275,13 @@ pub const Table = struct {
         var staging = Table.init(self.gpa, 1, budget);
         defer staging.deinit();
         staging.idle_timeout_ms = 0;
-        if (previous) |row| try staging.copy_row(row);
+        if (previous) |row| if (!replaces_expired) try staging.copy_row(row);
         try staging.restore(io, id, txn, last_use_ms, statements);
         if (commit_reply.len != 0) {
             try staging.restore_committed(io, id, txn, last_use_ms, commit_reply);
         }
         const row = staging.map.get(id).?;
+        row.canonical_id = true;
         if (previous) |old| {
             const count = row.statements.items.len -| old.statements.items.len;
             const bytes = row.docs.items.len -| old.docs.items.len;
@@ -1182,8 +1368,20 @@ pub const Table = struct {
 
     /// Find or establish the row for `id`. Caller holds the mutex.
     fn entry(self: *Table, id: Id, txn: i64, now_ms: i64) CheckoutError!*Session {
+        return self.entry_policy(id, txn, now_ms, !self.durable_retirement);
+    }
+
+    /// Version-one replay retains its historical per-ID expiry semantics even
+    /// in a live member. New live epochs only end through durable retirement.
+    fn entry_policy(
+        self: *Table,
+        id: Id,
+        txn: i64,
+        now_ms: i64,
+        allow_expiry: bool,
+    ) CheckoutError!*Session {
         if (self.map.get(id)) |s| {
-            if (!self.expired(s, now_ms)) return s;
+            if (!allow_expiry or !self.expired(s, now_ms)) return s;
             // Expired but still here, because the sweep is periodic. Reaping it
             // on the way past is what keeps the cap from being reached by
             // sessions nobody is using.
@@ -1283,6 +1481,61 @@ fn sid(n: u8) Id {
     var id: Id = @splat(0);
     id[0] = n;
     return id;
+}
+
+test "session live retirement disables local deletion and sorts eligible owners" {
+    var tt = TestTable.init(8, default_budget_bytes);
+    defer tt.deinit();
+    tt.table.durable_retirement = true;
+    tt.table.idle_timeout_ms = 10;
+    for ([_]u8{ 5, 3, 1, 4, 2 }) |id| {
+        _ = try tt.run(sid(id), 7, 0, 0);
+        tt.table.mark_canonical(tt.io(), sid(id));
+    }
+    _ = try tt.run(sid(6), 7, 0, 0); // A local-only intent may still expire.
+    const busy = try tt.table.checkout(tt.io(), sid(3), 7, 0);
+    defer tt.table.checkin(tt.io(), busy, 20);
+    const open = tt.table.map.get(sid(4)).?;
+    open.txn_state = .open;
+    const waiting = tt.table.map.get(sid(5)).?;
+    waiting.waiters = 1;
+    defer waiting.waiters = 0;
+    try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 20));
+    try testing.expectEqual(@as(u32, 5), tt.table.live(tt.io()));
+    try testing.expectError(error.TransactionTooOld, tt.table.checkout(tt.io(), sid(1), 0, 20));
+    tt.table.mutex.lockUncancelable(tt.io());
+    defer tt.table.mutex.unlock(tt.io());
+    var ids: [8]Id = undefined;
+    const candidates = tt.table.retirement_candidates(&ids, 20);
+    try testing.expectEqualSlices(Id, &.{ sid(1), sid(2) }, candidates);
+    try testing.expect(tt.table.needs_retirement(sid(1), 20));
+    try testing.expect(!tt.table.needs_retirement(sid(3), 20));
+    try testing.expect(!tt.table.needs_retirement(sid(4), 20));
+    try testing.expect(!tt.table.needs_retirement(sid(9), 20));
+    try tt.table.validate_retirement(candidates);
+    tt.table.retire_durable(candidates);
+    try testing.expectEqual(@as(usize, 3), tt.table.map.count());
+}
+
+test "session live legacy replay keeps recorded expiry independently of local reaping" {
+    var tt = TestTable.init(2, default_budget_bytes);
+    defer tt.deinit();
+    tt.table.durable_retirement = true;
+    tt.table.idle_timeout_ms = 10;
+    const statements: []const Session.Recorded = &.{.{ .stmt_id = 0, .outcome = .{ .n = 1 } }};
+    try tt.table.restore_replicated(tt.io(), sid(1), 7, 0, statements, "", .legacy);
+    try tt.table.restore_replicated(tt.io(), sid(1), 0, 10, statements, "", .legacy);
+    try testing.expectEqual(@as(?i64, 0), tt.table.floor(tt.io(), sid(1)));
+    try testing.expectError(error.StaleReplicationHistory, tt.table.restore_replicated(
+        tt.io(),
+        sid(1),
+        -1,
+        20,
+        statements,
+        "",
+        .retained,
+    ));
+    try testing.expectEqual(@as(?i64, 0), tt.table.floor(tt.io(), sid(1)));
 }
 
 test "the same key twice is recorded once and replayed" {
@@ -1524,4 +1777,146 @@ test "a second command on a busy session waits for the first" {
     tt.table.checkin(tt.io(), holder, 0);
     thread.join();
     try testing.expect(racer.replayed);
+}
+
+test "leader commit reply needs reserved budget and survives transaction buffer clear" {
+    var tt = TestTable.init(1, 16);
+    defer tt.deinit();
+    const row = try tt.table.checkout(tt.io(), sid(1), 4, 0);
+    defer tt.table.checkin(tt.io(), row, 0);
+    row.txn_state = .open;
+    var reply = [_]u8{ 17, 0, 0, 0, 1, 'o', 'k', 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0 };
+    try testing.expectError(error.TooManySessions, tt.table.reserve(tt.io(), row, 0, reply.len));
+    try testing.expectEqual(TxnState.open, row.txn_state);
+    try testing.expectEqual(@as(u64, 0), tt.table.used_bytes);
+    tt.table.budget_bytes = reply.len;
+    try tt.table.reserve(tt.io(), row, 0, reply.len);
+    const charge = tt.table.used_bytes;
+    tt.table.record_commit(tt.io(), row, &reply);
+    reply[0] = 0;
+    tt.table.txn_clear(tt.io(), row);
+    try testing.expectEqual(TxnState.committed, row.txn_state);
+    try testing.expectEqual(@as(u8, 17), row.commit_reply()[0]);
+    try testing.expectEqual(@as(usize, 17), row.commit_reply().len);
+    try testing.expectEqual(charge, tt.table.used_bytes);
+    try testing.expectEqual(row.footprint(), row.charged);
+}
+
+test "replicated history validates the recorded epoch under the session mutex" {
+    var tt = TestTable.init(2, default_budget_bytes);
+    defer tt.deinit();
+    const first = &[_]Session.Recorded{.{ .stmt_id = 0, .outcome = .{ .n = 1 } }};
+    const next = &[_]Session.Recorded{.{ .stmt_id = 0, .outcome = .{ .n = 2 } }};
+    try tt.table.restore_replicated(tt.io(), sid(1), 99, 1, first, "", .legacy);
+    const timeout = tt.table.idle_timeout_ms;
+    try testing.expectError(error.StaleReplicationHistory, tt.table.restore_replicated(
+        tt.io(),
+        sid(1),
+        0,
+        timeout,
+        next,
+        "",
+        .legacy,
+    ));
+    try testing.expectError(error.ConflictingStatementReply, tt.table.restore_replicated(
+        tt.io(),
+        sid(1),
+        99,
+        timeout,
+        next,
+        "",
+        .legacy,
+    ));
+    try tt.table.restore_replicated(tt.io(), sid(1), 0, timeout + 1, next, "", .legacy);
+    const row = try tt.table.checkout(tt.io(), sid(1), 0, timeout + 2);
+    defer tt.table.checkin(tt.io(), row, timeout + 2);
+    try testing.expectError(error.SessionBusy, tt.table.restore_replicated(
+        tt.io(),
+        sid(1),
+        0,
+        timeout + 2,
+        first,
+        "",
+        .legacy,
+    ));
+    try testing.expectEqual(@as(i64, 0), row.txn_number);
+    try testing.expectEqual(@as(u32, 2), row.at(0).outcome.n);
+}
+
+test "prepared replicated expiry keeps the prior reply until publication" {
+    var tt = TestTable.init(1, default_budget_bytes);
+    defer tt.deinit();
+    const first = &[_]Session.Recorded{.{ .stmt_id = 0, .outcome = .{ .n = 1 } }};
+    const next = &[_]Session.Recorded{.{ .stmt_id = 0, .outcome = .{ .n = 2 } }};
+    try tt.table.restore_replicated(tt.io(), sid(1), 99, 1, first, "", .legacy);
+    try tt.table.mutex.lock(tt.io());
+    defer tt.table.mutex.unlock(tt.io());
+    const old = tt.table.map.get(sid(1)).?;
+    const time_ms = tt.table.idle_timeout_ms + 1;
+    // Discarding a prepared replacement must leave the old epoch readable.
+    {
+        var prepared = try tt.table.prepare_restore(tt.io(), sid(1), 0, time_ms, next, "", .legacy);
+        defer prepared.deinit(testing.allocator);
+        try testing.expectEqual(@as(i64, 0), prepared.row.txn_number);
+        try testing.expectEqual(@as(i64, 99), old.txn_number);
+        try testing.expectEqual(@as(u32, 1), old.at(0).outcome.n);
+    }
+    try testing.expectEqual(@as(i64, 99), old.txn_number);
+    var prepared = try tt.table.prepare_restore(tt.io(), sid(1), 0, time_ms, next, "", .legacy);
+    defer prepared.deinit(testing.allocator);
+    tt.table.publish_prepared(&prepared);
+    try testing.expectEqual(old, tt.table.map.get(sid(1)).?);
+    try testing.expectEqual(@as(i64, 0), old.txn_number);
+    try testing.expectEqual(@as(u32, 2), old.at(0).outcome.n);
+    try testing.expectEqual(old.footprint(), tt.table.used_bytes);
+}
+
+test "session metadata epochs retain statements until explicit retirement" {
+    var tt = TestTable.init(1, default_budget_bytes);
+    defer tt.deinit();
+    const first = &[_]Session.Recorded{.{ .stmt_id = 0, .outcome = .{ .n = 1 } }};
+    const next = &[_]Session.Recorded{.{ .stmt_id = 1, .outcome = .{ .n = 2 } }};
+    const later_ms = tt.table.idle_timeout_ms + 2;
+    try tt.table.restore_replicated(tt.io(), sid(1), 7, 1, first, "", .retained);
+    try tt.table.restore_replicated(tt.io(), sid(1), 7, later_ms, next, "", .retained);
+    try testing.expectEqual(@as(usize, 2), tt.table.map.get(sid(1)).?.count());
+    try testing.expectError(error.StaleReplicationHistory, tt.table.restore_replicated(
+        tt.io(),
+        sid(1),
+        0,
+        later_ms * 2,
+        first,
+        "",
+        .retained,
+    ));
+    {
+        try tt.table.mutex.lock(tt.io());
+        defer tt.table.mutex.unlock(tt.io());
+        try tt.table.validate_retirement(&.{sid(1)});
+        tt.table.retire_durable(&.{sid(1)});
+    }
+    try tt.table.restore_replicated(tt.io(), sid(1), 0, later_ms * 2, first, "", .retained);
+    const row = tt.table.map.get(sid(1)).?;
+    try testing.expectEqual(@as(i64, 0), row.txn_number);
+    try testing.expectEqual(@as(usize, 1), row.count());
+}
+
+test "session metadata epochs retain prepared replies across idle intervals" {
+    var tt = TestTable.init(1, default_budget_bytes);
+    defer tt.deinit();
+    const first = &[_]Session.Recorded{.{ .stmt_id = 0, .outcome = .{ .n = 1 } }};
+    const next = &[_]Session.Recorded{.{ .stmt_id = 1, .outcome = .{ .n = 2 } }};
+    try tt.table.restore_replicated(tt.io(), sid(1), 7, 1, first, "", .retained);
+    try tt.table.mutex.lock(tt.io());
+    defer tt.table.mutex.unlock(tt.io());
+    const later_ms = tt.table.idle_timeout_ms + 2;
+    var prepared = try tt.table.prepare_restore(tt.io(), sid(1), 7, later_ms, next, "", .retained);
+    defer prepared.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), tt.table.map.get(sid(1)).?.count());
+    try testing.expectEqual(@as(usize, 2), prepared.row.count());
+    tt.table.publish_prepared(&prepared);
+    const row = tt.table.map.get(sid(1)).?;
+    try testing.expectEqual(@as(usize, 2), row.count());
+    try testing.expectEqual(@as(u32, 1), row.at(0).outcome.n);
+    try testing.expectEqual(@as(u32, 2), row.at(1).outcome.n);
 }

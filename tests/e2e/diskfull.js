@@ -32,7 +32,8 @@ const crypto = require('crypto');
 const { spawn, spawnSync, execFileSync } = require('child_process');
 
 const PORT = parseInt(process.env.DISKFULL_PORT || '27250', 10);
-const BIN = path.join(__dirname, '..', '..', 'zig-out', 'bin', 'multiforadb');
+const BIN = process.env.MFDB_BIN ||
+  path.join(__dirname, '..', '..', 'zig-out', 'bin', 'multiforadb');
 const VOLUME_MB = 200;
 const FILLER_MB = 16;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

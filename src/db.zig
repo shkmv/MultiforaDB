@@ -609,6 +609,15 @@ pub const Collection = struct {
     /// Returns the slab bytes it wrote off along the way, for the caller to
     /// charge to the engine's dead total. See `note_skip`.
     fn slab_reserve(self: *Collection, gpa: std.mem.Allocator, len: usize) !u64 {
+        return self.slab_reserve_preferred(gpa, len, null);
+    }
+
+    fn slab_reserve_preferred(
+        self: *Collection,
+        gpa: std.mem.Allocator,
+        len: usize,
+        preferred_pages: ?u32,
+    ) !u64 {
         // A checkpoint can land in the middle of an extent, which freezes the
         // page the tail points into. Appending there would store inside the
         // durable image, so abandon the rest of the extent and start a fresh
@@ -645,6 +654,15 @@ pub const Collection = struct {
             self.slab_tail = resumed;
             return skipped;
         }
+        return self.slab_reserve_extent(gpa, len, preferred_pages);
+    }
+
+    fn slab_reserve_extent(
+        self: *Collection,
+        gpa: std.mem.Allocator,
+        len: usize,
+        preferred_pages: ?u32,
+    ) !u64 {
         // Nothing will ever be written between the cursor and the end of the
         // extent this collection is walking away from -- the extent stays
         // allocated to it and every byte above the cursor is unreachable. That
@@ -661,7 +679,10 @@ pub const Collection = struct {
         const abandoned = self.slab_end - self.slab_tail;
         // A document larger than the standard extent gets one of its own; BSON
         // reaches 16 MB and the standard extent is 8 MiB.
-        const want_pages: u32 = @max(self.next_extent_pages(), pgr.pages_for(len));
+        const want_pages: u32 = @max(
+            preferred_pages orelse self.next_extent_pages(),
+            pgr.pages_for(len),
+        );
         try self.pager.reserve_pages(&self.hold, want_pages);
         // Off the free list first, or window reclamation is decorative: the
         // pages come back, nothing asks for them in a shape they arrive in, and
@@ -988,6 +1009,7 @@ pub const Engine = struct {
     replaying_outcome: bool = false,
     applied: repl_journal.Anchor = .{},
     recovery_context: ?*repl_recovery.Context = null,
+    catalog_read_version: u32 = 0,
     replication_fenced: bool = false,
     /// Cluster mode: the leader's outcome for the write command holding
     /// `cluster_gate`. While armed, `log_append` records resolved operations
@@ -1143,7 +1165,9 @@ pub const Engine = struct {
         identity: ?materialization.Identity,
         recovery: ?*repl_recovery.Context,
     ) !Engine {
-        var log = if (recovery != null)
+        var log = if (recovery != null and recovery.?.options.snapshot_builder)
+            try storage.Log.create_snapshot_builder(gpa, io, path, identity.?)
+        else if (recovery != null)
             try storage.Log.open_recovery(gpa, io, path, identity.?)
         else if (identity) |value|
             try storage.Log.open_materialized(gpa, io, path, value)
@@ -1231,6 +1255,7 @@ pub const Engine = struct {
         // holds its effect.
         var replay_from: u64 = 0;
         if (engine.pager.loaded.generation != 0) {
+            if (engine.log.snapshot_builder) return error.SnapshotTargetNotEmpty;
             var catalog_loaded = true;
             engine.read_catalog() catch |err| {
                 // A materialization with truncated WAL cannot safely fall back
@@ -1267,15 +1292,19 @@ pub const Engine = struct {
         }
 
         if (recovery) |context| {
+            try context.restore_base(&engine);
+            replay_from = @max(replay_from, engine.seq);
             try context.validate_applied(engine.applied);
             context.watermark_seq = replay_from;
             engine.replay_maintains_indexes = true;
-            try engine.log.replay_recovery(
-                &engine,
-                apply_record,
-                repl_recovery.Context.replay,
-                replay_from,
-            );
+            if (!engine.log.snapshot_builder) {
+                try engine.log.replay_recovery(
+                    &engine,
+                    apply_record,
+                    repl_recovery.Context.replay,
+                    replay_from,
+                );
+            }
             try context.finish(&engine);
             engine.recovery_context = null;
         } else try engine.log.replay(&engine, apply_record, replay_from);
@@ -1286,8 +1315,8 @@ pub const Engine = struct {
         engine.assert_indexes_cover_every_document();
         // Everything replayed is durable by definition -- it was read back off
         // the log -- so the commit watermark starts level with the sequence.
-        engine.committed_seq = engine.seq;
-        engine.restoring = false;
+        if (!engine.log.snapshot_builder) engine.committed_seq = engine.seq;
+        engine.restoring = engine.log.snapshot_builder;
         engine.catalog_exclusive.store(false, .release);
         // **The clock starts at the wall clock, not at zero.**
         //
@@ -1554,7 +1583,15 @@ pub const Engine = struct {
     pub fn reserve_resolved_slab(self: *Engine, coll: *Collection, len: usize) !void {
         // Cleanup can retire a claimed run if its window-map allocation fails.
         try self.pager.reserve_cow(&coll.hold, 1);
-        self.count_slab_skip(try coll.slab_reserve(self.gpa, len));
+        // A large resolved batch needs one append region. Rounding that region
+        // to a full growth extent can strand almost half of every 8 MiB run.
+        // Keep the ordinary document policy for small requests; reserve a
+        // page-aligned batch plus alignment headroom for large ones.
+        const preferred_pages: ?u32 = if (len >= slab_run_min_pages * pgr.page_size)
+            pgr.pages_for(len + pgr.map_align)
+        else
+            null;
+        self.count_slab_skip(try coll.slab_reserve_preferred(self.gpa, len, preferred_pages));
     }
 
     pub fn publish_resolved_document(self: *Engine, coll: *Collection, bytes: []const u8) u64 {
@@ -1608,6 +1645,17 @@ pub const Engine = struct {
 
     /// Lock the catalog for a command's duration.
     pub fn lock_catalog(self: *Engine, exclusive: bool) !void {
+        if (self.log.snapshot_builder) return error.SnapshotBuilderOnly;
+        try self.lock_catalog_internal(exclusive);
+    }
+
+    /// Export is the only catalog-lock entry point for disposable recovery.
+    pub fn lock_snapshot_catalog(self: *Engine) !void {
+        if (self.log.snapshot_builder and !self.restoring) return error.RecoveryOnly;
+        try self.lock_catalog_internal(true);
+    }
+
+    fn lock_catalog_internal(self: *Engine, exclusive: bool) !void {
         if (exclusive) {
             try self.catalog_lock.lock(self.io);
             self.catalog_exclusive.store(true, .release);
@@ -1778,6 +1826,7 @@ pub const Engine = struct {
     /// of their own. Every acknowledged write is fsynced before its reply,
     /// so the crash guarantees are unchanged.
     pub fn commit(self: *Engine) !void {
+        if (self.log.snapshot_builder) return error.SnapshotBuilderOnly;
         try self.commit_lock.lock(self.io);
         defer self.commit_lock.unlock(self.io);
         // A commit can never have sealed more than was ever appended.
@@ -1847,10 +1896,21 @@ pub const Engine = struct {
         self.commit_done.broadcast(self.io);
     }
 
+    /// Reserve native framing/compression under the log lock before advancing
+    /// the journal. The caller holds the cluster gate or owns a private Engine.
+    pub fn reserve_redo(self: *Engine, len: usize) !void {
+        if (self.log.snapshot_builder) return error.SnapshotBuilderOnly;
+        try self.log_lock.lock(self.io);
+        defer self.log_lock.unlock(self.io);
+        try self.log.reserve_redo(len);
+        assert_msg(self.log.scratch.capacity >= len, "redo reservation must cover its payload");
+    }
+
     /// Cluster mode: append one complete outcome's redo record and make it
     /// durable. The record carries its own journal anchor, so it is the whole
     /// of what replay needs to restore the outcome.
     pub fn append_redo(self: *Engine, bytes: []const u8) !void {
+        if (self.log.snapshot_builder) return error.SnapshotBuilderOnly;
         {
             try self.log_lock.lock(self.io);
             defer self.log_lock.unlock(self.io);
@@ -3000,6 +3060,9 @@ pub const Engine = struct {
     /// A redo-mode Engine mutates only by applying a journaled outcome or while
     /// a cluster write command's capture is armed.
     fn require_mutation_mode(self: *const Engine) !void {
+        if (self.log.snapshot_builder and (!self.restoring or !self.replaying_outcome)) {
+            return error.SnapshotBuilderOnly;
+        }
         if (self.log.redo_enabled and !self.replaying_outcome and self.capture == null) {
             return error.UnjournaledMutation;
         }
@@ -3010,6 +3073,7 @@ pub const Engine = struct {
         db_name: []const u8,
         coll_name: []const u8,
     ) !*Collection {
+        if (self.log.snapshot_builder and !self.replaying_outcome) return error.SnapshotBuilderOnly;
         if (self.log.redo_enabled and !self.restoring and !self.replaying_outcome and
             self.capture == null and
             self.get_collection(db_name, coll_name) == null) return error.UnjournaledMutation;
@@ -3185,10 +3249,11 @@ pub const Engine = struct {
     /// wanted. It runs in the command epilogue, after the collection lock is
     /// released — never inline, since compact takes the collection locks
     /// itself and would deadlock against the caller's.
-    /// Arm a checkpoint when the log has grown past the threshold. Cheap enough
-    /// to call on every write: one relaxed load and a compare.
+    /// Arm a checkpoint from the retained sealed bytes, including bytes replayed
+    /// on open. The since-open counter alone would miss an old oversized WAL.
     pub fn note_checkpoint(self: *Engine) void {
-        if (self.log.log_bytes < self.checkpoint_threshold) return;
+        assert(self.log.end_pos >= self.log.header_bytes);
+        if (self.log.end_pos - self.log.header_bytes < self.checkpoint_threshold) return;
         self.checkpoint_pending.store(true, .release);
     }
 
@@ -3873,9 +3938,12 @@ pub const Engine = struct {
 
     fn read_catalog_identity(self: *Engine, reader: *Reader) !void {
         const version = try reader.read_u32();
-        if (version != self.materialization_catalog_version()) {
+        if (version != self.materialization_catalog_version() and
+            !(self.log.redo_enabled and version == 3))
+        {
             return error.MaterializationFormatMismatch;
         }
+        self.catalog_read_version = version;
         if (self.log.identity) |identity| {
             if (!identity.matches(try reader.take(materialization.Identity.encoded_len))) {
                 return error.MaterializationIdentityMismatch;
@@ -3888,7 +3956,7 @@ pub const Engine = struct {
 
     fn materialization_catalog_version(self: *const Engine) u32 {
         return if (self.log.redo_enabled)
-            3
+            4
         else if (self.log.identity != null)
             2
         else
@@ -4248,9 +4316,12 @@ pub const Engine = struct {
             @memcpy(&id, id_bytes);
             const txn: i64 = @bitCast(try r.read_u64());
             const last_use_ms: i64 = @bitCast(try r.read_u64());
+            const canonical = try self.read_session_canonical(r);
             const commit_reply = if (self.log.redo_enabled) try r.read_bytes() else &.{};
             const nstmts = try r.read_u32();
-            if (self.log.redo_enabled and nstmts > @import("repl_outcome.zig").count_max) {
+            if (self.log.redo_enabled and
+                nstmts > self.sessions.budget_bytes / session.statement_bytes)
+            {
                 return error.CorruptCatalog;
             }
             var stmts = try self.gpa.alloc(session.Session.Recorded, nstmts);
@@ -4290,7 +4361,16 @@ pub const Engine = struct {
                 try validate_commit_reply(self.gpa, commit_reply);
                 try self.sessions.restore_committed(self.io, id, txn, last_use_ms, commit_reply);
             }
+            if (canonical) self.sessions.mark_canonical(self.io, id);
         }
+    }
+
+    fn read_session_canonical(self: *Engine, r: *Reader) !bool {
+        if (!self.log.redo_enabled) return false;
+        if (self.catalog_read_version == 3) return true;
+        const flag = try r.read_byte();
+        if (flag > 1) return error.CorruptCatalog;
+        return flag == 1;
     }
 
     /// Write the session table out, last, so the section can be absent in a
@@ -4317,6 +4397,7 @@ pub const Engine = struct {
             try put_u64(gpa, out, @bitCast(sess.txn_number));
             try put_u64(gpa, out, @bitCast(sess.last_use_ms));
             if (self.log.redo_enabled) {
+                try out.append(gpa, @intFromBool(sess.canonical_id));
                 if ((sess.txn_state == .committed) != (sess.txn_reply_len != 0)) {
                     return error.InvalidCommitReply;
                 }
@@ -4583,6 +4664,18 @@ pub const Engine = struct {
         coll.layout_epoch = self.layout_epoch_seq;
     }
 
+    /// Private reconstruction owns this Engine exclusively between whole entries.
+    /// Reuse garbage without inventing a durable image or advancing a watermark.
+    pub fn recycle_snapshot_pages(self: *Engine, force: bool) !bool {
+        if (!self.log.snapshot_builder or !self.restoring or self.replaying_outcome or
+            self.committed_seq != 0 or self.log.end_pos != self.log.header_bytes)
+        {
+            return error.SnapshotBuilderOnly;
+        }
+        if (force or self.dead_bytes >= 32 * 1024 * 1024) self.reclaim_slabs();
+        return self.pager.recycle_disposable(force);
+    }
+
     /// Publish the current state as a checkpoint.
     ///
     /// The watermark equals the sequence the log has already made durable, never
@@ -4591,6 +4684,7 @@ pub const Engine = struct {
     /// compaction has always used. That is the crash-recovery invariant (PLAN
     /// D6) reduced to an ordering.
     pub fn checkpoint(self: *Engine) !void {
+        if (self.log.snapshot_builder) return error.SnapshotBuilderOnly;
         // A cluster member's memory may hold a leader's captured effects or a
         // follower's half-applied outcome; neither may reach a catalog whose
         // applied anchor does not cover it.
@@ -8961,6 +9055,30 @@ const Reader = struct {
         return self.at >= self.b.len;
     }
 };
+
+test "session live native provenance validates booleans and conservatively reads v3" {
+    // This pure field reader needs only these fields; no Engine resources open.
+    var engine: Engine = undefined;
+    engine.log.redo_enabled = true;
+    engine.catalog_read_version = 4;
+    var byte: [1]u8 = undefined;
+    for (0..256) |number| {
+        byte[0] = @intCast(number);
+        var reader: Reader = .{ .b = &byte };
+        if (number <= 1) {
+            try testing.expectEqual(number == 1, try engine.read_session_canonical(&reader));
+        } else {
+            try testing.expectError(error.CorruptCatalog, engine.read_session_canonical(&reader));
+        }
+    }
+    engine.catalog_read_version = 3;
+    var legacy: Reader = .{ .b = &.{} };
+    try testing.expect(try engine.read_session_canonical(&legacy));
+    try testing.expectEqual(@as(usize, 0), legacy.at);
+    engine.log.redo_enabled = false;
+    try testing.expect(!try engine.read_session_canonical(&legacy));
+    try testing.expectEqual(@as(usize, 0), legacy.at);
+}
 
 test "the epochs that invalidate a cursor move exactly when they must" {
     // Three separate promises, each one load-bearing for an open cursor:

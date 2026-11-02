@@ -1,0 +1,97 @@
+Snapshot journal: durable session lease/retirement primitives
+Date: 2026-10-31 (Europe/Moscow)
+HEAD: acc382b; snapshot work remains uncommitted
+
+Scope and implementation:
+  src/repl_sessions.zig encodes bounded session touch/retire updates in a version-2
+  outcome envelope, keeping the ordinary outcome journal kind. IDs are sorted,
+  unique and bounded to 4,096; the fixed header is 64 bytes. Exact sizes, mode,
+  reserved bytes, kind and input/output aliasing are checked. Legacy version-1
+  outcomes continue to decode with their previous session-expiry semantics.
+
+  Version-2 ordinary data has a zero metadata tag and retained session epochs.
+  Explicit retirement, rather than a gap between recorded timestamps, ends an
+  epoch. A higher txnNumber still supersedes its earlier statements. Batch opt-in
+  defaults to false; the production Capture has not enabled this new mode yet.
+
+  Table history restoration and prepared publication now receive an explicit
+  legacy/retained epoch policy. Retained publication keeps older exact replies
+  across idle intervals. Durable touches update only an existing canonical lease:
+  they neither invent an unknown row nor advance a transaction-number floor.
+  Retirement validates every owner before native redo; busy/open rows defer it.
+  The session mutex spans native redo persistence and infallible publication.
+  An uncertain native sync fences the Engine and leaves the old rows published.
+  A caller must supply an already durable journal entry to Context.redo_entry.
+
+  Portable image state frames refuse metadata commands. Committed-prefix builder
+  tests exercise retirement before/after captured C, an image plus retained tail,
+  exact commit/retry replies, lease timestamps and gossiped/applied clock separation.
+
+Focused verification:
+  zig test src/lib.zig -O ReleaseSafe --test-filter 'session metadata'
+    18 selected / 18 pass, including lib.test_0 registration plus 17 metadata cases.
+    The latter cover codec bounds/shape, retained private/prepared history, metadata
+    routing, uncertain fsync/reopen, busy ownership and portable image/build paths.
+    .zig-cache/snapshot-scale/session-metadata-focused-safe-20261031.log
+  The final full unit runs below supersede that earlier focused source where noted.
+
+Final full unit verification, inspected 2026-10-31:
+  zig build test --summary all
+    11/11 steps succeeded; 579 pass / 1 skip (580 total); format and C API pass.
+    .zig-cache/snapshot-scale/session-metadata-tests-fast-20261031.log
+  zig build test -Doptimize=safe --summary all
+    11/11 steps succeeded; 579 pass / 1 skip (580 total); format and C API pass.
+    .zig-cache/snapshot-scale/session-metadata-tests-safe-20261031.log
+  These are completed prior invocations, not rerun during the documentation review.
+
+Invariant mutations on the final source, each exactly one selected runtime test:
+  duplicate ID validation weakened              TestExpectedError
+  retained private epoch treated as legacy      TestExpectedEqual (2 replies -> 1)
+  retained prepared epoch treated as legacy     TestExpectedEqual (2 replies -> 1)
+  durable touch ignored                        TestExpectedEqual (1800000 -> 1 ms)
+  retirement published before native fsync      TestUnexpectedResult
+  owner validation moved after native redo      TestExpectedEqual (sequence changed)
+  uncertain native fsync does not fence         TestUnexpectedResult
+  portable image silently ignores metadata      TestExpectedError
+  Eight runtime REDs; all original files restored in finally blocks. The corrected
+  unified runner finishes with runtimeReds=8 and allRestored=true:
+    .zig-cache/snapshot-scale/session-metadata-mutations-20261031.log
+  Compiler errors, empty selections and timeouts do not count as REDs.
+  An earlier runner expected the wrong assertion class for the ignored-touch
+  mutation; its actual runtime failure was inspected, the expectation corrected,
+  and all eight mutations rerun successfully in the unified transcript above.
+
+  Initial codec compilation found a test-ID identifier shadowing locals; renamed
+  before passing. An initial busy-owner test cleanup read its row after retirement
+  freed it; the cleanup now uses a separate checkout-ownership flag. The corrected
+  seven-case recovery/codec run passes, followed by the broader focused run above.
+  Neither development-test failure is counted as a product or mutation result.
+
+Build isolation:
+  zig build -p .zig-cache/snapshot-scale/session-metadata-build-20261031 --summary all
+    exit 0; 3/3 steps succeeded; ReleaseFast.
+  New isolated server SHA-256:
+    5e6484a6d8fff0912d818b5d6698adbe13efb3b13453ff5ca8987bedf7f9cfd6
+  The existing 20 GiB process retains the unchanged default server:
+    6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b
+  No default binary, harness or metrics helper was replaced and no scale job restarted.
+
+Remaining protocol work:
+  Live admission, deferred physical reaping, leader retirement scheduling and
+  cached-retry/transaction lease emission are NOT connected yet. The design keeps
+  rows until journal+native durability so a native checkpoint cannot lose a pending
+  reap decision. Producer integration and live crash/rollback/resync gates must
+  close before claiming the real default-capacity failure fixed.
+
+  Snapshot-specific incomplete-history 217 still needs explicit wire evidence and
+  provenance. The current per-statement incomplete boolean routes to the legacy
+  Location5637601 native-torn-history response. Exact replies and boolean archive
+  round-trips do not prove the distinct initial-sync/migration boundary. Retry
+  capture allocation/partial-flush paths also need negative/crash coverage; no
+  fault result for those paths is claimed by this primitive slice.
+
+  The full objective also still owes completed current-server tens-of-GB lifecycle,
+  whole-member bounds, default automatic/concurrent-job cost, actual committed-COW
+  representation comparison, compatibility scorecard and benchmark parity.
+  No fresh live cluster/upstream run, mongod comparison, hosted CI, commit or release
+  is claimed here. Earlier live gates retain their original source/binary scope.

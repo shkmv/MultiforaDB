@@ -1,0 +1,87 @@
+Snapshot-based journal: portable Engine image and private recovery
+Date: 2026-10-30
+Parent: acc382b; worktree includes the earlier journal/archive foundations
+
+Implemented:
+  repl_snapshot_engine.zig exports an owner-certified committed image and
+  restores it into a fresh private recovery Engine under the target member's
+  own materialization identity/generation. It preserves database/collection
+  identities, documents, index specs and sticky multikey flags, credentials,
+  normalized grants, retry replies and committed transaction replies.
+  repl_snapshot_history.zig streams a row header followed by individual bounded
+  statement frames, including incomplete-history flags. Target row capacity is
+  reserved once from declared counts and reply bytes, bounded by the table budget.
+  repl_recovery.Options.snapshot_reader restores the exact journal base before
+  retained-tail replay. Covered old redo validates generation/sequence/term,
+  with an exact boundary anchor, after old journal entries have been retired.
+  The borrowed reader is consumed/cleared during opening so a long-lived Context
+  does not retain a stack-owned reader; final Fast/Safe checks include this fix.
+
+Observed focused verification:
+  zig test src/repl_snapshot_engine_test.zig -O ReleaseSafe --test-filter 'snapshot Engine'
+    8 pass / 0 fail (before the final additional covered-prefix term check;
+    the full Fast/Safe gates below include that check).
+  Tests cover:
+    1. Catalog credentials/grants, partial/unique index specs and sticky multikey
+       after the last array-bearing document has been removed, including reopen.
+    2. Another member/generation restored, checkpointed, and reopened without the
+       old journal entries or a second archive import.
+    3. Missing-image refusal followed by snapshot-plus-retained-tail recovery.
+    4. Refusal to export a speculative suffix under a lower committed anchor.
+    5. Wrong base refused before the archive is consumed.
+    6. 100,001 statement replies (including incomplete markers) through a 64 KiB
+       reader buffer, then checkpoint and reopen; every id/flag/result checked.
+    7. Late archive I/O failure after some frames were privately applied; a fresh
+       attempt succeeds and the journal/commit authority never advances.
+    8. Complete old redo left behind after checkpoint publication is handled
+       when its journal prefix is no longer retained.
+
+Findings fixed during this work:
+  Collection.find_index covers secondaries, so treating _id_ as a createIndex
+  added an unwanted secondary. Snapshot restore validates the built-in instead.
+  The native checkpoint reader capped an entire session at one command's
+  100,000-statement limit. Whole-history counts now use the session memory budget.
+  Per-statement precise allocation would be quadratic; import reserves the row
+  once and verifies both statement count and total reply bytes.
+
+Invariant mutations, all restored:
+  omit committed-vs-applied check -> RED, speculative image was accepted.
+  discard sticky multikey -> RED, catalog invariant failed.
+  discard incomplete flags -> RED, expected true/found false.
+  restore old native 100,000 limit -> RED, CorruptCatalog on checkpoint reopen.
+  omit covered-retired-prefix redo handling -> RED, JournalPositionMissing.
+
+Final regression gates, after restoring mutations and rebuilding:
+  zig build                                    exit 0
+  zig build test                               exit 0; CAPI SMOKE OK
+  zig build test -Doptimize=safe                 exit 0; CAPI SMOKE OK
+  node tests/e2e/cluster.js                      81 pass / 0 fail
+  node tests/e2e/e2e6.js                         72/72; E2E6_OK
+  e2e2 crash-a; owned-server SIGKILL; restart;
+    e2e2 crash-b                               1/1, 3/3; E2E2_OK
+  upstream retryable-writes, three members,
+    --no-csot                                  109 pass / 1 fail / 32 skip,
+                                                35/35 files, 0 files errored
+  upstream transactions, three members           132 pass / 15 fail / 111 skip,
+                                                44/44 files, 0 files errored
+  zig build fmt; git diff --check                pass
+
+The upstream totals match the recorded P4 baseline. This run did not remeasure
+mongod, compare verbose failing-case lists, rewrite the scorecard or benchmark.
+The upstream runner exits zero when it ran, including when cases fail; the counts
+above, not exit status alone, are the compatibility observation.
+
+Scope limits:
+  Running members still use genesis journals. Server gates above are regression
+  evidence, not automatic snapshot publication, peer-transfer or live-compaction
+  passes. The focused tests manually install based test ledgers where needed;
+  they do not claim an atomic production generation-installation protocol.
+  Image export currently uses a full-scan write barrier as the immutable-image
+  prototype. Its production scheduling/performance policy is not yet accepted.
+  Publication must use a private materialization of the durable prefix, excluding
+  live clients' non-durable session intent. The design records a background
+  protected-prefix builder candidate and the need to preserve base applied time
+  separately from a clock advanced by gossip.
+  Durable snapshot/tail publication, pre-repair image validation, vote-preserving
+  member installation, authenticated transfer and catch-up, bounded retention,
+  crash gates for those protocols and tens-of-GB/representation A/B remain owed.

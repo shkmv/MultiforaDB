@@ -1,0 +1,150 @@
+Plan progress review against code and the existing live measurement
+Date: 2026-10-31 (Europe/Moscow)
+HEAD: acc382b; snapshot implementation remains uncommitted
+
+Scope:
+  Read the plan, project documentation, replication commits, member worker wiring,
+  committed-prefix builder, durable publication, session commit-reply publication,
+  scale harness, CI wiring and prior gate records. Updated PLAN.md and this record.
+  No server source changes, rebuild, new runtime gate, commit or publication.
+
+Code confirmation:
+  cd311ec implements Raft replica-set members; 7102b8e connects prepared document
+  application. Both commits carry Claude co-author trailers. P4 is already done.
+  src/repl_node.zig Node.start launches snapshot_main, receive_snapshot_main and
+  checkpoint_main with Group.concurrent. Automatic policy and bounded retries
+  are connected; native checkpoints run independently of member role and TTL.
+  src/repl_snapshot_builder.zig captures the protected committed prefix and
+  reconstructs privately before exporting an immutable image.
+  src/repl_snapshot_store.zig publishes the synced archive and exact tail, renames
+  and directory-syncs the journal, preserves voter state, and fences uncertainty.
+  These snapshot follow-ups are in the worktree, not committed P4 deliverables.
+
+Prior verification, not rerun in this review:
+  snapshot-checkpoint-20261030.txt: Fast/Safe each 557 pass / 1 skip; native WAL
+  gate 32/32 on both; cluster 81/81; local snapshot 60/60; transfer 60/60;
+  retention 54/54; generation crash 32/32; lifecycle 72/72; limits 65/65;
+  crash pair passes. Upstream three-member totals 109/1/32 and 132/15/111.
+  snapshot-scale-pilot-20261031.txt: 128 MiB and 2 GiB lifecycle pilots 80/80.
+  The 2 GiB pilot peaks at 35,747,303,424 allocated fixture bytes across three
+  members and a maximum counter-write latency of 11,321.97 ms during snapshots.
+  Passing correctness does not establish acceptable operating cost.
+
+Existing 20 GiB job, observed 2026-10-30T22:06:37 UTC / 2026-10-31 01:06:37 Moscow:
+  runStatus running, failure null; load phase, 322,816 rows recorded.
+  Final loaded BSON byte count and lifecycle results were not available.
+  Scope: three members, serial forced jobs, automatic retention disabled,
+  two 50% churn rounds, 24 GiB free-space reserve.
+  Harness PID 1094925, start ticks 105148966. Read-only inspection in its native
+  PID namespace matches the harness start identity and all three child parents.
+  Report: .zig-cache/snapshot-scale/20g-20261031.json
+  Verified SHA-256 matches:
+    server  6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b
+    harness 57c7443b3236c025d2b6da99a3def8ddfb71a6119ebf307f89e1afbd8ac03c7f
+    metrics c53991c6f7687dbd522da8eb9ceadad0b70d8536b2f852ba388187afa8168d27
+  This observation is not a completed scale gate. The original job was preserved;
+  no competing heavy test or server rebuild was started for this review.
+
+Recommended sequence:
+  1. Finish operationally bounded snapshot replication: completed 20 GiB lifecycle,
+     investigate write pauses/build/reopen costs, measure default automatic and
+     concurrent-job peaks, compare committed COW versus immutable images on one
+     harness, and refresh compatibility/benchmark evidence.
+  2. Once those gates close, finish the stable v0.1.0 release track: installed
+     service lifecycle, a human decision on an accessible distribution channel,
+     fresh candidate gates and signed artifacts.
+  Remaining aggregation stages, dynamic membership, native TLS and durable
+  change-stream history retain their separate recorded scope. No milestone is
+  newly marked complete by this documentation review.
+
+Follow-up review, 2026-10-31 02:57 Moscow / 2026-10-30 23:57 UTC:
+  Reviewed durable session metadata, outcome defaults, recovery publication,
+  prepared application and the still-local physical sweep. Version-two retained
+  epochs and touch/retire recovery are implemented as primitives; Capture has not
+  opted in and live retirement/admission/lease emission are not connected.
+  Full Fast/Safe unit logs now each report 579 pass / 1 skip (580 total), 11/11
+  build steps, format and C API pass. Eight runtime mutations are recorded in
+  snapshot-session-metadata-20261031.txt. These do not refresh older live gates.
+
+  The original 20 GiB job is live in post-churn snapshots, failure null. Load:
+  21,474,889,566 BSON bytes / 327,431 rows, 1,102.616 seconds. Both churn rounds
+  completed: 327,430 replacement rows, 2,247.751 seconds. Sampled fixture allocation
+  peak so far: 280,477,736,960 bytes across three members. First snapshot round:
+  35,165 counter calls, no recorded errors, maximum 103,187.268 ms. Compilers,
+  full units and an fsync-heavy probe overlapped that round; it is not clean A/B.
+  Harness PID/start and all child parent identities match. All three SHA-256s
+  listed above remain unchanged. Original exec session 6272 remains running.
+  No completed tens-of-GB lifecycle, fresh live gate or clean performance claim.
+
+  Immediate priority: connect durable session retirement/admission and cached
+  lease emission, with legacy over-capacity recovery and the distinct migration
+  217 response. Later retirement records cannot repair replay exhaustion earlier
+  in a legacy prefix. Preserve the native-torn-history 5637601 behavior. Then
+  finish whole-member scale/default-job/representation/compatibility/benchmark
+  acceptance, followed by stable v0.1.0. No source edits or new heavy tests were
+  made in this follow-up documentation review; the snapshot objective stays open.
+
+Terminal-result and reduced-load review, 2026-10-31:
+  Earlier observations of a running 20 GiB job above are superseded by its
+  terminal reserve failure: 23 pass / 1 fail, 355.7 GB peak allocated fixture.
+  The current disposable builder removes the private journal copy and native
+  redo (2,105,053 bytes/71 syncs -> 80 bytes/1 marker sync on one fixture), with
+  identical image checksum/sequence. Current full Fast/Safe each pass 605 tests
+  with one skip, and the cluster gate passes 81/81. The extended 128 MiB
+  lifecycle passes 89/89, including history on a promoted resync receiver.
+
+  The clean current 2 GiB load fails before snapshots. A reduced same-binary
+  diagnostic confirms this is reproducible: 256 MiB control 7/7; 1 GiB attempt
+  1 pass / 3 fail, ten elected-primary events and one rollback after 9,600
+  acknowledged rows. Election/heartbeat remain 1,000/200 ms. In a separate
+  timing-only build, journal sync takes 989/1,000 ms on the followers while the
+  leader's 500-ms RPC watchdog closes both sockets before durable replies; the
+  primary then steps down. This identifies a measured failure sequence, not
+  a finished fix or a result under the production 10-second default.
+  Evidence: snapshot-load-liveness-20261031.txt. Production Zig sources were
+  not edited for the diagnostic instrumentation; it lives in an isolated copy.
+
+  Immediate step: isolate/fix the measured journal/RPC/timer coupling on the
+  same harness and preserve the election/partition gates, then retry 2 GiB.
+  Next major deliverable remains operationally bounded snapshot replication:
+  legacy history/217 and capture-fault safety, complete current 20 GiB lifecycle,
+  whole-member/default-job space and foreground costs, representation A/B,
+  compatibility and benchmarks. Stable v0.1.0 follows those acceptance gates.
+  No completed milestone, release, public visibility change or commit claimed.
+
+Latest code/progress review, 2026-10-31:
+  This checkpoint supersedes pending/failure descriptions above where noted.
+  Re-read PLAN/README/ROADMAP; inspected Node.start worker wiring, prepared
+  Gate.apply_durable, committed-prefix reconstruction, private page recycling,
+  commit records and the recorded current-source gates. Both cd311ec and 7102b8e
+  retain Claude co-author trailers. Original P4 is complete; snapshot acceptance
+  remains the active follow-up in the uncommitted worktree.
+
+  Current recorded Fast/Safe each 613 pass / 1 skip; cluster 81/81; heartbeat
+  14/14; local/transfer/retention/checkpoint and crash/storage/lifecycle gates pass.
+  Safe extended 128 MiB lifecycle 89/89. Private reuse's exact-fixture scratch-file
+  length drops 120,913,920 -> 50,331,648 bytes with identical image checksum/seq;
+  ten runtime mutations restored. Details: snapshot-private-reuse-20261031.txt.
+
+  The original contact-candidate clean 2 GiB job is terminal 89/89. Peak fixture
+  allocation 30,778,159,104 bytes; post-churn snapshot write max 17,853.207 ms.
+  Details: snapshot-contact-scale-2g-20261031.txt. This establishes correctness
+  for that workload, not acceptable costs or 20 GiB completion.
+
+  Private reuse's clean Fast comparison remains running as original exec 2746,
+  harness PID/start 1207480 / 107763963, with matched child identities. Report:
+    .zig-cache/snapshot-scale/private-reuse-history-2g-20261031.json
+  Binary SHA-256:
+    0936511c28938fe829794ac5d54ecbfc551d3d532d42c606932ebb4c2368ce04
+  Load is complete: 32,744 rows / 2,147,547,984 BSON bytes in 355.106 seconds.
+  Later lifecycle phases and whole-run peaks remain pending. No new rebuild or
+  heavy runtime gate was launched in this documentation review. An isolated
+  follower-packing source prototype is unbuilt/unverified and is not accepted.
+
+  Updated PLAN's summary, current completion table and next-step sequence. Next
+  major deliverable: accept operationally bounded snapshot replication. Finish
+  this comparison, address measured scratch/native space and foreground costs,
+  close legacy migration and capture-fault/217 history safety, complete 20 GiB
+  and default/concurrent measurements, persistent-COW/image A/B and compatibility/
+  benchmark gates. Stable v0.1.0 follows; P3/TLS/dynamic membership stay separate.
+  No new milestone completion, commit, release or visibility change claimed.

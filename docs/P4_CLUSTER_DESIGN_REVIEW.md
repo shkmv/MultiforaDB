@@ -97,6 +97,17 @@ down, so a partitioned leader stops accepting writes (it cannot commit them
 anyway). A member that has not heard from a leader within a randomized election
 timeout campaigns.
 
+The snapshot follow-up adds an independent authenticated `mfReplHeartbeat`
+connection per peer. It refreshes contact only for a follower's already-known
+leader in its durable current term and configured cluster. It cannot establish
+a new leader/term or acknowledge an index. Only the existing append/snapshot
+replies advance replicated progress and commit. Durable commit nomination has
+its own worker, so journal I/O cannot stall the stable-term quorum timer.
+Election/heartbeat and RPC deadlines are unchanged. The load evidence and
+blocked-journal/partition invariants are recorded in
+`tests/e2e/results/snapshot-heartbeat-20261031.txt`; the full snapshot scale and
+space acceptance remains open.
+
 ## 5. The driver-facing surface
 
 `hello` reports `hosts`, `setName`, `setVersion`, `primary`, `me`, `secondary`,

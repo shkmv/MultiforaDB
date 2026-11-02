@@ -11,6 +11,8 @@ const node_mod = @import("repl_node.zig");
 const journal = @import("repl_journal.zig");
 const meta = @import("repl_meta.zig");
 const clock = @import("clock.zig");
+const transfer = @import("repl_snapshot_transfer.zig");
+const generation = @import("repl_snapshot_generation.zig");
 
 const Context = commands.Context;
 const Node = node_mod.Node;
@@ -25,11 +27,30 @@ pub const PeerAuth = struct {
 /// initialized, while it rolls back, and for its peers whatever its state.
 pub fn engine_free(name: []const u8) bool {
     const names = [_][]const u8{
-        "hello",           "isMaster",         "ismaster",           "ping",
-        "buildInfo",       "whatsmyuri",       "getCmdLineOpts",     "hostInfo",
-        "replSetInitiate", "replSetGetStatus", "replSetGetConfig",   "replSetStepDown",
-        "replSetFreeze",   "replSetReconfig",  "mfPeerAuth",         "mfReplVote",
-        "mfReplAppend",    "getParameter",     "configureFailPoint",
+        "hello",
+        "isMaster",
+        "ismaster",
+        "ping",
+        "buildInfo",
+        "whatsmyuri",
+        "getCmdLineOpts",
+        "hostInfo",
+        "replSetInitiate",
+        "replSetGetStatus",
+        "replSetGetConfig",
+        "replSetStepDown",
+        "replSetFreeze",
+        "replSetReconfig",
+        "mfPeerAuth",
+        "mfReplVote",
+        "mfReplAppend",
+        "mfReplHeartbeat",
+        "getParameter",
+        "configureFailPoint",
+        "mfReplSnapshotBegin",
+        "mfReplSnapshotChunk",
+        "mfReplSnapshotFinish",
+        "mfReplSnapshotStatus",
     };
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -317,6 +338,10 @@ fn dispatch_peer(ctx: *Context, node: *Node, msg: *wire.Message, reply: *wire.Re
     }
     if (std.mem.eql(u8, name, "mfReplVote")) return peer_vote(node, msg, reply);
     if (std.mem.eql(u8, name, "mfReplAppend")) return peer_append(node, msg, reply);
+    if (std.mem.eql(u8, name, "mfReplHeartbeat")) return peer_heartbeat(node, msg, reply);
+    if (std.mem.startsWith(u8, name, "mfReplSnapshot")) {
+        return peer_snapshot(node, msg, reply, name);
+    }
     return reply.put_error(59, "CommandNotFound", "no such internal command");
 }
 
@@ -455,9 +480,91 @@ fn peer_append(node: *Node, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("match", .{ .int64 = @intCast(result.match) });
     try reply.put("applied", .{ .int64 = @intCast(result.applied) });
     try reply.put("appliedTime", .{ .int64 = @bitCast(result.applied_time) });
+    const base = try arena.alloc(bson.Pair, 3);
+    node_mod.put_anchor(base[0..3], result.base);
+    try reply.put("base", .{ .doc = base });
+    try reply.put_ok();
+}
+
+fn peer_heartbeat(node: *Node, msg: *wire.Message, reply: *wire.Reply) !void {
+    const cluster = binary(msg.body, "cluster", 16) orelse return bad_peer(reply);
+    const result = node.handle_heartbeat(.{
+        .cluster = cluster[0..16].*,
+        .term = int_arg(msg.body, "term") orelse return bad_peer(reply),
+        .leader = std.math.cast(usize, int_arg(msg.body, "leader") orelse
+            return bad_peer(reply)) orelse return bad_peer(reply),
+    });
+    try reply.put("term", .{ .int64 = @intCast(result.term) });
+    try reply.put("accepted", .{ .bool = result.accepted });
     try reply.put_ok();
 }
 
 fn bad_peer(reply: *wire.Reply) !void {
     return reply.put_error(9, "FailedToParse", "malformed internal replication command");
+}
+
+fn snapshot_authority(doc: bson.Document) ?Node.SnapshotAuthority {
+    const cluster = binary(doc, "cluster", 16) orelse return null;
+    const leader = int_arg(doc, "leader") orelse return null;
+    return .{
+        .cluster = cluster[0..16].*,
+        .leader = std.math.cast(usize, leader) orelse return null,
+        .term = int_arg(doc, "term") orelse return null,
+    };
+}
+
+fn peer_snapshot(node: *Node, msg: *wire.Message, reply: *wire.Reply, name: []const u8) !void {
+    const authority = snapshot_authority(msg.body) orelse return bad_peer(reply);
+    const status = snapshot_request(node, msg, name, authority) catch |err| {
+        try reply.put_error(8, "UnknownError", @errorName(err));
+        return reply.put("term", .{ .int64 = @intCast(node.snapshot_term(authority.cluster)) });
+    };
+    try reply.put("term", .{ .int64 = @intCast(node.snapshot_term(authority.cluster)) });
+    try reply.put("token", .{ .binary = .{
+        .subtype = 4,
+        .data = try reply.arena_alloc().dupe(u8, &status.token),
+    } });
+    try reply.put("phase", .{ .string = @tagName(status.phase) });
+    try reply.put("offset", .{ .int64 = @intCast(status.offset) });
+    try reply.put("total", .{ .int64 = @intCast(status.total) });
+    const base = try reply.arena_alloc().alloc(bson.Pair, 3);
+    node_mod.put_anchor(base[0..3], status.base);
+    try reply.put("base", .{ .doc = base });
+    if (status.failure) |failure| try reply.put("failure", .{ .string = @errorName(failure) });
+    try reply.put_ok();
+}
+
+fn snapshot_request(
+    node: *Node,
+    msg: *wire.Message,
+    name: []const u8,
+    authority: Node.SnapshotAuthority,
+) !transfer.Status {
+    if (std.mem.eql(u8, name, "mfReplSnapshotBegin")) {
+        const id = binary(msg.body, "id", 16) orelse return error.PeerProtocol;
+        const image = binary(msg.body, "image", 16) orelse return error.PeerProtocol;
+        return node.snapshot_begin(.{
+            .id = id[0..16].*,
+            .image = image[0..16].*,
+            .authority = authority,
+            .bytes = int_arg(msg.body, "total") orelse return error.PeerProtocol,
+            .base = node_mod.read_anchor(msg.body.get("base") orelse
+                return error.PeerProtocol) orelse return error.PeerProtocol,
+        });
+    }
+    const token = binary(msg.body, "token", 16) orelse return error.PeerProtocol;
+    if (std.mem.eql(u8, name, "mfReplSnapshotChunk")) {
+        const bytes = switch (msg.body.get("payload") orelse return error.PeerProtocol) {
+            .binary => |value| value.data,
+            else => return error.PeerProtocol,
+        };
+        if (bytes.len == 0 or bytes.len > generation.chunk_bytes_max) {
+            return error.InvalidSnapshotChunk;
+        }
+        const offset = int_arg(msg.body, "offset") orelse return error.PeerProtocol;
+        return node.snapshot_chunk(authority, token[0..16].*, offset, bytes);
+    }
+    const finish = std.mem.eql(u8, name, "mfReplSnapshotFinish");
+    if (!finish and !std.mem.eql(u8, name, "mfReplSnapshotStatus")) return error.PeerProtocol;
+    return node.snapshot_poll(authority, token[0..16].*, finish);
 }

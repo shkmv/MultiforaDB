@@ -1,0 +1,158 @@
+Combined prepared packing and retry-payload reservation: regression checkpoint
+Date: 2026-10-31; HEAD acc382b; uncommitted implementation
+
+Full Fast/Safe: each 619 pass / 1 skip (620 total), 11/11 steps. Format and
+C API smoke included; both isolated server builds 3/3. Focused controls/mutations
+are in snapshot-prepared-packing-progress-20261031.txt and
+snapshot-retry-capture-reserve-20261031.txt. A/B initial-load fixture 33.57 MB:
+alloc tail 63.08 -> 33.82 MB, file length 75.50 -> 41.94 MB after checkpoint
+and native reopen. That density result is not a whole-member churn bound.
+
+Original regression runner exec 87983 is terminal exit 0. Fresh isolated Fast
+server was used throughout (both MULTIFORADB_BIN and MFDB_BIN set). Probes were
+rebuilt from the combined source first. Owned port-27020 fixture is removed.
+
+probes-build: exit 0
+     +- compile exe repl-journal-probe fast native success 21s MaxRSS:686M
+  
+
+crud: exit 0
+  49/49 checks passed
+  E2E_OK
+
+concurrent: exit 0
+  2/2 checks passed
+  E2E2_OK
+
+indexes: exit 0
+  16/16 checks passed
+  E2E3_OK
+
+ttl: exit 0
+  17/17 checks passed
+  E2E4_OK
+
+crash-a: exit 0
+  1/1 checks passed
+  CRASH_PHASE_A_OK
+
+crash-b: exit 0
+  3/3 checks passed
+  E2E2_OK
+
+heartbeat: exit 0
+    ok   heartbeat command requires peer authentication
+  cluster-heartbeat: 14 pass / 0 fail
+
+cluster: exit 0
+    ok   an existing --db file is refused and left untouched
+  cluster: 81 pass / 0 fail
+
+local: exit 0
+    ok   journal_durable: acknowledged document survives member SIGKILL
+  cluster-snapshot: 60 pass / 0 fail
+
+transfer: exit 0
+    ok   received reader credential and database grant work on the new member
+  cluster-snapshot-transfer: 60 pass / 0 fail
+
+retention: exit 0
+  retention measurements: {"journal":68076128,"apparent":268549176,"allocated":253890560,"images":2,"generations":1,"backpressure":186,"rounds":145,"updatePayloadBytes":304087040,"observedBases":[7,2,13]}
+  cluster-snapshot-retention: 54 pass / 0 fail
+
+checkpoint: exit 0
+    ok   checkpointed credentials and root grant survive authenticated restart
+  cluster-checkpoint: 32 pass / 0 fail
+
+lifecycle: exit 0
+  72/72 checks passed
+  E2E6_OK
+
+cursors: exit 0
+  88/88 checks passed
+  E2E7_OK
+
+catalog-upgrade: exit 0
+    ok   read grant still refuses writes
+  session-catalog-upgrade: 9 pass / 0 fail
+
+journal-crash: exit 0
+  PASS: live SIGKILL published; complete data/history at applied 4
+  P4 CRASH: 21/21; includes prepared document publication, not quorum replication
+
+snapshot-crash: exit 0
+    ok complete: documents, replies, committed prefix and voter retained
+  snapshot-crash: 7 pass / 0 fail
+
+generation-crash: exit 0
+    ok adopt new complete: authority, image, history and reopen
+  generation-crash: 32 pass / 0 fail
+
+diskfull: exit 0
+  16/16 checks passed
+  DISKFULL_OK
+
+retryable: exit 0
+  crud+aggregate: 109 pass, 1 fail, 32 skip across 35/35 files (0 files errored)
+  SPEC_RUNNER_OK
+
+transactions: exit 0
+  crud+aggregate: 132 pass, 15 fail, 111 skip across 44/44 files (0 files errored)
+  SPEC_RUNNER_OK
+
+Every applicable live/crash/storage gate above exits 0. Upstream runner exits
+alone are not its compatibility gate: the verifier additionally checks the
+expected 109/1/32 and 132/15/111 totals, complete 35/35 and 44/44 file counts,
+zero file errors, and every per-file pass/fail/skip count against the preceding
+private-reuse run. No fresh mongod failing-case-list/reference or scorecard /
+benchmark-parity claim is made. SIGKILL gates simulate process loss, not power loss.
+
+The exact local CI lifetime probe also completes (original exec 87288 exit 0):
+  zig test src/repl_session_lifetime_probe.zig -O ReleaseSafe \
+    --test-filter 'session lifetime:'
+  DEFAULT_CAPACITY_OK: 4097 lifetime IDs, capacity 4096, anchor 8199
+  All 1 tests passed.
+This is current v2-producer admission/recovery, not legacy migration or hosted CI.
+Both optimization spellings used in the local commands are accepted by the pin.
+
+Source: .zig-cache/snapshot-scale/packing-capture-source-manifest-20261031.json
+Fast SHA-256 b585fd63dbe7c811bb1cf1fbedcb46d53024b930ef4b6f0f7c0875eb70ea13fe
+Safe SHA-256 015736ae5ff29d8f6096309e6713788ea873ebcf1ec054051d373f47c849ccab
+Default server is unchanged at:
+  6b5e8ee6650adde03b5ce52cca18c07dfae1b311fd29df4176cbb2b200aad17b
+Logs: .zig-cache/snapshot-scale/packing-capture-*-20261031.log
+
+Original scale controller exec 49210 now owns a serial Safe 128 MiB lifecycle,
+then a clean Fast 2 GiB comparison on the same unchanged harness/timing/reserve
+as the prior completed run. It will not start Fast unless Safe is terminal 89/0
+without cleanup timeouts. Source/harness copies are frozen at:
+  .zig-cache/snapshot-scale/packing-capture-scale-sources-20261031/
+Controller state / original child identity and command:
+  .zig-cache/snapshot-scale/packing-capture-scale-controller-20261031.json
+No other compiler/heavy project gate was running at its launch. Preserve the
+original controller and report handles; pending runs are not completed results.
+The earlier private-reuse-only 2 GiB result is separately terminal 89/89 with
+28.71 GB peak fixture allocation and 21.27 s maximum foreground write latency.
+
+Legacy over-capacity recovery/migration, partial capture/statement provenance,
+capture/log_session faults and the distinct 217 boundary remain open. So do
+native churn/space and foreground costs, the actual persistent-COW comparison,
+20 GiB lifecycle, default/concurrent costs, scorecard and benchmark evidence.
+The complete snapshot-journal objective is not achieved by this checkpoint.
+
+Safe lifecycle complete / clean Fast comparison active:
+  Safe 128 MiB is terminal 89/89, fixture removed, no cleanup timeout. It covers
+  both snapshot rounds, native reopen, losing-branch rollback, wiped resync,
+  exact history on the promoted receiver, authenticated restart and role checks.
+  Report packing-capture-safe-128m-20261031.json SHA-256:
+    b54fed06ae8a50e8336ae45f29f45f141fa3e23c478f7c0a1fa5325cd23513c2
+  Safe sampled peaks: {"bytes": 1826528776, "allocated": 1780854784, "unlinkedAllocated": 0, "rss": 1481596928}
+  This is correctness/space observation, not a Fast performance A/B.
+
+  The same original controller exec 49210 now owns the clean Fast 2 GiB job,
+  PID/start 1232262 / 108436978, verified live.
+  Report: /home/shkmv/Projects/MultiforaDB/.zig-cache/snapshot-scale/packing-capture-history-2g-20261031.json
+  Binary SHA-256 b585fd63dbe7c811bb1cf1fbedcb46d53024b930ef4b6f0f7c0875eb70ea13fe
+  All four harness/helper hashes match the preceding completed comparison.
+  No competing compiler/heavy project gate is running. Keep the original
+  controller/job; current load is not a completed large comparison.

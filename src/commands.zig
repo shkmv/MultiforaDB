@@ -478,6 +478,10 @@ pub const Retry = struct {
     }
 
     fn take_room(self: *Retry, ctx: *Context, reply: *wire.Reply, count: u32, bytes: usize) !bool {
+        // The command's journal payload needs the same upfront guarantee as the
+        // session table. Losing this list after a write would lose its history
+        // on restart even though the in-memory retry still answers correctly.
+        try self.fresh.ensureUnusedCapacity(self.arena, count);
         self.table.reserve(ctx.io, self.session, count, bytes) catch |err| switch (err) {
             error.TooManySessions => {
                 try reply.put_error(
@@ -523,13 +527,9 @@ pub const Retry = struct {
     }
 
     fn record(self: *Retry, i: usize, outcome: session.Outcome) void {
+        assert(self.fresh.items.len < self.fresh.capacity);
         self.table.record(self.session, self.id_of(i), outcome);
-        // Grown from the reply arena, and a failure here is dropped on purpose:
-        // the statement is already recorded in memory, so losing its place in
-        // the log costs a retry *after a restart* running twice -- the same
-        // cliff the thirty-minute reap has. Unwinding a write that has already
-        // happened would be worse.
-        self.fresh.append(self.arena, .{ .stmt_id = self.id_of(i), .outcome = outcome }) catch {};
+        self.fresh.appendAssumeCapacity(.{ .stmt_id = self.id_of(i), .outcome = outcome });
     }
 
     /// Add `retriedStmtIds` to the reply if anything was replayed. The singular
@@ -949,6 +949,31 @@ const command_table = [_]Command{
     .{ .name = "mfPeerAuth", .kind = .none, .no_auth = true, .handler = cmd_cluster_only },
     .{ .name = "mfReplVote", .kind = .none, .no_auth = true, .handler = cmd_cluster_only },
     .{ .name = "mfReplAppend", .kind = .none, .no_auth = true, .handler = cmd_cluster_only },
+    .{ .name = "mfReplHeartbeat", .kind = .none, .no_auth = true, .handler = cmd_cluster_only },
+    .{
+        .name = "mfReplSnapshotBegin",
+        .kind = .none,
+        .no_auth = true,
+        .handler = cmd_cluster_only,
+    },
+    .{
+        .name = "mfReplSnapshotChunk",
+        .kind = .none,
+        .no_auth = true,
+        .handler = cmd_cluster_only,
+    },
+    .{
+        .name = "mfReplSnapshotFinish",
+        .kind = .none,
+        .no_auth = true,
+        .handler = cmd_cluster_only,
+    },
+    .{
+        .name = "mfReplSnapshotStatus",
+        .kind = .none,
+        .no_auth = true,
+        .handler = cmd_cluster_only,
+    },
     // killCursors touches only the cursor store, so it needs no lock -- and its
     // own field really is the collection name, unlike getMore's.
     .{ .name = "killCursors", .kind = .none, .handler = cmd_kill_cursors },
@@ -1299,6 +1324,7 @@ fn unauthorized(reply: *wire.Reply) !void {
 }
 
 pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
+    if (ctx.engine.log.snapshot_builder) return error.SnapshotBuilderOnly;
     const name = msg.command_name();
     const cmd = if (command_index.get(name)) |i| &command_table[i] else {
         var buf: [256]u8 = undefined;
@@ -1770,7 +1796,9 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 std.log.warn("checkpoint failed: {s}", .{@errorName(err)});
             };
         }
-        if (ctx.engine.take_compact()) {
+        // Member materializations use checkpoints; their journal retention
+        // belongs to Node. The standalone rewrite is refused for these files.
+        if (ctx.node == null and ctx.engine.take_compact()) {
             ctx.engine.compact() catch |err| {
                 std.log.warn("compaction failed: {s}", .{@errorName(err)});
                 ctx.engine.request_compact();
@@ -2047,10 +2075,10 @@ fn execute_routed(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerr
         const failed = execute_engine_free(ctx, msg, reply);
         // The cluster time needs the Engine's clock, which a member that is
         // not serving does not have; the reply is complete without it.
-        if (node.enter()) {
+        if (node.try_enter()) {
             defer node.leave();
             add_cluster_time(ctx, reply) catch {};
-        } else |_| {}
+        }
         return failed;
     }
     node.enter() catch |err| {
@@ -2378,7 +2406,11 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         try reply.put_error(@backingInt(ErrorCode.illegal_operation), "IllegalOperation", not_a_replica_set_txn);
         return true;
     }
-    const claimed = ctx.engine.sessions.checkout(ctx.io, id, txn, now_ms(ctx)) catch |err| switch (err) {
+    const claimed = checkout_session(ctx, id, txn) catch |err| switch (err) {
+        error.NotWritablePrimary => {
+            try repl_commands.put_not_writable(reply, retryable_write(msg));
+            return true;
+        },
         error.TransactionTooOld => {
             var uuid: [36]u8 = undefined;
             write_uuid(&uuid, external_id);
@@ -2446,6 +2478,15 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         .singular = cmd == command_for("findAndModify"),
     };
     return false;
+}
+
+fn checkout_session(ctx: *Context, id: session.Id, txn: i64) !*session.Session {
+    if (ctx.node) |node| {
+        const claimed = try node.checkout_session(id, txn, now_ms(ctx));
+        ctx.cluster_index = claimed.index;
+        return claimed.row;
+    }
+    return ctx.engine.sessions.checkout(ctx.io, id, txn, now_ms(ctx));
 }
 
 /// Where a command carrying `autocommit` leaves the session's transaction.
@@ -2683,6 +2724,7 @@ fn transaction_step(
                         gated = true;
                     }
                     defer if (gated) cluster_close(ctx);
+                    if (gated) try ctx.engine.sessions.reserve(ctx.io, s, 0, commit_ok_reply.len);
                     apply_transaction(ctx, s) catch |err| {
                         if (err == error.WriteConflict) {
                             // The transaction is dead, which is mongod's answer
@@ -2719,6 +2761,9 @@ fn transaction_step(
                     };
                     if (gated) {
                         try ctx.node.?.capture.record_commit(s.id, claim.number, now_ms(ctx), &commit_ok_reply);
+                        // Publish the same reply followers restore, while the
+                        // gate still excludes a checkpoint of this session.
+                        ctx.engine.sessions.record_commit(ctx.io, s, &commit_ok_reply);
                         gated = false;
                         try cluster_close_checked(ctx);
                     }
@@ -2740,6 +2785,7 @@ fn transaction_step(
             .aborted => try txn_aborted(reply, claim.number),
             .none => try no_such_transaction(ctx, reply, msg, claim.number),
         }
+        if (ctx.cluster_index) |at| try cluster_wait(ctx, msg, at);
         return true;
     }
 
@@ -3403,12 +3449,38 @@ fn cmd_get_cmd_line_opts(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !v
         try parsed.append(arena, .{ .key = "security", .value = .{ .doc = sec } });
     }
     if (cl.repl_set.len > 0) {
-        const repl = try arena.alloc(bson.Pair, 1);
+        const repl = try arena.alloc(bson.Pair, if (ctx.node != null) 2 else 1);
         repl[0] = .{ .key = "replSetName", .value = .{ .string = cl.repl_set } };
+        if (ctx.node) |node| {
+            repl[1] = .{ .key = "multifora", .value = .{
+                .doc = try snapshot_options_doc(arena, node),
+            } };
+        }
         try parsed.append(arena, .{ .key = "replication", .value = .{ .doc = repl } });
     }
     try reply.put("parsed", .{ .doc = parsed.items });
     try reply.put_ok();
+}
+
+fn snapshot_options_doc(arena: std.mem.Allocator, node: *const repl_node.Node) ![]bson.Pair {
+    const policy = node.options.snapshot_policy;
+    const pairs = try arena.alloc(bson.Pair, 5);
+    pairs[0] = .{ .key = "journalMaxBytes", .value = .{
+        .int64 = @intCast(node.options.journal_bytes_max),
+    } };
+    pairs[1] = .{ .key = "snapshotThresholdBytes", .value = .{
+        .int64 = @intCast(policy.threshold_bytes),
+    } };
+    pairs[2] = .{ .key = "snapshotMaxBytes", .value = .{
+        .int64 = @intCast(policy.archive_bytes_max),
+    } };
+    pairs[3] = .{ .key = "snapshotTransferIdleMS", .value = .{
+        .int64 = policy.transfer_idle_ms,
+    } };
+    pairs[4] = .{ .key = "snapshotTransferLifetimeMS", .value = .{
+        .int64 = policy.transfer_life_ms,
+    } };
+    return pairs;
 }
 
 /// `currentOp`: what is running right now.
@@ -23220,4 +23292,67 @@ test "a collation is refused wherever it is carried, and 'simple' is not" {
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "find", .{ .string = "col" }, &.{
         .{ .key = "filter", .value = .{ .doc = &.{} } },
     }));
+}
+
+test "retry capture reserve: recording admitted statements cannot allocate or lose payload" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const table = &tdb.engine.sessions;
+    const row = try table.checkout(io, @splat(7), 1, 1);
+    defer table.checkin(io, row, 2);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var retry: Retry = .{
+        .table = table,
+        .session = row,
+        .ids = &.{},
+        .arena = failing.allocator(),
+    };
+    defer retry.fresh.deinit(retry.arena);
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    try testing.expect(!try retry.take_room(&ctx, &reply, 64, 0));
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    for (0..64) |i| retry.record(i, .{ .n = @intCast(i + 1), .n_modified = 1 });
+    try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqual(failing.fail_index, failing.alloc_index);
+    try testing.expectEqual(failing.resize_fail_index, failing.resize_index);
+    try testing.expectEqual(64, retry.fresh.items.len);
+    try testing.expectEqual(64, row.count());
+    for (retry.fresh.items, 0..) |recorded, i| {
+        try testing.expectEqual(@as(i32, @intCast(i)), recorded.stmt_id);
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), recorded.outcome.n);
+        try testing.expectEqualDeep(recorded.outcome, row.recorded(recorded.stmt_id).?);
+    }
+}
+
+test "retry capture reserve: payload admission fails before any statement is recorded" {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const table = &tdb.engine.sessions;
+    const row = try table.checkout(io, @splat(8), 1, 1);
+    defer table.checkin(io, row, 2);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var retry: Retry = .{
+        .table = table,
+        .session = row,
+        .ids = &.{},
+        .arena = failing.allocator(),
+    };
+    defer retry.fresh.deinit(retry.arena);
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    try testing.expectError(error.OutOfMemory, retry.take_room(&ctx, &reply, 1, 0));
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(0, retry.fresh.items.len);
+    try testing.expectEqual(0, row.count());
+    try testing.expectEqual(0, row.statements.capacity);
 }

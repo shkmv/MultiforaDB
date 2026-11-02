@@ -189,6 +189,8 @@ pub const Log = struct {
     header_bytes: usize = file_header_len,
     header_created: bool = false,
     redo_enabled: bool = false,
+    /// Disposable snapshot reconstruction; never a recoverable native WAL.
+    snapshot_builder: bool = false,
     // Reused record-framing buffer. Appends are single-writer (the engine's
     // exclusive lock), so one buffer avoids a realloc cycle per record.
     scratch: std.ArrayListUnmanaged(u8),
@@ -206,7 +208,28 @@ pub const Log = struct {
     /// scratch (compaction's tmp), where leftover bytes from an earlier,
     /// longer file would survive past the new content as intact blocks and be
     /// replayed as live records.
-    const OpenMode = enum { keep, truncate };
+    const OpenMode = enum { keep, truncate, snapshot_builder };
+
+    /// Exclusive scratch file. Version four refuses ordinary opens, even if a
+    /// crash leaves its uncheckpointed data beside it. Persist that marker and
+    /// its directory entry before the caller may create any scratch data.
+    pub fn create_snapshot_builder(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        identity: materialization.Identity,
+    ) !Log {
+        try identity.validate();
+        var log = try open_mode(gpa, io, path, .snapshot_builder, identity, true);
+        errdefer log.close();
+        var parent = try std.Io.Dir.cwd().openDir(io, std.Io.Dir.path.dirname(log.path).?, .{
+            .iterate = true,
+        });
+        defer parent.close(io);
+        const file: std.Io.File = .{ .handle = parent.handle, .flags = .{ .nonblocking = false } };
+        try file.sync(io);
+        return log;
+    }
 
     /// Open the log at `path`, keeping whatever is already there for `replay`.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
@@ -269,6 +292,10 @@ pub const Log = struct {
             // createFile truncates by default, so this both creates a missing
             // file and empties an existing one -- the whole point of .truncate.
             .truncate => try dir.createFile(io, abs_path, .{ .read = true, .truncate = true }),
+            .snapshot_builder => try dir.createFile(io, abs_path, .{
+                .read = true,
+                .exclusive = true,
+            }),
             .keep => dir.openFile(io, abs_path, .{ .mode = .read_write }) catch |err| switch (err) {
                 error.FileNotFound => try dir.createFile(io, abs_path, .{ .read = true }),
                 else => return err,
@@ -285,6 +312,7 @@ pub const Log = struct {
             .codec = codec_lz4,
             .identity = identity,
             .redo_enabled = redo_enabled,
+            .snapshot_builder = mode == .snapshot_builder,
             .header_bytes = if (identity != null) materialized_header_len else file_header_len,
             .scratch = .empty,
             .block = .empty,
@@ -341,6 +369,7 @@ pub const Log = struct {
     }
 
     fn format_version(self: *const Log) u8 {
+        if (self.snapshot_builder) return 4;
         return if (self.redo_enabled) 3 else if (self.identity != null) 2 else file_version;
     }
 
@@ -348,7 +377,7 @@ pub const Log = struct {
         // Best-effort: flush an unsealed block so nothing acknowledged is
         // left only in memory. The caller syncs before close on the paths
         // that care about durability.
-        self.seal_block() catch {};
+        if (!self.snapshot_builder) self.seal_block() catch {};
         self.block.deinit(self.gpa);
         self.compressed.deinit(self.gpa);
         self.gpa.free(self.lz4_table);
@@ -386,6 +415,7 @@ pub const Log = struct {
         raw_callback: ?RawReplayFn,
         from_seq: u64,
     ) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         var decomp: std.ArrayListUnmanaged(u8) = .empty;
         defer decomp.deinit(self.gpa);
         var pos: u64 = self.header_bytes;
@@ -542,7 +572,7 @@ pub const Log = struct {
             if (!self.redo_enabled or flags != 0 or seq == 0 or db.len != 0 or coll.len != 0 or
                 !std.mem.allEqual(u8, payload[18..20], 0)) return error.InvalidLog;
             const raw = raw_callback orelse return error.InvalidLog;
-            // Covered records still require exact generation/journal validation.
+            // Covered records still require generation and journal/snapshot validation.
             try raw(ctx, record, doc_bytes);
             return;
         }
@@ -575,6 +605,7 @@ pub const Log = struct {
 
     /// The live apply gate must reserve framing/compression before journal persistence.
     pub fn reserve_redo(self: *Log, len: usize) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         if (!self.redo_enabled or self.block.items.len != 0) return error.InvalidRedoPreparation;
         const record_len = header_len + 2 + len;
         try self.scratch.ensureTotalCapacity(self.gpa, record_len);
@@ -706,6 +737,7 @@ pub const Log = struct {
         seq: u64,
         stmt_key: ?StmtKey,
     ) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         if (std.mem.indexOfScalar(u8, db, 0) != null or std.mem.indexOfScalar(u8, coll, 0) != null) {
             return error.NulInName;
         }
@@ -792,6 +824,7 @@ pub const Log = struct {
     /// its records are below the watermark too, so writing them out would only
     /// be work the next open throws away.
     pub fn truncate_to_header(self: *Log) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         self.block.clearRetainingCapacity();
         try self.file.setLength(self.io, self.header_bytes);
         try self.file.sync(self.io);
@@ -801,6 +834,7 @@ pub const Log = struct {
     }
 
     pub fn sync(self: *Log) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         try self.seal_block();
         try self.file.sync(self.io);
     }
