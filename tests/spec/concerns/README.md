@@ -77,14 +77,17 @@ tests/spec/concerns/
 ```
 
 ```sh
-mongod --port 27099 --dbpath <dir>
-node tests/spec/concerns/record.js --mongod-port 27099
+mongod --port 27098 --replSet rs0 --dbpath <dir>
+# In another terminal, initialize this disposable set once:
+mongosh --port 27098 --quiet --eval 'rs.initiate()'
+# Wait until the member is primary, then record:
+node tests/spec/concerns/record.js --mongod-port 27098
 node tests/spec/run.js --suite-dir tests/spec/concerns
 ```
 
-The recorder refuses to run against a replica set. It is recording what a
-*standalone* answers, and a replica set answers a third of these differently —
-that difference is the whole subject of the design review.
+The recorder requires an initialized replica set and refuses a standalone.
+The default unified-runner fixture advertises a single-node set. With `--url`,
+select that same deployment shape; `--repl-set ""` answers differently.
 
 Every case is a raw `runCommand`, because that is the layer these options live
 at: the driver rewrites or refuses several of them before a server would see
@@ -110,7 +113,13 @@ one of them turns out to ask for something a standalone honours (`w: 1`,
 `w: "majority"`, `level: "local"`), so the corpus was passing them for the
 right answer by the wrong route.
 
-## What recording it settled
+## Historical standalone measurements
+
+The tables below describe the original M4 standalone reference, before M4.5
+re-recorded the corpus against a replica set. In particular, the 123/20
+read-concern refusals and unsatisfiable-write answers are not the current
+single-node-set expectations. The committed JSON is the current reference;
+[replication gates](../replication/README.md) measure multi-member behavior.
 
 Read concern is judged by **three** rules in a fixed order — the shape, then a
 per-command table of levels that command supports at all, then the deployment
@@ -166,12 +175,9 @@ produced the int by accident.
 
 ## What this corpus cannot see
 
-The refusals it records are all *refusals*, so it cannot tell a server that
-implements a concern from a server that refuses everything it cannot
-implement — which is the honest position here and is what makes the corpus
-sufficient for this row. What it would not catch is a future `w: "majority"`
-that started meaning something: the recorded expectation is `ok`, and `ok` is
-what an unimplemented option returns.
+These command/reply cases do not prove quorum durability or read isolation.
+A single-node set can answer `ok` to `w: "majority"` without exercising any peer.
+Use the cluster, failover, crash and snapshot gates for those properties.
 
 The `outcome` block on every case is the guard against the other failure mode.
 A refusal has to happen *before* the write, and "a refused write concern writes

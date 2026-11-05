@@ -64,7 +64,7 @@ accumulators in:
 ```
 group-accumulators.json   19 pass    0 fail   0 skip
 expressions.json          27 pass    0 fail   0 skip
-document-stages.json      24 pass    0 fail   0 skip
+document-stages.json      35 pass    0 fail   0 skip
 array-expressions.json   194 pass    0 fail   0 skip
 arithmetic.json          142 pass    0 fail   0 skip
 conversions.json         119 pass    0 fail   0 skip
@@ -80,7 +80,9 @@ anybody would think to write by hand.
 
 `expressions.json` was recorded before the evaluator was written and read
 1 pass / 26 fail against it; it is green now. `document-stages.json` was recorded at 0 pass / 24 fail and is green. The whole
-corpus is: 840 cases, every answer byte-identical to mongod 8.3.7.
+corpus contains 840 cases, with expectations recorded from mongod 8.3.7.
+The unified matcher compares numeric types by value and permits extra root keys;
+this is semantic comparison, not a byte-for-byte reply comparison.
 
 `stages2.json` holds `$bucketAuto`, `$sample` and `$unionWith`. Half of it exists
 for `$bucketAuto`'s bucket sizes, which are documented nowhere: the rule was
@@ -143,11 +145,10 @@ What recording *that* settled:
 | `includeArrayIndex` | 0-based |
 | `$project: {n: {x: 1}}` | narrows the subdocument, and a document without `n` keeps only `_id` |
 
-That last row is the `query.project` gap recorded during M2 -- a nested
-inclusion currently reads as falsy and returns the whole document minus the
-field. It now has a measured expectation to be fixed against. Expressions are exercised through
-`$group`, because `_id` and the accumulator arguments are the only expression
-positions that exist until `$addFields` and `$project`'s computed fields land.
+That last row captured the nested-projection gap during M2. The recorded case
+now passes; it is no longer pending implementation. The early expression cases
+use `$group`; the later document-stage cases also exercise `$addFields` and
+computed `$project` fields.
 
 What recording it settled, none of which is guessable:
 

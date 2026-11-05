@@ -48,14 +48,16 @@ Two things in this corpus are not predictable, and both are replaced by a
 - an upsert that inserts gets a generated ObjectId. That one is automatic:
   no source file authors an ObjectId, so the rule is unambiguous.
 
-Everything else about the document — which fields exist, in what order,
-holding what — is still compared exactly. A case that dropped a field still
-fails.
+Nonvolatile field values and nested field sets are compared by the unified
+matcher. Numeric types compare by value, document key order is not asserted,
+and root documents permit extra keys. A missing expected field still fails.
 
 Files are written with canonical extended JSON (`relaxed: false`), which the
 runner already parses that way. It is verbose and it is exact: `$mul`
 overflowing an int32 produces an int64, and a corpus that wrote `4000000000`
-as a bare number would not have said so.
+as a bare number would not have said so. This preserves the reference type in
+the file; the unified matcher's value comparison does not itself enforce numeric
+type identity.
 
 ## Where it stands
 

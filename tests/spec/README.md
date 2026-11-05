@@ -1,126 +1,163 @@
-# MongoDB spec tests
+# MongoDB compatibility tests
 
-PLAN D2 makes the official MongoDB JSON specification suites the gate for
-command semantics: it turns "maximally compatible" into a concrete list of test
-files rather than a judgement call. This directory holds the runner and the
-committed scorecard.
+This directory contains the pinned upstream suites, locally authored corpora,
+and their runners. [PLAN.md](../../PLAN.md) owns milestone status and acceptance
+criteria. [The documentation index](../../docs/README.md) links the designs;
+[the e2e guide](../e2e/README.md) covers crash, lifecycle and performance gates.
 
-`authorization/` is the initial **P2 reference matrix**, not a completed server
-feature. It records 522 command/role/database outcomes from mongod **8.3.9
-standalone**, including the five proposed built-in roles and an empty-role user.
-Its recorded privileges come from `rolesInfo`; every command expectation comes
-from execution. Replay on that reference is 522/522. Existing 8.3.7 corpora stay
-pinned; that binary refuses to start on the Linux kernel used for this audit.
+## Start here
 
-Use only a disposable authenticated server: the recorder/replayer replaces
-`authz_gate`, `authz_other`, and its `authz_*` test users. URL credentials are
-supplied through the environment. The recorder does not modify expectations in
-verification mode:
+Run commands from the repository root. Use a disposable database: these runners
+seed and drop collections, and the authorization fixtures replace test users.
 
 ```sh
-AUTHZ_REFERENCE_URL='<authenticated disposable mongod URI>' node tests/spec/authorization/record.js
-AUTHZ_URL='<authenticated disposable server URI>' node tests/spec/authorization/record.js --verify
-```
-
-`run.js --suite-dir authorization` is not this gate; it needs authenticated
-principals rather than the unified runner's single client. MultiforaDB still
-refuses role grants, so its P2 gate is not green. Cursor/session ownership,
-revocation, transactions and unauthorized-write side effects remain additional
-cases to add before calling authorization complete. The design proposal is in
-PLAN §6 and awaits the human review required by D8.
-
-```sh
-bash tests/spec/fetch.sh                  # pinned suites (~175 files, gitignored)
-zig build                                 # the runner spawns this binary
-node tests/spec/run.js                    # run everything
-node tests/spec/run.js --scorecard        # ... and rewrite scorecard.txt
+mise install
+mise exec -- zig build                  # refresh the server before testing
+# If tests/e2e/node_modules is absent:
+npm ci --prefix tests/e2e
+bash tests/spec/fetch.sh                 # fetch the pinned upstream suites
+node tests/spec/run.js                   # upstream CRUD, including aggregate commands
 node tests/spec/run.js --file find.json --verbose
-node tests/spec/run.js --url mongodb://127.0.0.1:27020   # use a server you started
-node tests/spec/run.js --topology replicaset --suite-dir ...   # three spawned members
+node tests/spec/run.js --suite-dir tests/spec/aggregate
 ```
 
-The server the runner spawns has `--enable-test-commands`, so the fail-point
-cases (`failPoint` in the unified format) are measured rather than skipped, and
-on a replica set the runner sends `killAllSessions` before each case as the
-format requires. `--topology replicaset` (P4) stands up three members instead of
-one; with `--url` it labels an external set. `--no-csot` replaces the client
-entities' operation timeout with socket timeouts, for suites that count retries
-(retryable writes), which a CSOT budget extends. `bash tests/spec/fetch.sh` now
-also fetches `source/retryable-writes/tests/`.
+The default runner starts one MultiforaDB process on port **27222**, with
+`--enable-test-commands` and the default advertised single-node replica set.
+`--topology replicaset` starts three real members. These are different fixtures;
+`--repl-set ""` would disable transactions, retryable writes and change streams.
 
-## What is pinned, and why both halves matter
+Use `--url mongodb://127.0.0.1:27020` for an existing disposable server.
+The runner does not start or configure an external server; enable test commands
+there if the selected suite needs failpoints. `MFDB_BIN` selects a different
+binary for spawned fixtures. `--port` changes the spawned fixture's port;
+`MFDB_SPEC_DB` changes the single-process fixture's database path. Run default
+fixtures sequentially: they share paths and ports.
 
-- **Suites**: `mongodb/specifications` @ `615e0f9`, in `fetch.sh`.
-- **Driver**: `mongodb@7.5.0`, via `tests/e2e/package-lock.json`.
+## Choose the right runner
 
-A scorecard is only comparable across milestones if both are pinned — otherwise
-a delta could be an upstream test change rather than an engine change. Bump
-either one in its own commit and re-record the scorecard in that same commit.
+Counts below describe committed cases or recorded results, not a fresh test run.
+The six local unified corpora contain **1,378 cases** in total.
 
-The suites are fetched rather than vendored: they are someone else's corpus,
-upstream rewrites them wholesale, and a pinned commit gives the same
-reproducibility without putting them in this repo's history.
+| Suite | Entry point | Scope and recorded baseline |
+|---|---|---|
+| Upstream CRUD + aggregate command | `node tests/spec/run.js` | 175 files; committed [scorecard](scorecard.txt): 272 pass / 33 fail / 182 skip |
+| [Aggregation](aggregate/README.md) | `node tests/spec/run.js --suite-dir tests/spec/aggregate` | 840 cases; stages and expressions |
+| [Positional updates](positional/README.md) | `node tests/spec/run.js --suite-dir tests/spec/positional` | 69 cases; `$`, `$[]`, `$[id]`, array filters |
+| [Update operators](operators/README.md) | `node tests/spec/run.js --suite-dir tests/spec/operators` | 275 cases; updates, filters, paths and batches |
+| [Indexes](indexes/README.md) | `node tests/spec/run.js --suite-dir tests/spec/indexes` | 78 cases; partial/hashed indexes and sorted reads |
+| [Concerns](concerns/README.md) | `node tests/spec/run.js --suite-dir tests/spec/concerns` | 57 cases; reference is a replica set |
+| [Admin/ops](admin/README.md) | `node tests/spec/run.js --suite-dir tests/spec/admin` | 59 cases; recorded 58 pass / 1 deliberate fail for filesystem fields |
+| [Raw retryable writes](retryable/README.md) | `node tests/spec/retryable/run.js --port 27020` | 22 cases; requires an already running server advertising a set; `crash.js` owns its fixture |
+| [Authorization](authorization/README.md) | `node tests/spec/authorization/run.js` | Own authenticated fixture; 522 role cases and 21 standalone security observations |
+| [Replication](replication/README.md) | See its guide | Upstream multi-member gates, local storage/crash gates and a Docker-based mongod recorder |
 
-## Scope
+`authorization/` and `retryable/` use their own formats; `--suite-dir` does not
+run their gates. `replication/` contains reference observations and dedicated
+harnesses, not a unified suite. A 0/0 result is not a successful gate.
 
-`source/crud/tests/unified/` — 175 files. The aggregate tests live there too
-(`aggregate*.json`), so this one directory is PLAN M0's "crud + aggregate".
+P2 authorization is implemented. Its additional gates are:
 
-The runner implements the unified test format's **Evaluating Matches**
-algorithm as written in the spec, including the two rules that decide whether a
-result is a real pass:
+```sh
+node tests/spec/authorization/run.js --security --replicaset
+node tests/spec/authorization/persistence.js
+```
 
-- extra keys in the actual document are tolerated **only** in a root document;
-- numeric types (int32 / int64 / double) compare flexibly.
+The first checks 27 reference matches and four deliberately stricter revocation
+outcomes among 31 observations. See the authorization guide for reference
+recording, fixture ownership and migration of pre-P2 users.
 
-Supported: `client`/`database`/`collection` entities, `initialData`,
-`outcome`, `expectError` (code, codeName, contains, labels, errorResponse),
-`expectEvents`, `saveResultAsEntity`, `runOnRequirements` gating, and the
-`$$type`, `$$exists`, `$$unsetOrMatches`, `$$matchesEntity`,
-`$$matchesHexBytes` operators.
+## Upstream transactions, retries and change streams
 
-`expectEvents` compares the commands the driver actually sent against the
-expectation, **exact in number and in order**, with `command` and `reply`
-matched as root documents so the driver's own additions (`lsid`, `$db`) are
-allowed. It is what makes a pass mean the engine answered correctly *and* was
-asked the right question — 354 of the 487 cases declare events, and before this
-was asserted a case could send the wrong command and still be counted a pass.
-**Scorecards recorded before it landed are not comparable**; there, `pass` was
-an upper bound by construction.
+```sh
+node tests/spec/run.js --topology replicaset --no-csot \
+  --suite-dir tests/spec/specifications/source/retryable-writes/tests/unified
+node tests/spec/run.js --topology replicaset \
+  --suite-dir tests/spec/specifications/source/transactions/tests/unified
+node tests/spec/run.js --topology replicaset \
+  --suite-dir tests/spec/specifications/source/change-streams/tests/unified
+```
 
-Still unasserted within events, each reported as SKIP at the point of
-assertion: `cmap` and `sdam` event types, `ignoreExtraEvents`, `hasServiceId`,
-`hasServerConnectionId`, and `maxTimeMS` in an expected command — the runner
-puts CSOT `timeoutMS` on every client, and CSOT overwrites `maxTimeMS` with
-what is left of that budget, so the value on the wire is the harness's. That is
-the only assertion this runner declines to make; one case in the corpus is
-affected.
+With `--url`, `--topology replicaset` describes the external topology instead of
+starting members. `--no-csot` uses socket timeouts rather than a CSOT budget:
+retryable-write cases count retries, and CSOT can extend them. Keep the default
+CSOT for transactions, whose expectations include the commit command's shape.
 
-Not supported, each reported as SKIP with a reason and never as PASS: session
-and bucket entities (M4 / GridFS), `failPoint`, client-side encryption,
-`testRunner` operations, and any operation or matcher the runner does not know.
+Recorded P4 retryable-write and transaction scores are **109/1** and **132/15**
+(pass/fail), with the same failing cases on a three-member mongod 8.0.4. The
+change-stream suite's post-P4 baseline is **23/21**, with the same failures on
+that reference; M5's older **22/0** predates failpoint support. These results
+measure the engine together with this runner and driver. See
+[the cluster review](../../docs/P4_CLUSTER_DESIGN_REVIEW.md) and
+[the recorded regression run](../e2e/results/snapshot-packing-capture-gates-20261031.txt).
 
-`MFDB_DUMP_EVENTS=1` prints each case's observed command stream, which is the
-fastest way to tell a wrong answer from a command the driver never sent.
+## Pins and recording rules
 
-## Reading the scorecard
+- Upstream: `mongodb/specifications` at `615e0f9ca5f554614636c098225fbbf1be55565d`,
+  selected by [fetch.sh](fetch.sh); fetched files are gitignored.
+- Driver: `mongodb@7.5.0` in [the lockfile](../e2e/package-lock.json).
+- Local references: mongod **8.3.7** for the six unified corpora and raw retries;
+  authorization uses **8.3.9**, because 8.3.7's startup check rejects the audit
+  host's kernel. Replication reference versions are recorded in its guide.
 
-`scorecard.txt` records the totals, a per-file breakdown, and every
-non-passing case with its reason. The distinction that matters:
+Change an upstream or driver pin deliberately and re-record the scorecard in
+that same commit (PLAN D2/D9). A count from a different pin is not a comparable
+milestone result.
 
-- **FAIL** — the engine answered, and answered differently from the spec. Real
-  work. An operation that never answered inside `--op-timeout-ms` (default
-  10 s, enforced by the driver itself via CSOT `timeoutMS`) is also a FAIL,
-  because "no answer" is a result. There is a second, much longer `--case-timeout-ms`
-  backstop for a hang the driver cannot see; if it ever fires, treat the run
-  with suspicion — see the trap below.
-- **SKIP** — nobody claims anything. Either the suite needs a feature whose
-  milestone has not landed, or the runner does not implement it yet.
+Local corpus inputs live in `sources/` or the authored case scripts. Recorders
+obtain expectations from a real mongod; **never hand-edit generated JSON**.
+Use each corpus's README for its topology and recorder command. A refusal test
+must also check that the refused operation left no side effects. Mutation-check
+new invariant guards as required by PLAN.
 
-M0's gate (PLAN D7.6) is only that the harness exists and the baseline is
-recorded. **A red baseline is the expected state**, so `run.js` exits 0 as long
-as it ran; it is a measuring tool, not a pass/fail gate. Later milestones move
-the numbers, and each one commits the new scorecard (PLAN D9).
+## What the unified runner asserts
+
+`run.js` supports client/database/collection/session entities, transactions,
+change streams, `initialData`, `outcome`, `expectError`, `expectEvents`, saved
+entities and `runOnRequirements`. It also implements `failPoint` and selected
+`testRunner` assertions; unknown operations and matchers are SKIP with a reason.
+GridFS bucket entities, client-side encryption and sharded-only operations are
+unsupported.
+
+Matching follows the unified format: extra document keys are tolerated only at
+roots, and numeric BSON types compare by value. Canonical EJSON preserves types
+in corpus files, but an int32 `3` can match a double `3`; use a separate type
+assertion when type identity is the invariant.
+
+Command events compare in order and, by default, in exact number.
+`ignoreExtraEvents: true` explicitly permits an observed suffix. Commands and
+replies are matched as root documents, allowing driver-added fields. CMAP/SDAM,
+`hasServiceId`, `hasServerConnectionId`, and `maxTimeMS` in an expected command
+are unsupported assertions and produce SKIP. The latter is skipped even with
+`--no-csot`; the matcher currently refuses it unconditionally.
+
+`MFDB_DUMP_EVENTS=1` prints observed commands for each case. Results predating
+command-event assertions are not comparable to current scores.
+
+## Scorecards and exit status
+
+```sh
+node tests/spec/run.js --scorecard       # full default CRUD run only
+```
+
+`--scorecard` cannot be combined with `--suite-dir`, and partial runs cannot
+replace the committed scorecard. It records totals, every file and each
+non-passing case. This cleanup updates its explanatory header and the generator's
+wording; the recorded counts and case results have not been refreshed.
+
+- **PASS**: all implemented assertions for an eligible case completed.
+- **FAIL**: a mismatch or timeout; inspect engine, driver and harness evidence.
+- **SKIP**: unmet run requirements or unsupported harness behavior; no parity claim.
+- **Errored file**: the file could not be processed; inspect it separately.
+
+`run.js` is a measuring tool: **exit 0 and `SPEC_RUNNER_OK` do not mean zero
+failures**. Compare pass/fail/skip counts, file counts, file errors and failing
+case lists with the accepted reference. The dedicated raw retry and
+authorization runners return nonzero on mismatches.
+
+Per-operation timeout defaults to 10 s (`--op-timeout-ms`); the case backstop
+is 60 s (`--case-timeout-ms`). `--file`, `--skip` and `--limit` help isolate a
+failure. `.zig-cache/spec-server.out` holds the spawned single server's output.
+Do not shorten budgets to speed up a baseline or run heavy builds alongside it.
 
 ## A trap worth knowing about: the harness can invent failures
 

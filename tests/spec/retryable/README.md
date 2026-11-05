@@ -3,13 +3,16 @@
 **Green as of step 3, and M4.5 is complete as of step 5.** It was recorded red on purpose and stayed red for two
 commits; "Where it stands" below is the record of what each step moved.
 
-M4.5's first row. `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md` measured what a
-retryable write is and found that this repository can neither run the upstream
-suite for it nor express one through the runner it already has.
+At the start of M4.5,
+[the retryable-write review](../../../docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md)
+found that the existing runner could neither run the upstream failpoint cases
+nor send exact duplicate statements. P4 added upstream failpoint support;
+[this raw-wire corpus and the upstream suite](../README.md) now complement one
+another.
 
 ## Why this one has its own harness
 
-The other four corpora drive the official driver through `tests/spec/run.js`.
+The six local unified corpora drive the official driver through `tests/spec/run.js`.
 This one cannot, and not because that runner is missing a feature: **the driver
 replaces `lsid` with its own implicit session and owns `txnNumber` itself.** A
 retry is precisely the same `(lsid, txnNumber, stmtId)` arriving twice, so the
@@ -36,12 +39,18 @@ tests/spec/retryable/
 ```sh
 mongod --port 27098 --replSet rs0 --dbpath <dir>    # then rs.initiate()
 node tests/spec/retryable/record.js --mongod-port 27098
-node tests/spec/retryable/run.js
+# Start a separate disposable MultiforaDB server for replay:
+# zig-out/bin/multiforadb --port 27020 --db /tmp/retryable-gate.log
+node tests/spec/retryable/run.js --port 27020
 ```
 
-`record.js` refuses to run against a standalone: a standalone answers every
-transaction number with IllegalOperation, which is M4's row and is already
-covered by `tests/spec/concerns/`.
+The raw runner connects to an existing server; it does not spawn one. Keep the
+default replica-set advertisement enabled. `crash.js` owns its server and files.
+`--suite-dir tests/spec/retryable` does not run this corpus.
+
+`record.js` refuses to run against a standalone, which answers transaction
+numbers with IllegalOperation. The committed concerns corpus now uses a
+replica-set reference too; see its guide for the historical standalone results.
 
 ## Two things the harness has to get right
 
@@ -75,7 +84,7 @@ Recorded against mongod 8.3.7 in a single-node replica set.
 2. ~~the session table, in memory~~ — `src/session.zig`, still 2/22
 3. ~~the four commands recording and replaying~~ — **22/22**
 4. ~~persistence across a restart~~ — `crash.js`
-5. ~~the replica-set advertisement~~ ← *you are here*, and it moved nothing
+5. ~~the replica-set advertisement~~ — completed; it moved no cases here
 
 **This file was expected to stay at 2 until step 5, and that was wrong.** The
 design review's §1 argued that a retryable write cannot be observed before the

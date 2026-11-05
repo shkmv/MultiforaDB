@@ -36,8 +36,10 @@ everything that does compare is asserted exactly:
 
 One consequence is worth stating: the *type* of a scaled size (int when the
 division is exact, double when it is not) depends on the engine's byte counts,
-so the mask for storage figures accepts any numeric type. The type of everything
-else is exact.
+so the mask for storage figures accepts any numeric type. Non-storage values
+are compared by the unified matcher, whose numeric comparisons use value rather
+than BSON type identity. The measured int/double distinction below is therefore
+not an exact type guarantee of this corpus.
 
 ## What measuring settled
 

@@ -23,10 +23,36 @@ comparison in the cluster review §7 was measured. The failing-case lists are
 identical on both. `--no-csot` is for the retryable-writes suite, whose cases
 count retries that a CSOT budget would extend.
 
-One difference from the reference below is deliberate and stronger than mongod:
-a wiped member resyncs here from the whole retained journal, so it keeps every
-retry and transaction result -- where mongod's snapshot initial sync answers 217
-for an old retry, this member answers the original reply.
+The original P4 gate resynced a wiped member from the whole retained journal,
+preserving exact retry and transaction replies. The active snapshot follow-up
+adds snapshot-plus-tail resync and prefix retirement; history guarantees must be
+judged with that path too. See
+[the snapshot design](../../../docs/REPLICATION_SNAPSHOT_DESIGN_REVIEW.md) and
+[PLAN §3](../../../PLAN.md#3-milestones-and-gates) for remaining acceptance.
+
+## Snapshot follow-up gates
+
+```sh
+zig build                         # rebuild the server first
+node tests/e2e/cluster-snapshot.js
+node tests/e2e/cluster-snapshot-transfer.js
+node tests/e2e/cluster-snapshot-retention.js
+node tests/e2e/cluster-checkpoint.js
+```
+
+The commands above own their member fixtures. Run them sequentially with the
+existing cluster gate. The
+[combined 2026-10-31 report](../../e2e/results/snapshot-packing-capture-gates-20261031.txt)
+records local publication, transfer, retention and native-checkpoint results;
+passing those fixtures does not close the tens-of-GB, space or performance gates.
+[The e2e guide](../../e2e/README.md) describes the wider test matrix.
+
+## Historical primitive and reference measurements
+
+The sections below retain the incremental P4 measurements from 2026-10-13
+through 2026-10-15. Test totals and statements about unfinished peers,
+consensus, retention or live integration describe those checkpoints. Current
+P4 status is above and in [the cluster review](../../../docs/P4_CLUSTER_DESIGN_REVIEW.md).
 
 ## Journal foundation gate
 
@@ -244,7 +270,7 @@ as an observed limitation of the fixture, not a compatibility conclusion.
 Expected write concern exceptions preserve the driver's `error.result`, because
 `ok: 1` and an applied write can coexist with a write concern error.
 
-The MultiforaDB side of these observations is `tests/e2e/cluster.js` (above):
-authenticated peer transport, a silent partition of the primary, rollback,
-resync and restart with checkpoints are covered there. Not covered: a large or
-interrupted initial sync and journal retention exhaustion.
+The original MultiforaDB counterpart was `tests/e2e/cluster.js`: authenticated
+peers, primary partition, rollback, resync and checkpointed restart. The snapshot
+follow-up gates above now add interrupted transfer and retention pressure.
+Large-scale acceptance remains open in PLAN §3.
