@@ -1,13 +1,16 @@
 # P4 replication: design review
 
-Status: homogeneous scope agreed; isolated journal framing, resolved-outcome codec,
-persistent state storage and protected journal/state coupling implemented, 2026-10-14.
-Consensus, peer transfer and
-engine integration remain proposals;
-production replication is not implemented. The beta tag remains the tested
-single-node release. PLAN D8 and §6 require review before engine integration.
-The concrete recovery/rollback proposal is in `P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`;
-it is backed by twenty reference observation groups and still awaits human review.
+Current status: **P4 is complete for MultiforaDB members** (2026-10-25), with
+prepared member application integrated on 2026-10-26. See
+[the cluster review](P4_CLUSTER_DESIGN_REVIEW.md),
+[the recovery review](P4_ENGINE_RECOVERY_DESIGN_REVIEW.md) and
+[PLAN §3](../PLAN.md#3-milestones-and-gates) for implementation and acceptance.
+
+This review preserves the initial scope and primitive-layer design as of
+2026-10-14. Its references to proposed consensus or unavailable replicated
+serving describe that stage, not the current server. Snapshot-based journal
+compaction is a separate [ongoing follow-up](REPLICATION_SNAPSHOT_DESIGN_REVIEW.md).
+The published beta predates P4.
 
 ## 1. Scope decision: MultiforaDB members only
 

@@ -10,6 +10,9 @@ Both are the same engine. The server and the library are two thin front-ends
 over one dispatcher, and a gate compares their replies byte for byte, so an
 embedded answer is the answer a driver would have got.
 
+Documentation: [design reviews and testing index](docs/README.md),
+[compatibility test guide](tests/spec/README.md), [e2e guide](tests/e2e/README.md).
+
 ## Forward plan
 
 The direction from this MVP — a full-fledged embedded, tens-of-GB,
@@ -44,7 +47,7 @@ because one that differs from MongoDB's is worth a paragraph rather than a
 checkmark. PLAN §6 is the standing list of every divergence that is left, and
 which of them are decisions rather than gaps.
 
-**The beta/v0.1.0 deployment bar remains in progress.** Connection and handshake
+**Stable v0.1.0 remains in progress; v0.1.0-beta.1 is published.** Connection and handshake
 limits, query deadlines, clean shutdown, logging, configuration and measured
 backup procedures are implemented. Authorization enforces five built-in roles
 with database-scoped grants. Transport encryption is provided by a gateway
@@ -53,9 +56,10 @@ until they close, use the default loopback bind on a machine you trust.
 `SECURITY.md` has the current limits in one place.
 
 The compatibility work is measured rather than asserted. Beside the pinned
-`mongodb/specifications` corpus there are seven corpora written here, with every
-expectation recorded from a real mongod 8.3.7 — see `tests/spec/*/README.md`,
-which also record what measuring settled and what still differs.
+`mongodb/specifications` corpus there are locally authored corpora, with
+expectations recorded from real mongod instances. Most use 8.3.7; authorization
+uses 8.3.9. [The compatibility test guide](tests/spec/README.md) maps each corpus
+to its runner, reference topology and recorded results.
 
 ## How to deploy it
 

@@ -1,11 +1,16 @@
 # P4 Engine recovery and rollback: approved direction
 
-Status: direction approved by the human on 2026-10-14 ("да, делай").
-Engine integration is in progress; no replicated serving mode is enabled.
-Scope remains MultiforaDB members only. This refines §4–5 of
-`P4_REPLICATION_DESIGN_REVIEW.md`; it does not select a consensus protocol.
-This approval authorizes the Engine integration below. Consensus, peer credentials,
-large-outcome chunking and deployment eligibility still require their own gates/reviews.
+Current status: journal-bound recovery and prepared member document application
+are implemented. P4 closed on 2026-10-25; prepared member application was
+integrated on 2026-10-26. [The cluster review](P4_CLUSTER_DESIGN_REVIEW.md)
+records consensus, peers and remaining apply-path limitations.
+[Snapshot compaction](REPLICATION_SNAPSHOT_DESIGN_REVIEW.md) is the active follow-up;
+[PLAN §3](../PLAN.md#3-milestones-and-gates) owns acceptance.
+
+The direction below was approved by the human on 2026-10-14 ("да, делай").
+It refines §4–5 of [the initial P4 review](P4_REPLICATION_DESIGN_REVIEW.md)
+for MultiforaDB members. Early source observations and references to unfinished
+integration describe that date; later implementation sections record what landed.
 
 ## 1. Evidence that constrains the design
 

@@ -1,4 +1,9 @@
-# Remaining performance work
+# Completed performance work
+
+This is the historical design and measurement record for the five changes below.
+[PLAN.md](PLAN.md) owns current work; [README.md](README.md) describes the current
+engine. References to the old docs map, allocation model and Zig 0.16 describe
+the implementation at the time of these measurements.
 
 Status: **all five items are done** — verified in `tests/e2e/results/phase2.txt`
 through `phase6.txt`: updateMany 17.3 → 1.7 ms, createIndex 62 → 51 ms,
@@ -45,8 +50,6 @@ node tests/e2e/e2e6.js               # 72 checks, self-contained, includes kill 
 Anything touching the write path or the log format also needs the crash pair
 (`e2e2.js crash-a`, `kill -9`, restart, `e2e2.js crash-b`), and anything
 touching indexes needs `e2e3.js` and `e2e4.js`.
-
----
 
 ---
 

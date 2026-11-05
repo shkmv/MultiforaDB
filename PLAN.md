@@ -54,6 +54,9 @@ integration committed on 2026-10-26. A fresh build and cluster gate on
 Evidence: `tests/e2e/results/beta-release-20261013.txt` and
 `tests/e2e/results/p4-progress-20261029.txt`.
 
+Navigation: [documentation and design index](docs/README.md),
+[compatibility suites](tests/spec/README.md), [e2e gates](tests/e2e/README.md).
+
 The current engine is documented in [README.md](README.md); the completed
 performance work (B+tree, ordered `_id` index, compressed log, byte
 storage, decomposed locks) is written up in [ROADMAP.md](ROADMAP.md).
@@ -2166,13 +2169,12 @@ New for the mmap era:
 - Replay idempotence of `apply_record` is a *tested invariant*, not an
   assumption — it is what makes a lagging checkpoint safe.
 - **`Engine.seq` is restored on open** as `max(watermark.seq, max replayed
-  record.seq)`. Today it unconditionally restarts at 0 (`db.zig`) and
-  `apply_record` ignores `record.seq` entirely; harmless without a
-  watermark, silent data loss with one.
+  record.seq)`. M0 fixed the earlier restart-at-zero behavior; without that
+  restoration a watermark would silently discard later records.
 - **A log rewrite never emits a record whose seq is ≤ the data file's
-  watermark**, or the next open discards it. Today's
-  `compact_snapshot_coll` stamps every re-emitted record with the live
-  `self.seq`; the rebuild that replaces it emits an empty log instead.
+  watermark**, or the next open discards it. The pre-M0
+  `compact_snapshot_coll` stamped every re-emitted record with the live
+  `self.seq`; M0 replaced that path with a rebuild and an empty log.
 
 ---
 
