@@ -686,7 +686,8 @@ fn handle_connection_inner(
             break :blk plain;
         };
 
-        var msg = wire.Message.parse(server.gpa, request) catch |err| {
+        // Borrowed: `msg_buf` and `unwrapped` are held until `msg.deinit`.
+        var msg = wire.Message.parse_borrowed(server.gpa, request) catch |err| {
             const op: i32 = if (request.len >= 16) std.mem.readInt(i32, request[12..16], .little) else 0;
             // **A body this server will not parse is answered rather than
             // dropped, when there is enough of a message to answer.** The header

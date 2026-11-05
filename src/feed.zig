@@ -79,11 +79,15 @@ const Entry = struct {
     /// stream on the *writer* -- where it is bounded and visible -- rather than
     /// on every reader of it.
     bytes: []u8,
+    /// The allocation `bytes` sits at the front of. The event is written into
+    /// a buffer sized up front and kept at that size, because shrinking it to
+    /// fit was one more copy of the document per write.
+    allocation: []u8,
 
     fn deinit(self: *Entry, gpa: std.mem.Allocator) void {
         gpa.free(self.db);
         gpa.free(self.coll);
-        gpa.free(self.bytes);
+        gpa.free(self.allocation);
     }
 };
 
@@ -209,17 +213,24 @@ pub const Feed = struct {
 
         const seq = self.next_seq;
         const stamp = if (self.cluster_tag != null) stamp_of(self.stamp_index, self.stamp_ordinal) else 0;
-        const doc = self.build(if (self.cluster_tag != null) stamp else seq, change) catch return 0;
+        var doc = self.build(if (self.cluster_tag != null) stamp else seq, change) catch return 0;
         const db_copy = self.gpa.dupe(u8, change.db) catch {
-            self.gpa.free(doc);
+            doc.deinit(self.gpa);
             return 0;
         };
         const coll_copy = self.gpa.dupe(u8, change.coll) catch {
-            self.gpa.free(doc);
+            doc.deinit(self.gpa);
             self.gpa.free(db_copy);
             return 0;
         };
-        var entry: Entry = .{ .seq = seq, .stamp = stamp, .db = db_copy, .coll = coll_copy, .bytes = doc };
+        var entry: Entry = .{
+            .seq = seq,
+            .stamp = stamp,
+            .db = db_copy,
+            .coll = coll_copy,
+            .bytes = doc.items,
+            .allocation = doc.allocatedSlice(),
+        };
         if (self.cluster_tag != null) self.stamp_ordinal += 1;
 
         if (self.entries.items.len < self.capacity) {
@@ -515,7 +526,7 @@ pub const Feed = struct {
     /// mongod's field order, which costs nothing to match: `_id`,
     /// `operationType`, `clusterTime`, `wallTime`, then the payload, then `ns`
     /// and `documentKey`.
-    fn build(self: *Feed, seq: u64, change: Change) ![]u8 {
+    fn build(self: *Feed, seq: u64, change: Change) !std.ArrayListUnmanaged(u8) {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -530,9 +541,16 @@ pub const Feed = struct {
         try pairs.append(a, .{ .key = "wallTime", .value = .{ .datetime = change.wall_ms } });
 
         if (change.full_document.len > 0) {
+            // Embedded as the stored bytes: parsing a whole document only to
+            // write it back out was a fifth of a bulk insert's engine time. The
+            // length prefix bounds it, because a stored record may carry a
+            // trailer after the document.
+            if (change.full_document.len < 5) return error.InvalidBson;
+            const len = std.mem.readInt(u32, change.full_document[0..4], .little);
+            if (len < 5 or len > change.full_document.len) return error.InvalidBson;
             try pairs.append(a, .{
                 .key = "fullDocument",
-                .value = .{ .doc = (try bson.Document.parse(a, change.full_document)).pairs },
+                .value = .{ .opaque_val = .{ .kind = 0x03, .data = change.full_document[0..len] } },
             });
         }
         if (change.update_description.len > 0) {
@@ -565,8 +583,12 @@ pub const Feed = struct {
 
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(self.gpa);
+        // The documents plus an envelope of a few hundred bytes, reserved once:
+        // grown by doubling, a 16 KiB event was copied on every step.
+        try out.ensureTotalCapacityPrecise(self.gpa, change.full_document.len +
+            change.update_description.len + change.document_key.len + 512);
         try bson.write_doc(pairs.items, self.gpa, &out);
-        return out.toOwnedSlice(self.gpa);
+        return out;
     }
 };
 

@@ -4785,3 +4785,18 @@ has the reasoning.
   event is still silent to a stream reading past it.
 - **The streaming `hello`.** `topologyVersion` stays absent, so drivers poll; a
   failover is noticed at the next poll or at the first state-change code.
+- **A full disk on a copy-on-write file system (2026-11-05).** The pager no
+  longer preallocates data-file blocks on btrfs, bcachefs or ZFS
+  (`pager.copy_on_write_fs`). There a rewrite of a page already written back
+  needs a fresh block anyway, so `fallocate` never made a full disk an error
+  rather than SIGBUS; what it did do was make every log fsync wait on extent
+  conversion, measured at 7.2 of 11.4 s of a 1 GiB bulk load. The same check
+  gates `Pager.punch_free`, which returns a dropped collection's blocks once
+  neither image can reference them. ext4, xfs and tmpfs keep both behaviours as
+  they were; `tests/e2e/diskfull.js` runs on tmpfs.
+- **The two-phase insert covers the plain case only (2026-11-05).** An insert of
+  at least 1 MiB is checked and logged whole, its commit started, and its
+  documents published while the fsync runs (`db.Engine.InsertBatch`). A unique
+  secondary index, a transaction, a replica set member or a retry with recorded
+  statements keeps the one-pass path; covering a unique secondary means a staged
+  key set per index.

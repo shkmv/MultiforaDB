@@ -187,12 +187,14 @@ node tests/e2e/e2e6.js         # self-contained full lifecycle (spawns its own s
 node tests/e2e/e2e7.js         # self-contained cursors (spawns its own servers; needs no server running)
 node tests/e2e/diskfull.js     # self-contained full-disk gate (own size-limited tmpfs via unshare; Linux)
 node tests/e2e/cluster.js      # P4: self-contained three-member replica sets (needs no server running)
+node tests/e2e/bulkcrash.js    # self-contained: two-phase bulk inserts and drop reclaim under kill -9
 ```
 
 Which suites to run for a given change:
 
 - anything touching the write path or log format → the crash pair
-  (e2e2 crash-a/b) and e2e6
+  (e2e2 crash-a/b), e2e6 and bulkcrash.js (also against a ReleaseSafe build:
+  `MFDB_BIN=... node tests/e2e/bulkcrash.js`)
 - anything touching indexes → e2e3.js and e2e4.js
 - anything touching cursors, batching or the reply size → e2e7.js
 - anything touching the pager's growth or what a write reserves → diskfull.js

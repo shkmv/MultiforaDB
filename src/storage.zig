@@ -41,10 +41,12 @@
 //! thing — did these bytes survive intact — but std.hash.Crc32 is the
 //! table-driven byte-at-a-time Crc32IsoHdlc, measured here at 408 MB/s
 //! against XxHash3's 31 GB/s. On a 16 KiB document that is 38 us versus
-//! 0.5 us, which was roughly two thirds of the entire bulk-insert cost.
+//! 0.5 us, which was roughly two thirds of the entire bulk-insert cost. The
+//! hash is `xxh3.zig`'s: Zig 0.17's std computes the same value at 0.65 GB/s.
 
 const std = @import("std");
 const bson = @import("bson.zig");
+const xxh3 = @import("xxh3.zig");
 const materialization = @import("materialization.zig");
 
 pub const record_type_upsert: u8 = 1;
@@ -137,7 +139,7 @@ pub const block_target: usize = 256 * 1024;
 /// Integrity hash over a record's bytes after the length and hash fields,
 /// or over a block's payload bytes after its header fields.
 fn record_hash(bytes: []const u8) u64 {
-    return std.hash.XxHash3.hash(0, bytes);
+    return xxh3.hash(0, bytes);
 }
 
 /// Largest record payload we will accept during replay. Matches the
@@ -194,7 +196,7 @@ pub const Log = struct {
     /// An fsync of this file failed. The kernel may already have dropped the
     /// dirty pages, so a later fsync that succeeds proves nothing: every
     /// commit after this fails until the process restarts and replays.
-    sync_failed: bool = false,
+    sync_failed: std.atomic.Value(bool) = .init(false),
     // Reused record-framing buffer. Appends are single-writer (the engine's
     // exclusive lock), so one buffer avoids a realloc cycle per record.
     scratch: std.ArrayListUnmanaged(u8),
@@ -762,38 +764,40 @@ pub const Log = struct {
         if (std.mem.indexOfScalar(u8, db, 0) != null or std.mem.indexOfScalar(u8, coll, 0) != null) {
             return error.NulInName;
         }
-        const buf = &self.scratch;
-        buf.clearRetainingCapacity();
-        try buf.appendNTimes(self.gpa, 0, header_len);
-        std.mem.writeInt(u64, buf.items[12..20], seq, .little);
-        buf.items[20] = rtype;
-        if (stmt_key != null) buf.items[21] = record_flag_stmt_key;
-        try buf.appendSlice(self.gpa, db);
-        try buf.append(self.gpa, 0);
-        try buf.appendSlice(self.gpa, coll);
-        try buf.append(self.gpa, 0);
-        try buf.appendSlice(self.gpa, doc);
-        // After the document, so a reader that does not know about it parses
-        // the document exactly as before and stops at its length prefix.
-        if (stmt_key) |key| {
-            const at = buf.items.len;
-            try buf.appendNTimes(self.gpa, 0, StmtKey.encoded_len);
-            key.write(buf.items[at..]);
-        }
+        const stmt_len: usize = if (stmt_key != null) StmtKey.encoded_len else 0;
+        const len = header_len + db.len + 1 + coll.len + 1 + doc.len + stmt_len;
         // Nothing is written that replay would refuse: a record past this
         // bound made the next open fail.
-        if (buf.items.len - 4 > max_record_payload) return error.LogTooLarge;
-        const total: u32 = @intCast(buf.items.len);
-        std.mem.writeInt(u32, buf.items[0..4], total, .little);
-        std.mem.writeInt(u64, buf.items[4..12], record_hash(buf.items[12..]), .little);
-
-        self.data_bytes += buf.items.len;
+        if (len - 4 > max_record_payload) return error.LogTooLarge;
         // Seal the current block when the next record would push it past the
         // target; a single oversized record keeps its own block.
-        if (self.block.items.len > 0 and self.block.items.len + buf.items.len > block_target) {
+        if (self.block.items.len > 0 and self.block.items.len + len > block_target) {
             try self.seal_block();
         }
-        try self.block.appendSlice(self.gpa, buf.items);
+        // Framed in place at the end of the block. It used to be built in
+        // `scratch` and copied over: a second copy of every document.
+        const rec = try self.block.addManyAsSlice(self.gpa, len);
+        @memset(rec[0..header_len], 0);
+        std.mem.writeInt(u32, rec[0..4], @intCast(len), .little);
+        std.mem.writeInt(u64, rec[12..20], seq, .little);
+        rec[20] = rtype;
+        if (stmt_key != null) rec[21] = record_flag_stmt_key;
+        var at: usize = header_len;
+        @memcpy(rec[at..][0..db.len], db);
+        at += db.len;
+        rec[at] = 0;
+        at += 1;
+        @memcpy(rec[at..][0..coll.len], coll);
+        at += coll.len;
+        rec[at] = 0;
+        at += 1;
+        @memcpy(rec[at..][0..doc.len], doc);
+        at += doc.len;
+        // After the document, so a reader that does not know about it parses
+        // the document exactly as before and stops at its length prefix.
+        if (stmt_key) |key| key.write(rec[at..][0..StmtKey.encoded_len]);
+        std.mem.writeInt(u64, rec[4..12], record_hash(rec[12..]), .little);
+        self.data_bytes += len;
         // No sync here: durability is the commit point (Log.sync), which
         // runs once per write command and coalesces across connections.
     }
@@ -870,10 +874,25 @@ pub const Log = struct {
         try self.sync_file();
     }
 
+    /// `sync` in two halves, for a group commit: `seal` writes the open block
+    /// under the log lock, and `sync_sealed` makes every block written so far
+    /// durable without it, so appends for the next commit proceed meanwhile.
+    /// Blocks sealed while it runs may or may not be covered; the caller claims
+    /// only what it sealed before.
+    pub fn seal(self: *Log) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
+        try self.seal_block();
+    }
+
+    pub fn sync_sealed(self: *Log) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
+        try self.sync_file();
+    }
+
     fn sync_file(self: *Log) !void {
-        if (self.sync_failed) return error.LogSyncFailed;
+        if (self.sync_failed.load(.acquire)) return error.LogSyncFailed;
         self.file.sync(self.io) catch |err| {
-            self.sync_failed = true;
+            self.sync_failed.store(true, .release);
             return err;
         };
     }
@@ -934,7 +953,10 @@ pub fn lz4_compress(src: []const u8, dst: []u8, table: []u32) usize {
             if (cand != 0) {
                 const cp = cand - 1;
                 const back = ip - cp;
-                if (back >= lz4_min_match and back <= 65535 and
+                // Any offset from 1: the decoder copies an overlapping match
+                // forward, and a run of one byte only ever finds itself one
+                // back. Refusing offsets below 4 left such runs as literals.
+                if (back <= 65535 and
                     std.mem.readInt(u32, src[cp..][0..4], .little) == std.mem.readInt(u32, src[ip..][0..4], .little))
                 {
                     match_pos = cp;
@@ -946,7 +968,19 @@ pub fn lz4_compress(src: []const u8, dst: []u8, table: []u32) usize {
         // Extend the match, stopping at the end or the 5-byte literal tail.
         var match_len: usize = lz4_min_match;
         const match_limit = src.len - 5;
-        while (ip + match_len < match_limit and src[ip + match_len] == src[mp + match_len]) : (match_len += 1) {}
+        // Eight bytes at a time, then bytewise: the same length, found without a
+        // compare per byte of a long run.
+        while (ip + match_len + 8 <= match_limit) {
+            const a = std.mem.readInt(u64, src[ip + match_len ..][0..8], .little);
+            const b = std.mem.readInt(u64, src[mp + match_len ..][0..8], .little);
+            if (a != b) {
+                match_len += @ctz(a ^ b) / 8;
+                break;
+            }
+            match_len += 8;
+        } else {
+            while (ip + match_len < match_limit and src[ip + match_len] == src[mp + match_len]) : (match_len += 1) {}
+        }
         out += emit_sequence(dst[out..], src[anchor..ip], @intCast(ip - mp), match_len);
         ip += match_len;
         anchor = ip;
@@ -1066,9 +1100,14 @@ fn lz4_decompress(
         const non_overlap = @min(match_len, offset);
         @memcpy(region[0..non_overlap], out.items[base .. base + non_overlap]);
         // @min(usize, u16) may infer u16. A match can extend far beyond 64 KiB.
+        // The tail repeats with period `offset`, and `k` stays a multiple of
+        // it, so the written prefix copies forward in doubling chunks rather
+        // than a byte at a time.
         var k: usize = non_overlap;
-        while (k < match_len) : (k += 1) {
-            region[k] = out.items[base + k];
+        while (k < match_len) {
+            const n = @min(k, match_len - k);
+            @memcpy(region[k..][0..n], region[0..n]);
+            k += n;
         }
     }
 }
@@ -1132,6 +1171,21 @@ test "lz4 round-trips, including long runs and incompressible input" {
     defer out.deinit(gpa);
     try lz4_decompress(gpa, dst[0..n], &out);
     try testing.expectEqualSlices(u8, src.items, out.items);
+
+    // Short periods: a run of one byte only matches one back, and the decoder
+    // replays such an overlapping match in doubling chunks. Each must shrink to
+    // a sliver and come back byte for byte.
+    for ([_]usize{ 1, 2, 3, 5 }) |period| {
+        src.clearRetainingCapacity();
+        out.clearRetainingCapacity();
+        try src.appendSlice(gpa, "head");
+        for (0..70_000) |i| try src.append(gpa, 'p' + @as(u8, @intCast(i % period)));
+        try src.appendSlice(gpa, "tail!");
+        const m = lz4_compress(src.items, dst, table);
+        try testing.expect(m < src.items.len / 100);
+        try lz4_decompress(gpa, dst[0..m], &out);
+        try testing.expectEqualSlices(u8, src.items, out.items);
+    }
 
     // Incompressible input still round-trips (and expands).
     out.clearRetainingCapacity();
@@ -1527,7 +1581,7 @@ test "a failed block write keeps the records for the next commit" {
     try testing.expect(std.meta.isError(log.sync()));
     log.file.close(io);
     log.file = writable;
-    try testing.expect(!log.sync_failed);
+    try testing.expect(!log.sync_failed.load(.monotonic));
 
     try log.sync();
     var count: usize = 0;

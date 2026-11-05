@@ -20,6 +20,7 @@ const std = @import("std");
 const atomic = @import("atomic.zig");
 const builtin = @import("builtin");
 const bson = @import("bson.zig");
+const xxh3 = @import("xxh3.zig");
 const storage = @import("storage.zig");
 const index = @import("index.zig");
 const pgr = @import("pager.zig");
@@ -789,7 +790,7 @@ pub const Collection = struct {
             "document append overran the slab reservation",
         );
         const off = self.slab_tail;
-        @memcpy(self.pager.bytes_mut(off, bytes.len), bytes);
+        self.pager.store(off, bytes);
         self.slab_tail += bytes.len;
         self.slab_used += bytes.len;
         // Here rather than at the call site: a rebuild appends through this same
@@ -906,6 +907,8 @@ pub const Engine = struct {
     /// Atomic because it is set under a *collection* lock (see `note_compact`)
     /// but read by the epilogue holding no lock at all.
     compact_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// A drop freed enough pages to be worth handing back now (`free_collection`).
+    reclaim_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set while a compaction runs, so only one runs at a time. Compactions
     /// share one tmp path and each ends in a rename onto the log, so two at
     /// once would publish one compaction's half-written file as the database.
@@ -1498,9 +1501,15 @@ pub const Engine = struct {
         coll.indexes.deinit(self.gpa);
         // Give the slab's pages back. They become reusable two generations
         // later, so a fallback to the previous image still finds them intact.
+        var freed_pages: u64 = 0;
         for (coll.slab_runs.items) |r| {
             self.pager.free_pages(r.first, r.pages) catch {};
+            freed_pages += r.pages;
         }
+        // Enough to be worth two checkpoints now rather than whenever the log
+        // next asks for one: the pages only return to the file system once both
+        // images that could still reference them are gone (`Pager.punch_free`).
+        if (freed_pages << pgr.page_shift >= reclaim_bytes_min) self.reclaim_pending.store(true, .release);
         coll.free_runs(self.gpa);
         coll.slab_runs.deinit(self.gpa);
         self.gpa.destroy(coll);
@@ -1858,7 +1867,15 @@ pub const Engine = struct {
         // reporting success after a failed wait acknowledges a write that was
         // never synced. A canceled connection has no reason to wait out
         // another writer's commit, so cancelable is right here.
-        while (self.committing) try self.commit_done.wait(self.io, &self.commit_lock);
+        //
+        // And it stops as soon as this writer is covered, not when no commit is
+        // in flight: by the time a woken follower re-takes the lock the next
+        // leader may already have started, and waiting for *it* to finish held
+        // writers whose records were durable through one more fsync after
+        // another -- measured as a 40 ms wait behind 8 ms fsyncs at 32 clients.
+        while (self.committing and self.committed_seq < want) {
+            try self.commit_done.wait(self.io, &self.commit_lock);
+        }
         if (self.committed_seq >= want) {
             return; // a concurrent commit already synced this writer's records
         }
@@ -1891,12 +1908,27 @@ pub const Engine = struct {
         // point. The seal still covers every append that wrote bytes before
         // the sync — appends serialize with it on log_lock — and any append
         // that starts after it is sealed by its own commit.
-        try self.log_lock.lock(self.io);
-        defer self.log_lock.unlock(self.io);
-        try self.log.sync();
-        // Appends drained above, so the seal covered every record written so
-        // far -- including any that arrived while this leader waited.
-        self.committed_seq = self.seq;
+        //
+        // Sealed under the log lock, synced outside it *and* outside
+        // `commit_lock`: an fsync is the longest wait on the write path. With
+        // the log lock held no other writer could even append, and with
+        // `commit_lock` held every append still stalled in its wakeup below --
+        // a write appends twice, its document and its session record, so each
+        // writer waited out two fsyncs and the group never formed: measured at
+        // one fsync per document from 8 clients. `committing` is what keeps a
+        // second leader out meanwhile; followers wait on the condition.
+        self.commit_lock.unlock(self.io);
+        const synced = self.seal_and_sync();
+        self.commit_lock.lockUncancelable(self.io);
+        const sealed = try synced;
+        // Published under both locks: followers read it under `commit_lock`,
+        // the checkpoint under the log lock.
+        {
+            self.log_lock.lockUncancelable(self.io);
+            defer self.log_lock.unlock(self.io);
+            assert_msg(sealed >= self.committed_seq, "a commit must never move the durable mark back");
+            self.committed_seq = sealed;
+        }
         // This writer's own records are now durable: the postcondition the
         // caller relies on before it acknowledges the write. Paired with the
         // same check in the dispatch epilogue (see commands.zig).
@@ -1907,6 +1939,19 @@ pub const Engine = struct {
         // it cleared — a single signal would wake only one and strand the
         // rest.
         self.commit_done.broadcast(self.io);
+    }
+
+    /// Seal every record appended so far and make it durable; the seq the seal
+    /// covered. The caller is the commit leader and holds no lock.
+    fn seal_and_sync(self: *Engine) !u64 {
+        const sealed = blk: {
+            try self.log_lock.lock(self.io);
+            defer self.log_lock.unlock(self.io);
+            try self.log.seal();
+            break :blk self.seq;
+        };
+        try self.log.sync_sealed();
+        return sealed;
     }
 
     /// Reserve native framing/compression under the log lock before advancing
@@ -2237,6 +2282,294 @@ pub const Engine = struct {
         _ = try self.upsert(db_name, coll_name, doc, oid_gen, .insert);
     }
 
+    // -- two-phase insert -----------------------------------------------------
+    //
+    // `upsert` logs a document and publishes it before it looks at the next one,
+    // and the command's fsync starts only after the last. For a large insert
+    // that serializes the two biggest costs of the write: the fsync, and the
+    // copy of every document into pages the file has never had. Here the batch
+    // is checked and logged first, the commit is started, and the documents are
+    // published while it runs -- the same work as `upsert`, in two passes:
+    //
+    //   stage_insert   per document: everything fallible that needs no log
+    //                  record -- the checks `upsert` makes before its append.
+    //   reserve_batch  the index reservations for the whole batch at once.
+    //   log_staged     per document: slab room, placement, the log append.
+    //   publish_staged every logged document: copy, index, feed, versions.
+    //
+    // Two facts make publishing late safe. The command holds its collection
+    // lock exclusively from the first stage to the last publish, and a
+    // checkpoint's catalog walk takes every collection's lock, so no image can
+    // describe this collection between the passes. A publish can still land in
+    // between and freeze pages the batch was placed on -- but the batch starts
+    // on a page of its own (`log_staged`), so a frozen page holds nothing the
+    // image references and the copy cannot tear durable bytes.
+
+    pub const InsertBatch = struct {
+        coll: ?*Collection = null,
+        items: std.ArrayListUnmanaged(Item) = .empty,
+        /// `_id`s staged so far, which the tree cannot answer for yet. Keys
+        /// borrow the items' `id_enc`.
+        ids: std.StringHashMapUnmanaged(void) = .empty,
+        /// Items `[0, logged)` have a log record and a slab place.
+        logged: usize = 0,
+        reserved: bool = false,
+        /// `publish_staged` has run; it runs once.
+        published: bool = false,
+
+        pub const Item = struct {
+            /// The command's statement index, for the caller's bookkeeping.
+            stmt: usize,
+            bytes: []const u8,
+            owned: bool,
+            id_enc: []u8,
+            key_doc: []u8,
+            built: []Built,
+            /// `.insert`, or the verb of an update or replacement.
+            mode: feed_mod.Verb = .insert,
+            /// Where the document was before this write; null for an insert.
+            prev_off: ?u64 = null,
+            /// The bytes it replaces, for an update's change description.
+            old_copy: ?[]u8 = null,
+            off: u64 = 0,
+            skipped: u64 = 0,
+        };
+
+        pub fn deinit(self: *InsertBatch, gpa: std.mem.Allocator) void {
+            for (self.items.items) |*item| {
+                if (item.owned) gpa.free(item.bytes);
+                gpa.free(item.id_enc);
+                gpa.free(item.key_doc);
+                for (item.built) |*b| b.built.deinit(gpa);
+                gpa.free(item.built);
+                if (item.old_copy) |old| gpa.free(old);
+            }
+            self.items.deinit(gpa);
+            self.ids.deinit(gpa);
+        }
+    };
+
+    /// Whether `insert_batch` may take this write: a plain standalone write,
+    /// into a collection whose only unique index is `_id_`. A unique secondary
+    /// would need its own set of staged keys; it keeps the one-pass path.
+    pub fn batch_insert_eligible(self: *Engine, db_name: []const u8, coll_name: []const u8) bool {
+        if (self.capture != null or self.replaying_outcome or self.restoring) return false;
+        if (self.log.snapshot_builder or self.log.redo_enabled) return false;
+        const coll = self.get_collection(db_name, coll_name) orelse return true;
+        for (coll.indexes.items) |ix| if (ix.unique) return false;
+        return true;
+    }
+
+    pub fn stage_insert(
+        self: *Engine,
+        batch: *InsertBatch,
+        db_name: []const u8,
+        coll_name: []const u8,
+        doc: *const bson.Document,
+        oid_gen: *bson.ObjectIdGen,
+        stmt: usize,
+    ) !void {
+        _ = try self.stage_upsert(batch, db_name, coll_name, doc, oid_gen, stmt, .insert);
+    }
+
+    /// Check one document and add it to the batch. The errors are `upsert`'s,
+    /// for the same reasons, and so is `.unchanged`: a write that would store
+    /// the bytes already there is not staged at all. Nothing is logged or
+    /// reserved. `_id` cannot change in an update, and the batch admits no
+    /// unique secondary (`batch_insert_eligible`), so no staged write can make
+    /// another one's uniqueness check stale.
+    pub fn stage_upsert(
+        self: *Engine,
+        batch: *InsertBatch,
+        db_name: []const u8,
+        coll_name: []const u8,
+        doc: *const bson.Document,
+        oid_gen: *bson.ObjectIdGen,
+        stmt: usize,
+        mode: feed_mod.Verb,
+    ) !Written {
+        assert(!batch.reserved);
+        try self.require_mutation_mode();
+        const borrowed = doc.raw.len > 0 and doc.pairs.len > 0 and
+            std.mem.eql(u8, doc.pairs[0].key, "_id");
+        const bytes = if (borrowed) doc.raw else try self.serialize_with_id(doc, oid_gen);
+        var owned_bytes = !borrowed;
+        defer if (owned_bytes) self.gpa.free(bytes);
+        if (bytes.len > max_document_bytes) return error.DocumentTooLarge;
+        const coll = batch.coll orelse try self.get_or_create_collection(db_name, coll_name);
+        batch.coll = coll;
+        coll.dup_index = null;
+
+        var id_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer id_arena.deinit();
+        const id_value = (try bson.get_at(id_arena.allocator(), bytes, "_id")) orelse unreachable;
+        var id_enc: std.ArrayListUnmanaged(u8) = .empty;
+        defer id_enc.deinit(self.gpa);
+        try bson.encode_key(id_value, self.gpa, &id_enc);
+        const prev_off: ?u64 = if (mode == .insert) null else coll.id_index.lookup_exact(id_enc.items);
+        if (batch.ids.contains(id_enc.items)) return error.DuplicateKey;
+        if (prev_off == null and coll.id_index.lookup_exact(id_enc.items) != null) return error.DuplicateKey;
+        var old_copy: ?[]u8 = null;
+        errdefer if (old_copy) |old| self.gpa.free(old);
+        if (prev_off) |old_off| {
+            const old_bytes = coll.doc_bytes(old_off);
+            if (std.mem.eql(u8, old_bytes, bytes)) return .unchanged;
+            if (mode == .update) old_copy = self.gpa.dupe(u8, old_bytes) catch null;
+        }
+
+        const built = try self.gpa.alloc(Built, 1 + coll.indexes.items.len);
+        var built_n: usize = 0;
+        defer if (built_n != built.len) {
+            for (built[0..built_n]) |*b| b.built.deinit(self.gpa);
+            self.gpa.free(built);
+        };
+        built[0] = .{ .built = try coll.id_index.build_entries(self.gpa, bytes), .ix = &coll.id_index };
+        built_n = 1;
+        for (coll.indexes.items) |ix| {
+            built[built_n] = .{ .built = try ix.build_entries(self.gpa, bytes), .ix = ix };
+            built_n += 1;
+        }
+
+        var key_doc: std.ArrayListUnmanaged(u8) = .empty;
+        defer key_doc.deinit(self.gpa);
+        try bson.write_doc(&[_]bson.Pair{.{ .key = "_id", .value = id_value }}, self.gpa, &key_doc);
+
+        try batch.items.ensureUnusedCapacity(self.gpa, 1);
+        try batch.ids.ensureUnusedCapacity(self.gpa, 1);
+        const id_owned = try id_enc.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(id_owned);
+        const key_owned = try key_doc.toOwnedSlice(self.gpa);
+        batch.items.appendAssumeCapacity(.{
+            .stmt = stmt,
+            .bytes = bytes,
+            .owned = owned_bytes,
+            .id_enc = id_owned,
+            .key_doc = key_owned,
+            .built = built,
+            .mode = mode,
+            .prev_off = prev_off,
+            .old_copy = old_copy,
+        });
+        batch.ids.putAssumeCapacity(id_owned, {});
+        owned_bytes = false;
+        built_n = built.len;
+        old_copy = null;
+        return .modified;
+    }
+
+    /// Reserve what publishing every staged document needs from the index
+    /// trees, in one reservation per index: `reserve_for` is sized for a batch,
+    /// and its node capacity does not add up across separate calls.
+    pub fn reserve_batch(self: *Engine, batch: *InsertBatch) !void {
+        assert(!batch.reserved);
+        const coll = batch.coll orelse return;
+        errdefer self.release_write_reservations(coll);
+        var entries: std.ArrayListUnmanaged(index.Entry) = .empty;
+        defer entries.deinit(self.gpa);
+        const indexes = 1 + coll.indexes.items.len;
+        for (0..indexes) |k| {
+            entries.clearRetainingCapacity();
+            for (batch.items.items) |item| {
+                try entries.appendSlice(self.gpa, item.built[k].built.entries.items);
+            }
+            try item_index(batch, k).reserve_for(self.gpa, entries.items);
+        }
+        batch.reserved = true;
+    }
+
+    fn item_index(batch: *InsertBatch, k: usize) *index.Index {
+        return batch.items.items[0].built[k].ix;
+    }
+
+    /// Append staged document `j`'s log record and place it in the slab. The
+    /// caller sets the statement key first. The slab room is reserved before
+    /// the append and the place taken after it, as in `upsert`, so a failure
+    /// leaves `[0, j)` logged for `publish_staged` and nothing half-counted.
+    pub fn log_staged(self: *Engine, batch: *InsertBatch, db_name: []const u8, coll_name: []const u8, j: usize) !void {
+        assert(batch.reserved and j == batch.logged);
+        const coll = batch.coll.?;
+        const item = &batch.items.items[j];
+        self.count_slab_skip(try coll.slab_reserve(self.gpa, item.bytes.len));
+        try self.log_append(.upsert, db_name, coll_name, item.bytes);
+        coll.pager.lock_append();
+        defer coll.pager.unlock_append();
+        // The batch starts on a system page of its own: a publish before
+        // `publish_staged` freezes the page the cursor is on, and the page
+        // before the batch holds documents an image may reference. Either
+        // round-up is one `slab_reserve` measured room for.
+        var skipped: u64 = 0;
+        if (!coll.pager.is_unpublished_at(coll.slab_tail)) {
+            const resumed = std.mem.alignForward(u64, coll.slab_tail, pgr.map_align);
+            skipped = coll.note_skip(resumed - coll.slab_tail);
+            coll.pager.mark_appendable(resumed, coll.slab_end);
+            coll.slab_tail = resumed;
+        } else if (j == 0 and coll.slab_tail % pgr.map_align != 0) {
+            const resumed = std.mem.alignForward(u64, coll.slab_tail, pgr.map_align);
+            skipped = coll.note_skip(resumed - coll.slab_tail);
+            coll.slab_tail = resumed;
+        }
+        assert_msg(
+            coll.slab_tail + item.bytes.len <= coll.slab_end,
+            "a staged document overran its slab reservation",
+        );
+        item.off = coll.slab_tail;
+        item.skipped = skipped;
+        coll.slab_tail += item.bytes.len;
+        coll.slab_used += item.bytes.len;
+        coll.live_bytes += item.bytes.len;
+        batch.logged = j + 1;
+    }
+
+    /// Publish every logged document, in order. Infallible: the reservations
+    /// and placements were made before the records were appended.
+    pub fn publish_staged(self: *Engine, batch: *InsertBatch, db_name: []const u8, coll_name: []const u8) void {
+        assert(!batch.published);
+        batch.published = true;
+        const coll = batch.coll orelse return;
+        defer if (batch.reserved) {
+            self.release_write_reservations(coll);
+            batch.reserved = false;
+        };
+        for (batch.items.items[0..batch.logged]) |*item| {
+            // The version it replaces goes first, as in `upsert`.
+            if (item.prev_off != null) self.evict_doc(coll, item.id_enc);
+            // Possibly a page a publish froze since the placement, and so
+            // hardware read-only in safe builds; see the section comment for
+            // why storing into it is sound.
+            coll.pager.store_placed(item.off, item.bytes);
+            {
+                self.counter_lock.lockUncancelable(self.io);
+                defer self.counter_lock.unlock(self.io);
+                self.live_bytes += item.bytes.len;
+                self.live_docs += 1;
+                self.dead_bytes += item.skipped;
+            }
+            coll.doc_count += 1;
+            for (item.built) |*b| {
+                if (b.built.multikey) b.ix.multikey = true;
+                b.ix.insert_entries(&b.built, item.off);
+            }
+            var desc: std.ArrayListUnmanaged(u8) = .empty;
+            defer desc.deinit(self.gpa);
+            if (item.old_copy) |old| {
+                self.build_update_description(old, item.bytes, &desc) catch desc.clearRetainingCapacity();
+            }
+            self.last_write_seq = self.feed.publish(self.io, .{
+                .verb = item.mode,
+                .db = db_name,
+                .coll = coll_name,
+                .document_key = item.key_doc,
+                .full_document = if (item.mode == .update) &.{} else item.bytes,
+                .update_description = desc.items,
+                .cluster_time = self.clock.read(self.io),
+                .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+            });
+            self.doc_versions.note(self.io, db_name, coll_name, item.id_enc, self.last_write_seq, item.prev_off);
+        }
+        self.note_compact();
+        self.note_checkpoint();
+    }
+
     /// Whether a write changed anything. A replace whose result is byte-identical
     /// to what is stored is not an error and not a write: MongoDB reports it as
     /// matched but not modified, and writes no oplog entry for it.
@@ -2299,8 +2632,13 @@ pub const Engine = struct {
         mode: feed_mod.Verb,
     ) !Written {
         try self.require_mutation_mode();
-        const doc_bytes = try self.serialize_with_id(doc, oid_gen);
-        defer self.gpa.free(doc_bytes);
+        // A request's own bytes when they are already the stored form: `_id`
+        // first and nothing `write_doc` would renumber. Re-encoding a document
+        // that arrived encoded was a fifth of a bulk insert's engine time.
+        const borrowed = doc.raw.len > 0 and doc.pairs.len > 0 and
+            std.mem.eql(u8, doc.pairs[0].key, "_id");
+        const doc_bytes = if (borrowed) doc.raw else try self.serialize_with_id(doc, oid_gen);
+        defer if (!borrowed) self.gpa.free(doc_bytes);
         // mongod's limit, checked before anything is logged: replay refuses a
         // record this large, so storing one made the next open fail.
         if (doc_bytes.len > max_document_bytes) return error.DocumentTooLarge;
@@ -3241,6 +3579,7 @@ pub const Engine = struct {
 
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(self.gpa);
+        try out.ensureTotalCapacityPrecise(self.gpa, doc.parsed_len + 17);
         try bson.write_doc(pairs.items, self.gpa, &out);
         return out.toOwnedSlice(self.gpa);
     }
@@ -3308,6 +3647,19 @@ pub const Engine = struct {
     /// already in progress.
     pub fn take_compact(self: *Engine) bool {
         return self.compact_pending.swap(false, .acq_rel);
+    }
+
+    /// Whether a drop asked for its pages back; clears the request.
+    pub fn take_reclaim(self: *Engine) bool {
+        return self.reclaim_pending.swap(false, .acq_rel);
+    }
+
+    /// Two checkpoints: the first retires the image that referenced the freed
+    /// pages, the second the fallback that still did, at which point the pager
+    /// returns them to the file system. `compact` does the same for a rebuild.
+    pub fn reclaim(self: *Engine) !void {
+        try self.checkpoint();
+        try self.checkpoint();
     }
 
     /// Re-arm the compaction request. For a caller that took the request but
@@ -3643,12 +3995,14 @@ pub const Engine = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const old_doc = try bson.Document.parse(a, old_bytes);
-        const new_doc = try bson.Document.parse(a, new_bytes);
+        // Borrowed: both outlive the diff, and copying every string of two
+        // whole documents to compare them was half of an update's CPU.
+        const old_pairs = try bson.spine(a, old_bytes);
+        const new_pairs = try bson.spine(a, new_bytes);
 
         var updated: std.ArrayListUnmanaged(bson.Pair) = .empty;
         var removed: std.ArrayListUnmanaged(bson.Value) = .empty;
-        try diff_pairs(a, old_doc.pairs, new_doc.pairs, "", &updated, &removed, 0);
+        try diff_pairs(a, old_pairs, new_pairs, "", &updated, &removed, 0);
         const pairs = try a.alloc(bson.Pair, 3);
         pairs[0] = .{ .key = "updatedFields", .value = .{ .doc = updated.items } };
         pairs[1] = .{ .key = "removedFields", .value = .{ .array = removed.items } };
@@ -4126,7 +4480,7 @@ pub const Engine = struct {
         // refused for a write that did happen.
         try put_u64(gpa, out, self.clock.read(self.io));
         try self.write_user_catalog(out);
-        try put_u64(gpa, out, std.hash.XxHash3.hash(0, out.items));
+        try put_u64(gpa, out, xxh3.hash(0, out.items));
         return .{ .live = live_sum, .dead = dead_sum };
     }
 
@@ -4197,7 +4551,7 @@ pub const Engine = struct {
         const buf = self.pager.bytes(@as(u64, wm.catalog_page) << pgr.page_shift, @intCast(wm.catalog_len));
         if (buf.len < 8) return error.CorruptCatalog;
         const body = buf[0 .. buf.len - 8];
-        if (std.hash.XxHash3.hash(0, body) != std.mem.readInt(u64, buf[buf.len - 8 ..][0..8], .little)) {
+        if (xxh3.hash(0, body) != std.mem.readInt(u64, buf[buf.len - 8 ..][0..8], .little)) {
             return error.CorruptCatalog;
         }
         var r: Reader = .{ .b = body };
@@ -4876,9 +5230,15 @@ fn parent_dir(path: []const u8) []const u8 {
     return path[0..last];
 }
 
+/// How much a drop must free before its pages are reclaimed at once.
+const reclaim_bytes_min: u64 = 32 * 1024 * 1024;
+
 fn serialize_doc(gpa: std.mem.Allocator, doc: *const bson.Document) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(gpa);
+    // Sized once: grown by doubling, a 16 KiB document went through page-sized
+    // reallocations, each a fresh mapping.
+    try out.ensureTotalCapacityPrecise(gpa, doc.parsed_len);
     try doc.to_bytes(gpa, &out);
     return out.toOwnedSlice(gpa);
 }

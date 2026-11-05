@@ -13,7 +13,8 @@ SIZE="${1:-1g}"
 DOC="${2:-16k}"
 echo "comparing multiforadb vs mongodb — dataset ${SIZE}, docs ~${DOC}"
 
-CMPDIR=/tmp/mongo-cmp
+# On a tmpfs /tmp fsync and j:true cost nothing; point TMPDIR at a real disk.
+export CMPDIR="${CMPDIR:-${TMPDIR:-/tmp}/mongo-cmp}"
 mkdir -p "$CMPDIR/mongod"
 MFDB_LOG="$CMPDIR/mfdb.log"
 MFDB_OUT="$CMPDIR/mfdb-srv.out"
@@ -50,7 +51,7 @@ MD_REOPEN=$(cd tests/e2e && node -e '
 const { spawn } = require("child_process");
 const { MongoClient } = require("mongodb");
 const t0 = Date.now();
-const p = spawn("mongod", ["--dbpath","/tmp/mongo-cmp/mongod","--port","27018","--bind_ip","127.0.0.1","--quiet"], {stdio:"ignore"});
+const p = spawn("mongod", ["--dbpath",process.env.CMPDIR + "/mongod","--port","27018","--bind_ip","127.0.0.1","--quiet"], {stdio:"ignore"});
 const poll = async () => {
   const c = new MongoClient("mongodb://127.0.0.1:27018", {serverSelectionTimeoutMS: 800});
   try { await c.connect(); await c.db("admin").command({ping:1}); await c.close(); p.kill("SIGKILL"); console.log(((Date.now()-t0)/1000).toFixed(1)); }
@@ -84,7 +85,7 @@ MFDB_REOPEN=$(cd tests/e2e && node -e '
 const { spawn } = require("child_process");
 const { MongoClient } = require("mongodb");
 const t0 = Date.now();
-const p = spawn("../../zig-out/bin/multiforadb", ["--port","27019","--db","/tmp/mongo-cmp/mfdb.log","--compact-threshold","1g"], {stdio:"ignore"});
+const p = spawn("../../zig-out/bin/multiforadb", ["--port","27019","--db",process.env.CMPDIR + "/mfdb.log","--compact-threshold","1g"], {stdio:"ignore"});
 const poll = async () => {
   const c = new MongoClient("mongodb://127.0.0.1:27019", {serverSelectionTimeoutMS: 800});
   try { await c.connect(); await c.db("admin").command({ping:1}); await c.close(); p.kill("SIGKILL"); console.log(((Date.now()-t0)/1000).toFixed(1)); }
@@ -110,9 +111,9 @@ const read = (p) => {
   }
   return m;
 };
-const a = read("/tmp/mongo-cmp/mfdb-report.txt");
-const b = read("/tmp/mongo-cmp/mongo-report.txt");
-const meta = JSON.parse(fs.readFileSync("/tmp/mongo-cmp/meta.json", "utf8"));
+const a = read(process.env.CMPDIR + "/mfdb-report.txt");
+const b = read(process.env.CMPDIR + "/mongo-report.txt");
+const meta = JSON.parse(fs.readFileSync(process.env.CMPDIR + "/meta.json", "utf8"));
 const keys = ["insertOne (sequential) ×200","bulk insert throughput","docs loaded","createIndex({k: 1})",
   "countDocuments({})","findOne({_id: <ObjectId>})","findOne({k: 500}) (indexed)","find({p: {$gte,$lt}}).count() (scan)",
   "find({}).sort({_id:-1}).limit(20)","find({}, {proj}).limit(1000)","aggregate $group by k",

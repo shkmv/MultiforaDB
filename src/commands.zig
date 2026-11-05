@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const bson = @import("bson.zig");
+const xxh3 = @import("xxh3.zig");
 const wire = @import("wire.zig");
 const db = @import("db.zig");
 const Collection = db.Collection;
@@ -233,6 +234,10 @@ pub const Context = struct {
     /// than replaying recorded ones only; `onPrimaryTransactionalWrite` fires
     /// on executed statements, as mongod's does.
     executed_statements: bool = false,
+    /// The handler started and awaited this command's commit itself
+    /// (`insert_two_phase`), so the epilogue's own would only wait on writes
+    /// other connections appended since.
+    committed_early: bool = false,
     /// `createIndexes`' `commitQuorum` on a replica set member: how many
     /// members must hold the index build before the command answers. Null on
     /// every other command, and when the quorum asked for is zero.
@@ -1832,27 +1837,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // After the writes and before the commit, so the record reaches disk in
         // the same fsync they do. `storage.Log.append_session` records why it
         // goes after them rather than before, and what that costs.
-        if (ctx.retry) |*r| {
-            if (r.fresh.items.len > 0) {
-                ctx.executed_statements = true;
-                ctx.engine.log_session(
-                    r.session.id,
-                    r.session.txn_number,
-                    now_ms(ctx),
-                    r.fresh.items,
-                ) catch |err| {
-                    // The writes are appended and about to be committed, so
-                    // this cannot become a failure the client acts on. What it
-                    // costs is a retry after a restart running a second time,
-                    // said out loud rather than swallowed.
-                    std.log.warn(
-                        "a retryable write was not logged as one ({s}); " ++
-                            "a retry of it after a restart will run a second time\n",
-                        .{@errorName(err)},
-                    );
-                };
-            }
-        }
+        log_fresh_session(ctx);
         // Cluster mode: journal the outcome -- operations and the retry
         // history just captured with them -- and release the gate before the
         // commit and any checkpoint, which take the gate themselves.
@@ -1868,7 +1853,9 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // command's seq) internally. Re-checking it here is not possible
         // without the log lock, and taking it just to assert would add a real
         // race in exchange for a weaker check than the one already made.
-        try ctx.engine.commit();
+        if (ctx.committed_early) {
+            ctx.committed_early = false;
+        } else try ctx.engine.commit();
         // The write is durable by now, so a compaction failure is a maintenance
         // problem and not the client's. Report it and hand the request back
         // rather than turning an applied write into an error the client retries.
@@ -1882,6 +1869,11 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 // The cost is a slower next open, which is not the client's
                 // problem, so report and carry on.
                 std.log.warn("checkpoint failed: {s}", .{@errorName(err)});
+            };
+        }
+        if (ctx.engine.take_reclaim()) {
+            ctx.engine.reclaim() catch |err| {
+                std.log.warn("reclaiming dropped pages failed: {s}", .{@errorName(err)});
             };
         }
         // Member materializations use checkpoints; their journal retention
@@ -3073,7 +3065,7 @@ fn apply_transaction(ctx: *Context, s: *session.Session) !void {
     var reads = s.read_iter();
     while (reads.next()) |e| {
         const now = ctx.engine.get_doc(e.db, e.coll, e.id);
-        const unchanged = now != null and std.hash.XxHash3.hash(0, now.?) == e.hash;
+        const unchanged = now != null and xxh3.hash(0, now.?) == e.hash;
         if (!unchanged) return error.WriteConflict;
     }
     var apply = s.txn_iter();
@@ -6431,6 +6423,167 @@ fn render_spec_key(reply: *wire.Reply, key_pairs: []const bson.Pair) ![]const u8
 // CRUD
 // ---------------------------------------------------------------------------
 
+/// Append what this command's retryable statements answered, so the record
+/// reaches disk in the same fsync as their writes, and forget it so nothing
+/// appends it twice. `storage.Log.append_session` records why it goes after
+/// the writes rather than before, and what that costs.
+fn log_fresh_session(ctx: *Context) void {
+    const r = if (ctx.retry) |*r| r else return;
+    if (r.fresh.items.len == 0) return;
+    ctx.executed_statements = true;
+    ctx.engine.log_session(
+        r.session.id,
+        r.session.txn_number,
+        now_ms(ctx),
+        r.fresh.items,
+    ) catch |err| {
+        // The writes are appended and about to be committed, so this cannot
+        // become a failure the client acts on. What it costs is a retry after
+        // a restart running a second time, said out loud rather than swallowed.
+        std.log.warn(
+            "a retryable write was not logged as one ({s}); " ++
+                "a retry of it after a restart will run a second time\n",
+            .{@errorName(err)},
+        );
+    };
+    r.fresh.clearRetainingCapacity();
+}
+
+/// Publish a logged batch while its commit runs: the command's last write, so
+/// its session record goes first and the epilogue has nothing left to commit.
+/// Where the `Io` cannot run the commit concurrently, the epilogue commits.
+fn publish_overlapped(
+    ctx: *Context,
+    batch: *db.Engine.InsertBatch,
+    db_name: []const u8,
+    coll_name: []const u8,
+) !void {
+    log_fresh_session(ctx);
+    var early = ctx.io.concurrent(db.Engine.commit, .{ctx.engine}) catch null;
+    ctx.engine.publish_staged(batch, db_name, coll_name);
+    if (early) |*commit| {
+        try commit.await(ctx.io);
+        ctx.committed_early = true;
+    }
+}
+
+/// Whether a multi-document update should stage its matches: the insert's
+/// conditions, and enough bytes that a fresh slab page per batch is noise.
+fn update_stages(
+    ctx: *Context,
+    db_name: []const u8,
+    coll_name: []const u8,
+    coll: *const db.Collection,
+    matched: []const u64,
+) bool {
+    if (ctx.txn != null or ctx.node != null or matched.len < 8) return false;
+    var bytes: usize = 0;
+    for (matched) |off| bytes += coll.doc_bytes(off).len;
+    if (bytes < 256 * 1024) return false;
+    return ctx.engine.batch_insert_eligible(db_name, coll_name);
+}
+
+/// Log and publish whatever a staged update holds, without overlapping the
+/// commit. For every way out of the statement but the ordinary end, so the
+/// documents before a refusal are written exactly as the one-pass loop writes
+/// them. A failure stops at the first document not logged, which is then not
+/// written at all; the command is failing already.
+fn flush_staged(ctx: *Context, batch: *db.Engine.InsertBatch, db_name: []const u8, coll_name: []const u8) void {
+    if (batch.published or batch.items.items.len == 0) return;
+    if (!batch.reserved and batch.logged == 0) {
+        ctx.engine.reserve_batch(batch) catch return;
+    }
+    while (batch.logged < batch.items.items.len) {
+        ctx.engine.log_staged(batch, db_name, coll_name, batch.logged) catch break;
+    }
+    // Logged documents are published whatever else failed: a record in the
+    // log with nothing in memory is a write that appears at the next open.
+    ctx.engine.publish_staged(batch, db_name, coll_name);
+}
+
+/// An insert large enough that its fsync and the copying-in of its documents
+/// are worth overlapping: `db.Engine.InsertBatch` has the design. Answers
+/// false, having touched nothing, when the write must take the one-pass path.
+///
+/// Below a megabyte the overlap is worth little, and each batch starts on a
+/// fresh system page, which a small batch would pay for in slab.
+fn insert_two_phase(
+    ctx: *Context,
+    reply: *wire.Reply,
+    db_name: []const u8,
+    coll_name: []const u8,
+    docs: []const bson.Document,
+    ordered: bool,
+) !bool {
+    if (ctx.txn != null or ctx.node != null) return false;
+    var batch_bytes: usize = 0;
+    for (docs) |doc| batch_bytes += doc.raw.len;
+    if (batch_bytes < 1024 * 1024) return false;
+    if (ctx.retry) |*r| {
+        for (0..docs.len) |i| if (r.session.recorded(r.id_of(i)) != null) return false;
+    }
+    if (!ctx.engine.batch_insert_eligible(db_name, coll_name)) return false;
+
+    const arena = reply.arena_alloc();
+    var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
+    var batch: db.Engine.InsertBatch = .{};
+    defer batch.deinit(ctx.gpa);
+    var hard: ?anyerror = null;
+
+    // Phase one: judge every document, exactly as the one-pass loop would.
+    for (docs, 0..) |*doc, i| {
+        if (insert_storage_violation(doc.pairs)) |bad| {
+            const mark = reply.pairs.items.len;
+            try bad_value(reply, try storage_refusal(reply, bad));
+            try write_errors.append(arena, try take_write_error(reply, mark, i));
+            if (ordered) break;
+            continue;
+        }
+        ctx.engine.stage_insert(&batch, db_name, coll_name, doc, ctx.oid_gen, i) catch |err| {
+            switch (err) {
+                error.DuplicateKey, error.DuplicateKeyIndex => {
+                    const e = try arena.alloc(bson.Pair, 5);
+                    e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
+                    e[1] = .{ .key = "code", .value = .{ .int32 = @backingInt(ErrorCode.duplicate_key) } };
+                    e[2] = .{ .key = "errmsg", .value = .{ .string = try duplicate_key_message(ctx, reply, db_name, coll_name, doc) } };
+                    put_dup_key(e, 3, try dup_key_fields(ctx, reply, db_name, coll_name, doc));
+                    try write_errors.append(arena, .{ .doc = e });
+                },
+                error.HashedArray, error.DocumentTooLarge => try write_errors.append(
+                    arena,
+                    try refused_document_write_error(reply, i, err),
+                ),
+                else => hard = err,
+            }
+            if (ordered or hard != null) break;
+        };
+    }
+
+    // Then log them, start the commit, and publish while it runs.
+    var inserted: i64 = 0;
+    if (batch.items.items.len > 0) {
+        try ctx.engine.reserve_batch(&batch);
+        for (batch.items.items, 0..) |item, j| {
+            if (ctx.retry) |*r| r.claim_stmt(ctx, item.stmt);
+            ctx.engine.log_staged(&batch, db_name, coll_name, j) catch |err| {
+                hard = err;
+                break;
+            };
+            inserted += 1;
+            if (ctx.retry) |*r| r.record(item.stmt, .{ .n = 1 });
+        }
+        ctx.engine.stmt_key = null;
+        try publish_overlapped(ctx, &batch, db_name, coll_name);
+    }
+    if (hard) |err| return err;
+
+    try reply.put("n", .{ .int32 = @intCast(inserted) });
+    if (write_errors.items.len > 0) try reply.put("writeErrors", .{ .array = write_errors.items });
+    if (ctx.retry) |*r| try r.report(reply);
+    try reply.put_ok();
+    return true;
+}
+
 fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "insert requires $db");
     const coll_name = str_arg(msg.body.get("insert")) orelse return bad_value(reply, "insert requires a collection name");
@@ -6441,6 +6594,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     }
 
     const ordered = ordered_arg(msg);
+    if (try insert_two_phase(ctx, reply, db_name, coll_name, docs, ordered)) return;
     var inserted: i64 = 0;
     var write_errors: std.ArrayListUnmanaged(bson.Value) = .empty;
     defer write_errors.deinit(reply.arena_alloc());
@@ -7302,7 +7456,7 @@ fn transaction_view(
             db_name,
             coll_name,
             d.id,
-            std.hash.XxHash3.hash(0, d.bytes),
+            xxh3.hash(0, d.bytes),
         );
     }
 }
@@ -7335,7 +7489,7 @@ fn record_transaction_read(
         db_name,
         coll_name,
         id_enc.items,
-        std.hash.XxHash3.hash(0, bytes),
+        xxh3.hash(0, bytes),
     );
 }
 
@@ -8658,6 +8812,12 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
         n_matched += @intCast(matched.items.len);
         const coll = ctx.engine.get_collection(db_name, coll_name) orelse return;
+        // Large enough to overlap with the commit (`db.Engine.InsertBatch`):
+        // the matched documents are staged and logged, then published.
+        var staged: db.Engine.InsertBatch = .{};
+        defer staged.deinit(ctx.gpa);
+        const staging = update_stages(ctx, db_name, coll_name, coll, matched.items);
+        defer if (staging) flush_staged(ctx, &staged, db_name, coll_name);
         for (matched.items) |off| {
             // The apply pass runs *after* `scan_matching` returned, so the
             // check in the scan loop has already stopped covering it.
@@ -8680,7 +8840,9 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             // replacement document makes a `replace`. `u_doc[0].key` starting
             // with `$` is exactly the distinction the update path already draws.
             const is_update = u_pipeline != null or (u_doc.len > 0 and u_doc[0].key.len > 0 and u_doc[0].key[0] == '$');
-            const written = (if (is_update)
+            const written = (if (staging)
+                ctx.engine.stage_upsert(&staged, db_name, coll_name, copy, ctx.oid_gen, si, if (is_update) .update else .replace)
+            else if (is_update)
                 ctx.engine.update_in_place(db_name, coll_name, copy, ctx.oid_gen)
             else
                 ctx.engine.replace(db_name, coll_name, copy, ctx.oid_gen)) catch |err| switch (err) {
@@ -8703,7 +8865,14 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             // `n` counts matches, `nModified` counts documents the update
             // actually altered. A write that would store the same bytes is
             // neither logged nor counted here.
-            if (written == .modified) n_modified += 1;
+            if (written == .modified and !staging) n_modified += 1;
+        }
+        const overlap = staging and staged.items.items.len > 0 and si + 1 == specs.len;
+        if (staging and staged.items.items.len > 0) {
+            try ctx.engine.reserve_batch(&staged);
+            for (0..staged.items.items.len) |j| try ctx.engine.log_staged(&staged, db_name, coll_name, j);
+            n_modified += @intCast(staged.logged);
+            if (!overlap) ctx.engine.publish_staged(&staged, db_name, coll_name);
         }
         // Only if nothing in this statement failed: a duplicate key leaves a
         // writeError behind and must re-execute on the retry rather than
@@ -8713,6 +8882,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 .n = @intCast(n_matched - was_matched),
                 .n_modified = @intCast(n_modified - was_modified),
             });
+        }
+        if (overlap) {
+            ctx.engine.stmt_key = null;
+            try publish_overlapped(ctx, &staged, db_name, coll_name);
         }
     }
 

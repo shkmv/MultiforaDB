@@ -163,13 +163,18 @@ pub const Message = struct {
         return self.flags & flag_more_to_come != 0;
     }
 
+    fn parse_doc(gpa: std.mem.Allocator, bytes: []const u8, borrow: bool) !bson.Document {
+        if (borrow) return bson.Document.parse_borrowed(gpa, bytes);
+        return bson.Document.parse(gpa, bytes);
+    }
+
     pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Message {
         if (bytes.len < 16) return error.InvalidMessage;
         const total: u32 = std.mem.readInt(u32, bytes[0..4], .little);
         if (total != bytes.len or total < 16) return error.InvalidMessage;
         const op_code: i32 = std.mem.readInt(i32, bytes[12..16], .little);
         if (op_code == op_code_msg) {
-            return parse_msg(gpa, bytes);
+            return parse_msg(gpa, bytes, false);
         }
         if (op_code == op_code_query) {
             return parse_query(gpa, bytes);
@@ -177,7 +182,18 @@ pub const Message = struct {
         return error.UnsupportedOpCode;
     }
 
-    fn parse_msg(gpa: std.mem.Allocator, bytes: []const u8) !Message {
+    /// `parse`, with an OP_MSG's keys and strings borrowed from `bytes`, which
+    /// must outlive the message (`bson.Document.parse_borrowed`).
+    pub fn parse_borrowed(gpa: std.mem.Allocator, bytes: []const u8) !Message {
+        if (bytes.len < 16) return error.InvalidMessage;
+        const op_code: i32 = std.mem.readInt(i32, bytes[12..16], .little);
+        if (op_code != op_code_msg) return parse(gpa, bytes);
+        const total: u32 = std.mem.readInt(u32, bytes[0..4], .little);
+        if (total != bytes.len) return error.InvalidMessage;
+        return parse_msg(gpa, bytes, true);
+    }
+
+    fn parse_msg(gpa: std.mem.Allocator, bytes: []const u8, borrow: bool) !Message {
         if (bytes.len < 21) return error.InvalidMessage; // header, flags, one section kind
         const flags: u32 = std.mem.readInt(u32, bytes[16..20], .little);
 
@@ -207,7 +223,7 @@ pub const Message = struct {
                     if (idx + 4 > bytes.len) return error.InvalidMessage;
                     const doc_len: u32 = std.mem.readInt(u32, bytes[idx..][0..4], .little);
                     if (doc_len < 5 or doc_len > bytes.len - idx) return error.InvalidMessage;
-                    const parsed = try bson.Document.parse(gpa, bytes[idx..]);
+                    const parsed = try parse_doc(gpa, bytes[idx..], borrow);
                     try parsed_docs.append(gpa, parsed);
                     if (parsed.pairs.len == 0) return error.InvalidMessage;
                     body = parsed;
@@ -229,7 +245,7 @@ pub const Message = struct {
                         if (doc_idx + 4 > seq_end) return error.InvalidMessage;
                         const doc_len: u32 = std.mem.readInt(u32, bytes[doc_idx..][0..4], .little);
                         if (doc_len < 5 or doc_len > seq_end - doc_idx) return error.InvalidMessage;
-                        const parsed = try bson.Document.parse(gpa, bytes[doc_idx..]);
+                        const parsed = try parse_doc(gpa, bytes[doc_idx..], borrow);
                         try parsed_docs.append(gpa, parsed);
                         try docs.append(arena.allocator(), parsed);
                         doc_idx += doc_len;
@@ -405,7 +421,45 @@ pub const Message = struct {
                 else => return error.BatchElementNotDoc,
             };
         }
+        attach_raw(self.body.raw, name, docs);
         return docs;
+    }
+
+    /// Give each element of the body's `name` array the bytes it was parsed
+    /// from, when the body has them (`bson.Document.raw`): the driver sends an
+    /// insert's documents inside the body, not as a sequence, and without this
+    /// every one was re-encoded. Each gets its own bytes or none; the body was
+    /// validated when it was parsed, so the walk only has to find its way.
+    fn attach_raw(body: []const u8, name: []const u8, docs: []bson.Document) void {
+        if (body.len < 5) return;
+        var i: usize = 4;
+        while (i < body.len - 1) {
+            const tag = body[i];
+            i += 1;
+            const key = bson.element_key(body, &i) orelse return;
+            if (tag != 0x04 or !std.mem.eql(u8, key, name)) {
+                bson.skip_value(body, &i, tag) catch return;
+                continue;
+            }
+            if (i + 4 > body.len) return;
+            const array_end = i + std.mem.readInt(u32, body[i..][0..4], .little) - 1;
+            var j = i + 4;
+            var n: usize = 0;
+            while (j < array_end) : (n += 1) {
+                const element_tag = body[j];
+                j += 1;
+                _ = bson.element_key(body, &j) orelse return;
+                if (element_tag != 0x03 or n >= docs.len or j + 4 > body.len) return;
+                const len = std.mem.readInt(u32, body[j..][0..4], .little);
+                if (len > body.len - j) return;
+                docs[n].raw = body[j..][0..len];
+                j += len;
+            }
+            if (n != docs.len) for (docs) |*d| {
+                d.raw = &.{};
+            };
+            return;
+        }
     }
 };
 

@@ -240,6 +240,7 @@ fn back_range(file: std.Io.File, offset: u64, len: u64) !void {
     switch (builtin.os.tag) {
         .linux => {
             const linux = std.os.linux;
+            if (copy_on_write_fs(file)) return;
             while (true) {
                 const rc = linux.fallocate(file.handle, 0, @intCast(offset), @intCast(len));
                 switch (linux.errno(rc)) {
@@ -268,6 +269,32 @@ fn back_range(file: std.Io.File, offset: u64, len: u64) !void {
         },
         else => {},
     }
+}
+
+/// A file system that writes every rewritten block somewhere new: btrfs,
+/// bcachefs, ZFS.
+///
+/// There `fallocate` cannot keep its promise and costs the write path dearly.
+/// The pager dirties a page above the stable mark again after the kernel has
+/// written it back, and each such writeback allocates fresh space, so a full
+/// disk is still SIGBUS; only the first store into a preallocated block is
+/// covered. Meanwhile every log fsync waits for the preallocated extents the
+/// mmap has dirtied to be converted: measured on btrfs/NVMe, a 1 GiB bulk load
+/// spent 7.2 s of 11.4 s in log fsyncs with it and 1.2 s without.
+fn copy_on_write_fs(file: std.Io.File) bool {
+    const linux = std.os.linux;
+    // `struct statfs` starts with the word-sized `f_type`; the rest is unread.
+    var buf: [64]usize = undefined;
+    const rc = linux.syscall2(.fstatfs, @bitCast(@as(isize, file.handle)), @intFromPtr(&buf));
+    if (linux.errno(rc) != .SUCCESS) return false;
+    const fs_type: u32 = @truncate(buf[0]);
+    return switch (fs_type) {
+        0x9123683E, // BTRFS_SUPER_MAGIC
+        0xCA451A4E, // BCACHEFS_SUPER_MAGIC
+        0x2FC12FC1, // ZFS_SUPER_MAGIC
+        => true,
+        else => false,
+    };
 }
 
 pub const Error = error{
@@ -520,6 +547,12 @@ pub const Pager = struct {
         // The bit set is the one heap allocation `self` owns before `deinit` can
         // be reached: a rejected header returns from the middle of this function.
         errdefer self.unpublished.deinit(gpa);
+        // Sized for the whole reservation now, never resized: `is_unpublished`
+        // reads it without a lock from every writer, and growing it while
+        // another collection's writer grew the file freed the masks under the
+        // reader -- a segfault in `page_mut_cow` under concurrent bulk inserts.
+        // One bit per 4 KiB page: 2 MiB for the default 64 GiB.
+        try self.unpublished.resize(gpa, @intCast(reserve.len >> page_shift), false);
 
         if (!created) {
             // Mapped, not backed: the file may be tens of GB and backing it here
@@ -770,6 +803,43 @@ pub const Pager = struct {
             self.note_dirty(@intCast(off >> page_shift), @intCast((off + len - 1) >> page_shift));
         }
         return self.reserve[@intCast(off)..][0..len];
+    }
+
+    /// Copy `src` to an absolute file offset, as `bytes_mut` would.
+    ///
+    /// A large copy goes through `pwrite` on Linux: the page cache is the one
+    /// the mapping reads, and the kernel fills fresh pages in a batch instead of
+    /// taking a write fault per page. Measured on btrfs, 8 MiB of new pages took
+    /// 2.5 ms by memcpy into the mapping and 1.2 ms by pwrite. `msync` covers a
+    /// range's dirty pages however they were dirtied, so the checkpoint is
+    /// unchanged. Tests keep the memcpy: their lost-writeback model tracks
+    /// stores through the mapping. A failed pwrite falls back to the copy.
+    pub fn store(self: *Pager, off: u64, src: []const u8) void {
+        const pwrite_min = 8 * 1024;
+        if (backing == .mmap and builtin.os.tag == .linux and !track_dirty and
+            src.len >= pwrite_min)
+        {
+            assert_msg(off + src.len <= @as(u64, self.mapped_pages) << page_shift, "write past the mapped end of the data file");
+            if (self.file.writePositionalAll(self.io, src, off)) |_| return else |_| {}
+        }
+        @memcpy(self.bytes_mut(off, src.len), src);
+    }
+
+    /// `store` for `Engine.publish_staged`, whose range may lie on a page a
+    /// publish froze after the bytes were placed there. Nothing an image
+    /// references is on such a page, but the page may be hardware read-only,
+    /// so the copy goes through the file, which the protection does not cover.
+    pub fn store_placed(self: *Pager, off: u64, src: []const u8) void {
+        assert_msg(off + src.len <= @as(u64, self.mapped_pages) << page_shift, "write past the mapped end of the data file");
+        const first: u32 = @intCast(off >> page_shift);
+        const last: u32 = @intCast((off + src.len - 1) >> page_shift);
+        if (backing == .mmap) {
+            if (track_dirty) self.note_dirty(first, last);
+            if (self.file.writePositionalAll(self.io, src, off)) |_| return else |_| {}
+            self.unprotect(first, last - first + 1);
+        }
+        @memcpy(self.reserve[@intCast(off)..][0..src.len], src);
+        if (backing != .mmap and track_dirty) self.note_dirty(first, last);
     }
 
     /// Record pages `first..=last` as written since the last sync. See
@@ -1255,9 +1325,9 @@ pub const Pager = struct {
             self.file_pages = new_pages;
         }
 
-        // Before the mapping grows, so a failure here cannot leave pages
-        // reachable that the set has no bit for.
-        try self.unpublished.resize(self.gpa, new_pages, false);
+        // The set covers the whole reservation (see `open`), so every page the
+        // mapping can reach already has a bit.
+        assert(new_pages <= self.unpublished.bit_length);
 
         const off: usize = @as(usize, self.mapped_pages) << page_shift;
         const len: usize = @intCast(new_len - (@as(u64, self.mapped_pages) << page_shift));
@@ -1489,6 +1559,7 @@ pub const Pager = struct {
         defer self.alloc_lock.unlock(self.io);
         self.stable_pages = self.alloc_tail;
         self.protect_image();
+        self.punch_free(self.free_hold.items);
         try self.free_ready.appendSlice(self.gpa, self.free_hold.items);
         self.free_hold.clearRetainingCapacity();
         try self.free_hold.appendSlice(self.gpa, self.free_pending.items);
@@ -1496,10 +1567,37 @@ pub const Pager = struct {
         self.coalesce_free_ready();
         // Every page handed out so far is now part of the published image, so
         // nothing may be written in place any more until it is allocated afresh.
-        self.unpublished.setRangeValue(.{ .start = 0, .end = self.unpublished.bit_length }, false);
+        self.unpublished.setRangeValue(.{ .start = 0, .end = self.mapped_pages }, false);
     }
 
     // -- free list ----------------------------------------------------------
+
+    /// Hand the blocks of extents entering `free_ready` back to the file system.
+    ///
+    /// Safe from here on and not before: neither the image just published nor
+    /// the one it falls back to references them, which is what makes them
+    /// reusable at all, and a hole reads as zeros where reuse would have
+    /// overwritten. Without it a dropped database kept its whole size on disk
+    /// for the life of the file.
+    ///
+    /// Copy-on-write file systems only (`copy_on_write_fs`). Elsewhere a page
+    /// refilled into a hole needs a fresh block, and `back_with_blocks` has
+    /// already promised that one, so a full disk would be SIGBUS again; there
+    /// every rewrite allocates anyway and nothing new is risked.
+    fn punch_free(self: *Pager, extents: []const Extent) void {
+        if (backing != .mmap or builtin.os.tag != .linux or track_dirty) return;
+        if (extents.len == 0 or !copy_on_write_fs(self.file)) return;
+        const linux = std.os.linux;
+        const punch_hole_keep_size = 0x02 | 0x01; // FALLOC_FL_PUNCH_HOLE | KEEP_SIZE
+        for (extents) |e| {
+            _ = linux.fallocate(
+                self.file.handle,
+                punch_hole_keep_size,
+                @intCast(@as(u64, e.first) << page_shift),
+                @intCast(@as(u64, e.pages) << page_shift),
+            );
+        }
+    }
 
     /// Give back a run of pages. They become reusable two generations later --
     /// see the field comment on `free_ready`.
@@ -1893,6 +1991,8 @@ test "a reservation is backed by disk blocks, not left as a hole" {
     var tp = try TmpPager.init(io, 256 << 20);
     defer tp.deinit();
     const pg = tp.pg();
+    // Not claimed there on purpose (`copy_on_write_fs`).
+    if (copy_on_write_fs(pg.file)) return error.SkipZigTest;
 
     // Even the header and the watermark slots have blocks: `write_header` stored
     // into page 0 before any reservation existed.
@@ -1921,6 +2021,7 @@ test "a reopened file is backed again from the first reservation" {
     const io = threaded.io();
     var tp = try TmpPager.init(io, 256 << 20);
     defer tp.deinit();
+    if (copy_on_write_fs(tp.pg().file)) return error.SkipZigTest;
     {
         const pg = tp.pg();
         var hold: Reservation = .{};

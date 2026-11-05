@@ -50,6 +50,7 @@ pub const failpoint = @import("failpoint.zig");
 test {
     _ = @import("assert.zig");
     _ = @import("bson.zig");
+    _ = @import("xxh3.zig");
     _ = @import("wire.zig");
     _ = @import("commands.zig");
     _ = @import("server.zig");

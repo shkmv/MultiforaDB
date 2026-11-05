@@ -69,6 +69,22 @@ DISKFULL_VERBOSE=1 node tests/e2e/diskfull.js    # 80 lines of each server log o
 ```
 
 Run it after any change to the pager's growth or to what a write reserves.
+On a copy-on-write file system (btrfs, bcachefs, ZFS) the data file is not
+preallocated at all (`pager.copy_on_write_fs` says why), so the guarantee this
+gate checks holds on the tmpfs it builds, ext4 and xfs, and not there.
+
+`bulkcrash.js` guards the two-phase insert (`db.Engine.InsertBatch`) and the
+reclaim of a dropped collection's pages (`Pager.punch_free`): four writers load
+megabyte batches into indexed collections while checkpoints publish between a
+batch's phases, the server is killed every cycle, and every acknowledged
+document must come back intact and indexed; then a 300 MB drop must shrink the
+files at once and its neighbour survive two more crashes. Point it at a
+ReleaseSafe build as well, where the published image is hardware read-only.
+
+```sh
+node tests/e2e/bulkcrash.js                                    # ~2 min, needs no running server
+MFDB_BIN=$PWD/safe/bin/multiforadb node tests/e2e/bulkcrash.js # after zig build -Doptimize=safe -p safe
+```
 
 `cluster.js` is P4's gate: a three-member MultiforaDB replica set (with
 `cluster-lib.js` starting, killing, pausing and initiating members on loopback),
@@ -359,11 +375,13 @@ Measured behavior (all documented in the top-level README):
 bash tests/e2e/compare-run.sh [size] [doc-size]   # e.g. 1g 16k
 ```
 
-Starts mongod (`brew install mongodb-community`) on :27018 and MultiforaDB
+Starts mongod (`brew install mongodb-community`, or any `mongod` on `PATH`) on :27018 and MultiforaDB
 on :27019, runs the same driver workload against each (durable writes:
 MultiforaDB fsyncs per command, mongod runs with `j: true`), measures kill -9
 reopen for both, and prints a side-by-side table. `compare.js` alone runs
 one side (see its `--help`-style header comment).
+Scratch data goes to `${TMPDIR:-/tmp}`; where `/tmp` is tmpfs (most Linux
+desktops) `fsync` and `j: true` cost nothing, so set `TMPDIR` to a real disk.
 
 ### Iteration-to-iteration comparison: `bench-run.sh` + `concurrent.js`
 

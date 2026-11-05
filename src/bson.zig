@@ -126,13 +126,40 @@ pub const Value = union(enum) {
 pub const Document = struct {
     arena: std.heap.ArenaAllocator,
     pairs: []const Pair,
+    /// The length prefix of the bytes this was parsed from, 0 when built from
+    /// pairs. A capacity hint for re-serializing it, never its size: arrays are
+    /// renumbered on the way out.
+    parsed_len: usize = 0,
+    /// The bytes it was parsed from, when they are exactly what `write_doc`
+    /// would produce for it and are known to outlive it (`parse_borrowed`);
+    /// empty otherwise.
+    raw: []const u8 = &.{},
 
     pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Document {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         var idx: usize = 0;
         const pairs = try parse_doc_into(arena.allocator(), bytes, &idx, false);
-        return .{ .arena = arena, .pairs = pairs };
+        return .{ .arena = arena, .pairs = pairs, .parsed_len = idx };
+    }
+
+    /// Like `parse`, but keys and strings point into `bytes`, which must
+    /// outlive the document. For a request whose buffer is held until the
+    /// command is answered: a 16 KiB string copied made each document's arena
+    /// map and unmap pages of its own.
+    pub fn parse_borrowed(allocator: std.mem.Allocator, bytes: []const u8) !Document {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        var idx: usize = 0;
+        var canonical = true;
+        const p = Parser{ .allocator = arena.allocator(), .bytes = bytes, .borrow = true, .canonical = &canonical };
+        const pairs = try parse_doc_inner(p, &idx);
+        return .{
+            .arena = arena,
+            .pairs = pairs,
+            .parsed_len = idx,
+            .raw = if (canonical) bytes[0..idx] else &.{},
+        };
     }
 
     pub fn deinit(self: *Document) void {
@@ -186,6 +213,10 @@ const Parser = struct {
     /// the borrowed spine of slab-resident documents; the full `parse`
     /// keeps the owned, self-contained behavior.
     borrow: bool,
+    /// Cleared when an array's keys are not "0", "1", ...: `write_doc`
+    /// renumbers them, so the parsed bytes are then not what this engine would
+    /// store. Null when nobody asks.
+    canonical: ?*bool = null,
     /// How many documents and arrays deep this parse currently is.
     ///
     /// Carried on the parser rather than threaded through eight signatures
@@ -432,7 +463,12 @@ fn parse_array(p: Parser, idx: *usize) ParseError![]const Value {
         try ensure_available(p.bytes, idx.*, 1);
         const tag = p.bytes[idx.*];
         idx.* += 1;
-        _ = try parse_cstring(p, idx);
+        const key = try parse_cstring(p, idx);
+        if (p.canonical) |canonical| {
+            var buf: [20]u8 = undefined;
+            const want = std.fmt.bufPrint(&buf, "{d}", .{values.items.len}) catch unreachable;
+            if (!std.mem.eql(u8, key, want)) canonical.* = false;
+        }
         try values.append(gpa, try parse_value(p, tag, idx));
     }
     if (idx.* != end - 1) return error.InvalidBson;
@@ -1252,7 +1288,7 @@ pub fn compare(a: Value, b: Value) std.math.Order {
     return switch (ra) {
         0, 1 => .eq,
         2 => compare_f128(a.as_f128(), b.as_f128()),
-        3 => std.mem.order(u8, as_str(a), as_str(b)),
+        3 => order_bytes(as_str(a), as_str(b)),
         4 => compare_docs(a.doc, b.doc),
         5 => compare_arrays(a.array, b.array),
         6 => compare_binary(a.binary, b.binary),
@@ -1264,11 +1300,19 @@ pub fn compare(a: Value, b: Value) std.math.Order {
             const p = std.mem.order(u8, as_regex(a).pattern, as_regex(b).pattern);
             break :blk if (p != .eq) p else std.mem.order(u8, as_regex(a).options, as_regex(b).options);
         },
-        12 => std.mem.order(u8, a.opaque_val.data, b.opaque_val.data),
+        12 => order_bytes(a.opaque_val.data, b.opaque_val.data),
         13 => std.mem.order(u8, &a.decimal128, &b.decimal128),
         14 => .eq,
         else => unreachable,
     };
+}
+
+/// `std.mem.order`, with equal bytes settled first: `eql` is vectorized and
+/// `order` walks a byte at a time, and an update's change-stream diff compares
+/// every unchanged field of the document it rewrote.
+fn order_bytes(a: []const u8, b: []const u8) std.math.Order {
+    if (std.mem.eql(u8, a, b)) return .eq;
+    return std.mem.order(u8, a, b);
 }
 
 fn as_str(v: Value) []const u8 {
@@ -1735,4 +1779,36 @@ test "serialize_value deterministic for _id keys" {
     } });
     defer gpa.free(v2);
     try testing.expectEqualSlices(u8, v1, v2);
+}
+
+test "a borrowed parse offers its bytes only when they are what write_doc produces" {
+    const gpa = std.testing.allocator;
+    var inner: std.ArrayListUnmanaged(u8) = .empty;
+    defer inner.deinit(gpa);
+    const items = [_]Value{ .{ .int32 = 1 }, .{ .string = "two" }, .null };
+    const sub = [_]Pair{ .{ .key = "x", .value = .{ .double = 1.5 } }, .{ .key = "s", .value = .{ .string = "a\x00b" } } };
+    const pairs = [_]Pair{
+        .{ .key = "_id", .value = .{ .object_id = @splat(7) } },
+        .{ .key = "a", .value = .{ .array = &items } },
+        .{ .key = "d", .value = .{ .doc = &sub } },
+        .{ .key = "b", .value = .{ .binary = .{ .subtype = 0, .data = "bin" } } },
+        .{ .key = "t", .value = .{ .timestamp = 42 } },
+    };
+    try write_doc(&pairs, gpa, &inner);
+
+    var doc = try Document.parse_borrowed(gpa, inner.items);
+    defer doc.deinit();
+    try std.testing.expectEqualSlices(u8, inner.items, doc.raw);
+    var again: std.ArrayListUnmanaged(u8) = .empty;
+    defer again.deinit(gpa);
+    try write_doc(doc.pairs, gpa, &again);
+    try std.testing.expectEqualSlices(u8, doc.raw, again.items);
+
+    // Rename the array's second key from "1" to "9": a valid document whose
+    // stored form differs, so it must not be offered.
+    const at = std.mem.indexOf(u8, inner.items, "\x021\x00").?;
+    inner.items[at + 1] = '9';
+    var odd = try Document.parse_borrowed(gpa, inner.items);
+    defer odd.deinit();
+    try std.testing.expectEqual(@as(usize, 0), odd.raw.len);
 }

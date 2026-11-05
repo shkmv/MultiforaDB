@@ -19,7 +19,8 @@ REV=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 DIRTY=$(git status --porcelain | grep -q . && echo "+dirty" || echo "")
 REPORT="$RESDIR/bench-$NOW.txt"
 LATEST="$RESDIR/bench-latest.txt"
-TMP=$(mktemp -d /tmp/bench-run.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/bench-run.XXXXXX")
+export CMPDIR="${CMPDIR:-${TMPDIR:-/tmp}/mongo-cmp}"
 trap 'rm -rf "$TMP"' EXIT
 
 # ---- main suite ----------------------------------------------------------
@@ -39,8 +40,8 @@ for r in $(seq 1 "$REPEAT"); do
     tail -20 "$TMP/compare.$r.out" >&2
     exit 1
   fi
-  cp /tmp/mongo-cmp/mfdb-report.txt "$TMP/mfdb.$r.txt"
-  cp /tmp/mongo-cmp/mongo-report.txt "$TMP/mongo.$r.txt"
+  cp "$CMPDIR"/mfdb-report.txt "$TMP/mfdb.$r.txt"
+  cp "$CMPDIR"/mongo-report.txt "$TMP/mongo.$r.txt"
 done
 cp "$TMP/compare.$REPEAT.out" "$TMP/compare.out"
 
@@ -138,7 +139,7 @@ kill -9 $MD_PID $MFDB_PID 2>/dev/null; wait 2>/dev/null
   echo "[meta]"
   node -e '
     const fs = require("fs");
-    const m = JSON.parse(fs.readFileSync("/tmp/mongo-cmp/meta.json", "utf8"));
+    const m = JSON.parse(fs.readFileSync(process.env.CMPDIR + "/meta.json", "utf8"));
     for (const [k, v] of Object.entries(m)) console.log(`${k}\t${v}`);
   '
 } > "$REPORT"

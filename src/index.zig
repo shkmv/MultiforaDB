@@ -41,6 +41,7 @@
 
 const std = @import("std");
 const bson = @import("bson.zig");
+const xxh3 = @import("xxh3.zig");
 const query = @import("query.zig");
 const pgr = @import("pager.zig");
 // Always active, including in the default ReleaseFast build. The tree's hot
@@ -304,7 +305,7 @@ fn encode_hashed(v: bson.Value, gpa: std.mem.Allocator, out: *std.ArrayListUnman
     try bson.encode_key(v, gpa, &plain);
     var buf: [hashed_width]u8 = undefined;
     buf[0] = hashed_tag;
-    std.mem.writeInt(u64, buf[1..][0..8], std.hash.XxHash3.hash(0, plain.items), .big);
+    std.mem.writeInt(u64, buf[1..][0..8], xxh3.hash(0, plain.items), .big);
     try out.appendSlice(gpa, &buf);
 }
 

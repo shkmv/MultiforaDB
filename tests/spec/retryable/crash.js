@@ -116,11 +116,13 @@ async function round(name, dbfile, checkpoint) {
         // the log un-truncated, the record was still in it, and disabling the
         // catalog section entirely did not turn the test red.
         const before = fs.statSync(dbfile).size;
-        const filler = 'x'.repeat(64 * 1024);
+        // Incompressible: the log is LZ4 blocks, and a run of one byte
+        // compresses to almost nothing, so it never reached a checkpoint.
+        const filler = () => require('crypto').randomBytes(48 * 1024).toString('base64');
         let truncated = false;
         for (let i = 0; i < 40 && !truncated; i++) {
             const docs = [];
-            for (let j = 0; j < 64; j++) docs.push({ pad: filler });
+            for (let j = 0; j < 64; j++) docs.push({ pad: filler() });
             await raw.cmd({ insert: 'filler', documents: docs, $db: DB });
             truncated = fs.statSync(dbfile).size < before;
         }
