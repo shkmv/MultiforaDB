@@ -143,7 +143,8 @@ Mutation-checked: electing on one vote goes red in 7 of 60 seeds ("two
 leaders in term 2"), committing on the leader alone in 1 of 100 (a member
 holding a value the history does not allow). A voter granting twice in one
 term was not caught in 100 seeds: pre-vote makes two candidates in one term
-rare, and no unit test pins that rule either -- a gap worth closing.
+rare, so that rule is pinned by a unit test instead (`repl_node.zig`, "a
+member votes once per term, and the vote survives a restart").
 
 Not covered: the `.mmap` pager (members run on `.buffer`), TLS, DNS (members
 are addressed by IP), reconfiguration, transactions and change streams.

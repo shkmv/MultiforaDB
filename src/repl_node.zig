@@ -3466,6 +3466,59 @@ test "a vote goes only to a log at least as up to date" {
     try testing.expect(!up_to_date(.{ .position = .{ .index = 50, .term = 1 } }, a));
 }
 
+test "a member votes once per term, and the vote survives a restart" {
+    // Two votes in one term let two candidates both reach a majority. The
+    // cluster VOPR cannot reach this (pre-vote makes rival candidates in one
+    // term rare). Mutation checks: drop the "already voted" refusal in
+    // handle_vote and this goes red at the second request; drop its
+    // save_term_vote and it goes red after the restart.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/member.log", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+    var engine: db.Engine = undefined;
+    var node = try checkpoint_test_member(io, path, &engine);
+    defer node.deinit();
+
+    const hosts = [_][]const u8{ "127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3" };
+    var members: [3]bson.Value = undefined;
+    var pairs: [3][2]bson.Pair = undefined;
+    for (&members, &pairs, hosts, 0..) |*m, *p, host, i| {
+        p.* = .{
+            .{ .key = "_id", .value = .{ .int32 = @intCast(i) } },
+            .{ .key = "host", .value = .{ .string = host } },
+        };
+        m.* = .{ .doc = p };
+    }
+    var config: std.ArrayListUnmanaged(u8) = .empty;
+    defer config.deinit(testing.allocator);
+    try bson.write_doc(&.{
+        .{ .key = "_id", .value = .{ .string = "rs" } },
+        .{ .key = "members", .value = .{ .array = &members } },
+    }, testing.allocator, &config);
+    var why: []const u8 = "";
+    try node.initiate(config.items, &why);
+    const last = node.tail;
+
+    const a: [16]u8 = @splat(0xA);
+    const b: [16]u8 = @splat(0xB);
+    try testing.expect((try node.handle_vote(.{ .term = 2, .candidate = a, .last = last, .dry_run = false })).granted);
+    const refused = try node.handle_vote(.{ .term = 2, .candidate = b, .last = last, .dry_run = false });
+    try testing.expect(!refused.granted);
+    try testing.expectEqualStrings("already voted", refused.reason);
+    // Asking again is a retry, not a second vote.
+    try testing.expect((try node.handle_vote(.{ .term = 2, .candidate = a, .last = last, .dry_run = false })).granted);
+
+    node.deinit();
+    node = try checkpoint_test_member(io, path, &engine);
+    try testing.expect(!(try node.handle_vote(.{ .term = 2, .candidate = b, .last = last, .dry_run = false })).granted);
+    // A later term is a fresh vote.
+    try testing.expect((try node.handle_vote(.{ .term = 3, .candidate = b, .last = last, .dry_run = false })).granted);
+}
+
 test "the commit index is what a majority holds" {
     var three = [_]u64{ 7, 3, 5 };
     try testing.expectEqual(@as(u64, 5), quorum_index(&three, 2));
