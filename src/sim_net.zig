@@ -67,6 +67,9 @@ pub const Net = struct {
     cut: [machines_max][machines_max]bool = @splat(@splat(false)),
     /// Machines with no listener and no sockets: connecting to them is refused.
     down: [machines_max]bool = @splat(false),
+    /// Bytes sent from machine a to machine b and not held at a cut, for the
+    /// cluster VOPR's `--viz`. Nothing in the simulation reads it.
+    sent_bytes: [machines_max][machines_max]u64 = @splat(@splat(0)),
 
     pub fn init(gpa: std.mem.Allocator) Net {
         return .{ .gpa = gpa };
@@ -89,6 +92,12 @@ pub const Net = struct {
 
     fn index(machine: sim.MachineId) usize {
         return if (machine == sim.machine_harness) machines_max - 1 else machine;
+    }
+
+    /// Bytes from `a` to `b` since the last call.
+    pub fn take_sent(self: *Net, a: sim.MachineId, b: sim.MachineId) u64 {
+        defer self.sent_bytes[index(a)][index(b)] = 0;
+        return self.sent_bytes[index(a)][index(b)];
     }
 
     pub fn is_cut(self: *const Net, a: sim.MachineId, b: sim.MachineId) bool {
@@ -429,6 +438,7 @@ pub fn write(
     const held = n.is_cut(st.machine, peer.machine) and n.partition_mode == .blackhole;
     const due = @max(st.last_sent_ns, s.now_ns + n.latency(s.random()));
     if (!held) st.last_sent_ns = due;
+    if (!held) n.sent_bytes[Net.index(st.machine)][Net.index(peer.machine)] += total;
     peer.inbox.append(n.gpa, .{ .deliver_ns = if (held) never else due, .bytes = bytes, .held = held }) catch {
         n.gpa.free(bytes);
         return error.SystemResources;

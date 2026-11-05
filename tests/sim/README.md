@@ -26,7 +26,7 @@ inherits that rule.
 
 | TigerBeetle | here |
 |---|---|
-| Everything non-deterministic is simulated | The engine runs as the wasm module (`zig build sim` → `zig-out/sim/multiforadb.wasm`, **ReleaseSafe**) on the repo's own WASI shim (`web/src/wasi.js`). `vopr.js` answers the clock, `random_get`, `fd_sync` and file I/O itself. |
+| Everything non-deterministic is simulated | The engine runs as the wasm module (`zig build sim` → `zig-out/sim/multiforadb.wasm`, **ReleaseSafe**) on the repo's own WASI shim (`tests/wasm/wasi.js`); an import the shim only stubs fails the run. `vopr.js` answers the clock, `random_get`, `fd_sync` and file I/O itself. |
 | Simulated storage with crash faults | `SimFS`. A write goes to a page cache. Only `fd_sync` makes it durable. A crash keeps the durable image plus an arbitrary subset of unsynced writes and truncates, some torn at 512-byte sector granularity. |
 | Crash at any point | Any write, truncate or fsync can throw out of the WASI call. That covers the middle of a log append, a checkpoint, a compaction, a clean close, and recovery itself. |
 | Swarm testing | `swarm()` draws, per seed: op count, collections, key space, value ranges, document sizes (up to 40 KB, past the page and inline limits), the unique index, crash rate, persist and tear probabilities, and the weight of each op kind. Each op kind is switched off entirely one time in five. |
@@ -147,3 +147,32 @@ rare, and no unit test pins that rule either -- a gap worth closing.
 
 Not covered: the `.mmap` pager (members run on `.buffer`), TLS, DNS (members
 are addressed by IP), reconfiguration, transactions and change streams.
+
+### Watching a run (`--viz`)
+
+```sh
+zig build vopr-cluster -- --seed 5 --viz seed5.html   # relative to where zig build runs
+zig-out/bin/vopr-cluster --seed 5 --viz /tmp/s5.html  # or run the binary directly
+```
+
+Writes one self-contained page (no network, opens from `file://`): the
+template `tests/sim/viz.html` with the run's trace inside. What it shows is
+recorded, not modelled. Every 100 ms of virtual time (one harness step) it
+samples each member's role, term, journal tail and commit index, and the bytes
+each link carried (`sim_net.Net.sent_bytes`, which counts only bytes not held
+at a cut). Crashes, restarts, partitions, heals, the liveness phase and every
+client read and write are recorded at the microsecond they happened, with their
+outcome.
+
+On the page, members sit on a ring around the clients. Colour is role. The bar
+under each member is its log, with the committed part in green. Dots are the
+traffic of that step, coloured by the sender's role. Cut links are dashed. Each
+client operation rises off the member it was sent to. The timeline below has one
+lane per member, partitions as orange bands, crashes as markers and acks per
+pixel above. Drag it to scrub. `#t=12.5` on the URL opens the page paused at that
+second, which is how you link someone to the moment a seed fails.
+
+Recording only reads the simulation and draws no randomness. A seed gives the
+same digest with and without `--viz` (checked on seeds 7, 38 and 1234).
+Granularity is the harness step: an election that starts and ends inside one
+100 ms step shows only its result.

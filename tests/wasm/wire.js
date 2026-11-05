@@ -3,9 +3,7 @@
 // The engine's front door is `commands.dispatch`, which takes a parsed
 // wire.Message. Getting there needs a 16-byte header, a 4-byte flag word, a
 // section kind and a BSON document -- and that is the whole protocol for every
-// command the playground sends. Writing it out rather than hiding it behind a
-// driver is the point: the wire pane in a lesson shows these exact bytes, and the
-// advanced lessons build the frame themselves.
+// command the simulator sends.
 
 export const OP_MSG = 2013;
 export const OP_QUERY = 2004;

@@ -12,7 +12,7 @@
  * `{ok: 1}` and disagree about field order, integer widths, or a field one of
  * them forgot. Comparing the bytes does.
  *
- * The shape is web/tools/wire-diff.js, which does the same job for the wasm
+ * The shape is tests/wasm/wire-diff.js, which does the same job for the wasm
  * front-end, and the command list is deliberately the same one: every command
  * deterministic, explicit `_id`s so no ObjectId is ever generated, and nothing
  * that reports a clock or an uptime. Both sides run as standalones, so no

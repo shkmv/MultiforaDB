@@ -63,7 +63,7 @@ PLAN §6 keeps the list of what is refused and why.
 
 ```sh
 zig build                          # builds zig-out/bin/multiforadb (ReleaseFast by default)
-zig build test                     # unit tests + serve.zig's + the C API gate, ReleaseFast
+zig build test                     # unit tests + the C API gate, ReleaseFast
 zig build test -Doptimize=safe          # the same with safety checks on
 zig-out/bin/multiforadb --port 27017 --db data.log
 
@@ -71,9 +71,7 @@ zig build fmt                      # format src/, tools/ and build.zig in place
 zig build capi                     # libmultiforadb.a + include/multiforadb.h
 zig build capi-smoke               # the C lifecycle gate (in `test` too)
 zig build capi-diff                # the C library's replies vs a real TCP server's
-zig build wasm                     # the browser module
-zig build tutorial                 # build the module, serve web/, open a browser
-node web/tools/lessons-test.js     # every tutorial lesson, against the real engine
+node tests/wasm/smoke.js           # the wasm module under Node's WASI (after zig build sim)
 
 zig-out/bin/multiforadb --version  # "multiforadb 0.0.1", one line, opens nothing
 
@@ -81,6 +79,7 @@ zig build vopr                     # the deterministic simulator, one random see
 zig build vopr -- --seed N --verbose   # reproduce a failing seed exactly
 zig build sim && node tests/sim/cfo.js --smoke   # the simulator's CI gate (fixed seeds)
 zig build vopr-cluster -- --seed N --verbose      # the replica-set simulator, native
+zig-out/bin/vopr-cluster --seed N --viz run.html  # the same run, as a page to watch
 node tests/sim/cfo.js --cluster --smoke          # its CI gate (after zig build sim)
 ```
 

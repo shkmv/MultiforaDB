@@ -442,7 +442,7 @@ src/
   auth.zig     the user table; scram.zig  SCRAM-SHA-256
 
   server.zig   front-end 1: TCP accept loop, per-connection handlers, the monitors
-  wasm.zig     front-end 2: the wasm32 exports behind web/ (a demonstration only)
+  wasm.zig     front-end 2: the wasm32 exports the single-node simulator drives
   capi.zig     front-end 3: the C library -- handle, BSON in, BSON out
   main.zig     CLI: --port, --bind, --db, --auth, --repl-set, --ttl-sweep-secs,
                --cursor-timeout-ms, --max-open-cursors, --compact-threshold

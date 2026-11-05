@@ -16,7 +16,7 @@
 //!
 //! The command path does not re-implement `handle_connection`: it calls the same
 //! `commands.execute` and `wire.finish` that `server.zig` calls, because a divergence
-//! would mean the playground answers differently from the server, and that is the
+//! would mean the module answers differently from the server, and that is the
 //! one thing a second front-end must never introduce. It was not hypothetical --
 //! while this was two copies of the same thirty statements, they had already
 //! drifted on the internal-error text and on `Context.me`.
@@ -24,7 +24,7 @@
 //! What is left here is what genuinely differs: no socket, no connection to name
 //! in a log line, a borrowed-reply contract instead of a write, and `last_error`
 //! instead of `std.debug.print`. The gate on the rest is a byte-for-byte
-//! comparison against a real TCP reply (`web/tools/wire-diff.js`), not this
+//! comparison against a real TCP reply (`tests/wasm/wire-diff.js`), not this
 //! comment.
 //!
 //! **And one thing that differs by omission, which is the harder kind.** Two of
@@ -73,7 +73,7 @@ fn engine_io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-/// A host opens one database per module instance -- the tutorial re-instantiates
+/// A host opens one database per module instance -- the simulator re-instantiates
 /// the whole module to reopen after a crash, rather than opening a second handle.
 /// Four is slack for a caller that does not, and keeps the export surface
 /// handle-shaped for the C API it previews.
@@ -353,8 +353,8 @@ fn run_command(inst: *Instance, request: []const u8) ![]const u8 {
 /// Why this is an export at all is in the module comment: there are no fibers
 /// under `global_single_threaded`, so the sweep has no caller unless the host is
 /// one. *When* to call it is the host's policy and deliberately not this file's
-/// -- `web/src/worker.js` sweeps before each snippet, which is the server's
-/// timer at a coarser granularity.
+/// -- `tests/sim/vopr.js` sweeps as one of its operations, which is the
+/// server's timer at a coarser granularity.
 ///
 /// The clock is read here rather than taken as an argument. A host-supplied
 /// `now_ms` is the more testable shape and it is the one thing that could make

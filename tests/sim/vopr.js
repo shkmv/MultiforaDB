@@ -8,7 +8,7 @@
 // How each part maps to TigerBeetle's:
 //
 //   * Replace everything non-deterministic. The engine runs as the wasm module
-//     (zig-out/sim/multiforadb.wasm, ReleaseSafe) on web/src/wasi.js, with the
+//     (zig-out/sim/multiforadb.wasm, ReleaseSafe) on tests/wasm/wasi.js, with the
 //     clock, `random_get` and the file system answered here. The file system is
 //     the simulated disk: writes land in a page cache, `fd_sync` is the only
 //     thing that makes them durable, and a crash keeps an arbitrary subset of
@@ -38,11 +38,11 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
-import { BSON } from '../../web/vendor/bson.mjs';
-import { WASI } from '../../web/src/wasi.js';
-import { MemoryFS, MemoryFile } from '../../web/src/fs-memory.js';
-import { Engine, DB_PATH, DB_DIR } from '../../web/src/engine.js';
-import * as wire from '../../web/src/wire.js';
+import { BSON } from '../wasm/bson.mjs';
+import { WASI } from '../wasm/wasi.js';
+import { MemoryFS, MemoryFile } from '../wasm/fs-memory.js';
+import { Engine, DB_PATH, DB_DIR } from '../wasm/engine.js';
+import * as wire from '../wasm/wire.js';
 
 const EXIT = { pass: 0, correctness: 1, trap: 2, liveness: 3, nondeterminism: 4, cli: 64 };
 
@@ -237,6 +237,12 @@ class SimWASI extends WASI {
     constructor(fs, sim) {
         super(fs);
         this.sim = sim;
+    }
+
+    // wasi.js stubs some imports (NOSYS) only because a missing one is a link
+    // error. A run that reaches a stub is testing the stub, not the engine.
+    unsupported(name) {
+        throw new Failure(EXIT.correctness, `the engine called ${name}, which the WASI shim does not implement`);
     }
 
     imports() {

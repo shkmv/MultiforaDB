@@ -90,8 +90,8 @@ jobs:
         timeout-minutes: 10
         run: |
           set -eu
-          zig build sim wasm
-          node web/tools/shim-test.js
+          zig build sim
+          node tests/wasm/smoke.js
           node tests/sim/cfo.js --smoke
           node tests/sim/cfo.js --cluster --smoke
 

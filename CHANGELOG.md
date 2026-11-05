@@ -27,6 +27,15 @@ features this engine does not implement, and `buildInfo` answers it.
   or tears unsynced writes on a crash. It checks election safety, majority
   writes against linearizable reads, and convergence once faults stop.
   `cfo.js --cluster` runs it in the CI smoke and nightly.
+- `vopr-cluster --viz FILE.html`: a seed's run as a self-contained page --
+  members by role, term, log and commit, the bytes each link carried, crashes,
+  partitions and every client operation, on a scrub-able timeline
+  (`tests/sim/viz.html`). Recording it does not change the run.
+
+### Removed
+- The browser tutorial (`web/`, `zig build tutorial`, `zig build wasm`,
+  `tools/serve.zig`). The wasm module stays as the single-node simulator's
+  engine (`zig build sim`); its WASI host moved to `tests/wasm/`.
 - Replica sets of MultiforaDB members (P4). `--repl-set NAME --key-file FILE`
   makes a server a member and `replSetInitiate` creates the set: Raft elections
   over a retained replication journal, authenticated peer replication, rollback

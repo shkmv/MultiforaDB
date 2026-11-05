@@ -6,8 +6,5 @@ node_modules/
 # Pinned upstream spec suites, fetched by tests/spec/fetch.sh (PLAN D2).
 tests/spec/specifications/
 
-# Build output of `zig build wasm`, not a source file.
-web/public/*.wasm
-
 # Screenshots and traces from browser-driven checks.
 .playwright-mcp/

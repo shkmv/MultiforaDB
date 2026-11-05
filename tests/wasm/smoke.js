@@ -1,14 +1,14 @@
 // W1 and a first pass at W2: the engine opens under WASI and answers commands.
 //
-// Run: node web/tools/smoke.js
+// Run: zig build sim && node tests/wasm/smoke.js
 
 import { mkdtempSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BSON } from '../vendor/bson.mjs';
+import { BSON } from './bson.mjs';
 import { load } from './wasm-host.js';
-import { DB_PATH } from '../src/engine.js';
-import * as wire from '../src/wire.js';
+import { DB_PATH } from './engine.js';
+import * as wire from './wire.js';
 
 let request_id = 1;
 
@@ -126,6 +126,34 @@ try {
     check('reopen recovers 3 docs', reread.cursor.firstBatch.length, 3);
     check('reopen kept the update', reread.cursor.firstBatch[0].language, 'Note G');
     again.close();
+
+    // Ground rule 4 under the `.buffer` backing: a database created and then
+    // abandoned with no write and no checkpoint must still open. Under mmap an
+    // unflushed page is already in the page cache; here it was only ever on the
+    // heap. Mutation-checked 2026-11-05: dropping `write_header`'s flush keeps
+    // this green, because `Pager.open` now reads an all-zero header as a create
+    // that never landed (tests/sim/README.md, bug 1). It guards the open, not
+    // the flush.
+    const fresh = mkdtempSync(join(tmpdir(), 'mfdb-wasm-'));
+    try {
+        const doomed = await load(fresh);
+        doomed.open(DB_PATH);
+        doomed.kill();
+        const revived = await load(fresh);
+        let opened = true;
+        try {
+            revived.open(DB_PATH);
+        } catch (err) {
+            opened = err.message;
+        }
+        check('a database killed before its first checkpoint still opens', opened, true);
+        if (opened === true) {
+            check('and it is empty rather than broken', run(revived, { count: 'anything', $db: 'test' }).n, 0);
+            revived.close();
+        }
+    } finally {
+        rmSync(fresh, { recursive: true, force: true });
+    }
 
     console.log(failures === 0 ? '\nSMOKE OK' : `\nSMOKE FAILED (${failures})`);
 } finally {

@@ -1,11 +1,11 @@
 // The module under Node's own WASI, driven through the same Engine the browser uses.
 //
-// This exists so a failure can be attributed. `web/src/wasi.js` is hand-written; if
+// This exists so a failure can be attributed. `tests/wasm/wasi.js` is hand-written; if
 // the engine misbehaves only under it, that is the shim's fault and not the
 // database's — and the way to know is to run the same module against a WASI
 // implementation nobody here wrote. That argument is about the *WASI* layer, so
 // that is the only layer this file replaces: everything above it, the whole
-// `mfdb_*` marshalling contract, comes from `web/src/engine.js`. It used to be a
+// `mfdb_*` marshalling contract, comes from `tests/wasm/engine.js`. It used to be a
 // second copy of that class, which meant every change to the export surface had to
 // land twice and the Node copy was the one gating the byte-for-byte comparison.
 
@@ -13,11 +13,11 @@ import { readFileSync } from 'node:fs';
 import { WASI } from 'node:wasi';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { Engine, DB_DIR } from '../src/engine.js';
+import { Engine, DB_DIR } from './engine.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const db_prefix = new TextEncoder().encode(DB_DIR + '/');
-export const wasm_path = join(here, '..', 'public', 'multiforadb.wasm');
+export const wasm_path = join(here, '..', '..', 'zig-out', 'sim', 'multiforadb.wasm');
 
 /// Node's WASI behind the two methods `Engine.instantiate` asks a host for.
 ///

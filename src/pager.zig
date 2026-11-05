@@ -2820,10 +2820,11 @@ test "a created file is identifiable before it has ever been synced" {
     //
     // It is kept for two reasons: it states the requirement at the code it applies
     // to, and it would still catch `write_header` being dropped or reordered, which
-    // breaks both backings. The guard that actually bites is in
-    // web/tools/shim-test.js, which runs the `.buffer` backing; the bug this
-    // describes was found there, as `error.InvalidDataFile` from a browser tab after
-    // killing a database that had never checkpointed.
+    // breaks both backings. The bug this describes was found under the `.buffer`
+    // backing, as `error.InvalidDataFile` from a browser tab after killing a
+    // database that had never checkpointed; tests/wasm/smoke.js keeps that case,
+    // and since `open` reads an all-zero header as a create that never landed it
+    // guards the open rather than this flush.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();

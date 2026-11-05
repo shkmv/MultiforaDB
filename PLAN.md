@@ -582,6 +582,12 @@ compiled to `wasm32-wasi` and driven from a browser tab, with a tutorial over it
 (`web/`). Recorded here because D8 and D9 say a decision gets written down before
 it is relied on, and because it changed `src/pager.zig`, which D4 pins.
 
+*2026-11-05: the browser tutorial is removed* (`web/`, `zig build tutorial`,
+`zig build wasm`). The `.buffer` backing and `src/wasm.zig` stay: they are the
+single-node simulator's engine (`zig build sim`), and the WASI host moved to
+`tests/wasm/`. The demonstration surface is now the cluster simulator's
+`--viz` page (`tests/sim/README.md`). The paths below are as they were then.
+
 **The engine needed one change, and its shape is the decision.** `src/pager.zig`
 now has two backings. `.mmap` is unchanged and remains the only supported
 deployment. `.buffer` stands one heap allocation in for the mapping and pwrites the

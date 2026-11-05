@@ -1,6 +1,6 @@
 // W2: the wasm engine's reply bytes against a real TCP server's, frame for frame.
 //
-// The playground's whole claim is that it is the same database, not a model of
+// The wasm module's whole claim is that it is the same database, not a model of
 // one. Comparing decoded fields would not establish that -- two different
 // implementations can agree on `{ok: 1}` and disagree on everything about how they
 // said it. Comparing the frames does: same header, same flag word, same section
@@ -23,17 +23,17 @@
 // deserializes the body and throws the frame away, and sends an implicit `hello`
 // on connect, which would advance one side's reply-id counter and not the other's.
 //
-// Run: zig build && zig build wasm && node web/tools/wire-diff.js
+// Run: zig build && zig build sim && node tests/wasm/wire-diff.js
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { BSON } from '../vendor/bson.mjs';
+import { BSON } from './bson.mjs';
 import { load } from './wasm-host.js';
-import { DB_PATH } from '../src/engine.js';
-import * as wire from '../src/wire.js';
+import { DB_PATH } from './engine.js';
+import * as wire from './wire.js';
 
 const PORT = 27299;
 const SERVER_BIN = new URL('../../zig-out/bin/multiforadb', import.meta.url).pathname;

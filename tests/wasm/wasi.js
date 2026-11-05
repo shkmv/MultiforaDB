@@ -1,7 +1,7 @@
 // A WASI preview1 shim: exactly the 28 imports the module asks for, and no more.
 //
 // The import list is not guessed. It comes from the module itself --
-// `WebAssembly.Module.imports()` on web/public/multiforadb.wasm -- so this file
+// `WebAssembly.Module.imports()` on zig-out/sim/multiforadb.wasm -- so this file
 // implements a measured set rather than a plausible one. Anything the engine does
 // not actually call is still present, because a missing import is a link error,
 // but it fails loudly through `unsupported()` instead of quietly returning 0. A

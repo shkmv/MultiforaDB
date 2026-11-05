@@ -1,0 +1,616 @@
+<!doctype html>
+<!--
+  The cluster VOPR's run, replayed. This file is a template: `vopr-cluster
+  --seed N --viz FILE.html` writes a copy with the run's trace in place of the
+  marker below (src/vopr_cluster.zig, `Trace`). Everything drawn is what the
+  simulation recorded: member state sampled every 100 ms of virtual time, the
+  bytes each link carried in that step, and every fault and client operation
+  at the microsecond it happened. Nothing here is a model of the cluster.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cluster VOPR</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0e1014; --panel: #151920; --line: #262c36; --ink: #e4e7ec; --dim: #8a93a3;
+    --leader: #f0b13a; --follower: #4ea4dc; --candidate: #b483f2; --boot: #687180;
+    --down: #e5534b; --ack: #3fb950; --unknown: #d29922; --read: #6cb6ff;
+    --cut: #f0883e; --live: #3fb950; --client: #c9d1d9;
+    --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: grid; grid-template-rows: auto 1fr auto; min-height: 100vh;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px;
+    padding: 14px 20px 10px; border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .01em; }
+  h1 span { color: var(--dim); font-weight: 400; }
+  .verdict { font: 600 12px var(--mono); padding: 2px 8px; border-radius: 4px; }
+  .verdict.pass { background: #1b3a24; color: var(--ack); }
+  .verdict.fail { background: #45201e; color: var(--down); }
+  .knobs { display: flex; flex-wrap: wrap; gap: 6px; font: 12px var(--mono); color: var(--dim); }
+  .knobs b { color: var(--ink); font-weight: 500; }
+  .message { flex-basis: 100%; font: 12px var(--mono); color: var(--down); }
+  main { display: grid; grid-template-columns: 1fr 300px; min-height: 0; }
+  #stage { width: 100%; height: 100%; min-height: 360px; display: block; }
+  aside {
+    border-left: 1px solid var(--line); background: var(--panel);
+    display: grid; grid-template-rows: auto auto 1fr; min-height: 0;
+  }
+  .counters { display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--line); }
+  .counters div { padding: 10px 8px; text-align: center; font: 11px var(--mono); color: var(--dim); }
+  .counters b { display: block; font-size: 18px; font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 10px 12px; font-size: 12px;
+            color: var(--dim); border-bottom: 1px solid var(--line); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px;
+              vertical-align: -1px; }
+  #log { overflow-y: auto; margin: 0; padding: 6px 0; list-style: none; font: 12px var(--mono); }
+  #log li { padding: 3px 12px; color: var(--dim); opacity: .45; cursor: pointer; display: flex; gap: 10px; }
+  #log li.past { opacity: 1; }
+  #log li.now { background: #1f2630; }
+  #log li:hover { background: #1b2028; }
+  #log li time { color: var(--dim); min-width: 62px; text-align: right; }
+  #log li span { color: var(--ink); }
+  footer { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 20px 14px; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+  button, select {
+    background: #1e242d; color: var(--ink); border: 1px solid var(--line); border-radius: 5px;
+    font: 13px system-ui, sans-serif; padding: 5px 10px; cursor: pointer; min-height: 30px;
+  }
+  button:hover, select:hover { border-color: var(--dim); }
+  button:focus-visible, select:focus-visible, canvas:focus-visible { outline: 2px solid var(--follower); outline-offset: 2px; }
+  #play { min-width: 74px; }
+  #clock { font: 13px var(--mono); color: var(--dim); margin-left: 6px; }
+  #clock b { color: var(--ink); font-weight: 500; }
+  .hint { margin-left: auto; font-size: 12px; color: var(--dim); }
+  #timeline { width: 100%; display: block; cursor: col-resize; touch-action: none; }
+  .empty { padding: 40px 20px; color: var(--dim); }
+  .empty code { color: var(--ink); }
+  @media (max-width: 820px) {
+    main { grid-template-columns: 1fr; }
+    aside { border-left: 0; border-top: 1px solid var(--line); max-height: 320px; }
+    .hint { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cluster VOPR <span id="seed"></span></h1>
+  <span id="verdict" class="verdict"></span>
+  <div class="knobs" id="knobs"></div>
+  <div class="message" id="message" hidden></div>
+</header>
+<main>
+  <canvas id="stage" aria-label="Replica set members, their links and the traffic between them"></canvas>
+  <aside>
+    <div class="counters">
+      <div><b id="c-acked" style="color:var(--ack)">0</b>acked</div>
+      <div><b id="c-unknown" style="color:var(--unknown)">0</b>unknown</div>
+      <div><b id="c-failed" style="color:var(--down)">0</b>failed</div>
+      <div><b id="c-reads" style="color:var(--read)">0</b>reads</div>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--leader)"></i>leader</span>
+      <span><i style="background:var(--follower)"></i>follower</span>
+      <span><i style="background:var(--candidate)"></i>candidate</span>
+      <span><i style="background:var(--boot)"></i>booting</span>
+      <span><i style="background:var(--down)"></i>down</span>
+      <span><i style="background:var(--cut)"></i>partition</span>
+    </div>
+    <ol id="log" aria-label="Events"></ol>
+  </aside>
+</main>
+<footer>
+  <div class="controls">
+    <button id="play" title="Space">▶ Play</button>
+    <button id="back" title="← one step" aria-label="Back one step">⟨</button>
+    <button id="fwd" title="→ one step" aria-label="Forward one step">⟩</button>
+    <button id="restart" title="Home">↺</button>
+    <label>speed
+      <select id="speed">
+        <option value="0.05">0.05×</option><option value="0.1">0.1×</option>
+        <option value="0.25" selected>0.25×</option><option value="0.5">0.5×</option>
+        <option value="1">1×</option><option value="2">2×</option><option value="4">4×</option>
+        <option value="16">16×</option>
+      </select>
+    </label>
+    <span id="clock"></span>
+    <span class="hint">virtual time · drag the timeline to scrub · space / ← → / home · #t=SECONDS links a moment</span>
+  </div>
+  <canvas id="timeline" height="120" tabindex="0" aria-label="Timeline: one lane per member, faults overlaid"></canvas>
+</footer>
+<script>
+const TRACE = "__TRACE__";
+
+if (typeof TRACE === 'string') {
+    document.querySelector('main').innerHTML = '<p class="empty">This is the template. Write a run with ' +
+        '<code>zig build vopr-cluster -- --seed 38 --viz seed38.html</code> and open that file.</p>';
+    throw new Error('no trace');
+}
+
+const css = getComputedStyle(document.documentElement);
+const C = Object.fromEntries(['bg', 'panel', 'line', 'ink', 'dim', 'leader', 'follower', 'candidate', 'boot',
+    'down', 'ack', 'unknown', 'read', 'cut', 'live', 'client'].map((k) => [k, css.getPropertyValue('--' + k).trim()]));
+const MONO = css.getPropertyValue('--mono');
+const ROLE = ['down', 'booting', 'follower', 'candidate', 'leader'];
+const ROLE_COLOR = [C.down, C.boot, C.follower, C.candidate, C.leader];
+const STEP_MS = 100;
+
+// -- the trace, in milliseconds of virtual time -----------------------------
+
+const N = TRACE.options.members;
+const frames = TRACE.frames.map(([t, members, traffic]) => ({ t: t / 1000, members, traffic }));
+const events = TRACE.events.map(([t, kind, ...args]) => ({ t: t / 1000, kind, args }));
+const END = Math.max(frames.length ? frames[frames.length - 1].t : 0, ...events.map((e) => e.t), 1);
+const BOOT = Array.from({ length: N }, () => [1, 0, 0, 0]);
+const TAIL_MAX = Math.max(1, ...frames.flatMap((f) => f.members.map((m) => m[3])));
+
+/// Last index whose key is <= t, or -1.
+function upper(arr, t, key = (x) => x) {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (key(arr[mid]) <= t) lo = mid + 1; else hi = mid;
+    }
+    return lo - 1;
+}
+const members_at = (t) => { const i = upper(frames, t, (f) => f.t); return i < 0 ? BOOT : frames[i].members; };
+
+// Partitions: a cut lasts until a heal, or until the liveness phase heals everything.
+const cuts = [];
+const live_t = events.find((e) => e.kind === 'live')?.t ?? null;
+for (const e of events) {
+    if (e.kind === 'cut') cuts.push({ t0: e.t, t1: END, sides: e.args[0], mode: e.args[1] });
+    if ((e.kind === 'heal' || e.kind === 'live') && cuts.length && cuts[cuts.length - 1].t1 === END) {
+        cuts[cuts.length - 1].t1 = e.t;
+    }
+}
+const cut_at = (t) => cuts.find((c) => c.t0 <= t && t < c.t1) ?? null;
+
+// Client operations, by outcome, for the counters and the floating labels.
+const ops = events.filter((e) => e.kind === 'write' || e.kind === 'read');
+const op_times = { acked: [], unknown: [], failed: [], reads: [] };
+for (const e of ops) op_times[e.kind === 'read' ? 'reads' : e.args[4]].push(e.t);
+
+// The event log: faults from the harness, role changes from the frames.
+const log = [];
+const name = (m) => `m${m}`;
+for (const e of events) {
+    if (e.kind === 'crash') log.push({ t: e.t, color: C.down, text: `${name(e.args[0])} crashes`, fx: 'crash', m: e.args[0] });
+    if (e.kind === 'up' && e.t > 0) log.push({ t: e.t, color: C.ack, text: `${name(e.args[0])} restarts`, fx: 'up', m: e.args[0] });
+    if (e.kind === 'cut') {
+        const sides = e.args[0];
+        const a = [...sides].flatMap((s, i) => (s === '1' ? [name(i)] : [])).join(' ');
+        const b = [...sides].flatMap((s, i) => (s === '0' ? [name(i)] : [])).join(' ');
+        log.push({ t: e.t, color: C.cut, text: `partition (${e.args[1]}): ${a} | ${b}` });
+    }
+    if (e.kind === 'heal') log.push({ t: e.t, color: C.cut, text: 'network heals' });
+    if (e.kind === 'live') log.push({ t: e.t, color: C.live, text: 'faults stop: the set must converge' });
+}
+for (let i = 0; i < frames.length; i++) {
+    const prev = i ? frames[i - 1].members : BOOT;
+    frames[i].members.forEach(([s, term], m) => {
+        const [ps, pterm] = prev[m];
+        if (s === 4 && (ps !== 4 || pterm !== term)) {
+            log.push({ t: frames[i].t, color: C.leader, text: `${name(m)} leads term ${term}`, fx: 'elect', m });
+        } else if (s === 3 && ps !== 3) {
+            log.push({ t: frames[i].t, color: C.candidate, text: `${name(m)} stands in term ${term}` });
+        } else if (ps === 4 && s !== 4 && s !== 0) {
+            log.push({ t: frames[i].t, color: C.dim, text: `${name(m)} steps down (term ${term})` });
+        }
+    });
+}
+const r = TRACE.result;
+log.push({ t: END, color: r.code ? C.down : C.ack, text: r.code ? `FAILED: ${r.message}` : 'PASSED' });
+log.sort((a, b) => a.t - b.t);
+const fx = log.filter((l) => l.fx);
+
+// Traffic as particles: each step's bytes on a link become 1-6 dots spread
+// over that step. Spacing is evenly hashed, so a replay draws the same dots.
+const particles = [];
+for (let i = 0; i < frames.length; i++) {
+    const t0 = i ? frames[i - 1].t : 0;
+    const span = frames[i].t - t0;
+    for (const [a, b, bytes] of frames[i].traffic) {
+        const n = Math.max(1, Math.min(6, Math.round(Math.log2(bytes) / 2) - 2));
+        for (let j = 0; j < n; j++) {
+            const jitter = ((a * 7 + b * 13 + j * 29 + i * 31) % 17) / 17;
+            particles.push({ t: t0 + span * ((j + jitter) / n), a, b, size: Math.log10(bytes / n + 10) });
+        }
+    }
+}
+particles.sort((x, y) => x.t - y.t);
+
+// -- header -----------------------------------------------------------------
+
+document.title = `Cluster VOPR · seed ${TRACE.seed}`;
+document.getElementById('seed').textContent = `seed ${TRACE.seed}`;
+const verdict = document.getElementById('verdict');
+verdict.textContent = r.code ? `FAILED · exit ${r.code}` : 'PASSED';
+verdict.className = 'verdict ' + (r.code ? 'fail' : 'pass');
+if (r.code) {
+    const m = document.getElementById('message');
+    m.hidden = false;
+    m.textContent = r.message;
+}
+const o = TRACE.options;
+document.getElementById('knobs').innerHTML = [
+    ['members', o.members], ['clients', o.clients], ['election', o.election_timeout_ms + ' ms'],
+    ['heartbeat', o.heartbeat_interval_ms + ' ms'], ['latency ≤', (o.latency_us_max / 1000).toFixed(1) + ' ms'],
+    ['crash p', o.crash_probability], ['partition p', o.partition_probability], ['cut', o.partition_mode],
+    ['padding', o.pad_bytes_max ? (o.pad_bytes_max >> 10) + ' KB' : 'off'],
+].map(([k, v]) => `<span>${k} <b>${v}</b></span>`).join('');
+document.getElementById('knobs').title = r.stats;
+
+const list = document.getElementById('log');
+for (const l of log) {
+    const li = document.createElement('li');
+    li.innerHTML = `<time>${(l.t / 1000).toFixed(3)}s</time><span></span>`;
+    li.lastChild.textContent = l.text;
+    li.lastChild.style.color = l.color;
+    li.onclick = () => { now = l.t; playing = false; };
+    l.li = li;
+    list.appendChild(li);
+}
+
+// -- canvases ---------------------------------------------------------------
+
+function fit(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+    }
+    const g = canvas.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g, w, h };
+}
+
+const stage = document.getElementById('stage');
+const timeline = document.getElementById('timeline');
+timeline.style.height = (34 + N * 16 + 22) + 'px';
+
+function layout(w, h) {
+    const cx = w / 2, cy = h / 2 + 6;
+    const R = Math.max(90, Math.min(w, h) * 0.34);
+    const rad = Math.max(22, Math.min(46, R * 0.24));
+    const pos = Array.from({ length: N }, (_, i) => {
+        const a = -Math.PI / 2 + (i / N) * Math.PI * 2;
+        return { x: cx + R * Math.cos(a), y: cy + R * Math.sin(a) };
+    });
+    pos.push({ x: cx, y: cy }); // the clients, at index N
+    return { pos, rad };
+}
+
+function draw_stage(t, window_ms) {
+    const { g, w, h } = fit(stage);
+    g.clearRect(0, 0, w, h);
+    const { pos, rad } = layout(w, h);
+    const st = members_at(t);
+    const cut = cut_at(t);
+
+    // Links between members, and the cut ones.
+    for (let a = 0; a < N; a++) for (let b = a + 1; b < N; b++) {
+        const severed = cut && cut.sides[a] !== cut.sides[b];
+        g.beginPath();
+        g.moveTo(pos[a].x, pos[a].y);
+        g.lineTo(pos[b].x, pos[b].y);
+        g.setLineDash(severed ? [6, 6] : []);
+        g.strokeStyle = severed ? C.cut : C.line;
+        g.lineWidth = severed ? 1.5 : 1;
+        g.stroke();
+        g.setLineDash([]);
+        if (severed) {
+            const mx = (pos[a].x + pos[b].x) / 2, my = (pos[a].y + pos[b].y) / 2;
+            g.fillStyle = C.bg;
+            g.fillRect(mx - 8, my - 8, 16, 16);
+            g.fillStyle = C.cut;
+            g.font = `bold 15px ${MONO}`;
+            g.textAlign = 'center';
+            g.textBaseline = 'middle';
+            g.fillText('×', mx, my);
+        }
+    }
+    for (let a = 0; a < N; a++) {
+        g.beginPath();
+        g.moveTo(pos[N].x, pos[N].y);
+        g.lineTo(pos[a].x, pos[a].y);
+        g.strokeStyle = 'rgba(201,209,217,0.07)';
+        g.stroke();
+    }
+
+    // Traffic in flight. A dot takes a fixed share of the step to cross, so
+    // that what was sent in one step is drawn inside that step.
+    const flight = STEP_MS * 0.9;
+    for (let i = Math.max(0, upper(particles, t - flight, (p) => p.t)); i < particles.length; i++) {
+        const p = particles[i];
+        if (p.t > t) break;
+        const k = (t - p.t) / flight;
+        if (k < 0 || k > 1) continue;
+        const from = pos[p.a], to = pos[p.b];
+        const x = from.x + (to.x - from.x) * k, y = from.y + (to.y - from.y) * k;
+        g.beginPath();
+        g.arc(x, y, 1.2 + p.size * 0.9, 0, Math.PI * 2);
+        g.fillStyle = p.a === N ? C.client : ROLE_COLOR[st[p.a][0]];
+        g.globalAlpha = 0.9 - 0.4 * k;
+        g.fill();
+        g.globalAlpha = 1;
+    }
+
+    // Faults and elections as rings.
+    for (let i = Math.max(0, upper(fx, t - window_ms, (l) => l.t) + 1); i < fx.length && fx[i].t <= t; i++) {
+        const l = fx[i];
+        const k = (t - l.t) / window_ms;
+        g.beginPath();
+        g.arc(pos[l.m].x, pos[l.m].y, rad * (1 + k * 1.2), 0, Math.PI * 2);
+        g.strokeStyle = l.color;
+        g.globalAlpha = 1 - k;
+        g.lineWidth = 3;
+        g.stroke();
+        g.globalAlpha = 1;
+        g.lineWidth = 1;
+    }
+
+    // Members.
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    st.forEach(([s, term, commit, tail], m) => {
+        const { x, y } = pos[m];
+        g.beginPath();
+        g.arc(x, y, rad, 0, Math.PI * 2);
+        if (s === 0) {
+            g.fillStyle = '#2a1719';
+            g.fill();
+            g.strokeStyle = C.down;
+            g.setLineDash([4, 4]);
+            g.lineWidth = 2;
+            g.stroke();
+            g.setLineDash([]);
+        } else if (s === 1) {
+            g.fillStyle = C.panel;
+            g.fill();
+            g.strokeStyle = C.boot;
+            g.lineWidth = 2;
+            g.stroke();
+        } else {
+            g.fillStyle = ROLE_COLOR[s];
+            if (s === 4) { g.shadowColor = C.leader; g.shadowBlur = 24; }
+            g.fill();
+            g.shadowBlur = 0;
+        }
+        g.lineWidth = 1;
+        const dark = s >= 2;
+        g.fillStyle = dark ? '#0e1014' : s === 0 ? C.down : C.dim;
+        g.font = `600 ${Math.round(rad * 0.5)}px ${MONO}`;
+        g.fillText(name(m), x, y - rad * 0.18);
+        g.font = `${Math.round(rad * 0.3)}px ${MONO}`;
+        g.fillText(s >= 2 ? `term ${term}` : ROLE[s], x, y + rad * 0.32);
+
+        // The journal: how far this member's log reaches, and how much of it
+        // it knows is committed, on one scale for the whole run.
+        const bw = rad * 2.4, bx = x - bw / 2, by = y + rad + 10;
+        g.fillStyle = C.line;
+        g.fillRect(bx, by, bw, 5);
+        if (s !== 0) {
+            g.fillStyle = 'rgba(228,231,236,0.35)';
+            g.fillRect(bx, by, bw * tail / TAIL_MAX, 5);
+            g.fillStyle = C.ack;
+            g.fillRect(bx, by, bw * Math.min(commit, tail) / TAIL_MAX, 5);
+        }
+        g.fillStyle = C.dim;
+        g.font = `11px ${MONO}`;
+        g.fillText(s === 0 ? 'down' : `log ${tail} · commit ${commit}`, x, by + 16);
+    });
+
+    // The clients.
+    g.fillStyle = C.panel;
+    g.strokeStyle = C.line;
+    g.beginPath();
+    g.roundRect(pos[N].x - 44, pos[N].y - 15, 88, 30, 6);
+    g.fill();
+    g.stroke();
+    g.fillStyle = C.client;
+    g.font = `12px ${MONO}`;
+    g.fillText(`clients ×${o.clients}`, pos[N].x, pos[N].y);
+
+    // Client operations rise off the member they were sent to.
+    const per_member = new Map();
+    for (let i = upper(ops, t, (e) => e.t); i >= 0 && ops[i].t > t - window_ms * 1.5; i--) {
+        const e = ops[i];
+        const m = e.args[1];
+        const count = per_member.get(m) ?? 0;
+        if (count >= 5) continue;
+        per_member.set(m, count + 1);
+        const k = (t - e.t) / (window_ms * 1.5);
+        const [, , key, value, outcome] = e.args;
+        let text, color;
+        if (e.kind === 'read') { text = `read k${key} → ${value ?? '∅'}`; color = C.read; }
+        else {
+            text = (value === null ? `del k${key}` : `k${key} = ${value}`) +
+                ({ acked: ' ✓', unknown: ' ?', failed: ' ✗' })[outcome];
+            color = { acked: C.ack, unknown: C.unknown, failed: C.down }[outcome];
+        }
+        const { x, y } = pos[m];
+        g.globalAlpha = Math.max(0, 1 - k);
+        g.fillStyle = color;
+        g.font = `12px ${MONO}`;
+        g.fillText(text, x + rad + 8 + g.measureText(text).width / 2, y - rad * 0.6 - k * 8 + count * 15);
+        g.globalAlpha = 1;
+    }
+}
+
+// The timeline's lanes do not change; they are drawn once per size.
+let timeline_cache = null;
+const T_PAD = 34;
+function timeline_x(t, w) { return T_PAD + (t / END) * (w - T_PAD - 12); }
+
+function draw_timeline_static(w, h, dpr) {
+    const off = document.createElement('canvas');
+    off.width = Math.round(w * dpr);
+    off.height = Math.round(h * dpr);
+    const g = off.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const lane0 = 30, lane_h = 16;
+    const X = (t) => timeline_x(t, w);
+
+    // Acked writes per pixel column, as a strip above the lanes.
+    const buckets = new Uint32Array(Math.ceil(w));
+    for (const t of op_times.acked) buckets[Math.floor(X(t))]++;
+    const peak = Math.max(1, ...buckets);
+    g.fillStyle = C.ack;
+    buckets.forEach((n, x) => { if (n) g.fillRect(x, lane0 - 4 - 18 * n / peak, 1, 18 * n / peak); });
+    g.fillStyle = C.dim;
+    g.font = `10px ${MONO}`;
+    g.textBaseline = 'middle';
+    g.fillText('acks', 2, lane0 - 12);
+
+    for (let m = 0; m < N; m++) {
+        const y = lane0 + m * lane_h;
+        g.fillStyle = C.dim;
+        g.fillText(name(m), 4, y + lane_h / 2);
+        let prev_t = 0, prev_s = 1;
+        const flush = (until) => {
+            g.fillStyle = ROLE_COLOR[prev_s];
+            g.globalAlpha = prev_s <= 1 ? 0.55 : 1;
+            g.fillRect(X(prev_t), y + 2, Math.max(1, X(until) - X(prev_t)), lane_h - 4);
+            g.globalAlpha = 1;
+        };
+        for (const f of frames) {
+            const s = f.members[m][0];
+            if (s !== prev_s) { flush(f.t); prev_t = f.t; prev_s = s; }
+        }
+        flush(END);
+    }
+    const lanes_bottom = lane0 + N * lane_h;
+    for (const c of cuts) {
+        g.fillStyle = 'rgba(240,136,62,0.22)';
+        g.fillRect(X(c.t0), lane0 - 2, Math.max(2, X(c.t1) - X(c.t0)), lanes_bottom - lane0 + 4);
+        g.fillStyle = C.cut;
+        g.fillRect(X(c.t0), lane0 - 2, 2, lanes_bottom - lane0 + 4);
+    }
+    if (live_t !== null) {
+        g.fillStyle = 'rgba(63,185,80,0.10)';
+        g.fillRect(X(live_t), 0, X(END) - X(live_t), lanes_bottom);
+        g.fillStyle = C.live;
+        g.fillRect(X(live_t), 0, 1, lanes_bottom);
+        const right = X(live_t) > w - 90;
+        g.textAlign = right ? 'right' : 'left';
+        g.fillText('faults stop', X(live_t) + (right ? -5 : 5), 8);
+        g.textAlign = 'left';
+    }
+    for (const e of events) {
+        if (e.kind !== 'crash') continue;
+        const x = X(e.t), y = lane0 + e.args[0] * lane_h + 2;
+        g.fillStyle = C.ink;
+        g.beginPath();
+        g.moveTo(x - 4, y - 3); g.lineTo(x + 4, y - 3); g.lineTo(x, y + 4);
+        g.fill();
+    }
+    // Seconds on the axis.
+    const step_s = [0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300].find((s) => (w - T_PAD) / (END / 1000 / s) >= 60) ?? 600;
+    g.fillStyle = C.dim;
+    g.textAlign = 'center';
+    for (let s = 0; s * 1000 <= END; s += step_s) {
+        const x = X(s * 1000);
+        g.fillRect(x, lanes_bottom + 2, 1, 4);
+        g.fillText(`${+s.toFixed(2)}s`, x, lanes_bottom + 14);
+    }
+    return off;
+}
+
+function draw_timeline(t) {
+    const { g, w, h } = fit(timeline);
+    const dpr = window.devicePixelRatio || 1;
+    if (!timeline_cache || timeline_cache.w !== w || timeline_cache.h !== h) {
+        timeline_cache = { w, h, img: draw_timeline_static(w, h, dpr) };
+    }
+    g.clearRect(0, 0, w, h);
+    g.drawImage(timeline_cache.img, 0, 0, w, h);
+    const x = timeline_x(t, w);
+    g.fillStyle = C.ink;
+    g.fillRect(x - 1, 0, 2, h);
+}
+
+// -- playback ---------------------------------------------------------------
+
+// `#t=12.5` opens the run paused at that second: a link to the moment a seed fails.
+const at_s = Number(/^#t=([\d.]+)$/.exec(location.hash)?.[1]);
+let now = Number.isFinite(at_s) ? Math.min(END, at_s * 1000) : 0;
+let playing = !Number.isFinite(at_s) && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+let speed = 0.25;
+let last_frame = null;
+let last_log = -2;
+
+const play_button = document.getElementById('play');
+const clock = document.getElementById('clock');
+const counters = Object.fromEntries(Object.keys(op_times).map((k) => [k, document.getElementById('c-' + k)]));
+
+function render() {
+    // Rings and labels last a fixed time on screen, whatever the speed.
+    const window_ms = Math.min(4000, Math.max(60, 700 * speed));
+    draw_stage(now, window_ms);
+    draw_timeline(now);
+    clock.innerHTML = `<b>${(now / 1000).toFixed(3)} s</b> / ${(END / 1000).toFixed(3)} s`;
+    for (const [k, el] of Object.entries(counters)) el.textContent = upper(op_times[k], now) + 1;
+    play_button.textContent = playing ? '❚❚ Pause' : '▶ Play';
+
+    const current = upper(log, now, (l) => l.t);
+    if (current !== last_log) {
+        log.forEach((l, i) => { l.li.classList.toggle('past', i <= current); l.li.classList.toggle('now', i === current); });
+        if (current >= 0) log[current].li.scrollIntoView({ block: 'nearest' });
+        last_log = current;
+    }
+}
+
+function tick(ts) {
+    if (playing && last_frame !== null) {
+        now = Math.min(END, now + (ts - last_frame) * speed);
+        if (now >= END) playing = false;
+    }
+    last_frame = ts;
+    render();
+    requestAnimationFrame(tick);
+}
+
+function step_by(n) {
+    playing = false;
+    now = Math.max(0, Math.min(END, (Math.floor(now / STEP_MS) + n) * STEP_MS));
+}
+
+play_button.onclick = () => { if (now >= END) now = 0; playing = !playing; };
+document.getElementById('back').onclick = () => step_by(-1);
+document.getElementById('fwd').onclick = () => step_by(1);
+document.getElementById('restart').onclick = () => { now = 0; };
+document.getElementById('speed').onchange = (e) => { speed = Number(e.target.value); };
+
+function scrub(e) {
+    const rect = timeline.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    now = Math.max(0, Math.min(END, ((x - T_PAD) / (rect.width - T_PAD - 12)) * END));
+}
+timeline.addEventListener('pointerdown', (e) => { timeline.setPointerCapture(e.pointerId); scrub(e); });
+timeline.addEventListener('pointermove', (e) => { if (e.buttons) scrub(e); });
+
+document.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'SELECT') return;
+    if (e.key === ' ') { e.preventDefault(); play_button.click(); }
+    else if (e.key === 'ArrowLeft') step_by(-1);
+    else if (e.key === 'ArrowRight') step_by(1);
+    else if (e.key === 'Home') now = 0;
+    else if (e.key === 'End') { now = END; playing = false; }
+});
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

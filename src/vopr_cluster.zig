@@ -89,6 +89,126 @@ fn dump_log() void {
 }
 
 // ---------------------------------------------------------------------------
+// `--viz FILE`: the run as a page (tests/sim/viz.html with the trace inside).
+// A frame samples every member after each harness step, sound for the reason
+// `check_leaders` gives; events are what the harness and its clients did. It
+// only reads the simulation and draws no randomness, so a seed's run is the
+// same with or without it.
+// ---------------------------------------------------------------------------
+
+const viz_page = @embedFile("viz.html");
+const viz_marker = "\"__TRACE__\"";
+
+const Trace = struct {
+    gpa: std.mem.Allocator,
+    frames: std.ArrayListUnmanaged(u8) = .empty,
+    events: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn event(
+        self: *Trace,
+        now_ns: u64,
+        comptime kind: []const u8,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) void {
+        const head = .{ comma(self.events), now_ns / std.time.ns_per_us };
+        self.events.print(self.gpa, "{s}[{d},\"" ++ kind ++ "\"" ++ fmt ++ "]", head ++ args) catch
+            @panic("vopr: out of memory");
+    }
+
+    /// `[t_us, [[state, term, commit, tail] per member], [[from, to, bytes]]]`,
+    /// state 0 down, 1 booting, 2 follower, 3 candidate, 4 leader; machine
+    /// `members` in the traffic list is the harness, i.e. the clients.
+    fn frame(self: *Trace, h: *Harness) !void {
+        const out = &self.frames;
+        const n = h.options.members;
+        try out.print(self.gpa, "{s}[{d},[", .{ comma(out.*), h.sim.now_ns / std.time.ns_per_us });
+        for (h.members[0..n], 0..) |m, i| {
+            const state: u8, const term, const commit, const tail = if (m.node) |node| .{
+                switch (node.role) {
+                    .uninitialized => 1,
+                    .follower => 2,
+                    .candidate => 3,
+                    .leader => 4,
+                },
+                node.term,
+                node.commit_index,
+                node.tail.position.index,
+            } else .{ @intFromBool(m.up), 0, 0, 0 };
+            const sep = if (i == 0) "" else ",";
+            try out.print(self.gpa, "{s}[{d},{d},{d},{d}]", .{ sep, state, term, commit, tail });
+        }
+        try out.appendSlice(self.gpa, "],[");
+        var sep: []const u8 = "";
+        for (0..n + 1) |a| for (0..n + 1) |b| {
+            if (a == b) continue;
+            const from: sim.MachineId = if (a == n) sim.machine_harness else @intCast(a);
+            const to: sim.MachineId = if (b == n) sim.machine_harness else @intCast(b);
+            const bytes = h.sim.net.take_sent(from, to);
+            if (bytes == 0) continue;
+            try out.print(self.gpa, "{s}[{d},{d},{d}]", .{ sep, a, b, bytes });
+            sep = ",";
+        };
+        try out.appendSlice(self.gpa, "]]");
+    }
+
+    fn write(
+        self: *Trace,
+        io: std.Io,
+        path: []const u8,
+        seed: u64,
+        h: *const Harness,
+        result: *const Result,
+    ) !void {
+        const gpa = self.gpa;
+        var json: std.ArrayListUnmanaged(u8) = .empty;
+        defer json.deinit(gpa);
+        const o = h.options;
+        try json.print(gpa, "{{\"seed\":\"{d}\",\"options\":{{", .{seed});
+        try json.print(gpa, "\"members\":{d},\"clients\":{d},", .{ o.members, o.clients });
+        try json.print(gpa, "\"election_timeout_ms\":{d},", .{o.election_timeout_ms});
+        try json.print(gpa, "\"heartbeat_interval_ms\":{d},", .{o.heartbeat_interval_ms});
+        try json.print(gpa, "\"partition_mode\":\"{s}\",", .{@tagName(o.partition_mode)});
+        try json.print(gpa, "\"crash_probability\":{d},", .{o.crash_probability});
+        try json.print(gpa, "\"partition_probability\":{d},", .{o.partition_probability});
+        try json.print(gpa, "\"latency_us_max\":{d},", .{o.latency_ns_max / 1000});
+        try json.print(gpa, "\"pad_bytes_max\":{d}}},\"frames\":[", .{o.pad_bytes_max});
+        try json.appendSlice(gpa, self.frames.items);
+        try json.appendSlice(gpa, "],\"events\":[");
+        try json.appendSlice(gpa, self.events.items);
+        const code: u8 = if (result.failure) |f| @backingInt(f.code) else 0;
+        try json.print(gpa, "],\"result\":{{\"code\":{d},\"message\":", .{code});
+        try json_string(gpa, &json, if (result.failure) |f| f.message else "PASSED");
+        try json.appendSlice(gpa, ",\"stats\":");
+        try json_string(gpa, &json, result.stats_line[0..result.stats_len]);
+        try json.appendSlice(gpa, "}}");
+
+        const at = std.mem.indexOf(u8, viz_page, viz_marker).?;
+        const rest = viz_page[at + viz_marker.len ..];
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        try file.writePositionalAll(io, viz_page[0..at], 0);
+        try file.writePositionalAll(io, json.items, at);
+        try file.writePositionalAll(io, rest, at + json.items.len);
+    }
+
+    fn comma(list: std.ArrayListUnmanaged(u8)) []const u8 {
+        return if (list.items.len == 0) "" else ",";
+    }
+};
+
+/// A JSON string that is also safe inside the page's <script>.
+fn json_string(gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+    try out.append(gpa, '"');
+    for (s) |c| {
+        if (c == '"' or c == '\\' or c == '<' or c < 0x20) {
+            try out.print(gpa, "\\u{x:0>4}", .{c});
+        } else try out.append(gpa, c);
+    }
+    try out.append(gpa, '"');
+}
+
+// ---------------------------------------------------------------------------
 // Swarm options.
 // ---------------------------------------------------------------------------
 
@@ -302,6 +422,7 @@ const Harness = struct {
     failure: ?Failure = null,
     /// The leader seen in each term: two in one term breaks election safety.
     leaders: std.AutoArrayHashMapUnmanaged(u64, u8) = .empty,
+    trace: ?*Trace = null,
     stats: struct { acked: u32 = 0, unknown: u32 = 0, failed: u32 = 0, reads: u32 = 0, crashes: u32 = 0, partitions: u32 = 0 } = .{},
 
     const Failure = struct { code: Exit, message: []const u8 };
@@ -322,6 +443,7 @@ const Harness = struct {
         const m = &self.members[i];
         m.up = true;
         try self.sim.spawn(i, member_main, .{ self, i });
+        if (self.trace) |t| t.event(self.sim.now_ns, "up", ",{d}", .{i});
     }
 
     fn crash(self: *Harness, i: u8) void {
@@ -336,6 +458,7 @@ const Harness = struct {
         const r = self.faults.random();
         m.restart_ns = self.sim.now_ns + r.intRangeAtMost(u64, 200, self.options.fault_ms_max) * std.time.ns_per_ms;
         std.log.info("vopr: crashed member {d}", .{i});
+        if (self.trace) |t| t.event(self.sim.now_ns, "crash", ",{d}", .{i});
     }
 
     /// One fault decision per step: crash or restart a member, cut or heal
@@ -350,6 +473,7 @@ const Harness = struct {
         if (heal_ns.* != 0 and self.sim.now_ns >= heal_ns.*) {
             self.sim.net.heal(self.sim);
             heal_ns.* = 0;
+            if (self.trace) |t| t.event(self.sim.now_ns, "heal", "", .{});
         }
         if (heal_ns.* == 0 and r.float(f64) < self.options.partition_probability) {
             // Cut one member off, or split the set in two.
@@ -364,6 +488,15 @@ const Harness = struct {
             heal_ns.* = self.sim.now_ns + r.intRangeAtMost(u64, 200, self.options.fault_ms_max) * std.time.ns_per_ms;
             self.stats.partitions += 1;
             std.log.info("vopr: partition ({s})", .{if (split) "split" else "isolate one"});
+            // The cut as the side each member is on: the viz draws the links between sides.
+            var sides: [members_max]u8 = @splat('0');
+            for (sides[0..n], 0..) |*side, a| {
+                const near = if (split) a < n / 2 else a == lone;
+                side.* = if (near) '1' else '0';
+            }
+            if (self.trace) |t| t.event(self.sim.now_ns, "cut", ",\"{s}\",\"{s}\"", .{
+                sides[0..n], @tagName(self.options.partition_mode),
+            });
         }
     }
 
@@ -571,6 +704,9 @@ fn client_main(h: *Harness, c: u8) !void {
                 continue;
             };
             h.stats.reads += 1;
+            if (h.trace) |t| {
+                t.event(h.sim.now_ns, "read", ",{d},{d},{d},{?d}", .{ c, s.primary, k, got.value });
+            }
             if (!h.histories[slot].allows(got.value)) {
                 h.fail(.correctness, "linearizable read of key {d} returned {?d}, which no write left there", .{ k, got.value });
             }
@@ -581,6 +717,9 @@ fn client_main(h: *Harness, c: u8) !void {
         const pad_bytes = if (h.options.pad_bytes_max == 0) 0 else r.uintAtMost(u32, h.options.pad_bytes_max);
         const outcome = do_write(s, k, value, pad_bytes);
         try h.histories[slot].writes.append(h.gpa, .{ .value = value, .outcome = outcome });
+        if (h.trace) |t| t.event(h.sim.now_ns, "write", ",{d},{d},{d},{?d},\"{s}\"", .{
+            c, s.primary, k, value, @tagName(outcome),
+        });
         switch (outcome) {
             .acked => h.stats.acked += 1,
             .unknown => h.stats.unknown += 1,
@@ -692,6 +831,7 @@ fn final_main(h: *Harness) !void {
     while (h.clients_done < h.options.clients) try io.sleep(.fromMilliseconds(100), .awake);
     h.liveness = true;
     std.log.info("vopr: liveness phase: faults stop", .{});
+    if (h.trace) |t| t.event(h.sim.now_ns, "live", "", .{});
     const s = try Session.init(h);
     const marker = h.next_value;
     var whole = false;
@@ -783,6 +923,7 @@ const Cli = struct {
     verbose: bool = false,
     no_faults: bool = false,
     check_determinism: bool = false,
+    viz: ?[]const u8 = null,
 };
 
 fn parse_args(init: std.process.Init) !Cli {
@@ -803,6 +944,8 @@ fn parse_args(init: std.process.Init) !Cli {
             cli.no_faults = true;
         } else if (std.mem.eql(u8, arg, "--check-determinism")) {
             cli.check_determinism = true;
+        } else if (std.mem.eql(u8, arg, "--viz")) {
+            cli.viz = it.next() orelse return error.Usage;
         } else return error.Usage;
     }
     if (cli.members) |n| if (n == 0 or n > members_max) return error.Usage;
@@ -811,7 +954,14 @@ fn parse_args(init: std.process.Init) !Cli {
 
 const Result = struct { failure: ?Harness.Failure, digest: u64, stats_line: [256]u8, stats_len: usize };
 
-fn run(gpa: std.mem.Allocator, seed: u64, cli: *const Cli, print_options: bool) !Result {
+/// `viz_io` (with `cli.viz`) records the run and writes the page there.
+fn run(
+    gpa: std.mem.Allocator,
+    seed: u64,
+    cli: *const Cli,
+    print_options: bool,
+    viz_io: ?std.Io,
+) !Result {
     var simio: sim.SimIo = undefined;
     simio.init(gpa, .{ .seed = seed, .trace_blocks = cli.verbose });
     defer simio.deinit();
@@ -837,6 +987,10 @@ fn run(gpa: std.mem.Allocator, seed: u64, cli: *const Cli, print_options: bool) 
         .members = undefined,
     };
     defer h.leaders.deinit(gpa);
+    var trace: Trace = .{ .gpa = gpa };
+    defer trace.frames.deinit(gpa);
+    defer trace.events.deinit(gpa);
+    if (viz_io != null) h.trace = &trace;
     for (0..options.members) |i| {
         const host = try std.fmt.bufPrint(&names[i][0], "127.0.0.1:{d}", .{port_base + i});
         const dir = try std.fmt.bufPrint(&names[i][1], "/m{d}", .{i});
@@ -856,7 +1010,12 @@ fn run(gpa: std.mem.Allocator, seed: u64, cli: *const Cli, print_options: bool) 
         if (m.up) simio.crash(m.index);
         m.tracking.free_all();
     }
-    return finish(&h);
+    const result = finish(&h);
+    if (viz_io) |io| {
+        try trace.write(io, cli.viz.?, seed, &h, &result);
+        std.debug.print("viz written to {s}\n", .{cli.viz.?});
+    }
+    return result;
 }
 
 /// The harness's loop: faults, then 100 ms of simulated time, until the
@@ -881,6 +1040,7 @@ fn drive(h: *Harness) !void {
             if (h.sim.now_ns > liveness_deadline.?) h.fail(.liveness, "the set did not converge in 300 s after faults stopped", .{});
         }
         h.step(100 * std.time.ns_per_ms);
+        if (h.trace) |t| try t.frame(h);
     }
 }
 
@@ -906,7 +1066,7 @@ fn finish(h: *Harness) Result {
 pub fn main(init: std.process.Init) !void {
     const cli = parse_args(init) catch {
         std.debug.print("usage: vopr-cluster [--seed N] [--ops N] [--members N] [--verbose] " ++
-            "[--no-faults] [--check-determinism]\n", .{});
+            "[--no-faults] [--check-determinism] [--viz FILE.html]\n", .{});
         std.process.exit(@backingInt(Exit.cli));
     };
     log_verbose = cli.verbose;
@@ -915,7 +1075,7 @@ pub fn main(init: std.process.Init) !void {
     const seed = cli.seed orelse std.mem.readInt(u64, &seed_bytes, .little);
     std.debug.print("SEED={d}\n", .{seed});
     const gpa = std.heap.smp_allocator;
-    const result = try run(gpa, seed, &cli, true);
+    const result = try run(gpa, seed, &cli, true, if (cli.viz != null) init.io else null);
     std.debug.print("{s}\n", .{result.stats_line[0..result.stats_len]});
     if (result.failure) |f| {
         dump_log();
@@ -924,7 +1084,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(@backingInt(f.code));
     }
     if (cli.check_determinism) {
-        const again = try run(gpa, seed, &cli, false);
+        const again = try run(gpa, seed, &cli, false, null);
         if (again.digest != result.digest) {
             std.debug.print("FAILED (exit {d}): seed {d} gave digest {x}, then {x}\n", .{
                 @backingInt(Exit.nondeterminism), seed, result.digest, again.digest,

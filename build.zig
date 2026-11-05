@@ -43,35 +43,13 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run multiforadb server");
     run_step.dependOn(&run_cmd.step);
 
-    // The browser front-end. A second root beside src/main.zig, not a variant of
-    // it: std.Io.Threaded compiles networking out on WASI, so a root that
-    // reaches src/server.zig cannot build for this target at all. src/wasm.zig
-    // therefore imports the engine directly and never the server.
-    //
-    // Its own target, so `zig build wasm` needs no -Dtarget and the native
-    // default stays ReleaseFast. Single-threaded because there is nothing to
-    // schedule in a tab and because std.heap.WasmAllocator is defined only for
-    // single-threaded builds. Reactor rather than command exec model: the module
-    // has no main to run, it exports functions and waits to be called.
-    // ReleaseSmall, not ReleaseFast: src/assert.zig is always on regardless
-    // of mode, and outside ReleaseFast the pager also arms its stable-image
-    // check -- which is a no-op under buffer backing, so the better
-    // assertion messages cost nothing here.
-    const wasm = add_wasm(b, .small);
-    const install_wasm = b.addInstallFileWithDir(
-        wasm.getEmittedBin(),
-        .{ .custom = "../web/public" },
-        "multiforadb.wasm",
-    );
-    const wasm_step = b.step("wasm", "Build the WebAssembly module for the browser playground");
-    wasm_step.dependOn(&install_wasm.step);
-
-    // `zig build vopr [-- --seed N ...]`: the deterministic simulator
-    // (tests/sim/README.md). The same module as `wasm`, built ReleaseSafe so an
-    // overflow or out-of-bounds access traps the run instead of corrupting it
-    // quietly, as TigerBeetle requires of its own VOPR.
+    // `zig build sim`: the engine as a wasm32-wasi module (src/wasm.zig), for
+    // tests/sim/vopr.js and tests/wasm. A second root beside src/main.zig, not
+    // a variant of it: std.Io.Threaded compiles networking out on WASI, so a
+    // root that reaches src/server.zig cannot build for this target at all.
+    // `zig build vopr [-- --seed N ...]` runs it (tests/sim/README.md).
     const install_sim_wasm = b.addInstallFileWithDir(
-        add_wasm(b, .safe).getEmittedBin(),
+        add_wasm(b).getEmittedBin(),
         .{ .custom = "sim" },
         "multiforadb.wasm",
     );
@@ -94,6 +72,10 @@ pub fn build(b: *std.Build) void {
             .optimize = .safe,
         }),
     });
+    // `--viz FILE` writes this page with the run's trace inside.
+    vopr_cluster.root_module.addAnonymousImport("viz.html", .{
+        .root_source_file = b.path("tests/sim/viz.html"),
+    });
     const vopr_cluster_install = b.addInstallArtifact(vopr_cluster, .{});
     const vopr_cluster_run = b.addRunArtifact(vopr_cluster);
     vopr_cluster_run.addPassthruArgs();
@@ -102,41 +84,6 @@ pub fn build(b: *std.Build) void {
     vopr_cluster_step.dependOn(&vopr_cluster_install.step);
     vopr_cluster_step.dependOn(&vopr_cluster_run.step);
     sim_step.dependOn(&vopr_cluster_install.step);
-
-    // `zig build tutorial` — build the module, then serve web/ and open it.
-    //
-    // One step rather than a README instruction because the two halves are easy to
-    // get out of order: serving a stale (or absent) multiforadb.wasm fails inside a
-    // worker, where the page has nothing useful to say about it. Depending on the
-    // wasm step makes that unrepresentable.
-    //
-    // The server is Zig (tools/serve.zig) rather than `python3 -m http.server` so
-    // this needs nothing that building the database did not already need. It is
-    // native and Debug: it serves a handful of files over loopback, and the safety
-    // checks are worth more here than the speed.
-    const serve_mod = b.createModule(.{
-        .root_source_file = b.path("tools/serve.zig"),
-        .target = target,
-        .optimize = .debug,
-    });
-    const serve = b.addExecutable(.{ .name = "serve", .root_module = serve_mod });
-
-    const serve_run = b.addRunArtifact(serve);
-    serve_run.addArgs(&.{ "--dir", "web", "--open" });
-    // Extra arguments reach the server, so `zig build tutorial -- --port 9000`
-    // works when 8000 is taken.
-    serve_run.addPassthruArgs();
-    // It listens until Ctrl-C, so it has no meaningful stdio to compare against and
-    // must not be treated as a failed step when the user stops it.
-    serve_run.stdio = .inherit;
-
-    // The edge that makes the ordering real. Depending on both from `tutorial`
-    // would make them siblings, which the runner is free to run concurrently --
-    // so the server could come up before the module it is meant to serve.
-    serve_run.step.dependOn(&install_wasm.step);
-
-    const tutorial_step = b.step("tutorial", "Build the wasm module and serve the browser tutorial");
-    tutorial_step.dependOn(&serve_run.step);
 
     // The C library (PLAN §3's last row). A third root beside src/main.zig and
     // src/wasm.zig, and a root rather than part of src/lib.zig for the reason
@@ -248,15 +195,6 @@ pub fn build(b: *std.Build) void {
     const fmt_step = b.step("fmt", "Format src/, tools/ and build.zig in place");
     fmt_step.dependOn(&b.addFmt(.{ .paths = &fmt_paths }).step);
 
-    // serve.zig's tests join `zig build test` rather than living only under the
-    // tutorial step. `src/lib.zig`'s test block cannot reach them -- it is the
-    // library root and a dev tool does not belong in it -- so they are their own
-    // compilation. What they guard is worth guarding: `resolve` refusing every path
-    // that climbs out of the served directory, and the wasm module keeping the one
-    // content type that makes it loadable.
-    const serve_tests = b.addTest(.{ .root_module = serve_mod });
-    test_help.dependOn(&b.addRunArtifact(serve_tests).step);
-
     // The simulated Io is its own root: the cluster VOPR's foundation, and
     // nothing in src/lib.zig reaches it.
     const sim_io_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -266,8 +204,7 @@ pub fn build(b: *std.Build) void {
     }) });
     test_help.dependOn(&b.addRunArtifact(sim_io_tests).step);
 
-    // The C gate joins `zig build test` for the reason serve.zig's tests did:
-    // a surface nothing runs is a surface that rots, and this one is compiled
+    // The C gate joins `zig build test`: a surface nothing runs is a surface that rots, and this one is compiled
     // against the installed header rather than the Zig source, so it is the
     // only thing that can catch the header drifting from the exports.
     test_help.dependOn(capi_smoke_step);
@@ -370,14 +307,14 @@ fn add_repl_apply_probe(b: *std.Build) void {
     step.dependOn(&b.addInstallArtifact(probe, .{}).step);
 }
 
-/// The wasm module, built from `src/wasm.zig` at the given optimization mode.
-/// One function because two steps build it: `wasm` (ReleaseSmall, shipped to the
-/// browser) and `vopr` (ReleaseSafe, so a safety check traps the simulation).
-fn add_wasm(b: *std.Build, optimize: std.lang.Optimize) *std.Build.Step.Compile {
+/// The wasm module, built from `src/wasm.zig`. ReleaseSafe, so a safety check
+/// traps the simulation instead of corrupting it quietly.
+fn add_wasm(b: *std.Build) *std.Build.Step.Compile {
     const wasm_mod = b.createModule(.{
         .root_source_file = b.path("src/wasm.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
-        .optimize = optimize,
+        .optimize = .safe,
+        // std.heap.WasmAllocator is defined only for single-threaded builds.
         .single_threaded = true,
     });
     const wasm = b.addExecutable(.{
