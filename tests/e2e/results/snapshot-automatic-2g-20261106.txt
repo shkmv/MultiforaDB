@@ -1,0 +1,53 @@
+Default automatic/concurrent snapshot jobs: 2 GiB three-member lifecycle
+Date: 2026-11-06 (UTC 2026-11-05T21:33-22:10); adopted source (binary D)
+
+Command:
+  node tests/e2e/cluster-snapshot-scale.js --size 2g --journal 6g --doc-size 64k \
+    --batch 64 --timeout-ms 3600000 --automatic --binary .zig-cache/ab/d/bin/multiforadb
+`--automatic` leaves the default retention policy on (256 MiB minimum threshold,
+scaled by image size): every member schedules its own jobs, concurrently with the
+others and with the harness's forced rounds. Nothing else heavy ran.
+
+Result: 89 pass / 0 fail; 19 snapshots installed across the members, no deferrals.
+Compared with the same binary's serial run (ab-d-2g-20261105.json):
+
+== auto-d-2g-20261106 complete 89/0 peak_alloc=32.36GB rss=9.76GB
+  first foreground baseline      n=   98 ops/s=9.74 p50=78 p95=122 max=175 phase=10s
+  first snapshots                n=  874 ops/s=3.92 p50=91 p95=583 max=6796 phase=225s
+    builds s [79.3, 71.1, 71.5]
+  post-churn foreground baseline n=   67 ops/s=6.65 p50=121 p95=210 max=389 phase=10s
+  post-churn snapshots           n= 1300 ops/s=2.47 p50=88 p95=1455 max=22914 phase=529s
+    builds s [383.1, 72.3, 69.8]
+  rollback                       n=  929 ops/s=8.79 p50=69 p95=131 max=5672 phase=107s
+  wiped resync                   n= 1271 ops/s=7.19 p50=67 p95=176 max=9304 phase=179s
+  leader fsync>=500ms: 231 sum=269s max=4737 >=2s:21
+  follower fsync>=500ms: 572 sum=636s max=5263 >=2s:42
+  gate holds>=500ms: 47 max=24009
+== ab-d-2g-20261105 complete 89/0 peak_alloc=24.04GB rss=5.81GB
+  first foreground baseline      n=  104 ops/s=10.34 p50=75 p95=103 max=164 phase=10s
+  first snapshots                n=  908 ops/s=3.62 p50=83 p95=991 max=3941 phase=253s
+    builds s [82.4, 81.0, 85.1]
+  post-churn foreground baseline n=  100 ops/s=9.98 p50=78 p95=102 max=164 phase=10s
+  post-churn snapshots           n= 1176 ops/s=3.51 p50=84 p95=742 max=10988 phase=337s
+    builds s [110.6, 112.9, 109.8]
+  rollback                       n= 1280 ops/s=8.82 p50=70 p95=147 max=6208 phase=147s
+  wiped resync                   n= 1943 ops/s=8.18 p50=69 p95=120 max=12347 phase=240s
+  leader fsync>=500ms: 182 sum=173s max=3017 >=2s:4
+  follower fsync>=500ms: 481 sum=429s max=6105 >=2s:11
+  gate holds>=500ms: 22 max=888
+
+Reading, measured rather than accepted:
+  - Peak allocated fixture space rises 24.04 -> 32.36 GB (+35%), RSS 5.81 -> 9.76 GB:
+    concurrent jobs hold their scratch Engines and images at the same time.
+  - One leader checkpoint held the write gate 24,009 ms, 24,008 ms of it the data
+    file's fsync, during churn while other members' automatic builds wrote to the
+    same disk. Write-back before the gate cannot shorten an fsync that waits on
+    other processes' I/O. Post-churn write maximum 22.9 s; p95 1.46 s.
+  - One post-churn forced build took 383 s instead of ~70 s, queued behind an
+    automatic job on the same member (the job lock serializes them).
+  Members on separate disks would not share these stalls; this fixture puts three
+  on one btrfs-on-LUKS NVMe. Bounding builder I/O (scratch write-back, a rate
+  limit, or staggering jobs across members) is open work, not done here.
+
+Report SHA-256:
+a698aaef68e71e38f96ba57ffc99f258d398ec11ccc4cde6beee5fe16ecbaff5  .zig-cache/snapshot-scale/auto-d-2g-20261106.json

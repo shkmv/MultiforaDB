@@ -44,11 +44,17 @@ pub const Descriptor = struct {
 
 pub const Frame = struct { kind: Kind, payload: []const u8 };
 
+/// An image is written in one stream of gigabytes. Synced in steps this size,
+/// it never leaves enough dirty data behind for a journal fsync on the same
+/// file system to wait on (measured: 15 s stalls at 2 GiB without it).
+pub const sync_pace_bytes = 32 * 1024 * 1024;
+
 pub const Writer = struct {
     io: std.Io,
     file: std.Io.File,
     descriptor: Descriptor,
     bytes_max: u64,
+    synced_bytes: u64 = 0,
     hash: Hash = Hash.init(0),
     poisoned: bool = false,
     finished: bool = false,
@@ -101,6 +107,10 @@ pub const Writer = struct {
         self.hash.update(payload);
         self.descriptor.body_bytes += bytes;
         self.descriptor.frames += 1;
+        if (self.descriptor.body_bytes - self.synced_bytes >= sync_pace_bytes) {
+            try self.file.sync(self.io);
+            self.synced_bytes = self.descriptor.body_bytes;
+        }
     }
 
     pub fn finish(self: *Writer) !Descriptor {

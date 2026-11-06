@@ -30,6 +30,20 @@ pub const Capture = struct {
     /// Members emitting durable leases/retirements retain epochs until one of
     /// those decisions. Reset keeps this writer policy across command flushes.
     explicit_retirement: bool = false,
+    /// The retryable command whose operations are being captured. A flush
+    /// journals its completed statements with their operations: a retryable
+    /// statement is one document write, so a flush falls between statements,
+    /// and a leader lost between two flushes must not leave a successor that
+    /// re-executes the first part on a retry. Survives `reset`; `end_write`
+    /// clears it.
+    pending: ?Pending = null,
+
+    pub const Pending = struct {
+        id: session.Id,
+        txn: i64,
+        last_use_ms: i64,
+        fresh: *std.ArrayListUnmanaged(session.Session.Recorded),
+    };
 
     pub fn init(gpa: std.mem.Allocator, sink: Sink) Capture {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa), .sink = sink };
@@ -63,6 +77,10 @@ pub const Capture = struct {
         if (self.kind == .outcome and self.operations.items.len > 0 and
             self.bytes + size > flush_bytes)
         {
+            if (self.pending) |pending| if (pending.fresh.items.len > 0) {
+                try self.record_retry(pending.id, pending.txn, pending.last_use_ms, pending.fresh.items);
+                pending.fresh.clearRetainingCapacity();
+            };
             try self.sink.flush(self.sink.context, self);
             assert(self.empty());
         }
@@ -132,3 +150,51 @@ pub const Capture = struct {
         };
     }
 };
+
+const testing = std.testing;
+
+const FlushLog = struct {
+    histories: u32 = 0,
+    statements: [8]i32 = undefined,
+    count: u32 = 0,
+
+    fn flush(context: *anyopaque, capture: *Capture) anyerror!void {
+        const self: *FlushLog = @ptrCast(@alignCast(context));
+        if (capture.history) |history| {
+            try testing.expectEqual(@as(i64, 7), history.txn_number);
+            self.histories += 1;
+        }
+        for (capture.statements.items) |statement| {
+            self.statements[self.count] = statement.stmt_id;
+            self.count += 1;
+        }
+        capture.reset();
+    }
+};
+
+test "capture flush journals the retryable statements completed before it" {
+    var log: FlushLog = .{};
+    var capture = Capture.init(testing.allocator, .{ .context = &log, .flush = FlushLog.flush });
+    defer capture.deinit();
+    var fresh: std.ArrayListUnmanaged(session.Session.Recorded) = .empty;
+    defer fresh.deinit(testing.allocator);
+    capture.pending = .{ .id = @splat(4), .txn = 7, .last_use_ms = 1, .fresh = &fresh };
+    const image = try testing.allocator.alloc(u8, flush_bytes / 3);
+    defer testing.allocator.free(image);
+    @memset(image, 0);
+    const operation: outcome.Operation = .{
+        .action = .insert,
+        .ns = .{ .db = "d", .coll = "c" },
+        .post_image = image,
+    };
+    for (0..3) |stmt| {
+        try capture.add(operation);
+        try fresh.append(testing.allocator, .{ .stmt_id = @intCast(stmt), .outcome = .{ .n = 1 } });
+    }
+    // The third operation flushed the first two with statements 0 and 1.
+    try testing.expectEqual(@as(u32, 1), log.histories);
+    try testing.expectEqualSlices(i32, &.{ 0, 1 }, log.statements[0..log.count]);
+    try testing.expectEqual(@as(usize, 1), fresh.items.len);
+    try testing.expectEqual(@as(i32, 2), fresh.items[0].stmt_id);
+    try testing.expect(capture.history == null);
+}

@@ -1,0 +1,95 @@
+Snapshot foreground pauses: attribution and A/B, 2 GiB three-member lifecycle
+Date: 2026-11-05/06 (UTC runs 19:17-21:20); HEAD ba119fa plus uncommitted close-out
+
+Workload, identical for all four runs (harness SHA-256 prefix ed684b08b17ce3ed):
+  node tests/e2e/cluster-snapshot-scale.js --size 2g --journal 6g --doc-size 64k \
+    --batch 64 --timeout-ms 3600000 --binary .zig-cache/ab/<v>/bin/multiforadb
+  Three members on one btrfs-on-LUKS NVMe, serial forced jobs, automatic retention
+  off, 24 GiB reserve. Runs were sequential; no compiler or gate overlapped them.
+  Each run passes 89/89. Single runs: maxima in particular are noisy.
+
+Binaries (all carry the new timing lines: gate holds >= 500 ms, journal fsyncs >= 500 ms):
+  A  timing only
+  B  A + Pager.write_back before Engine.checkpoint takes cluster_gate
+  C  A + image writers synced every 32 MiB (repl_snapshot.sync_pace_bytes)
+  D  B + C  (adopted)
+
+Attribution (A): the checkpoint is not the cause. Its longest gate hold is 1.4 s
+while client writes stall 18-24 s. Journal fsyncs are: 225 leader / 506 follower
+fsyncs of >= 500 ms, maxima 15.1 / 8.5 s. The 15.1 s leader fsync coincides with a
+follower streaming its new image at ~100 MB/s with no fsync until the end: one
+member's image export stalls another member's journal on the shared file system.
+Members on separate disks would not share that stall; a member's own image still
+competes with its own journal, which is what C bounds.
+
+== a complete 89/0 peak_alloc=24.18GB rss=6.53GB
+  first foreground baseline      n=  104 ops/s=10.32 p50=74 p95=99 max=204 phase=10s
+  first snapshots                n=  702 ops/s=2.96 p50=78 p95=1168 max=22951 phase=240s
+    builds s [73.1, 74.0, 88.7]
+  post-churn foreground baseline n=  101 ops/s=10.07 p50=74 p95=112 max=175 phase=10s
+  post-churn snapshots           n= 1012 ops/s=2.90 p50=83 p95=1219 max=23615 phase=351s
+    builds s [115.2, 105.9, 126.3]
+  rollback                       n=  663 ops/s=7.50 p50=70 p95=127 max=5262 phase=90s
+  wiped resync                   n= 1521 ops/s=7.42 p50=69 p95=106 max=18093 phase=207s
+  leader fsync>=500ms: 225 sum=245s max=15140 >=2s:9
+  follower fsync>=500ms: 506 sum=525s max=8453 >=2s:27
+  gate holds>=500ms: 179 max=1414
+== b complete 89/0 peak_alloc=23.95GB rss=6.16GB
+  first foreground baseline      n=   93 ops/s=9.24 p50=72 p95=129 max=759 phase=10s
+  first snapshots                n=  691 ops/s=2.69 p50=84 p95=1244 max=18247 phase=259s
+    builds s [84.8, 88.1, 82.3]
+  post-churn foreground baseline n=   97 ops/s=9.57 p50=75 p95=102 max=806 phase=10s
+  post-churn snapshots           n=  968 ops/s=2.91 p50=81 p95=1198 max=24296 phase=335s
+    builds s [119.6, 108.7, 103.1]
+  rollback                       n=  677 ops/s=8.39 p50=67 p95=110 max=4327 phase=85s
+  wiped resync                   n= 1232 ops/s=6.70 p50=69 p95=115 max=17344 phase=186s
+  leader fsync>=500ms: 220 sum=244s max=8440 >=2s:9
+  follower fsync>=500ms: 502 sum=510s max=7840 >=2s:26
+  gate holds>=500ms: 31 max=967
+== c complete 89/0 peak_alloc=24.10GB rss=6.61GB
+  first foreground baseline      n=   91 ops/s=9.10 p50=78 p95=127 max=789 phase=10s
+  first snapshots                n=  882 ops/s=3.50 p50=88 p95=1009 max=3275 phase=254s
+    builds s [81.9, 85.1, 83.2]
+  post-churn foreground baseline n=   95 ops/s=9.50 p50=81 p95=106 max=358 phase=10s
+  post-churn snapshots           n= 1213 ops/s=3.46 p50=87 p95=864 max=15624 phase=353s
+    builds s [119.4, 112.8, 116.9]
+  rollback                       n=  740 ops/s=7.91 p50=72 p95=129 max=10592 phase=95s
+  wiped resync                   n= 1856 ops/s=7.66 p50=70 p95=150 max=5088 phase=245s
+  leader fsync>=500ms: 183 sum=180s max=2741 >=2s:6
+  follower fsync>=500ms: 471 sum=417s max=5631 >=2s:11
+  gate holds>=500ms: 156 max=1573
+== d complete 89/0 peak_alloc=24.04GB rss=5.81GB
+  first foreground baseline      n=  104 ops/s=10.34 p50=75 p95=103 max=164 phase=10s
+  first snapshots                n=  908 ops/s=3.62 p50=83 p95=991 max=3941 phase=253s
+    builds s [82.4, 81.0, 85.1]
+  post-churn foreground baseline n=  100 ops/s=9.98 p50=78 p95=102 max=164 phase=10s
+  post-churn snapshots           n= 1176 ops/s=3.51 p50=84 p95=742 max=10988 phase=337s
+    builds s [110.6, 112.9, 109.8]
+  rollback                       n= 1280 ops/s=8.82 p50=70 p95=147 max=6208 phase=147s
+  wiped resync                   n= 1943 ops/s=8.18 p50=69 p95=120 max=12347 phase=240s
+  leader fsync>=500ms: 182 sum=173s max=3017 >=2s:4
+  follower fsync>=500ms: 481 sum=429s max=6105 >=2s:11
+  gate holds>=500ms: 22 max=888
+
+
+Reading: C removes the largest stalls (first-round max 22.9 -> 3.3 s, worst leader
+fsync 15.1 -> 2.7 s, snapshot-phase throughput 2.9 -> 3.5 ops/s); build times are
+unchanged. B alone does not move write latency but cuts >= 500 ms gate holds
+179 -> 31; on top of C, 156 -> 22 (max 888 ms). D is adopted.
+
+Still open: ~1 s follower fsyncs persist throughout builds, and post-churn/resync
+maxima of 11-12 s remain. The remaining large stall in C coincides with the leader's
+own builder reconstructing its scratch Engine (mmap writes, written back by the
+kernel, unpaced). Pacing or avoiding that write-back is the next lever. This is not
+an acceptable-cost claim, and it is single-disk evidence.
+
+Reports and hashes:
+d53a809e504aa2459f71dc941a982cc902b3340c3aa7cdc3a5569a802788d7c8  .zig-cache/snapshot-scale/ab-a-2g-20261105.json
+a0eab77a78a492f747a80d926cd26daa7ce1e178925c1d8bf9a6dd4a35d9408c  .zig-cache/ab/a/bin/multiforadb
+0bd08b5403894d5d2b731ceef58298854b92c558ccf8a6836a86da0f040fa69b  .zig-cache/snapshot-scale/ab-b-2g-20261105.json
+1baea2b6d711f4f96450d9ceb1bef363f68bb52f75a9dc5d3f481e19ffe61bf9  .zig-cache/ab/b/bin/multiforadb
+d4273b76551ed5bef4fea6c04399e6e0f025e02b19fff8069c4ab2ee9a0c3c5f  .zig-cache/snapshot-scale/ab-c-2g-20261105.json
+63681ef6641eeefadc4e26e30e6a65ee66a346ea9559f70d2ae3d44d3ab9f252  .zig-cache/ab/c/bin/multiforadb
+bd0c60cd743690f31471c4919a8d6f7a0144ae61b1080bea5f3c69e46b625edd  .zig-cache/snapshot-scale/ab-d-2g-20261105.json
+c5ef7ee0cd8b793aeb201edd2be3bfc6d9ebe82948462a37780ab72fe31e0554  .zig-cache/ab/d/bin/multiforadb
+Member logs: <report>.logs/member-*.log (now kept on success too).

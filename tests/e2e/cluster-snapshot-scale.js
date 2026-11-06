@@ -11,7 +11,10 @@ if (process.argv.includes('--help')) {
   console.log('node tests/e2e/cluster-snapshot-scale.js [--size 20g] [--doc-size 64k] ' +
     '[--batch 64] [--members 3] [--journal 48g] [--churn-rounds 2] [--port 29900] ' +
     '[--timeout-ms 1200000] [--reserve 24g] [--binary PATH] [--report PATH] [--keep]\n' +
-    'Opt-in disk workload; three members by default. Snapshot jobs are forced serially.\n' +
+    '[--automatic]  keep the default retention policy on: automatic jobs run on every\n' +
+    '               member, concurrently with each other and with the forced rounds.\n' +
+    'Opt-in disk workload; three members by default. Snapshot jobs are forced serially\n' +
+    '(plus the automatic ones under --automatic).\n' +
     'A one-member run explicitly omits rollback/resync and does not close those gates.');
   process.exit(0);
 }
@@ -28,10 +31,10 @@ function size(value) {
 function options() {
   const opt = { size: '20g', 'doc-size': '64k', batch: '64', members: '3',
     journal: '48g', 'churn-rounds': '2', port: '29900', 'timeout-ms': '1200000',
-    reserve: '24g', keep: false };
+    reserve: '24g', keep: false, automatic: false };
   for (let i = 2; i < process.argv.length; i++) {
     const name = process.argv[i].replace(/^--/, '');
-    if (name === 'keep') { opt.keep = true; continue; }
+    if (name === 'keep' || name === 'automatic') { opt[name] = true; continue; }
     if (!(name in opt) && !['binary', 'report'].includes(name)) {
       throw new Error('unknown option ' + name);
     }
@@ -118,7 +121,8 @@ class ScaleCluster extends Cluster {
 
 const cl = new ScaleCluster({ size: opt.members, basePort: opt.port,
   extraArgs: ['--enable-test-commands', '--ttl-sweep-secs', '0',
-    '--repl-journal-max', String(opt.journal), '--repl-snapshot-threshold', '0'] });
+    '--repl-journal-max', String(opt.journal),
+    ...(opt.automatic ? [] : ['--repl-snapshot-threshold', '0'])] });
 const report_path = path.resolve(opt.report || path.join(disk_root, `report-${Date.now()}.json`));
 const report = { date: new Date().toISOString(), options: opt, fixture: cl.dir,
   runtime: { node: process.version, mongodb: require('mongodb/package.json').version,
@@ -138,6 +142,7 @@ const report = { date: new Date().toISOString(), options: opt, fixture: cl.dir,
   phases: [], samples: [], peakMembers: [], peakTotal: {}, failure: null };
 const rows = Math.ceil(opt.size / BSON.calculateObjectSize(document(0, 0)));
 let phase_name = 'opening';
+let sample_count = 0;
 let sampler, sample_error, last_progress = 0;
 let client, fixture, history_lease;
 let current_revision = 0;
@@ -196,8 +201,13 @@ function sample() {
   if (free < opt.reserve) throw new Error(`free-space guard: ${free} < ${opt.reserve}`);
   if (history_lease) history_lease.check();
   const entry = { at: Date.now(), phase: phase_name, free, members, total };
-  if (report.samples.length >= 20000) throw new Error('sample inventory bound');
-  report.samples.push(entry);
+  // A 20 GiB lifecycle outlives 20,000 one-second samples: halve the kept series
+  // and its rate instead of failing. Peaks above are taken from every sample.
+  if (report.samples.length >= 20000) {
+    report.samples = report.samples.filter((_, i) => i % 2 === 0);
+    report.sampleStride = (report.sampleStride || 1) * 2;
+  }
+  if (++sample_count % (report.sampleStride || 1) === 0) report.samples.push(entry);
   if (Date.now() - last_progress >= 10000) {
     console.log(JSON.stringify({ phase: phase_name, allocated: total.allocated,
       rss: total.rss, free, bases: members.map((m) => m.base) }));
@@ -650,11 +660,10 @@ async function main() {
       history_lease.stopper.abort();
       if (history_lease.work) await history_lease.work.catch(() => {});
     }
-    if (gate.fail) {
-      abort_run(new Error('scale assertions failed'));
-      await Promise.all(cl.procs.map((_, i) => cl.kill(i)));
-      await preserve_failure_logs();
-    }
+    if (gate.fail) abort_run(new Error('scale assertions failed'));
+    // Kept on success too: the members' own timing lines are part of the evidence.
+    await Promise.all(cl.procs.map((_, i) => cl.kill(i)));
+    await preserve_failure_logs();
     await cl.close();
     report.pass = gate.pass;
     report.fail = gate.fail;

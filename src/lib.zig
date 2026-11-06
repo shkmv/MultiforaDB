@@ -86,6 +86,7 @@ test {
     _ = @import("repl_ledger.zig");
     _ = @import("materialization_test.zig");
     _ = @import("repl_recovery_test.zig");
+    _ = @import("repl_snapshot_history_probe.zig");
     _ = @import("repl_redo_test.zig");
     _ = @import("repl_apply_test.zig");
     _ = @import("repl_meta.zig");

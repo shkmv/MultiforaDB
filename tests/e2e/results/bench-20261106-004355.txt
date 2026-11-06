@@ -1,0 +1,36 @@
+# multiforadb vs MongoDB benchmark
+# date: 2026-11-05T21:50:12Z  git: ada38ee+dirty
+# args: size=1g doc-size=16k wc=j clients=1 4 8 16 32 per-client=2000
+# reproduce: bash tests/e2e/bench-run.sh 1g 16k "1 4 8 16 32"
+
+[main]  (median of 3 runs; ±n% is the multiforadb spread across them)
+insertOne (sequential) ×200	9.7 ms	8.0 ms	±38%
+bulk insert throughput	502.9 MB/s	481.3 MB/s	±12%
+docs loaded	65,536	65,536
+createIndex({k: 1})	53.9 ms	105.6 ms	±3%
+countDocuments({})	3.2 ms	10.5 ms	±6%
+findOne({_id: <ObjectId>})	0.60 ms	0.78 ms	±20%
+findOne({k: 500}) (indexed)	0.34 ms	1.0 ms	±27%
+find({p: {$gte,$lt}}).count() (scan)	8.7 ms	15.4 ms	±56%
+find({}).sort({_id:-1}).limit(20)	1.9 ms	1.6 ms	±11%
+find({}, {proj}).limit(1000)	4.4 ms	3.8 ms	±32%
+aggregate $group by k	8.0 ms	17.0 ms	±40%
+updateOne({_id}) ×50	9.0 ms	7.4 ms	±26%
+updateMany({k: 7}, {$inc})	9.1 ms	8.8 ms	±15%
+deleteOne({_id}) + insertOne	18.3 ms	14.9 ms	±29%
+node client RSS	165 MB	173 MB	±43%
+
+[concurrency]
+clients	1	103	92	1.1x
+clients	4	232	221	1.0x
+clients	8	445	444	1.0x
+clients	16	839	803	1.0x
+clients	32	1740	1630	1.1x
+
+[meta]
+mfdb_rss_mb	48
+md_rss_mb	1278
+mfdb_reopen	0.3s
+md_reopen	1.8s
+mfdb_disk_mb	11MB
+md_disk_mb	265MB

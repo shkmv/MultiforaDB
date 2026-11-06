@@ -968,3 +968,98 @@ attributing the measured pauses or changing that ordering. Simply dropping the
 gate would allow partial capture/apply into a checkpoint; a concurrent design
 needs an explicit COW freeze and retirement-generation protocol. Neither that
 protocol nor persistent committed-root pins is implemented by batch packing.
+
+
+## History safety closed — 2026-11-05
+
+Three paths could leave a successful retryable write without its statements in
+canonical history. Two of them ran in production code; the third only on
+pre-release journals.
+
+**A command flushed in several entries.** `Capture.add` journals an outcome before
+it outgrows half a frame, but the command's statements were recorded only at its
+end. A leader lost between two entries left a successor holding the first entries'
+documents and no statements, so the driver's automatic retry ran them again:
+`tests/e2e/cluster-retry-flush.js` reproduced it as E11000 on the first document
+of an ordered `insertMany`, which then stopped the batch (9 of 33 documents).
+`Capture.pending` now carries the command's completed statements into every
+flush. A retryable statement is one document write (`multi` and `limit: 0` are
+refused under a `txnNumber`), so a flush always falls between statements, and the
+successor answers the journaled ones exactly and runs the rest. The test-only
+`mfReplPauseFlush` holds the command after an entry is durable and replicated.
+
+**A capture that cannot record the statements.** `log_fresh_session` used to warn
+and journal the operations without their statements. In cluster mode the write is
+now journaled not at all: the capture is reset, the member rolls back to its
+journal and the client receives retryable 11602. `mfRetryCaptureFail` injects the
+failure; a successor then answers the retried write from history instead of E11000.
+Standalone behaviour is unchanged (its session record follows the writes in the
+same fsync, `storage.Log.append_session`).
+
+**Version-one history at capacity.** v1 outcomes carry no durable retirement, and
+the v1 member reaped idle rows by their recorded use, live and on its own restart.
+Reconstruction now does the same, and only when it must: a v1 history needing a
+new row at capacity takes the oldest row idle as of that entry's recorded time
+(`Table.legacy_victim`), at publication for the prepared path so a discarded
+preparation changes nothing. With no idle row it still refuses, which a valid v1
+history cannot reach: its member admitted the new ID only after reaping a row
+that was idle by a later use than the one recorded. Retained (v2) epochs are never
+reaped this way. The residual is v1's own: a session refreshed only by unjournaled
+cached retries can be reaped, exactly as a v1 member's restart did. No released
+build wrote v1 outcomes (v0.1.0-beta.1 predates P4), so this is a pre-release
+migration path, not a compatibility promise. The former RED probe is in the unit
+suite.
+
+**The 217 boundary, settled.** After these three, no migration path discards a
+statement it could have kept: images carry rows whole, flushes carry their
+statements, and a capture failure journals nothing. The one incomplete history
+left is the legacy torn-commit statement, which keeps 5637601 through image
+export/import (`repl_snapshot_engine_test.zig`). A distinct 217 would need a path
+that loses history, and none remains.
+
+## Foreground pauses, automatic jobs and representation — 2026-11-06
+
+**Where the pauses come from.** Gate-hold and journal-fsync timing lines (≥500 ms,
+`db.log_gate_hold`, `log_slow_sync`) attribute the multi-second write pauses of the
+2 GiB lifecycle. The checkpoint is not the cause: its longest gate hold was 1.4 s
+while writes stalled 18-24 s. Journal fsyncs were: up to 15.1 s on the leader,
+coinciding with another member streaming its image unsynced at ~100 MB/s to the
+same file system. Two changes were measured A/B on one harness
+(`tests/e2e/results/snapshot-pauses-ab-20261106.txt`) and both are adopted:
+
+- image writers (`repl_snapshot.Writer.append`, `append_chunk`) fsync every
+  `sync_pace_bytes` (32 MiB), so dirty image data never piles up behind a journal
+  fsync: first-round write maximum 22.9 -> 3.3 s, worst leader fsync 15.1 -> 2.7 s;
+- `Engine.checkpoint` writes the dirty mapping back (`Pager.write_back`, msync
+  without the fsync) before it takes `cluster_gate`, so the gate covers only the
+  residue: gate holds ≥500 ms 156 -> 22, maximum 888 ms.
+
+What remains: ~1 s follower fsyncs during builds, and 11-12 s post-churn/resync
+maxima that coincide with the builder's scratch Engine, whose mmap write-back is
+unpaced. That is the next lever; this is single-disk evidence (three members share
+one btrfs-on-LUKS NVMe), not an acceptable-cost claim.
+
+**Default automatic jobs.** With the default retention policy, every member
+schedules its own jobs concurrently (`--automatic`,
+`tests/e2e/results/snapshot-automatic-2g-20261106.txt`): 89/89, 19 installs, but
+peak allocated space +35% (24.04 -> 32.36 GB) and RSS 5.81 -> 9.76 GB, because
+concurrent jobs hold their scratch Engines and images together. One leader checkpoint held the gate 24 s, all of it a
+data-file fsync waiting on other members' builds. A forced build queued behind an
+automatic one took 383 s. Bounding concurrent builder I/O (paced scratch
+write-back, a rate limit, or staggering jobs across members) is open.
+
+**Representation.** A pinned committed COW root was compared with the immutable
+image on the same run, the pin's cost derived from the Engine's reuse counters
+(`tests/e2e/results/snapshot-representation-20261106.txt`): a pin would withhold
+the ~2.03 GB the pager reused during churn, about the image's 2.15 GB. Steady
+space is one copy of the live data either way. The pin would remove build time and
+image/scratch I/O. But a leader cannot take one, because its memory holds captured
+writes that are not yet committed. A wiped member still needs an exporter. And it
+is new pager machinery under ground rule 6. **The immutable image stays.** Revisit
+the pin if scratch reconstruction becomes the dominant operating cost.
+
+**At 20 GiB the lifecycle completes** (`tests/e2e/results/snapshot-scale-20g-20261106.txt`):
+89/89 in 7.3 h, peak 238.6 GB across three members with 133.5 GB free over the
+reserve (the 2026-10-31 run breached it at 355.7 GB), write maxima 5.7-8.7 s
+during builds, every one a journal fsync on the shared disk. The costs above stay
+open as operating-cost work; none is a correctness gap.

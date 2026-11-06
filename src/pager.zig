@@ -1142,6 +1142,19 @@ pub const Pager = struct {
         }
     }
 
+    /// Write dirty pages back without publishing anything, so the `publish`
+    /// that follows under the caller's locks has little left to flush. Safe at
+    /// any moment: an early write-back orders nothing, and the reservation keeps
+    /// every page below the tail mapped while the file grows.
+    pub fn write_back(self: *Pager) !void {
+        const end = blk: {
+            self.alloc_lock.lockUncancelable(self.io);
+            defer self.alloc_lock.unlock(self.io);
+            break :blk self.allocated_bytes();
+        };
+        try self.flush_range(0, @intCast(end));
+    }
+
     /// Flush every allocated page and the inode. Only the checkpoint calls
     /// this: between checkpoints dirty pages may sit in the page cache
     /// indefinitely, because recovery is `image + replay(seq > watermark)` and

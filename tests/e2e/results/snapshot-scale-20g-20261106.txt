@@ -1,0 +1,66 @@
+Snapshot lifecycle at 20 GiB: three members, completed
+Date: 2026-11-06 (UTC 05:08:59 - 12:26:33); adopted close-out source (binary D)
+
+Command:
+  node tests/e2e/cluster-snapshot-scale.js --size 20g --journal 48g --doc-size 64k \
+    --batch 64 --timeout-ms 3600000 --binary .zig-cache/ab/d/bin/multiforadb \
+    --report .zig-cache/snapshot-scale/20g-d2-20261106.json
+Three members on one btrfs-on-LUKS NVMe, serial forced jobs, automatic retention
+off, 24 GiB reserve, two 50% churn rounds. Nothing else heavy ran.
+
+Result: 89 pass / 0 fail, runStatus complete, failure null. Every phase ran:
+load, both snapshot rounds, churn, restart, losing-branch rollback, wiped resync
+(the receiver installs the leader's image at index 41916, then is promoted and
+answers retained history exactly), authenticated restart and role enforcement.
+
+== 20g-d2-20261106 complete 89/0 peak_alloc=238.58GB rss=13.08GB
+  first foreground baseline      n=   94 ops/s=9.36 p50=81 p95=126 max=278 phase=10s
+  first snapshots                n= 7763 ops/s=2.45 p50=134 p95=1475 max=5737 phase=3173s
+    builds s [1064.9, 986.6, 1106.8]
+  post-churn foreground baseline n=   77 ops/s=7.62 p50=89 p95=139 max=736 phase=10s
+  post-churn snapshots           n=13263 ops/s=2.34 p50=124 p95=1582 max=8170 phase=5673s
+    builds s [1738.3, 1932.1, 1982.4]
+  rollback                       n=13285 ops/s=5.43 p50=68 p95=570 max=8727 phase=2557s
+  wiped resync                   n=23406 ops/s=7.27 p50=70 p95=222 max=5795 phase=3318s
+  leader fsync>=500ms: 3536 sum=3432s max=3498 >=2s:30
+  follower fsync>=500ms: 8849 sum=8212s max=4267 >=2s:43
+  gate holds>=500ms: 659 max=2857
+
+Phase times (s): load 4,791 (21.47 GB BSON, 327,431 rows); first snapshots 3,173;
+churn 5,636 (327,430 replacements); post-churn snapshots 5,673; restart 244 (open
+133 s); rollback 2,557 (Engine rebuild 10:38:27 -> 10:55:23); wiped resync 3,318;
+authentication restart 720.
+
+Space: peak allocated across the three members 238.58 GB (~79.5 GB a member for
+21.5 GB live), 21.56 GB of it unlinked images still held open; minimum free
+133.5 GB against the 25.8 GB reserve. The older 20 GiB run (2026-10-31,
+snapshot-scale-20g-progress-20261031.txt) breached the reserve at 355.7 GB and
+never reached rollback; private reuse, packing and the read-only builder prefix
+are what moved it. Peak space is still ~3.7x live per member: native data file,
+image, scratch Engine and retained journal coexist during a build.
+
+Foreground: write p50 stays 68-134 ms throughout. Maxima 5.7-8.7 s and p95 ~1.5 s
+during builds are journal fsyncs on the shared disk (leader 3,536 fsyncs >= 500 ms,
+max 3.5 s; follower 8,849, max 4.3 s). Write-gate holds >= 500 ms: 659, max 2.9 s.
+This is the measured cost, not an acceptance of it; see snapshot-pauses-ab-20261106.txt
+for the remaining levers (scratch write-back pacing, separate disks).
+
+Load throughput: 4 MiB majority batches take p50 ~0.5 s here and at 2 GiB on both
+HEAD (ab-a) and this binary (ab-d), and on the 2026-10-31 baseline binaries
+(snapshot-load-liveness-20261031.txt); it is journal-fsync bound and predates this
+work. The 2026-10-31 20 GiB run loaded in 1,102 s on an older zig-out binary
+(6b5e8ee6, 2 GiB load 59 s); why that binary was faster is not established.
+
+First attempt, same binary (20g-d-20261106.json, SHA-256
+0a80150c84da99b71cac8533af4156b469dd49898b28cd0bcccc81ef4554b343): 45/1. Every
+phase through restart passed; the harness's own 20,000-sample inventory bound
+(one sample a second) fired during rollback. The harness now halves the kept
+series and its rate instead (report.sampleStride; peaks still come from every
+sample). This run ended at stride 2, 13,114 samples.
+
+Hashes:
+aed8aebc4c066751c47e56fa0aaa1bc787985d5e5f6c7ec54a953c75a68e302b  report
+c5ef7ee0cd8b793aeb201edd2be3bfc6d9ebe82948462a37780ab72fe31e0554  binary
+7b40a22fbfa91b6b3d9003d2a9dab093c175fa4aa39a100288fd2074f599a55e  harness (differs
+  from the 2 GiB A/B runs by help text and the sample thinning only)
+Member logs: .zig-cache/snapshot-scale/20g-d2-20261106.json.logs/member-*.log

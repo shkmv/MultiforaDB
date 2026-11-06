@@ -233,6 +233,12 @@ fixtures; otherwise they are removed on exit. Reports survive fixture cleanup.
 `--help` lists batch/document sizes, members, port, timeouts, reserve, report and
 binary options. A one-member run explicitly omits rollback/resync and cannot
 close those multi-member gates. Default ports are 29900..29902.
+`--automatic` keeps the default retention policy on, so automatic jobs run on
+every member concurrently with each other and with the forced rounds (the
+default/concurrent peak measurement). Member logs are copied beside the report
+(`<report>.logs/`) on success as well as failure: their `held the write gate`
+and `journal fsync took` lines attribute foreground pauses
+(`results/snapshot-pauses-ab-20261106.txt`).
 
 Inspect an existing job without starting another one:
 
@@ -248,14 +254,17 @@ evidence that the process died. Preserve the original job and its binary while
 it may restart members. Concurrent compilers/other workloads must be disclosed
 when interpreting foreground and snapshot timings.
 
-Long-lived session history also has an open diagnostic, separate from the normal
-unit suite: `zig test src/repl_snapshot_history_probe.zig -O ReleaseSafe
---test-filter 'default session capacity'`. It currently fails at runtime with
-`TooManySessions` after the live table accepts 4,097 different identities over
-simulated idle-timeout intervals. See the snapshot design review and
-`results/snapshot-history-progress-20261031.txt`; this RED must close before the
-full snapshot objective can be accepted. Long runs must also account for the
+Long-lived version-one session history is part of the normal unit suite
+(`src/repl_snapshot_history_probe.zig`, imported by `lib.zig`): 4,097 identities
+over simulated idle intervals recover at capacity 4,096. It was a RED diagnostic
+until 2026-11-05; v1 history now reaps its oldest recorded-idle row at capacity,
+as the v1 member's own sweep and restart did. Long runs must also account for the
 advertised idle timeout when judging fixed retry/transaction seed expectations.
+
+`cluster-retry-flush.js` is the gate for a retryable command journaled in several
+entries: the leader is killed between two of them (`mfReplPauseFlush`) and the
+driver's retry on the successor must answer the journaled statements rather than
+run them again. Before 2026-11-05 it answered E11000 and stopped the batch.
 
 The new durable-epoch producer has a separate positive lifetime gate:
 

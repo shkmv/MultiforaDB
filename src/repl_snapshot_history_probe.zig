@@ -1,7 +1,7 @@
-//! Diagnostic regression probes for long-lived retained session history.
-//! Not imported by lib.zig while the documented recovery failures remain open.
-//! Run with --test-filter "session expiry probe"; current failures are intentional
-//! reproductions, not accepted implementation behavior or a passing product gate.
+//! Long-lived retained session history through private reconstruction. These
+//! were the open diagnostics until version-one history learned to reap its
+//! oldest recorded-idle row at capacity (`session.Table.legacy_victim`); they
+//! are part of the unit gate now.
 const std = @import("std");
 const db = @import("db.zig");
 const fixture = @import("repl_recovery_fixture.zig");
@@ -118,7 +118,7 @@ test "session expiry probe: expired session history does not exhaust private rec
     }
 }
 
-test "session expiry probe: default session capacity accepts lifetime reuse but cannot recover it" {
+test "session expiry probe: default session capacity accepts and recovers lifetime reuse" {
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = try Fixture.init(threaded.io());

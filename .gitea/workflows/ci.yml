@@ -130,6 +130,7 @@ jobs:
           node tests/e2e/cluster.js
           node tests/e2e/cluster-heartbeat.js
           node tests/e2e/cluster-snapshot.js
+          node tests/e2e/cluster-retry-flush.js
           node tests/e2e/cluster-snapshot-transfer.js
           node tests/e2e/cluster-snapshot-retention.js
           node tests/e2e/cluster-checkpoint.js

@@ -159,6 +159,9 @@ pub const Generation = struct {
         }
         errdefer self.phase = .failed;
         try file.writePositionalAll(self.io, bytes, offset);
+        // Paced like the writer's; `prepare` still syncs the whole file.
+        if ((self.received_bytes + bytes.len) / archive.sync_pace_bytes !=
+            self.received_bytes / archive.sync_pace_bytes) try file.sync(self.io);
         self.received_bytes += bytes.len;
         return self.received_bytes;
     }

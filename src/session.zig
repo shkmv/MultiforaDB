@@ -1110,6 +1110,9 @@ pub const Table = struct {
     ) !void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        if (epoch == .legacy and !self.map.contains(id)) {
+            if (self.legacy_victim(last_use_ms)) |victim| self.remove(victim);
+        }
         const s = if (epoch == .retained)
             self.map.get(id) orelse try self.entry(id, txn, last_use_ms)
         else
@@ -1244,6 +1247,8 @@ pub const Table = struct {
     pub const Prepared = struct {
         row: *Session,
         previous: ?*Session,
+        /// A legacy row reaped at publication to make room; see `legacy_victim`.
+        evict: ?*Session = null,
         published: bool = false,
 
         pub fn deinit(self: *Prepared, gpa: std.mem.Allocator) void {
@@ -1276,10 +1281,18 @@ pub const Table = struct {
                 }
                 if (txn == row.txn_number) try validate_repeated(row, statements);
             }
-        } else if (self.map.count() >= self.capacity) return error.TooManySessions;
+        }
+        const evict = if (previous == null and epoch == .legacy)
+            self.legacy_victim(last_use_ms)
+        else
+            null;
+        if (previous == null and evict == null and self.map.count() >= self.capacity) {
+            return error.TooManySessions;
+        }
         try self.map.ensureUnusedCapacity(self.gpa, @intFromBool(previous == null));
         const budget = self.budget_bytes - self.used_bytes +
-            (if (previous) |row| row.charged else @as(u64, 0));
+            (if (previous) |row| row.charged else @as(u64, 0)) +
+            (if (evict) |row| row.charged else @as(u64, 0));
         var staging = Table.init(self.gpa, 1, budget);
         defer staging.deinit();
         staging.idle_timeout_ms = 0;
@@ -1297,7 +1310,7 @@ pub const Table = struct {
         }
         staging.map.clearRetainingCapacity();
         staging.used_bytes = 0;
-        return .{ .row = row, .previous = previous };
+        return .{ .row = row, .previous = previous, .evict = evict };
     }
 
     fn copy_row(self: *Table, source: *const Session) !void {
@@ -1326,6 +1339,7 @@ pub const Table = struct {
             replace_prepared(old, prepared.row);
             return;
         }
+        if (prepared.evict) |victim| self.remove(victim);
         self.map.putAssumeCapacity(prepared.row.id, prepared.row);
         self.used_bytes += prepared.row.charged;
         assert(self.used_bytes <= self.budget_bytes);
@@ -1402,6 +1416,28 @@ pub const Table = struct {
         s.* = .{ .id = id, .txn_number = txn, .last_use_ms = now_ms };
         try self.map.put(self.gpa, id, s);
         return s;
+    }
+
+    /// Room for a new ID of version-one history, which has no durable
+    /// retirement: a v1 member reaped rows by their recorded use, and its own
+    /// restart could only do the same. Only at capacity, the oldest row already
+    /// idle as of the incoming entry's time; null when there is room or none.
+    /// Every row is v1-origin then, because v1 entries never follow v2 ones.
+    fn legacy_victim(self: *const Table, now_ms: i64) ?*Session {
+        if (self.map.count() < self.capacity) return null;
+        var oldest: ?*Session = null;
+        for (self.map.values()) |s| {
+            if (s.txn_state == .open or !self.expired(s, now_ms)) continue;
+            if (oldest == null or s.last_use_ms < oldest.?.last_use_ms) oldest = s;
+        }
+        return oldest;
+    }
+
+    /// Caller holds the mutex.
+    fn remove(self: *Table, s: *Session) void {
+        const id = s.id;
+        self.destroy(s);
+        assert(self.map.swapRemove(id));
     }
 
     /// Caller holds the mutex.
@@ -1956,4 +1992,37 @@ test "a transaction write with an _id past 64 KiB reads back whole" {
     try testing.expectEqual(@as(u64, 7), reads.next().?.hash);
     try testing.expectEqual(@as(u64, 8), reads.next().?.hash);
     try testing.expect(reads.next() == null);
+}
+
+test "legacy history at capacity reaps the oldest idle row, at publication only" {
+    var tt = TestTable.init(2, default_budget_bytes);
+    defer tt.deinit();
+    const idle = tt.table.idle_timeout_ms;
+    const one = &[_]Session.Recorded{.{ .stmt_id = 0, .outcome = .{ .n = 1 } }};
+    try tt.table.restore_replicated(tt.io(), sid(1), 0, 0, one, "", .legacy);
+    try tt.table.restore_replicated(tt.io(), sid(2), 0, 5, one, "", .legacy);
+    try tt.table.mutex.lock(tt.io());
+    defer tt.table.mutex.unlock(tt.io());
+    {
+        // sid(1) is idle as of the new entry; a discarded preparation keeps it.
+        var prepared = try tt.table.prepare_restore(tt.io(), sid(3), 0, idle, one, "", .legacy);
+        defer prepared.deinit(testing.allocator);
+        try testing.expectEqual(tt.table.map.get(sid(1)).?, prepared.evict.?);
+    }
+    try testing.expect(tt.table.map.contains(sid(1)));
+    var prepared = try tt.table.prepare_restore(tt.io(), sid(3), 0, idle, one, "", .legacy);
+    defer prepared.deinit(testing.allocator);
+    tt.table.publish_prepared(&prepared);
+    try testing.expect(!tt.table.map.contains(sid(1)));
+    try testing.expect(tt.table.map.contains(sid(2)) and tt.table.map.contains(sid(3)));
+    // Nothing idle as of this entry: still refused, never an unexpired reply.
+    try testing.expectError(
+        error.TooManySessions,
+        tt.table.prepare_restore(tt.io(), sid(4), 0, idle + 1, one, "", .legacy),
+    );
+    // Retained epochs are never reaped by recorded time.
+    try testing.expectError(
+        error.TooManySessions,
+        tt.table.prepare_restore(tt.io(), sid(4), 0, idle * 9, one, "", .retained),
+    );
 }

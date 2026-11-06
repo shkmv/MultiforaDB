@@ -989,16 +989,16 @@ therefore remains open even though P4's original replication scope is complete.
 | Committed-prefix builder | Implemented; protected read-only prefix, disposable reconstruction with an 80-byte non-reopenable marker and no native redo; same-fixture A/B retains image checksum/sequence; current Fast/Safe and live/crash gates pass | Scratch data and whole-member space/cost at scale; committed-COW/image representation comparison |
 | Private page reuse | Implemented only for disposable restoring/header-only Engines between whole entries, with no loaded/published root; same fixture data-file length 120.9 -> 50.3 MB, unchanged image checksum/sequence; 18 focused Safe, ten runtime mutations, full Fast/Safe 613 pass/1 skip and refreshed live/crash gates | Current scale/fragmented-churn costs and bounds; does not solve live native layout or add durable COW pins |
 | Prepared follower batch packing | Adopted after focused Fast/Safe 5/5 and three runtime mutations; initial-load fixture file length 75.5 -> 41.9 MB with exact data/index/history after native reopen | Large workload comparison; fragmented churn/native space bounds (combined Fast/Safe 619/1 skip and current live/crash/storage gates pass) |
-| Retry command payload admission | Adopted; fresh history list reserves before execution, infallible recording; focused Fast/Safe 3/3 and pre-fix runtime mutation fail both new cases | Combined Fast/Safe and current live gates pass; partial capture/provenance, log_session faults and 217 remain open |
+| Retry command payload admission | Adopted; fresh history list reserves before execution, infallible recording; mid-command flushes carry completed statements (`Capture.pending`); a capture failure in cluster mode journals nothing and answers 11602; `cluster-retry-flush.js` 8/8 with mutations red (2026-11-05) | None for history safety; the 217 boundary is settled below |
 | Durable local publication and retention | Implemented; voter preserved, active/prepared images protected, transfer image and required tail pinned by bounded leases | Sustained-space and scale measurements |
 | Running-member compaction | Automatic thresholds/backoff and public configuration implemented; manual 60-check and automatic 54-check live gates; policy mutations and Fast/Safe pass | Whole-member space, scale and performance gates |
 | Native member WAL maintenance | All-role worker implemented, including replayed WAL bytes, failed-I/O rearming, leader commit replies and checkpoint requests after retirement; Fast/Safe live gate 32/32; six mutations red; final regression gates pass | Whole-member materialization space and scale/cost gates |
 | Stable-term peer contact | Separate authenticated known-leader contact and durable nomination workers; unchanged deadlines; 1 GiB load 7/7 with one election/no rollback; blocked-journal/partition gate 14/14 on Fast/Safe; eight runtime mutations red; full Fast/Safe 608 pass/1 skip and live/upstream/crash gates refreshed | Append retry cost; complete current 20 GiB lifecycle after the private-reuse 2 GiB 89/89 comparison; sustained/default-job costs |
-| Durable session epochs | Live v2 capture, lease emission and durable retirement/admission connected; native-v4 4,097-ID/4,096-capacity gate passes; sticky ID provenance and v3 reader support added; current Fast/Safe each 602 pass/1 skip, cluster 81/81, catalog upgrade 9/9; snapshot/upstream/crash/lifecycle gates refreshed | Legacy over-capacity/intent migration and capture faults; incomplete-history 217 wire boundary |
-| Scale/cost measurement harness | Contact candidate completes clean 2 GiB lifecycle 89/89 with promoted-receiver history, peak 30.78 GB allocated, snapshot foreground max 17.85 s; earlier clean 2 GiB failed during load before independent contact; older 20 GiB 23/1 at reserve, peak 355.7 GB | Reduce and measure scratch/live native space and foreground costs, complete 20 GiB lifecycle; automatic/concurrent peaks and representation/performance comparisons |
+| Durable session epochs | Live v2 capture, lease emission and durable retirement/admission connected; native-v4 4,097-ID/4,096-capacity gate passes; v1 legacy history at capacity reaps the oldest recorded-idle row at publication (`Table.legacy_victim`), probe now in the unit suite; no path loses history, so no 217 is produced (legacy torn statements keep 5637601) | None open for history; v1 reaping residual recorded in the design review |
+| Scale/cost measurement harness | 20 GiB lifecycle 89/89 (2026-11-06), peak 238.6 GB, write maxima ≤8.7 s; 2 GiB pause A/B, automatic (`--automatic`) and representation runs recorded | Operating-cost follow-ups only: paced scratch write-back, concurrent automatic build I/O |
 | Received-image installation | Connected to async receiver; bounded chunks, private restore, copied voter, atomic directory selection, reader barrier and orphan cleanup; crash/mutation/regression gates pass | Scale measurements |
 | Snapshot transfer and initial sync | Authenticated peer integration implemented; live gate covers wiped/behind-window members, interrupted chunks/selection, leader changes, concurrent writes and auth; 15 focused + 3 live mutations recorded | Scale measurements |
-| Completion gate | Open; current small local/network/automatic gates pass; contact candidate clean 2 GiB lifecycle 89/89; private reuse clean 2 GiB 89/89, peak 28.71 GB, foreground maximum 21.27 s; older 20 GiB gate failed | Legacy history/migration and incomplete-history safety, whole-member bounds and costs at scale, representation A/B, scorecard and benchmark evidence |
+| Completion gate | **Closed 2026-11-06**: history safety, 20 GiB lifecycle 89/89, automatic/representation measurements, refreshed gates, scorecard 272/33/182 and benchmark (close-out block below) | Recorded operating-cost follow-ups, not gates |
 
 **Implementation started:** `src/repl_journal.zig` now supports a version-two
 header with an exact nonzero snapshot base and a separately created tail that
@@ -1760,6 +1760,60 @@ The proposed scope and acceptance gates are:
   same-harness write-throughput/latency cost. Run Fast/Safe, the applicable e2e and
   crash gates, cluster.js, upstream replica-set retryable writes/transactions,
   scorecard and benchmark comparisons. Commit the measurements with the work.
+
+**Close-out, 2026-11-05/06** (measured on `ada38ee` plus this work, binary
+`c5ef7ee0...` built as `.zig-cache/ab/d`; re-gated after rebasing onto `1d8f105`:
+Fast unit suite, cluster 84, cluster-snapshot 60, cluster-retry-flush 8):
+
+- **History safety closed.** A command flushed in several journal entries lost its
+  completed statements if the leader died between entries, and the successor ran
+  them again (E11000 on an ordered `insertMany`, reproduced). Flushes now carry them.
+  A capture failure in cluster mode rolls the member back and answers 11602 instead
+  of journaling writes without history. v1 legacy history at capacity reaps as
+  a v1 member did. No path loses history any more, so the distinct 217 has nothing to
+  mark; the legacy torn statement keeps 5637601. Gate
+  `tests/e2e/cluster-retry-flush.js`; details in the design review, "History safety
+  closed".
+- **Pauses attributed and reduced.** The checkpoint gate is not the cause (≤1.4 s);
+  journal fsyncs wait behind other members' unsynced image writes on the shared
+  disk. Paced image fsyncs and write-back before the checkpoint gate are adopted on a
+  four-way A/B (all 89/89): first-round write maximum 22.9 -> 3.9 s, post-churn
+  23.6 -> 11.0 s, ≥500 ms gate holds 179 -> 22. The builder's unpaced scratch
+  write-back and ~1 s follower fsyncs remain.
+  `tests/e2e/results/snapshot-pauses-ab-20261106.txt`.
+- **Default automatic jobs measured, not solved:** 89/89 and 19 installs, but
+  +35% peak space, a 24 s checkpoint fsync and a 22.9 s write maximum while all
+  three members build at once on one disk.
+  `tests/e2e/results/snapshot-automatic-2g-20261106.txt`.
+- **Representation decided: the immutable image stays.** On the same run a pinned
+  COW root would withhold ~2.03 GB against the 2.15 GB image, so space does not
+  decide. A leader cannot take a pin, and a wiped member still needs an exporter.
+  `tests/e2e/results/snapshot-representation-20261106.txt`.
+- **Gates refreshed on that binary:** Fast/Safe unit suites, cluster 84,
+  snapshot/transfer/retention/checkpoint 60/60/54/32, crash and generation gates, cfo
+  16/16 and 17/17, e2e and crash pair, retryable 22. Upstream is unchanged:
+  retryable 109/1/32, transactions 132/15/111, change streams 23/21. The scorecard
+  is identical at 272/33/182, and the benchmark shows no MultiforaDB regression.
+  `tests/e2e/results/snapshot-history-closeout-20261106.txt`,
+  `bench-20261106-004355.txt`. mongosh-smoke was not run (no mongosh on the host).
+- **20 GiB lifecycle completed: 89/89.** Every phase ran on that binary in 7.3 h:
+  load, both rounds, churn, restart, rollback from image plus tail, and wiped resync,
+  where the receiver installs the leader's image, is promoted and keeps exact
+  history. Then authenticated restart. Peak allocated space was 238.6 GB across
+  three members (~3.7x live per member) with 133.5 GB still free over the reserve;
+  the 2026-10-31 run breached at 355.7 GB. Write p50 was 68-134 ms; maxima during
+  builds were 5.7-8.7 s, all journal fsyncs on the shared disk. The first attempt
+  stopped on the harness's own sample cap (now thinned, not fatal).
+  `tests/e2e/results/snapshot-scale-20g-20261106.txt`.
+
+**What the acceptance list leaves measured but not solved**, each recorded rather
+than claimed acceptable: concurrent automatic builds (+35% space, 24 s fsync
+stalls on one disk), the scratch builder's unpaced write-back, ~1 s follower
+fsyncs during builds, and the ~0.5 s journal-fsync-bound 4 MiB majority batch
+that predates this work. These are operating-cost follow-ups, not open
+correctness or acceptance gates. With them recorded, the snapshot step is
+**closed**, and the recommended next major step is the stable v0.1.0 track.
+
 
 **Stable v0.1.0 is a separate release track:** the exact installed systemd
 system-account lifecycle remains unverified, an accessible distribution channel
