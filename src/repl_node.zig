@@ -918,6 +918,7 @@ pub const Node = struct {
     pub fn end_write(self: *Node) !?u64 {
         defer self.engine.cluster_gate.unlock(self.io);
         defer self.engine.capture = null;
+        defer self.capture.pending = null;
         if (self.capture.empty()) return null;
         try self.journal_capture(&self.capture);
         return self.applied_index_now();
@@ -944,6 +945,8 @@ pub const Node = struct {
     fn flush_capture(context: *anyopaque, cap: *capture_mod.Capture) anyerror!void {
         const self: *Node = @ptrCast(@alignCast(context));
         try self.journal_capture(cap);
+        // Test-only: hold a command between two of its entries, gate held.
+        try self.pause_storage(.mfReplPauseFlush, "flush");
     }
 
     /// The leader's commit of one captured outcome: journal append and fsync,
@@ -1003,7 +1006,9 @@ pub const Node = struct {
                 return error.InterruptedDueToReplStateChange;
             };
             try self.pause_storage(.mfReplPauseJournal, "journal");
+            const sync_from = db.awake_ms(self.io);
             self.ledger.sync() catch |err| self.fatal("journal fsync", err);
+            log_slow_sync(self.io, "leader", sync_from);
             const anchor = self.ledger.journal.anchor(index) catch |err|
                 self.fatal("journal anchor", err);
             self.mutex.lockUncancelable(self.io);
@@ -1586,7 +1591,9 @@ pub const Node = struct {
         }
         if (appended) {
             try self.pause_storage(.mfReplPauseJournal, "journal");
+            const sync_from = db.awake_ms(self.io);
             try self.ledger.sync();
+            log_slow_sync(self.io, "follower", sync_from);
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -2266,6 +2273,9 @@ pub const Node = struct {
         defer self.leave();
         try self.engine.cluster_gate.lock(self.io);
         defer self.engine.cluster_gate.unlock(self.io);
+        const held_from = db.awake_ms(self.io);
+        var publish_ms: i64 = 0;
+        defer db.log_gate_hold(self.io, "snapshot publication", held_from, publish_ms);
         try self.snapshot_lock.lock(self.io);
         defer self.snapshot_lock.unlock(self.io);
         try self.ledger_lock.lock(self.io);
@@ -2274,10 +2284,12 @@ pub const Node = struct {
             return error.SnapshotApplyBehind;
         }
         try self.snapshot_retirement_allowed(prepared.descriptor.base.position.index);
+        const publish_from = db.awake_ms(self.io);
         self.snapshots.store.publish(&self.ledger, prepared) catch |err| {
             if (self.ledger.fenced) self.fatal("snapshot publication", err);
             return err;
         };
+        publish_ms = db.awake_ms(self.io) - publish_from;
         // A checkpoint below the retired prefix cannot replay from that old
         // root on restart. Catch it up even when native WAL bytes are below
         // threshold; a crash before maintenance can still rebuild from B.
@@ -3357,6 +3369,12 @@ pub fn int_pair(pairs: []const bson.Pair, name: []const u8) ?i64 {
 
 fn timeout(ms: i64) std.Io.Timeout {
     return .{ .duration = .{ .raw = .fromMilliseconds(@max(1, ms)), .clock = .awake } };
+}
+
+/// A journal fsync is on every majority write's path; a slow one is a pause.
+fn log_slow_sync(io: std.Io, role: []const u8, from_ms: i64) void {
+    const took_ms = db.awake_ms(io) - from_ms;
+    if (took_ms >= 500) std.log.info("{s} journal fsync took {d} ms", .{ role, took_ms });
 }
 
 pub fn now_ms(io: std.Io) i64 {

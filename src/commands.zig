@@ -1579,6 +1579,12 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             else => return err,
         };
         gated = true;
+        if (ctx.retry) |*r| node.capture.pending = .{
+            .id = r.session.id,
+            .txn = r.session.txn_number,
+            .last_use_ms = now_ms(ctx),
+            .fresh = &r.fresh,
+        };
     };
 
     var ns: ?struct { db: []const u8, coll: []const u8 } = null;
@@ -1840,7 +1846,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // After the writes and before the commit, so the record reaches disk in
         // the same fsync they do. `storage.Log.append_session` records why it
         // goes after them rather than before, and what that costs.
-        log_fresh_session(ctx);
+        try log_fresh_session(ctx);
         // Cluster mode: journal the outcome -- operations and the retry
         // history just captured with them -- and release the gate before the
         // commit and any checkpoint, which take the gate themselves.
@@ -6439,16 +6445,20 @@ fn render_spec_key(reply: *wire.Reply, key_pairs: []const bson.Pair) ![]const u8
 /// reaches disk in the same fsync as their writes, and forget it so nothing
 /// appends it twice. `storage.Log.append_session` records why it goes after
 /// the writes rather than before, and what that costs.
-fn log_fresh_session(ctx: *Context) void {
+fn log_fresh_session(ctx: *Context) !void {
     const r = if (ctx.retry) |*r| r else return;
     if (r.fresh.items.len == 0) return;
     ctx.executed_statements = true;
+    if (ctx.node != null) if (ctx.failpoints) |fp| if (fp.fire(ctx.io, .mfRetryCaptureFail)) {
+        return abandon_cluster_write(ctx, r, error.OutOfMemory);
+    };
     ctx.engine.log_session(
         r.session.id,
         r.session.txn_number,
         now_ms(ctx),
         r.fresh.items,
     ) catch |err| {
+        if (ctx.node != null) return abandon_cluster_write(ctx, r, err);
         // The writes are appended and about to be committed, so this cannot
         // become a failure the client acts on. What it costs is a retry after
         // a restart running a second time, said out loud rather than swallowed.
@@ -6461,6 +6471,19 @@ fn log_fresh_session(ctx: *Context) void {
     r.fresh.clearRetainingCapacity();
 }
 
+/// A cluster write whose statements could not be captured is journaled not at
+/// all: its operations without them would let a successor run them again on a
+/// retry. Memory goes back to the journal and the client is told to retry,
+/// which entries an earlier flush journaled (with their statements) answer.
+fn abandon_cluster_write(ctx: *Context, r: *Retry, err: anyerror) error{InterruptedDueToReplStateChange} {
+    std.log.err("a retryable write's statements could not be captured ({s}); " ++
+        "rolling this member back to its journal", .{@errorName(err)});
+    ctx.engine.capture.?.reset();
+    ctx.node.?.request_rollback();
+    r.fresh.clearRetainingCapacity();
+    return error.InterruptedDueToReplStateChange;
+}
+
 /// Publish a logged batch while its commit runs: the command's last write, so
 /// its session record goes first and the epilogue has nothing left to commit.
 /// Where the `Io` cannot run the commit concurrently, the epilogue commits.
@@ -6470,7 +6493,7 @@ fn publish_overlapped(
     db_name: []const u8,
     coll_name: []const u8,
 ) !void {
-    log_fresh_session(ctx);
+    try log_fresh_session(ctx);
     var early = ctx.io.concurrent(db.Engine.commit, .{ctx.engine}) catch null;
     ctx.engine.publish_staged(batch, db_name, coll_name);
     if (early) |*commit| {

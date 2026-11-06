@@ -5100,8 +5100,13 @@ pub const Engine = struct {
         // follower's half-applied outcome; neither may reach a catalog whose
         // applied anchor does not cover it.
         const gated = self.log.redo_enabled and !self.restoring;
+        // Most of the data file's dirty pages, before the gate stops writers.
+        if (gated) try self.pager.write_back();
         if (gated) try self.cluster_gate.lock(self.io);
         defer if (gated) self.cluster_gate.unlock(self.io);
+        const held_from = awake_ms(self.io);
+        var publish_ms: i64 = 0;
+        defer if (gated) log_gate_hold(self.io, "checkpoint", held_from, publish_ms);
         try self.checkpoint_lock.lock(self.io);
         defer self.checkpoint_lock.unlock(self.io);
         if (self.replication_fenced) return error.EngineFenced;
@@ -5196,6 +5201,8 @@ pub const Engine = struct {
                 snapshot_seq <= self.committed_seq,
                 "checkpoint watermark past the durable log tail",
             );
+            const publish_from = awake_ms(self.io);
+            defer publish_ms = awake_ms(self.io) - publish_from;
             self.pager.publish(.{
                 .seq = snapshot_seq,
                 .catalog_page = first,
@@ -5832,6 +5839,18 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
     const coll = engine.get_collection("d", "c").?;
     const doc = try bson.Document.parse(arena.allocator(), try coll.doc_bytes(pinned_after.older));
     try std.testing.expectEqual(@as(i32, 1), bson.get_pair(doc.pairs, "v").?.int32);
+}
+
+pub fn awake_ms(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
+/// A long hold of a member's write gate is what its clients see as a write
+/// pause; said with the part of it spent making the data file durable.
+pub fn log_gate_hold(io: std.Io, what: []const u8, from_ms: i64, sync_ms: i64) void {
+    const held_ms = awake_ms(io) - from_ms;
+    if (held_ms < 500) return;
+    std.log.info("{s} held the write gate {d} ms ({d} ms durable I/O)", .{ what, held_ms, sync_ms });
 }
 
 fn now_ms_for_test(io: std.Io) i64 {

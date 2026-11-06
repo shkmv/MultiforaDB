@@ -19,6 +19,8 @@ pub const Name = enum {
     failGetMoreAfterCursorCheckout,
     mfPreparedApplyNoSpace,
     mfReplPauseJournal,
+    mfReplPauseFlush,
+    mfRetryCaptureFail,
     mfReplPauseNomination,
     mfSnapshotNow,
     mfSnapshotPauseArchive,

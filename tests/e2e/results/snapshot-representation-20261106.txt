@@ -1,0 +1,46 @@
+Snapshot representation: pinned committed COW root vs immutable image
+Date: 2026-11-06; source = the adopted close-out (run D of snapshot-pauses-ab-20261106.txt)
+
+Same harness, same run: cluster-snapshot-scale.js, 2 GiB, three members, two 50%
+churn rounds. The immutable image is what runs. The pinned root is NOT implemented;
+its space cost is read from the same run's Engine counters, which measure exactly
+the pages such a pin would have withheld from reuse. Report:
+  .zig-cache/snapshot-scale/ab-d-2g-20261105.json
+  SHA-256 bd0c60cd743690f31471c4919a8d6f7a0144ae61b1080bea5f3c69e46b625edd
+
+What a pin holds: the pager reuses a page once it leaves the two newest
+generations. A root pinned at the first snapshot would make every page freed
+after it unreusable until the pin is released. The run counts those pages:
+member 0's `reclaimedBytes` moves 14,884,864 -> 2,049,794,048 across the churn
+(2.03 GB reused); its `allocTailBytes` grows only 2,165,141,504 -> 2,341,302,272.
+Under a pin the data file would have grown by the reused bytes instead.
+
+Per member, 2 GiB live, after one full replacement of the data:
+
+                          immutable image (measured)      pinned COW root (derived)
+  steady extra space      image 2,153,543,474 B           ~2.03 GB withheld pages
+  transient space         scratch Engine ~2.2 GB, plus    none
+                          the retired image (2.16 GB
+                          unlinked) while a reader holds it
+  creation time           81-113 s (round 1/2 builds)     none (a native checkpoint)
+  foreground cost         image + scratch writes on the   checkpoint only
+                          member's disk (see the A/B)
+  transfer                stream the file                 needs a page-walk exporter
+  where it can be taken   any member                      only where the native state is
+                                                          at a committed index: a follower;
+                                                          a leader's memory holds captured
+                                                          writes not yet committed
+  new engine work         none                            persistent pins across restart,
+                                                          free-list exclusion, pinned
+                                                          generation bookkeeping, exporter
+
+Reading: steady-state space is about one copy of the live data either way, so
+space does not decide it. The pin would remove the build time and the image and
+scratch I/O, which is where the measured foreground pauses come from. But it
+cannot be taken on the leader, it still needs an exporter to serve a wiped
+member, and it is new pager machinery under ground rule 6. Decision: keep the
+immutable image. Revisit the pin if the scratch reconstruction cost becomes the
+dominant operating cost at scale.
+
+Limits: one run, one disk shared by three members; the pin column is computed
+from counters, not measured from a running pin.

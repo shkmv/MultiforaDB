@@ -1,0 +1,52 @@
+Snapshot history safety close-out and regression gates
+Date: 2026-11-05/06; HEAD ba119fa plus the uncommitted close-out (binary D,
+SHA-256 c5ef7ee0cd8b793aeb201edd2be3bfc6d9ebe82948462a37780ab72fe31e0554)
+
+Changes (design: docs/REPLICATION_SNAPSHOT_DESIGN_REVIEW.md, "History safety closed"):
+  1. Capture.pending: a flush mid-command journals the retryable statements
+     completed before it (src/repl_capture.zig, wired in commands.dispatch).
+  2. abandon_cluster_write: a cluster write whose statements cannot be captured
+     journals nothing, rolls the member back and answers retryable 11602.
+  3. session.Table.legacy_victim: v1 history at capacity reaps its oldest
+     recorded-idle row; prepared path takes it at publication only.
+  4. Test-only fail points mfReplPauseFlush and mfRetryCaptureFail.
+  5. Timing lines (gate holds, journal fsyncs >= 500 ms), image write pacing and
+     write-back before the checkpoint gate: see snapshot-pauses-ab-20261106.txt.
+
+New gates and their mutations (each restored afterwards):
+  tests/e2e/cluster-retry-flush.js                  8/8
+    without (1): E11000 on the driver's retry, 9 of 33 documents   1 pass / 3 fail
+    without (2): refused write answers ok, successor's retry E11000 6 pass / 2 fail
+  repl_capture "capture flush journals ... completed before it"    without (1): FAIL
+  session "legacy history at capacity reaps ..."                    1/1
+    never reap: FAIL; reap regardless of idleness: FAIL
+  repl_snapshot_history_probe (both, now in lib.zig)                2/2
+    never reap: FAIL (TooManySessions)
+
+Regression gates on binary D (.zig-cache/gates/20261106/summary.txt):
+  zig build test Fast / Safe            645/648 each, 3 skipped (format, C API included)
+  capi-diff                             24 commands byte-identical
+  wasm smoke, cfo --smoke, cfo --cluster --smoke   OK, 16/16, 17/17 seeds
+  journal-crash 21/21, session-lifetime 1/1, repl probes build
+  e2e6, e2e7, auth, startup-output, limits, diskfull, bulkcrash      OK
+  snapshot-crash 7/7, generation-crash 32/32, snapshot metrics/lease/abort OK
+  cluster 84/84, cluster-heartbeat 14/14, cluster-snapshot 60/60,
+  cluster-retry-flush 8/8, cluster-snapshot-transfer 60/60,
+  cluster-snapshot-retention 54/54, cluster-checkpoint 32/32
+  authorization (standalone, --security --replicaset, persistence)   OK
+  retryable 22/22, retryable crash OK
+  e2e, e2e3, e2e4 (TTL 1 s), e2e5, e2e2 concurrent, crash pair       OK
+  upstream retryable-writes, three members  109 pass / 1 fail / 32 skip (unchanged)
+  upstream transactions, three members      132 / 15 / 111 (unchanged)
+  upstream transactions, single node        132 / 15 / 111 (unchanged)
+  upstream change-streams                   23 / 21 / 45 (unchanged)
+  scorecard (crud+aggregate)                272 / 33 / 182, identical file
+  Not run: mongosh-smoke (mongosh is not installed on this machine).
+
+Benchmark vs mongod 8.0.16 (bench-20261106-004355.txt, 1g/16k, median of 3):
+  the standalone write path is untouched by these changes. MultiforaDB's
+  fsync-bound rows (insertOne 9.7 ms, updateOne 9.0, delete+insert 18.3) sit
+  inside its own committed runs' range (9.5-10.3 / 9.1 / 16.2-18.2); mongod ran
+  faster this time on those three rows (8.0 / 7.4 / 14.9 vs 9.0-9.9 / 9.0-9.3).
+  Reads, bulk insert, index build and concurrency 1-32 tie or win.
+  bench-latest.txt is left as it was (its replacement is the human's decision).
