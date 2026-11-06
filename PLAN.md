@@ -995,10 +995,10 @@ therefore remains open even though P4's original replication scope is complete.
 | Native member WAL maintenance | All-role worker implemented, including replayed WAL bytes, failed-I/O rearming, leader commit replies and checkpoint requests after retirement; Fast/Safe live gate 32/32; six mutations red; final regression gates pass | Whole-member materialization space and scale/cost gates |
 | Stable-term peer contact | Separate authenticated known-leader contact and durable nomination workers; unchanged deadlines; 1 GiB load 7/7 with one election/no rollback; blocked-journal/partition gate 14/14 on Fast/Safe; eight runtime mutations red; full Fast/Safe 608 pass/1 skip and live/upstream/crash gates refreshed | Append retry cost; complete current 20 GiB lifecycle after the private-reuse 2 GiB 89/89 comparison; sustained/default-job costs |
 | Durable session epochs | Live v2 capture, lease emission and durable retirement/admission connected; native-v4 4,097-ID/4,096-capacity gate passes; v1 legacy history at capacity reaps the oldest recorded-idle row at publication (`Table.legacy_victim`), probe now in the unit suite; no path loses history, so no 217 is produced (legacy torn statements keep 5637601) | None open for history; v1 reaping residual recorded in the design review |
-| Scale/cost measurement harness | 20 GiB lifecycle 89/89 (2026-11-06), peak 238.6 GB, write maxima ≤8.7 s; 2 GiB pause A/B, automatic (`--automatic`) and representation runs recorded | Operating-cost follow-ups only: paced scratch write-back, concurrent automatic build I/O |
+| Scale/cost measurement harness | 20 GiB lifecycle 89/89 (2026-11-06), peak 238.6 GB, write maxima ≤9.0 s; 2 GiB pause A/B, automatic (`--automatic`) and representation runs recorded | Operating-cost follow-ups only: paced scratch write-back, concurrent automatic build I/O |
 | Received-image installation | Connected to async receiver; bounded chunks, private restore, copied voter, atomic directory selection, reader barrier and orphan cleanup; crash/mutation/regression gates pass | Scale measurements |
 | Snapshot transfer and initial sync | Authenticated peer integration implemented; live gate covers wiped/behind-window members, interrupted chunks/selection, leader changes, concurrent writes and auth; 15 focused + 3 live mutations recorded | Scale measurements |
-| Completion gate | **Closed 2026-11-06**: history safety, 20 GiB lifecycle 89/89, automatic/representation measurements, refreshed gates, scorecard 272/33/182 and benchmark (close-out block below) | Recorded operating-cost follow-ups, not gates |
+| Completion gate | Every acceptance item met 2026-11-06 (item-by-item list in the close-out block below): history safety, 20 GiB lifecycle 89/89, automatic/representation measurements, pause investigation, refreshed gates, scorecard 272/33/182 and benchmark | Measured costs the pause investigation left: concurrent automatic build I/O, scratch write-back pacing, fsync-bound batches |
 
 **Implementation started:** `src/repl_journal.zig` now supports a version-two
 header with an exact nonzero snapshot base and a separately created tail that
@@ -1802,17 +1802,29 @@ Fast unit suite, cluster 84, cluster-snapshot 60, cluster-retry-flush 8):
   history. Then authenticated restart. Peak allocated space was 238.6 GB across
   three members (~3.7x live per member) with 133.5 GB still free over the reserve;
   the 2026-10-31 run breached at 355.7 GB. Write p50 was 68-134 ms; maxima during
-  builds were 5.7-8.7 s, all journal fsyncs on the shared disk. The first attempt
+  builds were 5.7-9.0 s, all journal fsyncs on the shared disk. The first attempt
   stopped on the harness's own sample cap (now thinned, not fatal).
   `tests/e2e/results/snapshot-scale-20g-20261106.txt`.
 
-**What the acceptance list leaves measured but not solved**, each recorded rather
-than claimed acceptable: concurrent automatic builds (+35% space, 24 s fsync
-stalls on one disk), the scratch builder's unpaced write-back, ~1 s follower
-fsyncs during builds, and the ~0.5 s journal-fsync-bound 4 MiB majority batch
-that predates this work. These are operating-cost follow-ups, not open
-correctness or acceptance gates. With them recorded, the snapshot step is
-**closed**, and the recommended next major step is the stable v0.1.0 track.
+**Acceptance, item by item** (the list above, unchanged). Durable session history
+and legacy recovery: done. The 217 boundary: settled, no path produces it. Capture
+faults and partial flushes: gated. The 20 GiB lifecycle: completed. Default
+automatic/concurrent-job space and foreground cost: measured. Committed-COW vs
+image: compared on one harness and decided. Scorecard and benchmark: refreshed.
+The multi-second pauses: investigated, which is what the list asks. They are
+attributed to journal fsyncs behind other members' I/O on the shared disk, and
+the two largest causes are fixed. What that investigation leaves
+is measured, not solved, and is recorded here without being called acceptable:
+concurrent automatic builds (+35% space, 24 s fsync stalls on one disk), the
+scratch builder's unpaced write-back, ~1 s follower fsyncs during builds, write
+maxima of 5.7-9.0 s during 20 GiB builds, and the ~0.5 s journal-fsync-bound
+4 MiB majority batch that predates this work. Every item was re-measured on the
+committed source `01865a2` (this work rebased onto the database lock): the 20 GiB
+lifecycle 89/89 again, all regression and upstream gates, the scorecard
+byte-identical and the disk benchmark within run spread
+(`snapshot-scale-20g-20261106.txt`, `bench-20261106-225922.txt`).
+The human decides whether those costs block the stable v0.1.0 track that PLAN
+recommends next.
 
 
 **Stable v0.1.0 is a separate release track:** the exact installed systemd

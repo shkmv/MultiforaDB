@@ -1060,6 +1060,6 @@ the pin if scratch reconstruction becomes the dominant operating cost.
 
 **At 20 GiB the lifecycle completes** (`tests/e2e/results/snapshot-scale-20g-20261106.txt`):
 89/89 in 7.3 h, peak 238.6 GB across three members with 133.5 GB free over the
-reserve (the 2026-10-31 run breached it at 355.7 GB), write maxima 5.7-8.7 s
+reserve (the 2026-10-31 run breached it at 355.7 GB), write maxima 5.7-9.0 s
 during builds, every one a journal fsync on the shared disk. The costs above stay
 open as operating-cost work; none is a correctness gap.

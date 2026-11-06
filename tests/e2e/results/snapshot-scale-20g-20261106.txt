@@ -64,3 +64,33 @@ c5ef7ee0cd8b793aeb201edd2be3bfc6d9ebe82948462a37780ab72fe31e0554  binary
 7b40a22fbfa91b6b3d9003d2a9dab093c175fa4aa39a100288fd2074f599a55e  harness (differs
   from the 2 GiB A/B runs by help text and the sample thinning only)
 Member logs: .zig-cache/snapshot-scale/20g-d2-20261106.json.logs/member-*.log
+
+Repeated on the committed source, 01865a2 (this work rebased onto bee555d's
+change-stream fix and <db>.lock), binary SHA-256
+557a6b15c31d248ffa409daabc685e1aa540290412340a3a14c61ae8cc55b29c, same harness
+(7b40a22f...), same command with --binary .zig-cache/ab/final/bin/multiforadb
+--report .zig-cache/snapshot-scale/20g-final-20261106.json.
+UTC 12:47:57 - 19:55:16. Result: 89 pass / 0 fail, runStatus complete.
+
+== 20g-final-20261106 complete 89/0 peak_alloc=238.55GB rss=13.22GB
+  first foreground baseline      n=   82 ops/s=8.13 p50=97 p95=135 max=294 phase=10s
+  first snapshots                n= 7524 ops/s=2.26 p50=144 p95=1610 max=7469 phase=3337s
+    builds s [1164.7, 1037.2, 1119.5]
+  post-churn foreground baseline n=   81 ops/s=8.10 p50=91 p95=125 max=539 phase=10s
+  post-churn snapshots           n=13992 ops/s=2.46 p50=118 p95=1558 max=8954 phase=5689s
+    builds s [1763.4, 1880.2, 2025.6]
+  rollback                       n=10493 ops/s=6.45 p50=68 p95=523 max=8548 phase=1726s
+  wiped resync                   n=15545 ops/s=6.33 p50=69 p95=391 max=6941 phase=2545s
+  leader fsync>=500ms: 3407 sum=3418s max=4975 >=2s:38
+  follower fsync>=500ms: 8641 sum=8190s max=4862 >=2s:72
+  gate holds>=500ms: 815 max=3918
+
+Phase times (s): load 4,832; first snapshots 3,337; churn 5,969; post-churn
+snapshots 5,689; restart 226; rollback 1,726; wiped resync 2,545; authentication
+restart 1,171. Minimum free 133.2 GB. Within run-to-run spread of the run above;
+the database lock adds no lifecycle failure across restart, rollback and resync.
+Report SHA-256 d9ead575c2b337a0392609d0527c444c38186f290b47025901a923f544e049e3
+Regression gates on the same commit: .zig-cache/gates/01865a2/summary.txt, all green
+(unit Fast/Safe 646 pass/3 skip, cluster 84, snapshot 60/60/54/32, retry-flush 8,
+crash gates, cfo 16/16 and 17/17, retryable 22, upstream 109/1/32, 132/15/111 rs and
+single, change streams 23/21; scorecard re-recorded byte-identical).
