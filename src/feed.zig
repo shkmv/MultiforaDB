@@ -69,6 +69,9 @@ const Entry = struct {
     /// carried it and its ordinal within that entry (`stamp_of`). Zero on a
     /// standalone feed, which positions by `seq`.
     stamp: u64 = 0,
+    /// Kept beside the bytes: a search of them matched any document that
+    /// merely contained the string "invalidate" and closed the stream.
+    invalidate: bool,
     /// Owned. The namespace is kept beside the event rather than parsed back
     /// out of it, because every reader filters on it and none of them should
     /// have to walk a document to do so.
@@ -226,6 +229,7 @@ pub const Feed = struct {
         var entry: Entry = .{
             .seq = seq,
             .stamp = stamp,
+            .invalidate = change.verb == .invalidate,
             .db = db_copy,
             .coll = coll_copy,
             .bytes = doc.items,
@@ -358,7 +362,7 @@ pub const Feed = struct {
             next = e.seq;
             if (!scope.covers(e.db, e.coll)) continue;
             try docs.append(arena, try arena.dupe(u8, e.bytes));
-            if (std.mem.indexOf(u8, e.bytes, "invalidate") != null) invalidated = true;
+            if (e.invalidate) invalidated = true;
             if (docs.items.len >= limit) break;
         }
         return .{ .docs = docs.items, .next = next, .invalidated = invalidated };
@@ -387,7 +391,7 @@ pub const Feed = struct {
             next = e.stamp;
             if (!scope.covers(e.db, e.coll)) continue;
             try docs.append(arena, try arena.dupe(u8, e.bytes));
-            if (std.mem.indexOf(u8, e.bytes, "invalidate") != null) invalidated = true;
+            if (e.invalidate) invalidated = true;
             if (docs.items.len >= limit) break;
         }
         return .{ .docs = docs.items, .next = next, .invalidated = invalidated };
@@ -702,6 +706,35 @@ test "a scope filters events but the position advances past them" {
     // was given. A stream that resumed from its last *delivered* event would
     // replay the one it filtered out.
     try std.testing.expectEqual(@as(u64, 3), scoped.next);
+}
+
+test "a document containing the word invalidate does not close the stream" {
+    // Mutation check: search `e.bytes` for "invalidate" again and this fails.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var feed = Feed.init(std.testing.allocator, 1);
+    defer feed.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var doc: std.ArrayListUnmanaged(u8) = .empty;
+    try bson.write_doc(&.{.{ .key = "value", .value = .{ .string = "invalidate" } }}, arena.allocator(), &doc);
+    _ = feed.publish(io, .{
+        .verb = .insert,
+        .db = "d",
+        .coll = "c",
+        .full_document = doc.items,
+        .cluster_time = 1,
+        .wall_ms = 0,
+    });
+    const plain = try feed.read(io, arena.allocator(), 0, .{}, 10);
+    try std.testing.expectEqual(@as(usize, 1), plain.docs.len);
+    try std.testing.expect(!plain.invalidated);
+
+    _ = feed.publish(io, .{ .verb = .invalidate, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
+    const closed = try feed.read(io, arena.allocator(), plain.next, .{}, 10);
+    try std.testing.expect(closed.invalidated);
 }
 
 test "a byte trim of a wrapped ring keeps events in order" {

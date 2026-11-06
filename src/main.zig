@@ -124,6 +124,27 @@ const version_line = "multiforadb " ++ mongo.commands.multifora_version ++ "\n";
 /// mongod does not create its `dbpath` either, and silently creating a tree for
 /// a mistyped path is how a database ends up somewhere nobody meant. So the
 /// answer has to carry the remedy instead.
+/// Take `<db>.lock` exclusively or refuse to start. A sidecar rather than the
+/// log itself, because compaction renames the log and a lock on the renamed
+/// inode would no longer guard the path.
+fn lock_database(io: std.Io, db_path: []const u8) void {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}.lock", .{db_path}) catch {
+        open_failed(error.NameTooLong, db_path);
+    };
+    const file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| {
+        open_failed(err, db_path);
+    };
+    const held = file.tryLock(io, .exclusive) catch |err| open_failed(err, db_path);
+    if (!held) {
+        std.debug.print(
+            "multiforadb: cannot open database '{s}': another process holds '{s}'\n",
+            .{ db_path, path },
+        );
+        std.process.exit(1);
+    }
+}
+
 fn open_failed(err: anyerror, db_path: []const u8) noreturn {
     std.debug.print("multiforadb: cannot open database '{s}': {s}\n", .{
         db_path,
@@ -276,6 +297,10 @@ pub fn main(init: std.process.Init) !void {
         };
     }
     defer log.close_file(init.io);
+
+    // Held until exit, which is what releases it: a second process on the same
+    // files would interleave two writers into one log and one mmap'd data file.
+    lock_database(init.io, opts.db_path);
 
     const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
     // Cluster mode opens its Engine itself -- once it has a config, and again
