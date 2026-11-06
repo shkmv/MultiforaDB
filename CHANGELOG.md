@@ -14,6 +14,12 @@ features this engine does not implement, and `buildInfo` answers it.
 ## [Unreleased]
 
 ### Added
+- Document checksums. Every document in the slab carries an xxh3 trailer,
+  checked on each read; a mismatch answers `DataCorruptionDetected` (301) and
+  is logged, and the server keeps serving the rest. B+tree pages are not
+  covered (SECURITY.md says why). **Data-file format 2**: a database written by
+  0.1.0-beta.1 is refused at open and has to be moved with `mongodump` from the
+  old binary and `mongorestore`.
 - A deterministic simulator and a continuous fuzzing orchestrator, after
   TigerBeetle's VOPR and CFO (`tests/sim/`). The engine runs as the wasm
   module on a simulated clock and disk and is crashed mid-I/O with unsynced

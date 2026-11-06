@@ -50,6 +50,25 @@ const assert_msg = @import("assert.zig").assert_msg;
 /// `wire` advertises and `commands` asserts is the same number.
 pub const max_document_bytes: usize = 16 * 1024 * 1024;
 
+/// Bytes after each document's BSON in the slab: the low 32 bits of its xxh3.
+/// A document never changes once placed, so the trailer is written with it and
+/// checked on read -- a damaged document is refused, never returned. B+tree
+/// pages are not covered: they are rewritten in place after a checkpoint
+/// publishes them, so a page hash taken at any one moment can disagree with a
+/// recoverable page after a crash.
+pub const doc_trailer_len: usize = 4;
+
+/// Slab bytes a document of `doc_len` BSON bytes occupies.
+pub fn record_len(doc_len: usize) usize {
+    return doc_len + doc_trailer_len;
+}
+
+fn doc_trailer(doc: []const u8) [doc_trailer_len]u8 {
+    var out: [doc_trailer_len]u8 = undefined;
+    std.mem.writeInt(u32, &out, @truncate(xxh3.hash(0, doc)), .little);
+    return out;
+}
+
 /// Pages in a standard slab extent: 8 MiB, as the old in-memory segments were.
 /// Slack is bounded by one extent per collection.
 const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
@@ -764,7 +783,7 @@ pub const Collection = struct {
 
     /// Copy `bytes` into the slab and return its absolute file offset.
     /// Infallible: slab_reserve must have run for at least this many bytes.
-    fn slab_append(self: *Collection, bytes: []const u8) Appended {
+    fn slab_append(self: *Collection, bytes: []const u8, trailer: [doc_trailer_len]u8) Appended {
         // The cursor was checked in `slab_reserve`, but a checkpoint can have
         // published since -- the reservation runs before the log append and this
         // runs after it, with an fsync in between. `publish` clears the whole
@@ -785,27 +804,34 @@ pub const Collection = struct {
             self.pager.mark_appendable(resumed, self.slab_end);
             self.slab_tail = resumed;
         }
+        const len = record_len(bytes.len);
         assert_msg(
-            self.slab_tail + bytes.len <= self.slab_end,
+            self.slab_tail + len <= self.slab_end,
             "document append overran the slab reservation",
         );
         const off = self.slab_tail;
         self.pager.store(off, bytes);
-        self.slab_tail += bytes.len;
-        self.slab_used += bytes.len;
+        self.pager.store(off + bytes.len, &trailer);
+        self.slab_tail += len;
+        self.slab_used += len;
         // Here rather than at the call site: a rebuild appends through this same
         // path, and its copies are live by definition.
-        self.live_bytes += bytes.len;
+        self.live_bytes += len;
         return .{ .off = off, .skipped = skipped };
     }
 
     /// The canonical bytes of the document stored at `off` — a slice into a
-    /// segment, stable until the collection is freed or rebuilt.
-    pub fn doc_bytes(self: *const Collection, off: u64) []const u8 {
-        // An absolute file offset, so this is base + off. The length comes from
-        // the document's own BSON int32 prefix, as it always has.
-        const len: usize = std.mem.readInt(u32, self.pager.bytes(off, 4)[0..4], .little);
-        return self.pager.bytes(off, len);
+    /// segment, stable until the collection is freed or rebuilt — after its
+    /// trailer has been checked. `DocumentCorrupt` is answered to the client as
+    /// DataCorruptionDetected; the server and the rest of the data stay up.
+    pub fn doc_bytes(self: *const Collection, off: u64) error{DocumentCorrupt}![]const u8 {
+        return doc_checked_in(self.pager, off);
+    }
+
+    /// Unchecked, for paths that cannot fail -- the post-WAL eviction, the
+    /// rebuild's copy -- and for size accounting. Never for a client's answer.
+    pub fn doc_bytes_raw(self: *const Collection, off: u64) []const u8 {
+        return doc_bytes_in(self.pager, off);
     }
 
     /// Remove and free the index with this name. Returns whether it existed.
@@ -1555,10 +1581,10 @@ pub const Engine = struct {
     /// sites so that one document costs one acquisition of `counter_lock` and
     /// leaves the totals agreeing at every moment a reader could look.
     fn publish_doc_bytes(self: *Engine, coll: *Collection, bytes: []const u8) u64 {
-        const appended = coll.slab_append(bytes);
+        const appended = coll.slab_append(bytes, doc_trailer(bytes));
         self.counter_lock.lockUncancelable(self.io);
         defer self.counter_lock.unlock(self.io);
-        self.live_bytes += bytes.len;
+        self.live_bytes += record_len(bytes.len);
         self.live_docs += 1;
         // Slab the append had to write off. Charged here, under the same
         // collection lock the append ran under, so a checkpoint's catalog walk
@@ -1571,7 +1597,7 @@ pub const Engine = struct {
         const off = coll.id_index.lookup_exact(id_enc) orelse return;
         // Resolve the bytes before any mutation; the slab is untouched by
         // index removal, so the slice is safe for the call.
-        const old_bytes = coll.doc_bytes(off);
+        const old_bytes = coll.doc_bytes_raw(off);
         coll.id_index.remove_doc(self.gpa, old_bytes, off);
         for (coll.indexes.items) |ix| ix.remove_doc(self.gpa, old_bytes, off);
         self.retire_resolved_document(coll, off);
@@ -1579,7 +1605,7 @@ pub const Engine = struct {
 
     /// Index removals are already prepared and performed by the serialized apply gate.
     pub fn retire_resolved_document(self: *Engine, coll: *Collection, off: u64) void {
-        const old_bytes = coll.doc_bytes(off);
+        const old_len = record_len(coll.doc_bytes_raw(off).len);
         // This document's log record (and its slab bytes) just became garbage.
         {
             self.counter_lock.lockUncancelable(self.io);
@@ -1587,19 +1613,19 @@ pub const Engine = struct {
             assert_msg(self.live_docs >= 1, "evicting a document would underflow the engine's live count");
             self.live_docs -= 1;
             self.dead_docs += 1;
-            assert_msg(self.live_bytes >= old_bytes.len, "evicting a document would underflow the engine's live bytes");
-            self.live_bytes -= old_bytes.len;
-            self.dead_bytes += old_bytes.len;
+            assert_msg(self.live_bytes >= old_len, "evicting a document would underflow the engine's live bytes");
+            self.live_bytes -= old_len;
+            self.dead_bytes += old_len;
         }
         assert_msg(coll.doc_count >= 1, "evicting a document would underflow the collection's count");
         coll.doc_count -= 1;
-        assert_msg(coll.live_bytes >= old_bytes.len, "evicting a document would underflow the collection's live bytes");
-        coll.live_bytes -= old_bytes.len;
+        assert_msg(coll.live_bytes >= old_len, "evicting a document would underflow the collection's live bytes");
+        coll.live_bytes -= old_len;
         // Last, and after every index entry naming these bytes is gone. That
         // ordering is what makes window reclamation safe to do by counting
         // alone: a window only reaches `map_align` dead once every document
         // touching it has been through here, so nothing reachable is inside it.
-        coll.mark_dead(off, old_bytes.len);
+        coll.mark_dead(off, old_len);
     }
 
     pub fn reserve_resolved_slab(self: *Engine, coll: *Collection, len: usize) !void {
@@ -2412,7 +2438,7 @@ pub const Engine = struct {
         var old_copy: ?[]u8 = null;
         errdefer if (old_copy) |old| self.gpa.free(old);
         if (prev_off) |old_off| {
-            const old_bytes = coll.doc_bytes(old_off);
+            const old_bytes = try coll.doc_bytes(old_off);
             if (std.mem.eql(u8, old_bytes, bytes)) return .unchanged;
             if (mode == .update) old_copy = self.gpa.dupe(u8, old_bytes) catch null;
         }
@@ -2489,7 +2515,7 @@ pub const Engine = struct {
         assert(batch.reserved and j == batch.logged);
         const coll = batch.coll.?;
         const item = &batch.items.items[j];
-        self.count_slab_skip(try coll.slab_reserve(self.gpa, item.bytes.len));
+        self.count_slab_skip(try coll.slab_reserve(self.gpa, record_len(item.bytes.len)));
         try self.log_append(.upsert, db_name, coll_name, item.bytes);
         coll.pager.lock_append();
         defer coll.pager.unlock_append();
@@ -2508,15 +2534,19 @@ pub const Engine = struct {
             skipped = coll.note_skip(resumed - coll.slab_tail);
             coll.slab_tail = resumed;
         }
+        const len = record_len(item.bytes.len);
         assert_msg(
-            coll.slab_tail + item.bytes.len <= coll.slab_end,
+            coll.slab_tail + len <= coll.slab_end,
             "a staged document overran its slab reservation",
         );
         item.off = coll.slab_tail;
         item.skipped = skipped;
-        coll.slab_tail += item.bytes.len;
-        coll.slab_used += item.bytes.len;
-        coll.live_bytes += item.bytes.len;
+        // Now, while `lock_append` keeps the page writable: a plain store, where
+        // `publish_staged`'s `store_placed` is a pwrite per call.
+        coll.pager.store(item.off + item.bytes.len, &doc_trailer(item.bytes));
+        coll.slab_tail += len;
+        coll.slab_used += len;
+        coll.live_bytes += len;
         batch.logged = j + 1;
     }
 
@@ -2540,7 +2570,7 @@ pub const Engine = struct {
             {
                 self.counter_lock.lockUncancelable(self.io);
                 defer self.counter_lock.unlock(self.io);
-                self.live_bytes += item.bytes.len;
+                self.live_bytes += record_len(item.bytes.len);
                 self.live_docs += 1;
                 self.dead_bytes += item.skipped;
             }
@@ -2704,7 +2734,7 @@ pub const Engine = struct {
         const prev_off: ?u64 = if (mode == .insert) null else coll.id_index.lookup_exact(id_enc);
         if (mode != .insert) {
             if (coll.id_index.lookup_exact(id_enc)) |old_off| {
-                const old_bytes = coll.doc_bytes(old_off);
+                const old_bytes = try coll.doc_bytes(old_off);
                 if (std.mem.eql(u8, old_bytes, doc_bytes)) return .unchanged;
                 if (mode == .update) old_copy = self.gpa.dupe(u8, old_bytes) catch null;
             }
@@ -2745,7 +2775,7 @@ pub const Engine = struct {
         for (built_list.items) |*b| {
             try b.ix.reserve_for(self.gpa, b.built.entries.items);
         }
-        self.count_slab_skip(try coll.slab_reserve(self.gpa, doc_bytes.len));
+        self.count_slab_skip(try coll.slab_reserve(self.gpa, record_len(doc_bytes.len)));
 
         // 5. Log (and sync) before anything becomes visible. The append
         //    takes the log lock; durability (fsync) is the command's commit.
@@ -2860,7 +2890,7 @@ pub const Engine = struct {
         // log always describes at least as much as the in-memory state.
         // Replay only reads _id out of a delete record, so log just that
         // rather than a copy of the whole document.
-        const id_bytes = coll.doc_bytes(off);
+        const id_bytes = try coll.doc_bytes(off);
         var id_arena = std.heap.ArenaAllocator.init(self.gpa);
         defer id_arena.deinit();
         const id_pairs = [_]bson.Pair{.{ .key = "_id", .value = (try bson.get_at(id_arena.allocator(), id_bytes, "_id")) orelse unreachable }};
@@ -2922,7 +2952,7 @@ pub const Engine = struct {
     ) ?[]const u8 {
         const coll = self.get_collection(db_name, coll_name) orelse return null;
         const off = coll.id_index.lookup_exact(id_enc) orelse return null;
-        return coll.doc_bytes(off);
+        return coll.doc_bytes_raw(off);
     }
 
     /// Create a user, durably. The credential is derived by the caller so that
@@ -3249,7 +3279,7 @@ pub const Engine = struct {
         // ix.deinit frees every appended key. Nothing is persisted.
         var doc_it = coll.id_index.iter();
         while (doc_it.next()) |entry| {
-            try ix.append_doc_entries(self.gpa, coll.doc_bytes(entry.off), entry.off);
+            try ix.append_doc_entries(self.gpa, try coll.doc_bytes(entry.off), entry.off);
         }
         _ = try ix.finish_bulk(self.gpa, true);
         self.pager.release_reservation(&ix.hold);
@@ -3379,7 +3409,7 @@ pub const Engine = struct {
         defer arena.deinit();
         var removed: usize = 0;
         for (offs.items) |off| {
-            const id_value = (try bson.get_at(arena.allocator(), coll.doc_bytes(off), "_id")) orelse continue;
+            const id_value = (try bson.get_at(arena.allocator(), try coll.doc_bytes(off), "_id")) orelse continue;
             var enc: std.ArrayListUnmanaged(u8) = .empty;
             try bson.encode_key(id_value, arena.allocator(), &enc);
             if (try self.remove(db_name, coll_name, enc.items)) removed += 1;
@@ -3878,8 +3908,8 @@ pub const Engine = struct {
             // The skips are dropped rather than charged: this collection's
             // totals were reset above and `compact` recomputes the engine's from
             // what the rebuild leaves behind.
-            _ = try coll.slab_reserve(self.gpa, bytes.len);
-            const appended = coll.slab_append(bytes);
+            _ = try coll.slab_reserve(self.gpa, record_len(bytes.len));
+            const appended = coll.slab_append(bytes, stored_trailer(self.pager, entry.off, bytes.len));
             self.pager.release_reservation(&coll.hold);
             try moved.append(self.gpa, .{ .off = appended.off });
         }
@@ -4264,7 +4294,7 @@ pub const Engine = struct {
         // in hash order.
         var doc_it = coll.id_index.iter();
         while (doc_it.next()) |entry| {
-            ix.append_doc_entries(self.gpa, coll.doc_bytes(entry.off), entry.off) catch |err| switch (err) {
+            ix.append_doc_entries(self.gpa, coll.doc_bytes_raw(entry.off), entry.off) catch |err| switch (err) {
                 error.ParallelArrays, error.HashedArray => {
                     std.log.warn(
                         "index '{s}' cannot index an existing " ++
@@ -4931,7 +4961,7 @@ pub const Engine = struct {
         var it = coll.id_index.iter();
         while (it.next()) |e| {
             _ = arena.reset(.retain_capacity);
-            const id_value = (try bson.get_at(arena.allocator(), coll.doc_bytes(e.off), "_id")) orelse continue;
+            const id_value = (try bson.get_at(arena.allocator(), try coll.doc_bytes(e.off), "_id")) orelse continue;
             const id_key = try bson.serialize_value(self.gpa, id_value);
             errdefer self.gpa.free(id_key);
             try coll.docs.put(self.gpa, id_key, e.off);
@@ -5473,7 +5503,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             self.evict_doc(coll, id_enc);
             const doc_bytes = try serialize_doc(self.gpa, doc);
             defer self.gpa.free(doc_bytes);
-            self.count_slab_skip(try coll.slab_reserve(self.gpa, doc_bytes.len));
+            self.count_slab_skip(try coll.slab_reserve(self.gpa, record_len(doc_bytes.len)));
             const off = self.publish_doc_bytes(coll, doc_bytes);
             coll.doc_count += 1;
             // The `_id_` entry is added *now*, not after replay: it is the only
@@ -5800,7 +5830,7 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const coll = engine.get_collection("d", "c").?;
-    const doc = try bson.Document.parse(arena.allocator(), coll.doc_bytes(pinned_after.older));
+    const doc = try bson.Document.parse(arena.allocator(), try coll.doc_bytes(pinned_after.older));
     try std.testing.expectEqual(@as(i32, 1), bson.get_pair(doc.pairs, "v").?.int32);
 }
 
@@ -6179,11 +6209,11 @@ test "a snapshot taken before a write still reads the document it saw" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const coll = engine.get_collection("d", "c").?;
-    const old_doc = try bson.Document.parse(arena.allocator(), coll.doc_bytes(resolved.older));
+    const old_doc = try bson.Document.parse(arena.allocator(), try coll.doc_bytes(resolved.older));
     try std.testing.expectEqual(@as(i32, 1), bson.get_pair(old_doc.pairs, "v").?.int32);
     // And the current version is the second one.
     const cur_off = coll.id_index.lookup_exact(id_enc.items).?;
-    const cur = try bson.Document.parse(arena.allocator(), coll.doc_bytes(cur_off));
+    const cur = try bson.Document.parse(arena.allocator(), try coll.doc_bytes(cur_off));
     try std.testing.expectEqual(@as(i32, 2), bson.get_pair(cur.pairs, "v").?.int32);
 
     // A reader as of now needs no older version at all.
@@ -6704,7 +6734,7 @@ test "a secondary index stays reachable across checkpoints, churn and a rebuild"
         var want: usize = 0;
         var scan = coll.id_index.iter();
         while (scan.next()) |e| {
-            const kv = try bson.get_at(gpa, coll.doc_bytes(e.off), "k");
+            const kv = try bson.get_at(gpa, try coll.doc_bytes(e.off), "k");
             if (kv) |v| if (v.int32 == k) {
                 want += 1;
             };
@@ -6799,7 +6829,7 @@ test "an index created after the checkpoint indexes the documents that predate i
     var seen: [3]bool = .{ false, false, false };
     var it = ix.iter();
     while (it.next()) |entry| {
-        const doc_id = (try bson.get_at(gpa, coll.doc_bytes(entry.off), "_id")).?;
+        const doc_id = (try bson.get_at(gpa, try coll.doc_bytes(entry.off), "_id")).?;
         const idx: usize = @intCast(doc_id.int32 - 1);
         try testing.expect(idx < seen.len);
         try testing.expect(!seen[idx]);
@@ -6978,7 +7008,7 @@ test "an append after a checkpoint keeps its extent instead of abandoning it" {
         const id_enc = try id_key_for(gpa, bson.Value{ .int32 = id });
         defer gpa.free(id_enc);
         const off = coll.id_index.lookup_exact(id_enc).?;
-        const name = try bson.get_at(gpa, coll.doc_bytes(off), "name");
+        const name = try bson.get_at(gpa, try coll.doc_bytes(off), "name");
         try testing.expectEqualStrings(if (id == 1) "alice" else "bob", name.?.string);
     }
 }
@@ -7176,7 +7206,7 @@ test "a slab run holds whole documents" {
     while (it.next()) |entry| {
         const ri = coll.run_of(entry.off) orelse return error.TestUnexpectedResult;
         const r = coll.slab_runs.items[ri];
-        try testing.expect(entry.off + coll.doc_bytes(entry.off).len <= r.end());
+        try testing.expect(entry.off + (try coll.doc_bytes(entry.off)).len <= r.end());
     }
 }
 
@@ -7336,7 +7366,7 @@ test "a slab window with one live document in it is never given back" {
     try testing.expect(engine.reclaimed_bytes > 100 * 2000);
     // ...but not the window the survivor is in, and it still reads.
     try testing.expect(coll.run_of(survivor) != null);
-    try testing.expect(std.mem.indexOf(u8, coll.doc_bytes(survivor), "xxxx") != null);
+    try testing.expect(std.mem.indexOf(u8, try coll.doc_bytes(survivor), "xxxx") != null);
     // The accounting followed the pages: what is left is what is left.
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
     try testing.expectEqual(
@@ -7578,8 +7608,58 @@ test "a replace that changes nothing is not a write" {
     defer gpa.free(id_enc);
     const coll = engine.get_collection("app", "users").?;
     const off = coll.id_index.lookup_exact(id_enc).?;
-    const stored = try bson.get_at(gpa, coll.doc_bytes(off), "name");
+    const stored = try bson.get_at(gpa, try coll.doc_bytes(off), "name");
     try testing.expectEqualStrings("bob", stored.?.string);
+}
+
+test "a damaged document is refused on read and stays detectable through compaction" {
+    // Mutation: return `doc` before the trailer comparison in `doc_checked_in`
+    // and the first expectError goes red; hash the bytes again in the rebuild
+    // (`doc_trailer(bytes)` for `stored_trailer`) and the second one does.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var env = test_env(&threaded);
+    const io = env.io;
+    const gpa = testing.allocator;
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
+    defer engine.deinit();
+
+    for (1..4) |i| {
+        var d = try make_doc(gpa, @intCast(i), "intact");
+        defer d.deinit();
+        try engine.insert("app", "c", &d, &env.gen);
+    }
+    // A third of the slab dead, so `compact` really rebuilds the collection.
+    const gone_enc = try id_key_for(gpa, bson.Value{ .int32 = 3 });
+    defer gpa.free(gone_enc);
+    try testing.expect(try engine.remove("app", "c", gone_enc));
+    try engine.commit();
+    const coll = engine.get_collection("app", "c").?;
+    const damaged_enc = try id_key_for(gpa, bson.Value{ .int32 = 1 });
+    defer gpa.free(damaged_enc);
+    const intact_enc = try id_key_for(gpa, bson.Value{ .int32 = 2 });
+    defer gpa.free(intact_enc);
+
+    const off = coll.id_index.lookup_exact(damaged_enc).?;
+    const len = coll.doc_bytes_raw(off).len;
+    engine.pager.bytes_mut(off + len - 3, 1)[0] ^= 0x20; // a byte of "intact"
+    try testing.expectError(error.DocumentCorrupt, coll.doc_bytes(off));
+    _ = try coll.doc_bytes(coll.id_index.lookup_exact(intact_enc).?);
+
+    // A damaged length prefix is refused too, not read past the mapping.
+    const prefix = engine.pager.bytes_mut(off, 4);
+    const saved = prefix[0..4].*;
+    std.mem.writeInt(u32, prefix[0..4], std.math.maxInt(u32), .little);
+    try testing.expectError(error.DocumentCorrupt, coll.doc_bytes(off));
+    prefix[0..4].* = saved;
+
+    try engine.compact();
+    const moved = coll.id_index.lookup_exact(damaged_enc).?;
+    try testing.expect(moved != off);
+    try testing.expectError(error.DocumentCorrupt, coll.doc_bytes(moved));
+    _ = try coll.doc_bytes(coll.id_index.lookup_exact(intact_enc).?);
 }
 
 test "compaction still triggers after a checkpoint has truncated the log" {
@@ -7681,14 +7761,22 @@ test "a rebuild leaves the space it reclaimed ready to reuse" {
         defer d.deinit();
         try engine.insert("app", "c", &d, &env.gen);
     }
+    // Every other one, so the garbage is interleaved with live documents and no
+    // window of the slab is wholly dead: window reclamation cannot take it and
+    // only a rebuild can. Replacing all of them made the dead prefix tile whole
+    // windows once documents grew a trailer, and `compact` then had nothing left
+    // to rebuild.
     for (0..300) |i| {
+        if (i % 2 == 1) continue;
         var d = try make_doc(gpa, @intCast(i), "yy");
         defer d.deinit();
         _ = try engine.replace("app", "c", &d, &env.gen);
     }
     try engine.commit();
     try testing.expect(engine.take_compact());
+    const slab_before = engine.get_collection("app", "c").?.slab_runs.items[0].first;
     try engine.compact();
+    try testing.expect(engine.get_collection("app", "c").?.slab_runs.items[0].first != slab_before);
 
     // The rebuild abandoned the old slab extent and every page the old trees
     // occupied. Those must be handed back, not merely queued.
@@ -8199,7 +8287,7 @@ test "auto _id generation survives reopen" {
     var count: usize = 0;
     while (it.next()) |entry| {
         count += 1;
-        const b = coll.doc_bytes(entry.off);
+        const b = try coll.doc_bytes(entry.off);
         try testing.expect((try bson.get_at(gpa, b, "_id")).?.object_id.len == 12);
     }
     try testing.expectEqual(@as(usize, 1), count);
@@ -9121,7 +9209,7 @@ test "a rebuild reclaims dead document bytes and keeps every index valid" {
         // whole check: there is no second structure to disagree with, so a
         // rebuild that left stale offsets behind shows up here and nowhere else.
         try testing.expect(offset_in_extents(coll, from_index));
-        try testing.expect(std.mem.indexOf(u8, coll.doc_bytes(from_index), "b@x.io") != null);
+        try testing.expect(std.mem.indexOf(u8, try coll.doc_bytes(from_index), "b@x.io") != null);
     }
     // The secondary index too, by the same standard.
     var found: std.ArrayListUnmanaged(u64) = .empty;
@@ -9423,7 +9511,8 @@ fn warn_on_equal_id_collision(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const old_id = (bson.get_at(a, coll.doc_bytes(old_off), "_id") catch return) orelse return;
+    const stored = coll.doc_bytes(old_off) catch return;
+    const old_id = (bson.get_at(a, stored, "_id") catch return) orelse return;
     const new_id = doc.get("_id") orelse return;
     const old_bytes = bson.serialize_value(a, old_id) catch return;
     const new_bytes = bson.serialize_value(a, new_id) catch return;
@@ -9460,6 +9549,25 @@ fn offset_in_extents(coll: *const Collection, off: u64) bool {
 fn doc_bytes_in(pager: *const pgr.Pager, off: u64) []const u8 {
     const len: usize = std.mem.readInt(u32, pager.bytes(off, 4)[0..4], .little);
     return pager.bytes(off, len);
+}
+
+/// `doc_bytes_in` with the trailer checked. The length prefix is bounds-checked
+/// first: a damaged one must not become a read past the mapping.
+fn doc_checked_in(pager: *const pgr.Pager, off: u64) error{DocumentCorrupt}![]const u8 {
+    const mapped: u64 = @as(u64, pager.mapped_pages) << pgr.page_shift;
+    if (off + 4 > mapped) return error.DocumentCorrupt;
+    const len: u64 = std.mem.readInt(u32, pager.bytes(off, 4)[0..4], .little);
+    if (len < 5 or off + len + doc_trailer_len > mapped) return error.DocumentCorrupt;
+    const doc = pager.bytes(off, @intCast(len));
+    const stored = pager.bytes(off + len, doc_trailer_len);
+    if (!std.mem.eql(u8, &doc_trailer(doc), stored)) return error.DocumentCorrupt;
+    return doc;
+}
+
+/// The trailer as stored, for the rebuild: a copy keeps it rather than hashing
+/// the bytes again, so a damaged document stays detectably damaged.
+fn stored_trailer(pager: *const pgr.Pager, off: u64, doc_len: usize) [doc_trailer_len]u8 {
+    return pager.bytes(off + doc_len, doc_trailer_len)[0..doc_trailer_len].*;
 }
 
 // ---------------------------------------------------------------------------

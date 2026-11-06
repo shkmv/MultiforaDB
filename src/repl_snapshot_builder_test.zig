@@ -866,7 +866,7 @@ test "snapshot builder page reuse bounds repeated replacement scratch allocation
     var encoded: std.ArrayListUnmanaged(u8) = .empty;
     defer encoded.deinit(gpa);
     try bson.encode_key(.{ .int32 = 1 }, gpa, &encoded);
-    const actual = coll.doc_bytes(coll.id_index.lookup_exact(encoded.items).?);
+    const actual = try coll.doc_bytes(coll.id_index.lookup_exact(encoded.items).?);
     try testing.expectEqualSlices(u8, expected, actual);
     const descriptor = try reuse_image(&env, &engine);
     std.debug.print("private reuse: allocated={d}, file_bytes={d}, ready={d}, " ++
@@ -880,7 +880,7 @@ test "snapshot builder page reuse bounds repeated replacement scratch allocation
     try testing.expectEqual(@as(u64, 2), engine.live_docs);
     try testing.expectEqual(@as(u64, 1), coll.indexes.items[0].count());
     const other = engine.get_collection("d", "b").?;
-    const other_bytes = other.doc_bytes(other.id_index.lookup_exact(encoded.items).?);
+    const other_bytes = try other.doc_bytes(other.id_index.lookup_exact(encoded.items).?);
     try testing.expectEqualSlices(u8, fixture.post7, other_bytes);
     try testing.expect(engine.pager.allocated_bytes() <= 48 * 1024 * 1024);
     try testing.expectEqual(@as(u64, 0), engine.committed_seq);

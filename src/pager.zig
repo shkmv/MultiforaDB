@@ -6,7 +6,7 @@
 //! File layout — an array of 4 KiB pages:
 //!   page 0        header. Written at create, never rewritten.
 //!     [0..4)      u32 magic "MFDB" (0x4D464442)
-//!     [4]         u8  format version (1)
+//!     [4]         u8  format version (2: slab documents carry an xxh3 trailer)
 //!     [5]         u8  page_shift (12)
 //!     [6..8)      u16 reserved (0)
 //!     [8..24)     u128 database uuid — must match the log's, so a data file
@@ -135,7 +135,7 @@ pub const page_watermark_b: u32 = 2;
 pub const page_first_data: u32 = 3;
 
 const magic: u32 = 0x4D464442; // "MFDB"
-const format_version: u8 = 1;
+const format_version: u8 = 2;
 const header_hashed_len: usize = 24;
 
 /// The alignment mmap requires, which is the *system* page size and not ours.

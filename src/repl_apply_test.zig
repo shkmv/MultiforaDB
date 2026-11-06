@@ -997,7 +997,7 @@ fn packing_rows(engine: *db.Engine, count: usize, time: u64) !void {
         try bson.encode_key(.{ .int32 = id }, gpa, &key);
         const off = coll.id_index.lookup_exact(key.items) orelse return error.DocumentMissing;
         try testing.expectEqual(off, secondary.lookup_exact(key.items).?);
-        var doc = try bson.Document.parse(gpa, coll.doc_bytes(off));
+        var doc = try bson.Document.parse(gpa, try coll.doc_bytes(off));
         defer doc.deinit();
         try testing.expectEqual(id, doc.get("_id").?.int32);
         try testing.expectEqual(id, doc.get("v").?.int32);

@@ -164,6 +164,9 @@ strict equality: a file written by a different version is refused, with the
 same error a damaged file gets — the startup message distinguishes them and
 names the remedy, which is to go back to the older binary and `mongodump`.
 
+The current format is **2**: since it, every document carries a checksum
+(SECURITY.md). A 0.1.0-beta.1 data file is format 1 and is refused.
+
 Two more properties worth knowing before moving files between machines:
 
 - **The data file is little-endian only** and holds raw host memory for B+tree

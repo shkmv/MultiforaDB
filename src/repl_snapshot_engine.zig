@@ -116,7 +116,7 @@ const Exporter = struct {
         var docs = coll.id_index.iter();
         var count: u64 = 0;
         while (docs.next()) |entry| {
-            try self.document(database, name, uuid, coll.doc_bytes(entry.off));
+            try self.document(database, name, uuid, try coll.doc_bytes(entry.off));
             count += 1;
         }
         if (count != coll.doc_count) return error.SnapshotSourceMismatch;

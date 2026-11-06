@@ -111,9 +111,13 @@ nudge on priority, but they are already recorded — see `README.md`'s
   data crosses between members in clear, under the same gateway/private-network
   model as client traffic. `--enable-test-commands` exposes fail points that can
   make any command fail or any connection close; never set it in production.
-- **Data pages are not checksummed.** The file header and both watermark slots
-  are hashed; B+tree node pages and the document slab are not, so corruption
-  inside a data extent is not detected on read.
+- **B+tree pages are not checksummed.** The file header, both watermark slots
+  and every document are hashed: a document carries an xxh3 trailer in the slab
+  (data-file format 2), checked on every read, and a mismatch is answered as
+  `DataCorruptionDetected` (301) and logged rather than returned. Index node
+  pages are not covered -- they are rewritten in place after a checkpoint
+  publishes them, so a page hash would report a recoverable crash as damage --
+  and a damaged node can give a wrong query answer undetected.
 
 Each of these is being worked. What would make any of them a *report* rather
 than a limit is a way to reach further than the description above admits.

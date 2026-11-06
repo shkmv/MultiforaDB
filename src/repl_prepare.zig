@@ -37,7 +37,7 @@ const Document = struct {
     first_change: ?usize = null,
 
     fn changed(self: Document) bool {
-        const original = if (self.before) |off| self.coll.doc_bytes(off) else "";
+        const original = if (self.before) |off| self.coll.doc_bytes_raw(off) else "";
         return !std.mem.eql(u8, original, self.post);
     }
 };
@@ -186,14 +186,14 @@ pub const Plan = struct {
         if (before) |off| {
             try self.withdrawn.put(self.gpa, off, {});
             for (built) |*entry| {
-                entry.before = try entry.ix.build_entries(self.gpa, coll.doc_bytes(off));
+                entry.before = try entry.ix.build_entries(self.gpa, try coll.doc_bytes(off));
             }
         }
         return .{
             .coll = coll,
             .key = owned,
             .before = before,
-            .post = if (before) |off| coll.doc_bytes(off) else "",
+            .post = if (before) |off| try coll.doc_bytes(off) else "",
             .built = built,
         };
     }
@@ -298,7 +298,7 @@ pub const Plan = struct {
             if (changed and doc.post.len != 0) {
                 const slab = try self.slabs.getOrPut(self.gpa, doc.coll);
                 if (!slab.found_existing) slab.value_ptr.* = 0;
-                slab.value_ptr.* += doc.post.len;
+                slab.value_ptr.* += db.record_len(doc.post.len);
             }
             for (doc.built) |built| {
                 const entry = try self.groups.getOrPut(self.gpa, built.ix);

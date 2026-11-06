@@ -610,6 +610,9 @@ pub const ErrorCode = enum(i32) {
     /// error list, not measured: no mongod was at hand to provoke it, and what
     /// it says in its own sentence is unrecorded.
     out_of_disk_space = 14031,
+    /// `DataCorruptionDetected`, read from mongod 8.3.7 through a `failCommand`
+    /// fail point's codeName. A document whose slab trailer does not match it.
+    data_corruption_detected = 301,
     /// "Unrecognized pipeline stage name". A `Location` code, so mongod names it
     /// `Location40324` rather than after any symbol.
     location_unrecognized_stage = 40324,
@@ -2398,6 +2401,15 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
                 "operation was interrupted because this member stepped down",
             ) catch {};
             if (retryable_write(msg)) repl_commands.put_label(reply, "RetryableWriteError") catch {};
+        } else if (err == error.DocumentCorrupt) {
+            // Not transient: the bytes on disk are damaged and a retry reads the
+            // same ones. The server stays up; the remedy is a restore.
+            std.log.err("data corruption: a stored document failed its checksum", .{});
+            reply.put_error(
+                @backingInt(ErrorCode.data_corruption_detected),
+                "DataCorruptionDetected",
+                "a stored document failed its checksum",
+            ) catch {};
         } else if (err == error.MaxTimeMSExpired) {
             // Not transient and not labelled: a driver must not retry it on its
             // own, because a retry would spend the same time again. Measured
@@ -6478,7 +6490,7 @@ fn update_stages(
 ) bool {
     if (ctx.txn != null or ctx.node != null or matched.len < 8) return false;
     var bytes: usize = 0;
-    for (matched) |off| bytes += coll.doc_bytes(off).len;
+    for (matched) |off| bytes += coll.doc_bytes_raw(off).len;
     if (bytes < 256 * 1024) return false;
     return ctx.engine.batch_insert_eligible(db_name, coll_name);
 }
@@ -7050,7 +7062,7 @@ fn find_source(
     var sort_bytes: usize = 0;
     var tree_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     for (matched) |off| {
-        try charge_blocking_sort(&sort_bytes, c.doc_bytes(off).len);
+        try charge_blocking_sort(&sort_bytes, (try c.doc_bytes(off)).len);
         try tree_docs.append(reply_arena, try doc_tree(reply_arena, c, off));
     }
     try query.sort_docs(reply_arena, tree_docs.items, shape.sort_keys);
@@ -7360,7 +7372,7 @@ fn transaction_view(
     // Committed matches first, in the order the scan produced them.
     if (coll) |c| {
         for (matched) |off| {
-            const bytes = c.doc_bytes(off);
+            const bytes = try c.doc_bytes(off);
             const id = try encoded_id(arena, bytes) orelse continue;
             // **What this document was when the transaction began.** The scan
             // found what is current; a transaction must see its own world, so a
@@ -7378,7 +7390,7 @@ fn transaction_view(
                 .current => try out.append(arena, .{ .id = id, .bytes = bytes, .committed = true }),
                 .older => |old_off| try out.append(arena, .{
                     .id = id,
-                    .bytes = c.doc_bytes(old_off),
+                    .bytes = try c.doc_bytes(old_off),
                     .committed = true,
                 }),
                 // It did not exist yet, so it is not in this transaction's view.
@@ -7617,7 +7629,7 @@ fn scan_planned(
         // count, distinct, update, delete and findAndModify all reach the
         // collection through here, so one check covers all six.
         try ctx.check_deadline();
-        if (!try doc_matches(ctx, filter, coll.doc_bytes(off))) continue;
+        if (!try doc_matches(ctx, filter, try coll.doc_bytes(off))) continue;
         if (out) |list| try list.append(ctx.gpa, off);
         n += 1;
         if (lim != 0 and n >= lim) break;
@@ -7657,7 +7669,7 @@ fn select_top_k(
     var held: Candidates = .{};
     for (offs) |off| {
         const a = arenas[current].allocator();
-        try charge_blocking_sort(&held.bytes, coll.doc_bytes(off).len);
+        try charge_blocking_sort(&held.bytes, (try coll.doc_bytes(off)).len);
         try held.docs.append(a, try doc_tree(a, coll, off));
         try held.offs.append(a, off);
         // By count, and by bytes before the cap: large documents reach the cap
@@ -7699,7 +7711,7 @@ const Candidates = struct {
         try kept.offs.ensureTotalCapacity(into, n);
         for (self.docs.items[0..n]) |d| {
             const off = off_of.get(d).?;
-            kept.bytes += coll.doc_bytes(off).len;
+            kept.bytes += (try coll.doc_bytes(off)).len;
             kept.docs.appendAssumeCapacity(try doc_tree(into, coll, off));
             kept.offs.appendAssumeCapacity(off);
         }
@@ -7713,7 +7725,7 @@ fn charge_blocking_sort(total: *usize, bytes: usize) error{SortMemoryLimit}!void
 }
 
 fn doc_tree(arena: std.mem.Allocator, coll: *const Collection, off: u64) !*const bson.Document {
-    return doc_tree_bytes(arena, coll.doc_bytes(off));
+    return doc_tree_bytes(arena, try coll.doc_bytes(off));
 }
 
 /// The same borrowed spine over bytes that are already in hand -- the slab for a
@@ -7810,7 +7822,7 @@ fn peek_bytes(
                 // between two of that caller's iterations. Measured at 13 ms
                 // against a 1 ms budget before this line existed.
                 try ctx.check_deadline();
-                var bytes = c.doc_bytes(o.items[o.next]);
+                var bytes = try c.doc_bytes(o.items[o.next]);
                 // Under a snapshot the scan's answer is only a candidate: what
                 // this reader should see is what the document was at its
                 // instant. A document written since resolves to its earlier
@@ -7823,7 +7835,7 @@ fn peek_bytes(
                     if (try encoded_id(id_arena.allocator(), bytes)) |id| {
                         switch (ctx.engine.doc_versions.as_of(ctx.io, snap.db, snap.coll, id, snap.seq)) {
                             .current => {},
-                            .older => |off| bytes = c.doc_bytes(off),
+                            .older => |off| bytes = try c.doc_bytes(off),
                             .absent => {
                                 o.next += 1;
                                 continue;
@@ -7840,11 +7852,11 @@ fn peek_bytes(
         .stream => {
             const c = coll orelse return null;
             const sc = &(feed.scan orelse return null);
-            if (sc.pending) |p| return c.doc_bytes(p.off);
+            if (sc.pending) |p| return try c.doc_bytes(p.off);
             while (sc.next()) |p| {
                 // The streaming half of the same skip, and the same reason.
                 try ctx.check_deadline();
-                const bytes = c.doc_bytes(p.off);
+                const bytes = try c.doc_bytes(p.off);
                 if (!try doc_matches(ctx, filter, bytes)) {
                     // A candidate the filter rejects is still progress: the
                     // anchor must move past it, or a resume would walk it again.
@@ -8133,7 +8145,7 @@ fn event_lookup(ctx: *Context, arena: std.mem.Allocator, ev: []const bson.Pair) 
     // So the lookup is a lookup, the version index is not consulted, and the
     // divergence that would have been invisible is recorded in PLAN §6 instead.
     const off = coll.id_index.lookup_exact(enc.items) orelse return .null;
-    return .{ .doc = (try bson.Document.parse(arena, coll.doc_bytes(off))).pairs };
+    return .{ .doc = (try bson.Document.parse(arena, try coll.doc_bytes(off))).pairs };
 }
 
 fn shape_events(
@@ -8990,7 +9002,7 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             defer id_arena.deinit();
             for (matched.items) |off| {
                 try ctx.check_deadline();
-                const id = (try bson.get_at(id_arena.allocator(), coll.doc_bytes(off), "_id")) orelse continue;
+                const id = (try bson.get_at(id_arena.allocator(), try coll.doc_bytes(off), "_id")) orelse continue;
                 if (try ctx.engine.remove_by_id(db_name, coll_name, id)) removed += 1;
             }
         }
@@ -9353,7 +9365,7 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         try transaction_view(ctx, claim, arena, db_name, coll_name, filter, offs.items, coll, &view);
         for (view.items) |d| try sources.append(arena, d.bytes);
     } else {
-        for (offs.items) |off| try sources.append(arena, coll.doc_bytes(off));
+        for (offs.items) |off| try sources.append(arena, try coll.doc_bytes(off));
     }
     var values: std.ArrayListUnmanaged(bson.Value) = .empty;
     var at_key: std.ArrayListUnmanaged(bson.Value) = .empty;
@@ -10212,7 +10224,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 var kept: std.ArrayListUnmanaged(u64) = .empty;
                 defer kept.deinit(ctx.gpa);
                 for (offs.items[start..end]) |off| {
-                    if (try doc_matches(ctx, filter, coll.?.doc_bytes(off))) {
+                    if (try doc_matches(ctx, filter, try coll.?.doc_bytes(off))) {
                         try kept.append(ctx.gpa, off);
                     }
                 }
@@ -10383,7 +10395,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     errdefer all.deinit(ctx.gpa);
                     var sort_bytes: usize = 0;
                     for (offs.items) |off| {
-                        try charge_blocking_sort(&sort_bytes, coll.?.doc_bytes(off).len);
+                        try charge_blocking_sort(&sort_bytes, (try coll.?.doc_bytes(off)).len);
                         try all.append(ctx.gpa, try doc_tree(arena, coll.?, off));
                     }
                     trees.deinit(ctx.gpa);
@@ -10920,13 +10932,13 @@ fn stream_path(
     // The empty path is the document itself, which is what `$$ROOT` compiles to.
     if (path.len == 0) {
         return switch (src) {
-            .offsets => |o| bson.Value{ .doc = try bson.spine(gpa, coll.?.doc_bytes(o[i])) },
+            .offsets => |o| bson.Value{ .doc = try bson.spine(gpa, try coll.?.doc_bytes(o[i])) },
             .docs => |d| bson.Value{ .doc = d[i].pairs },
             .bytes => |b| bson.Value{ .doc = try bson.spine(gpa, b[i]) },
         };
     }
     return switch (src) {
-        .offsets => |o| try query_path_value_bytes(gpa, coll.?.doc_bytes(o[i]), path),
+        .offsets => |o| try query_path_value_bytes(gpa, try coll.?.doc_bytes(o[i]), path),
         .docs => |d| path_in_pairs(d[i].pairs, path),
         .bytes => |b| try query_path_value_bytes(gpa, b[i], path),
     };
@@ -12192,7 +12204,7 @@ fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value
 /// A failure only a document can produce, so it cannot be caught at compile
 /// time. Both codes measured against mongod.
 const EvalError = error{ DivideByZero, SwitchNoDefault, NonNumericArithmetic, ReplaceRootNotDocument, ExprRefused } ||
-    std.mem.Allocator.Error || error{ EndOfStream, Overflow, InvalidBson };
+    std.mem.Allocator.Error || error{ EndOfStream, Overflow, InvalidBson, DocumentCorrupt };
 
 /// A `$project` taken apart: the inclusion/exclusion flags flattened to dotted
 /// paths, and the computed fields as expressions.
@@ -15544,7 +15556,7 @@ fn run_lookup(
             var it = fc.id_index.iter();
             while (it.next()) |e| {
                 try ctx.check_deadline();
-                const bytes = fc.doc_bytes(e.off);
+                const bytes = try fc.doc_bytes(e.off);
                 var theirs: std.ArrayListUnmanaged(bson.Value) = .empty;
                 try query.collect_values_bytes(arena, bytes, foreign_path, &theirs, 0);
                 try expand_arrays(arena, &theirs);
@@ -22277,7 +22289,7 @@ test "a multi-update inside a transaction survives the buffer growing under it" 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     while (it.next()) |e| {
-        const doc = try bson.Document.parse(arena.allocator(), coll.doc_bytes(e.off));
+        const doc = try bson.Document.parse(arena.allocator(), try coll.doc_bytes(e.off));
         try testing.expect(bson.get_pair(doc.pairs, "z") != null);
         n += 1;
     }
