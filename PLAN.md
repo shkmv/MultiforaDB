@@ -98,7 +98,8 @@ performance** on ordinary machines.
 - OP_COMPRESSED was originally deferred to the last milestone; M9 completed
   zlib compression. Snappy and zstd remain refused.
 - Multi-process access to one data directory (like MongoDB, single-process
-  only; no file locking).
+  only; the server takes an exclusive lock on `<db>.lock` and refuses to start
+  when another process holds it. The C API does not take it).
 - GridFS needs no engine work: it is client-side and works over the wire
   protocol once cursors/aggregation are in place.
 
@@ -223,7 +224,7 @@ substrate.
 4. **File growth = ftruncate + remap.** u32 offsets are file offsets, not
    pointers: even if remap moves the base, structures are unaffected.
    Reserve address space for tens of GB (64-bit, MAP_NORESERVE).
-5. **Single-process only** (documented; no file locking).
+5. **Single-process only** (the server holds `<db>.lock` exclusively; added 2026-11-06).
 6. **Backup story** (a feature milestone, but the layout must not block
    it): a `backup` command (checkpoint → consistent snapshot → copy),
    like `sqlite3_backup`. Raw file copies are *not* consistent while the
