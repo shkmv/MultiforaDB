@@ -135,9 +135,16 @@ with seed zero (integrity checks, not peer authentication).
   Only successful fsync advances the local durable position. Any write/sync failure
   poisons the handle; close does not flush, and retry requires reopen/revalidation.
 - Recovery validates the whole retained prefix before returning a usable handle.
-  A physically short last header/body/footer is truncated at the entry boundary;
-  a fully present invalid checksum, identity, order or version is an error, even at
-  the tail. A short file header is an error, not a fresh database. Recovery fsyncs
+  A physically short last header/body/footer is truncated at the entry boundary.
+  A fully present invalid frame (checksum, order, chain) is an error at or before
+  the committed anchor, and the torn end after it: the frame and everything after
+  it are truncated. Amended 2026-11-07 after cluster VOPR seed
+  14043005112188110002: a crash can leave a full-length frame torn inside, and
+  fsync covers a prefix with nothing acknowledged before it, so past the anchor
+  that frame was never durable. Media corruption there now costs a member entries
+  it may have acknowledged; it fetches them again from the leader. Identity and
+  version errors in the file header stay errors. A short file header is an error,
+  not a fresh database. Recovery fsyncs
   the validated prefix before reporting local durability. The existing parent
   directory is synced too; its ancestor directories must already be durable.
 - No local durability coordinate is a quorum commit mark. Persistent state and

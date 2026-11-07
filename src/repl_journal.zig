@@ -597,7 +597,14 @@ pub const Journal = struct {
         }
         while (scan.offset < file_len) {
             const before = scan;
-            const entry = try self.read_entry(&scan, payload_max) orelse break;
+            // Past the committed anchor, an invalid frame is the torn end: fsync
+            // covers a prefix and nothing is acknowledged before it, so the first
+            // bad frame and all after it were never durable (cluster VOPR seed
+            // 14043005112188110002). At or before the anchor it is damage.
+            const entry = (self.read_entry(&scan, payload_max) catch |err| switch (err) {
+                error.CorruptJournal => if (matched) break else return err,
+                else => return err,
+            }) orelse break;
             if (entry.position.term > term_limit) return error.JournalTermAheadOfState;
             self.record_boundary(before);
             if (entry.position.index == self.protected.position.index) {
@@ -980,22 +987,40 @@ test "journal every byte cut exposes only complete outcomes and permits append" 
     }
 }
 
-test "journal full frames with any flipped byte are refused including the last frame" {
+test "journal flipped bytes are refused up to the committed anchor and torn after it" {
+    // A complete frame with bad bytes is damage while the committed anchor is
+    // still ahead, and a torn append once it is behind: past the anchor nothing
+    // was acknowledged, and a crash can leave a full-length frame torn inside.
+    //
+    // Mutation check: return the error in recover regardless of `matched` and
+    // the second open below fails with CorruptJournal.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var fixture = try Fixture.init(threaded.io());
     defer fixture.deinit();
     const image = try fixture.seed();
     defer testing.allocator.free(image);
+    const committed = blk: {
+        var journal = try fixture.open();
+        defer journal.close();
+        break :blk try journal.anchor(2);
+    };
+    const second = file_header_len + entry_header_len + "first".len + entry_footer_len;
     for (file_header_len..image.len) |offset| {
         image[offset] ^= 1;
         try fixture.write(image);
-        try testing.expectError(error.CorruptJournal, fixture.open());
-        image[offset] ^= 1;
-        // Invalid complete data must not be silently truncated.
+        try testing.expectError(error.CorruptJournal, fixture.open_after(committed));
+        // Damage before the anchor must not be silently truncated.
         const actual = try fixture.read();
         try testing.expectEqual(image.len, actual.len);
         testing.allocator.free(actual);
+
+        // Nothing committed: the bad frame and everything after it go.
+        var journal = try fixture.open();
+        const kept: u64 = if (offset < second) 0 else 1;
+        try testing.expectEqual(kept, journal.tail.position.index);
+        journal.close();
+        image[offset] ^= 1;
     }
 }
 
@@ -1042,6 +1067,11 @@ test "journal valid checksums reject index gaps term regression and a broken cha
     defer fixture.deinit();
     const image = try fixture.seed();
     defer testing.allocator.free(image);
+    const committed = blk: {
+        var journal = try fixture.open();
+        defer journal.close();
+        break :blk try journal.anchor(2);
+    };
     const second = file_header_len + entry_header_len + "first".len + entry_footer_len;
     const original = try testing.allocator.dupe(u8, image[second..]);
     defer testing.allocator.free(original);
@@ -1057,7 +1087,7 @@ test "journal valid checksums reject index gaps term regression and a broken cha
         put(u64, image[second..], edit.offset, edit.value);
         repair_entry_checksums(image[second..]);
         try fixture.write(image);
-        try testing.expectError(error.CorruptJournal, fixture.open());
+        try testing.expectError(error.CorruptJournal, fixture.open_after(committed));
     }
 }
 
