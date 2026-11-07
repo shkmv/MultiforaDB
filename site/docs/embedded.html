@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded C library, MultiforaDB docs</title>
+<meta name="description" content="The same engine linked into your process: a BSON command in, a BSON reply out.">
+<link rel="alternate" hreflang="en" href="./embedded.html">
+<link rel="alternate" hreflang="ru" href="../ru/docs/embedded.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB home">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Main">
+      <a href="./" aria-current="page">Docs</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Source</a>
+      <span class="lang"><a href="./embedded.html" hreflang="en" aria-current="true">EN</a><a href="../ru/docs/embedded.html" hreflang="ru" lang="ru">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Documentation pages">
+    <span class="side__label">Documentation</span>
+    <ol>
+      <li><a href="./">Quick start</a></li>
+      <li><a href="./deploy.html">Deployment</a></li>
+      <li><a href="./backup.html">Backups and files</a></li>
+      <li><a href="./compatibility.html">Compatibility</a></li>
+      <li><a href="./embedded.html" aria-current="page">Embedded C library</a></li>
+      <li><a href="./replication.html">Replica sets</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Embedded C library</h1>
+    <p class="lead">The same engine linked into your process: a BSON command in, a BSON reply out.</p>
+<h2 id="build">Build it</h2>
+<pre><code>zig build capi    # zig-out/lib/libmultiforadb.a and zig-out/include/multiforadb.h</code></pre>
+<p>The server and the library are two front-ends over one dispatcher. A gate sends the same commands through both and compares the reply bytes, so an embedded answer is the answer a driver would have got.</p>
+
+<h2 id="use">Use it</h2>
+<pre><code>#include &lt;multiforadb.h&gt;
+
+int32_t h = mfdb_open("app.log", NULL);
+int64_t n = mfdb_command(h, doc, doc_len);   /* { insert: "orders", ... } */
+if (n &lt; 0) fprintf(stderr, "%s\n", mfdb_error());
+const uint8_t *reply = mfdb_reply(h);        /* borrowed until the next call */
+mfdb_close(h);</code></pre>
+<p>There is no cursor type and no typed CRUD. A cursor is a <code>getMore</code> command, exactly as over the wire.</p>
+
+<h2 id="api">The functions</h2>
+<table>
+<thead><tr><th>Function</th><th>Does</th></tr></thead>
+<tbody>
+<tr><td><code>mfdb_open(path, repl_set)</code></td><td>Opens a database, returns a handle or -1; up to 16 per process</td></tr>
+<tr><td><code>mfdb_command(h, doc, len)</code></td><td>Runs one BSON command document, returns the reply length</td></tr>
+<tr><td><code>mfdb_reply(h)</code></td><td>The reply, borrowed until the next call on that handle</td></tr>
+<tr><td><code>mfdb_error()</code></td><td>Why a call failed when there is no reply</td></tr>
+<tr><td><code>mfdb_sweep_ttl(h)</code></td><td>Expires TTL-indexed documents</td></tr>
+<tr><td><code>mfdb_sweep_cursors(h)</code></td><td>Reaps idle cursors</td></tr>
+<tr><td><code>mfdb_sweep_sessions(h)</code></td><td>Aborts abandoned transactions, reaps idle sessions</td></tr>
+<tr><td><code>mfdb_checkpoint(h)</code></td><td>Writes a checkpoint now</td></tr>
+<tr><td><code>mfdb_configure_cursors(h, cap, idle_ms)</code></td><td>Cursor capacity and idle timeout</td></tr>
+<tr><td><code>mfdb_close(h)</code>, <code>mfdb_version()</code></td><td>Flush and close; the library version</td></tr>
+</tbody>
+</table>
+
+<h2 id="contracts">Three contracts</h2>
+<ol>
+<li>A handle is single-threaded. Concurrency means more handles, not more threads on one.</li>
+<li>A MongoDB error comes back as an ordinary reply with <code>ok: 0</code> and its numeric code. <code>mfdb_error</code> reports only failures with no reply.</li>
+<li>The library starts no threads. The sweeps the server runs on timers are calls the host makes.</li>
+</ol>
+    <nav class="pager" aria-label="Documentation pages"><a href="./compatibility.html"><small>Previous</small>Compatibility</a><a href="./replication.html"><small>Next</small>Replica sets</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, MIT license. Source and releases at <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>

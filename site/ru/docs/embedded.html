@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Библиотека на C, документация MultiforaDB</title>
+<meta name="description" content="Тот же движок внутри вашего процесса: команда BSON на вход, ответ BSON на выход.">
+<link rel="alternate" hreflang="en" href="../../docs/embedded.html">
+<link rel="alternate" hreflang="ru" href="./embedded.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">К содержанию</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB, главная">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Основная навигация">
+      <a href="./" aria-current="page">Документация</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Исходники</a>
+      <span class="lang"><a href="../../docs/embedded.html" hreflang="en" lang="en">EN</a><a href="./embedded.html" hreflang="ru" aria-current="true">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Страницы документации">
+    <span class="side__label">Документация</span>
+    <ol>
+      <li><a href="./">Быстрый старт</a></li>
+      <li><a href="./deploy.html">Развёртывание</a></li>
+      <li><a href="./backup.html">Бэкапы и файлы</a></li>
+      <li><a href="./compatibility.html">Совместимость</a></li>
+      <li><a href="./embedded.html" aria-current="page">Библиотека на C</a></li>
+      <li><a href="./replication.html">Наборы реплик</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Библиотека на C</h1>
+    <p class="lead">Тот же движок внутри вашего процесса: команда BSON на вход, ответ BSON на выход.</p>
+<h2 id="build">Сборка</h2>
+<pre><code>zig build capi    # zig-out/lib/libmultiforadb.a и zig-out/include/multiforadb.h</code></pre>
+<p>Сервер и библиотека это два входа в один диспетчер. Тест отправляет одни и те же команды через оба и сравнивает байты ответов, поэтому встроенный ответ совпадает с тем, что получил бы драйвер.</p>
+
+<h2 id="use">Использование</h2>
+<pre><code>#include &lt;multiforadb.h&gt;
+
+int32_t h = mfdb_open("app.log", NULL);
+int64_t n = mfdb_command(h, doc, doc_len);   /* { insert: "orders", ... } */
+if (n &lt; 0) fprintf(stderr, "%s\n", mfdb_error());
+const uint8_t *reply = mfdb_reply(h);        /* действителен до следующего вызова */
+mfdb_close(h);</code></pre>
+<p>Нет ни типа курсора, ни типизированного CRUD. Курсор это команда <code>getMore</code>, ровно как по сети.</p>
+
+<h2 id="api">Функции</h2>
+<table>
+<thead><tr><th>Функция</th><th>Что делает</th></tr></thead>
+<tbody>
+<tr><td><code>mfdb_open(path, repl_set)</code></td><td>Открывает базу, возвращает дескриптор или -1; до 16 на процесс</td></tr>
+<tr><td><code>mfdb_command(h, doc, len)</code></td><td>Выполняет одну команду BSON, возвращает длину ответа</td></tr>
+<tr><td><code>mfdb_reply(h)</code></td><td>Ответ, действителен до следующего вызова на этом дескрипторе</td></tr>
+<tr><td><code>mfdb_error()</code></td><td>Причина сбоя, когда ответа нет</td></tr>
+<tr><td><code>mfdb_sweep_ttl(h)</code></td><td>Удаляет истёкшие документы по TTL-индексам</td></tr>
+<tr><td><code>mfdb_sweep_cursors(h)</code></td><td>Закрывает простаивающие курсоры</td></tr>
+<tr><td><code>mfdb_sweep_sessions(h)</code></td><td>Прерывает брошенные транзакции, убирает простаивающие сессии</td></tr>
+<tr><td><code>mfdb_checkpoint(h)</code></td><td>Пишет контрольную точку сейчас</td></tr>
+<tr><td><code>mfdb_configure_cursors(h, cap, idle_ms)</code></td><td>Ёмкость курсоров и таймаут простоя</td></tr>
+<tr><td><code>mfdb_close(h)</code>, <code>mfdb_version()</code></td><td>Сбросить и закрыть; версия библиотеки</td></tr>
+</tbody>
+</table>
+
+<h2 id="contracts">Три контракта</h2>
+<ol>
+<li>Дескриптор однопоточный. Параллельность означает больше дескрипторов, а не больше потоков на одном.</li>
+<li>Ошибка MongoDB приходит обычным ответом с <code>ok: 0</code> и числовым кодом. <code>mfdb_error</code> сообщает только о сбоях, у которых нет ответа.</li>
+<li>Библиотека не запускает потоков. То, что сервер делает по таймерам, хост вызывает сам.</li>
+</ol>
+    <nav class="pager" aria-label="Страницы документации"><a href="./compatibility.html"><small>Назад</small>Совместимость</a><a href="./replication.html"><small>Дальше</small>Наборы реплик</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, лицензия MIT. Исходники и выпуски на <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Бэкапы и файлы, документация MultiforaDB</title>
+<meta name="description" content="Два способа, которые работают, и один, который только кажется рабочим.">
+<link rel="alternate" hreflang="en" href="../../docs/backup.html">
+<link rel="alternate" hreflang="ru" href="./backup.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">К содержанию</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB, главная">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Основная навигация">
+      <a href="./" aria-current="page">Документация</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Исходники</a>
+      <span class="lang"><a href="../../docs/backup.html" hreflang="en" lang="en">EN</a><a href="./backup.html" hreflang="ru" aria-current="true">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Страницы документации">
+    <span class="side__label">Документация</span>
+    <ol>
+      <li><a href="./">Быстрый старт</a></li>
+      <li><a href="./deploy.html">Развёртывание</a></li>
+      <li><a href="./backup.html" aria-current="page">Бэкапы и файлы</a></li>
+      <li><a href="./compatibility.html">Совместимость</a></li>
+      <li><a href="./embedded.html">Библиотека на C</a></li>
+      <li><a href="./replication.html">Наборы реплик</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Бэкапы и файлы</h1>
+    <p class="lead">Два способа, которые работают, и один, который только кажется рабочим.</p>
+<h2 id="stopped">При остановленном сервере</h2>
+<p>Копируйте оба файла вместе. Файл <code>.data</code> это контрольная точка, а <code>.log</code> журнал предзаписи поверх неё; по отдельности ни один из них не является базой.</p>
+<pre><code>cp app.log app.log.data /backups/</code></pre>
+<p>Для участника набора реплик копируйте также весь каталог <code>app.log.repl</code>: в нём голос, сохранённая история и снимки.</p>
+
+<h2 id="running">При работающем сервере</h2>
+<p>Используйте <code>mongodump</code>. Он работает по сети и видит согласованный ответ по каждой коллекции.</p>
+<pre><code>mongodump --uri "mongodb://127.0.0.1:27017" --out /backups/today</code></pre>
+
+<h2 id="not">Почему копия файлов работающего сервера не бэкап</h2>
+<p>Контрольная точка может случиться между копированием журнала и копированием файла данных. Получится состояние, которое копия журнала не покрывает, и открывается оно без ошибок. Замер на сервере под непрерывной вставкой, файл данных скопирован через шесть секунд после журнала:</p>
+<pre><code>docs = 279694 | max _id = 377999 | holes = 98306</code></pre>
+<p>Такая копия отвечала на запросы, и в ней не было 98&nbsp;306 документов из середины диапазона id. Остановите сервер или используйте <code>mongodump</code>.</p>
+
+<h2 id="format">Формат на диске</h2>
+<ul>
+<li>До версии 1.0 совместимость между версиями не обещается, обновления на месте нет. Файл данных другой версии формата отклоняется при открытии с сообщением, что делать.</li>
+<li>Текущий формат 2: у каждого документа контрольная сумма xxh3, она проверяется при каждом чтении. Файл от 0.1.0-beta.1 имеет формат 1; перенесите его через <code>mongodump</code> старым бинарником и <code>mongorestore</code>.</li>
+<li>Файл данных little-endian и хранит страницы B+дерева так, как они лежат в памяти, поэтому между архитектурами с разным порядком байтов он не переносится. Журнал и дамп переносимы.</li>
+</ul>
+    <nav class="pager" aria-label="Страницы документации"><a href="./deploy.html"><small>Назад</small>Развёртывание</a><a href="./compatibility.html"><small>Дальше</small>Совместимость</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, лицензия MIT. Исходники и выпуски на <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>

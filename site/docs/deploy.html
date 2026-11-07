@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deployment, MultiforaDB docs</title>
+<meta name="description" content="A trusted process on a private network, with TLS at the edge.">
+<link rel="alternate" hreflang="en" href="./deploy.html">
+<link rel="alternate" hreflang="ru" href="../ru/docs/deploy.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB home">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Main">
+      <a href="./" aria-current="page">Docs</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Source</a>
+      <span class="lang"><a href="./deploy.html" hreflang="en" aria-current="true">EN</a><a href="../ru/docs/deploy.html" hreflang="ru" lang="ru">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Documentation pages">
+    <span class="side__label">Documentation</span>
+    <ol>
+      <li><a href="./">Quick start</a></li>
+      <li><a href="./deploy.html" aria-current="page">Deployment</a></li>
+      <li><a href="./backup.html">Backups and files</a></li>
+      <li><a href="./compatibility.html">Compatibility</a></li>
+      <li><a href="./embedded.html">Embedded C library</a></li>
+      <li><a href="./replication.html">Replica sets</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Deployment</h1>
+    <p class="lead">A trusted process on a private network, with TLS at the edge.</p>
+<h2 id="tls">TLS lives in a gateway</h2>
+<p>The server does not terminate TLS. The supported deployment puts a TLS-terminating proxy in front and keeps the database on loopback or a private network:</p>
+<pre><code>client --TLS--&gt; nginx / haproxy / stunnel --plain--&gt; multiforadb (127.0.0.1)</code></pre>
+<p>A non-loopback <code>--bind</code> prints a warning at startup. SCRAM never sends the password itself, only a nonce-bound proof. What does cross in clear without a gateway is every document, every query and the <code>pwd</code> field of <code>createUser</code>.</p>
+<p class="note">Connect through a gateway with <code>directConnection=true</code>. The discovery reply names the backend listener, and a gateway does not rewrite BSON.</p>
+
+<h2 id="auth">The first user</h2>
+<p>With <code>--auth</code> and no users yet, name the first one at startup. The password comes from the environment, never the command line:</p>
+<pre><code>MULTIFORADB_BOOTSTRAP_PASSWORD=... \
+  multiforadb --auth --bootstrap-user admin --db data/app.log</code></pre>
+<p>The server creates that user, <code>root</code> on <code>admin</code>, before it listens. Without it the server refuses to start: there is no localhost exception, because behind a gateway on the same host every client is loopback.</p>
+<p>Built-in roles: <code>read</code>, <code>readWrite</code>, <code>dbAdmin</code> and <code>userAdmin</code> on a database, and <code>root</code> on <code>admin</code>. Custom roles are refused.</p>
+
+<h2 id="limits">Limits worth setting</h2>
+<table>
+<thead><tr><th>Flag</th><th>Default</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>--max-connections</code></td><td>1024</td><td>Connections served at once, one thread each</td></tr>
+<tr><td><code>--handshake-timeout-ms</code></td><td>30000</td><td>Closes a connection that stays silent before its first message</td></tr>
+<tr><td><code>--max-open-cursors</code></td><td>4096</td><td>Cursor registry size; at capacity the least recently used is evicted</td></tr>
+<tr><td><code>--drain-ms</code></td><td>10000</td><td>On SIGTERM, how long to wait for connections before the final checkpoint</td></tr>
+<tr><td><code>--log-level</code></td><td>info</td><td>debug, info, warn or error</td></tr>
+<tr><td><code>--log-file</code></td><td>stderr</td><td>Appends lines; rotate with logrotate and <code>copytruncate</code></td></tr>
+</tbody>
+</table>
+<p>Clients should send <code>maxTimeMS</code>; it is honoured, and <code>currentOp</code> and <code>killOp</code> handle what gets past it.</p>
+
+<h2 id="service">As a service</h2>
+<p>The repository&rsquo;s <code>deploy/</code> directory has a systemd unit, a launchd plist and a Dockerfile. The units bind <code>127.0.0.1</code>.</p>
+<pre><code>sudo cp deploy/multiforadb.service /etc/systemd/system/
+docker build -f deploy/Dockerfile -t multiforadb .
+docker run --rm -p 127.0.0.1:27017:27017 -v multifora-data:/data multiforadb</code></pre>
+<p>Settings can live in a file: the same flags, one per line, <code>#</code> for comments. Anything on the command line overrides it.</p>
+<pre><code>multiforadb --config /etc/multiforadb.conf</code></pre>
+    <nav class="pager" aria-label="Documentation pages"><a href="./"><small>Previous</small>Quick start</a><a href="./backup.html"><small>Next</small>Backups and files</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, MIT license. Source and releases at <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>

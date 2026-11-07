@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backups and files, MultiforaDB docs</title>
+<meta name="description" content="Two procedures that work, and one that only seems to.">
+<link rel="alternate" hreflang="en" href="./backup.html">
+<link rel="alternate" hreflang="ru" href="../ru/docs/backup.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB home">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Main">
+      <a href="./" aria-current="page">Docs</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Source</a>
+      <span class="lang"><a href="./backup.html" hreflang="en" aria-current="true">EN</a><a href="../ru/docs/backup.html" hreflang="ru" lang="ru">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Documentation pages">
+    <span class="side__label">Documentation</span>
+    <ol>
+      <li><a href="./">Quick start</a></li>
+      <li><a href="./deploy.html">Deployment</a></li>
+      <li><a href="./backup.html" aria-current="page">Backups and files</a></li>
+      <li><a href="./compatibility.html">Compatibility</a></li>
+      <li><a href="./embedded.html">Embedded C library</a></li>
+      <li><a href="./replication.html">Replica sets</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Backups and files</h1>
+    <p class="lead">Two procedures that work, and one that only seems to.</p>
+<h2 id="stopped">With the server stopped</h2>
+<p>Copy both files together. The <code>.data</code> file is the checkpoint and the <code>.log</code> is the write-ahead log in front of it; either one alone is not a database.</p>
+<pre><code>cp app.log app.log.data /backups/</code></pre>
+<p>For a replica set member, also copy the whole <code>app.log.repl</code> directory: it holds the vote, retained history and snapshots.</p>
+
+<h2 id="running">With the server running</h2>
+<p>Use <code>mongodump</code>. It goes over the wire and sees a consistent answer per collection.</p>
+<pre><code>mongodump --uri "mongodb://127.0.0.1:27017" --out /backups/today</code></pre>
+
+<h2 id="not">Why a file copy of a running server is not a backup</h2>
+<p>A checkpoint can land between copying the log and copying the data file. The result describes a state the log copy does not cover, and it opens without an error. Measured on a server under continuous insert, with the data file copied six seconds after the log:</p>
+<pre><code>docs = 279694 | max _id = 377999 | holes = 98306</code></pre>
+<p>That copy answered queries and was missing 98,306 documents from the middle of its id range. Stop the server, or use <code>mongodump</code>.</p>
+
+<h2 id="format">On-disk format</h2>
+<ul>
+<li>No compatibility is promised across versions before 1.0, and there is no in-place upgrade. A data file from another format version is refused at open with a message naming the remedy.</li>
+<li>The current format is 2: every document carries an xxh3 checksum, checked on each read. A 0.1.0-beta.1 file is format 1; move it with <code>mongodump</code> from the old binary and <code>mongorestore</code>.</li>
+<li>The data file is little-endian and holds B+tree pages as they sit in memory, so it does not move between architectures of different endianness. The log and a dump are portable.</li>
+</ul>
+    <nav class="pager" aria-label="Documentation pages"><a href="./deploy.html"><small>Previous</small>Deployment</a><a href="./compatibility.html"><small>Next</small>Compatibility</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, MIT license. Source and releases at <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>

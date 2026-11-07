@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MultiforaDB, an embedded database that speaks MongoDB</title>
+<meta name="description" content="MultiforaDB is an embedded document database in Zig. It speaks the MongoDB wire protocol, so mongosh, Node and PyMongo connect unchanged.">
+<link rel="alternate" hreflang="en" href="./">
+<link rel="alternate" hreflang="ru" href="./ru/">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./assets/site.css">
+<script>document.documentElement.classList.add('js');</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="./" aria-label="MultiforaDB home">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Main">
+      <a href="./docs/">Docs</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Source</a>
+      <span class="lang"><a href="./" aria-current="true" hreflang="en">EN</a><a href="./ru/" hreflang="ru" lang="ru">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<section class="hero">
+  <div class="field" data-field data-sink="app.log" aria-hidden="true"><canvas></canvas></div>
+  <div class="container hero__grid">
+    <div class="hero__text">
+      <h1>Speaks MongoDB.<br>Lives in one file.</h1>
+      <p class="lead">An embedded document database in Zig: mongosh, Node and PyMongo connect unchanged.</p>
+      <div class="hero__act">
+        <div class="cmd cut">
+          <code>curl -fsSL https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh</code>
+          <button class="key key--primary key--small" type="button" data-copy data-done="Copied" data-fail="Selected">Copy</button>
+        </div>
+        <div class="hero__more">
+          <a class="key" href="./docs/">Read the docs</a>
+          <small>Prerelease 0.1.0-beta.1 for Linux and macOS</small>
+        </div>
+      </div>
+    </div>
+  </div>
+  <button class="ghost field__pause" type="button" data-loop-toggle data-pause="Pause" data-play="Play">Pause</button>
+</section>
+
+<section class="section" id="clients" aria-labelledby="clients-h">
+  <div class="container">
+    <div class="head">
+      <h2 id="clients-h">Your driver connects as it is</h2>
+      <p class="lead">OP_MSG with maxWireVersion 9: keep mongodb://127.0.0.1:27017 and the code you have.</p>
+    </div>
+    <div data-switch>
+      <div class="tabs" role="tablist" aria-label="Client">
+        <button type="button" role="tab" id="t-sh" aria-controls="p-sh" aria-selected="true">mongosh</button>
+        <button type="button" role="tab" id="t-js" aria-controls="p-js" aria-selected="false" tabindex="-1">Node.js</button>
+        <button type="button" role="tab" id="t-py" aria-controls="p-py" aria-selected="false" tabindex="-1">PyMongo</button>
+        <button type="button" role="tab" id="t-go" aria-controls="p-go" aria-selected="false" tabindex="-1">Go</button>
+      </div>
+      <div class="graphite panes__panel" role="tabpanel" id="p-sh" aria-labelledby="t-sh">
+        <div class="graphite__bar"><span>shell</span><span>mongodb://127.0.0.1:27017</span></div>
+<pre><code><span class="c">$</span> multiforadb --db app.log &amp;
+<span class="c">$</span> mongosh mongodb://127.0.0.1:27017/shop
+shop&gt; db.orders.insertOne({ sku: <span class="t">"A-12"</span>, qty: 3 })
+shop&gt; db.orders.createIndex({ sku: 1 }, { unique: true })
+shop&gt; db.orders.find({ qty: { $gt: 1 } }).sort({ qty: -1 })
+shop&gt; db.orders.aggregate([{ $group: { _id: <span class="t">"$sku"</span>, n: { $sum: <span class="t">"$qty"</span> } } }])</code></pre>
+      </div>
+      <div class="graphite panes__panel" role="tabpanel" id="p-js" aria-labelledby="t-js">
+        <div class="graphite__bar"><span>orders.mjs</span><span>npm install mongodb</span></div>
+<pre><code><span class="t">import</span> { MongoClient } <span class="t">from</span> "mongodb";
+
+<span class="t">const</span> client = <span class="t">new</span> MongoClient(<span class="t">"mongodb://127.0.0.1:27017"</span>);
+<span class="t">const</span> orders = client.db("shop").collection("orders");
+
+<span class="t">await</span> orders.insertOne({ sku: "A-12", qty: 3 });
+<span class="t">const</span> big = <span class="t">await</span> orders.find({ qty: { $gt: 1 } }).toArray();
+<span class="t">await</span> client.close();</code></pre>
+      </div>
+      <div class="graphite panes__panel" role="tabpanel" id="p-py" aria-labelledby="t-py">
+        <div class="graphite__bar"><span>orders.py</span><span>pip install pymongo</span></div>
+<pre><code><span class="t">from</span> pymongo <span class="t">import</span> MongoClient
+
+client = MongoClient(<span class="t">"mongodb://127.0.0.1:27017"</span>)
+orders = client.shop.orders
+
+orders.insert_one({"sku": "A-12", "qty": 3})
+big = list(orders.find({"qty": {"$gt": 1}}))
+client.close()</code></pre>
+      </div>
+      <div class="graphite panes__panel" role="tabpanel" id="p-go" aria-labelledby="t-go">
+        <div class="graphite__bar"><span>main.go</span><span>go get go.mongodb.org/mongo-driver/v2</span></div>
+<pre><code>client, err := mongo.Connect(options.Client().ApplyURI(<span class="t">"mongodb://127.0.0.1:27017"</span>))
+<span class="t">if</span> err != <span class="t">nil</span> {
+	panic(err)
+}
+<span class="t">defer</span> client.Disconnect(ctx)
+
+orders := client.Database("shop").Collection("orders")
+orders.InsertOne(ctx, bson.D{{"sku", "A-12"}, {"qty", 3}})
+cur, err := orders.Find(ctx, bson.D{{"qty", bson.D{{"$gt", 1}}}})
+<span class="t">defer</span> cur.Close(ctx)</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section section--l" id="embedded" aria-labelledby="embedded-h">
+  <div class="container">
+    <div class="head">
+      <h2 id="embedded-h">Over TCP, or inside your process</h2>
+      <p class="lead">Both front-ends call one dispatcher, and a gate compares their replies byte for byte.</p>
+    </div>
+    <div class="map">
+      <div class="map__pane cut">
+        <h3>The server</h3>
+        <p>Any MongoDB driver, over the wire.</p>
+<pre><code>multiforadb --port 27017 --db app.log
+
+db.runCommand({ insert: "orders",
+  documents: [{ sku: "A-12" }] })</code></pre>
+      </div>
+      <div class="map__pane cut">
+        <h3>The C library</h3>
+        <p>No socket, no port: a handle and a BSON document.</p>
+<pre><code>int32_t h = mfdb_open("app.log", NULL);
+mfdb_command(h, doc, len); /* the same insert */
+const uint8_t *r = mfdb_reply(h);
+mfdb_close(h);</code></pre>
+      </div>
+    </div>
+    <div class="map__join" aria-hidden="true">
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M25 0 V50 H50 V100 M75 0 V50 H50"/></svg>
+    </div>
+    <div class="map__reply">
+      <div class="cut"><code>{ n: 1, ok: 1 }</code><small>One reply, the same bytes</small></div>
+    </div>
+  </div>
+</section>
+
+<section class="section section--l" id="speed" aria-labelledby="speed-h">
+  <div class="container">
+    <div class="head">
+      <h2 id="speed-h">Fast with fsync on every write</h2>
+      <p class="lead">In every row, no slower than mongod 8.3.7 on the same machine.</p>
+    </div>
+    <table class="bench">
+      <thead><tr><th scope="col">Operation</th><th scope="col">Command</th><th scope="col">Time</th></tr></thead>
+      <tbody>
+        <tr><td>Durable insert</td><td class="op">insertOne, one at a time</td><td class="num">0.23&nbsp;<small>ms</small></td></tr>
+        <tr><td>Indexed lookup</td><td class="op">findOne({ k: … })</td><td class="num">0.26&nbsp;<small>ms</small></td></tr>
+        <tr><td>Grouping</td><td class="op">aggregate([{ $group }])</td><td class="num">11.6&nbsp;<small>ms</small></td></tr>
+        <tr class="lead"><td>32 clients writing</td><td class="op">concurrent durable writes</td><td class="num">27,021&nbsp;<small>per second</small></td></tr>
+        <tr><td>Crash recovery</td><td class="op">kill -9, then reopen</td><td class="num">0.3&nbsp;<small>s</small></td></tr>
+      </tbody>
+    </table>
+    <div class="bench__note">
+      <p>65,536 documents of 16 KB, median of three runs, same harness for both servers.</p>
+      <p>Recorded on 2026-08-19. Reproduce: <code>bash tests/e2e/bench-run.sh 1g 16k</code></p>
+    </div>
+  </div>
+</section>
+
+<section class="section section--l" id="compat" aria-labelledby="compat-h">
+  <div class="container">
+    <div class="head head--stack">
+      <h2 id="compat-h">What it answers, and what it refuses</h2>
+    </div>
+    <dl class="rows">
+      <div><dt>CRUD and indexes</dt><dd>Unique, sparse, compound, partial, hashed and TTL indexes on a B+tree.</dd></div>
+      <div><dt>Aggregation</dt><dd>24 stages and 117 operators, held to 840 recorded cases.</dd></div>
+      <div><dt>Transactions and change streams</dt><dd>Snapshot isolation over MVCC, retryable writes, <code>watch()</code> with resume tokens.</dd></div>
+      <div><dt>Auth and replica sets</dt><dd>SCRAM-SHA-256 and five built-in roles. Raft replica sets are in main, unreleased.</dd></div>
+      <div class="rows__rule"><dt>Refused, not ignored</dt><dd>Anything unimplemented is an error, never an empty result. <a class="text" href="./docs/compatibility.html">The full list</a></dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="band" id="install" aria-labelledby="install-h">
+  <div class="container close">
+    <div class="close__text">
+      <h2 id="install-h">One binary, no sudo</h2>
+      <p class="lead">Verified against SHA256SUMS. Run it again to upgrade.</p>
+      <div class="cmd cut">
+        <code>curl -fsSL https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh</code>
+        <button class="key key--small" type="button" data-copy data-done="Copied" data-fail="Selected">Copy</button>
+      </div>
+      <dl class="plat">
+        <div><dt>Linux</dt><dd>x86_64 and aarch64, static musl</dd></div>
+        <div><dt>macOS</dt><dd>Apple silicon and Intel</dd></div>
+        <div><dt>Windows</dt><dd>Through WSL2</dd></div>
+        <div><dt>Services</dt><dd>systemd, launchd and a Dockerfile</dd></div>
+      </dl>
+    </div>
+    <div class="files cut" aria-label="What the database is on disk">
+      <p class="files__cmd">$ ls ~/data</p>
+      <div>
+        <div class="files__row"><code>app.log</code><span>write-ahead log</span></div>
+        <div class="files__row"><code>app.log.data</code><span>checkpoint, B+tree pages</span></div>
+      </div>
+      <p class="files__cmd">That pair is the whole database.</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="foot">
+  <div class="container foot__in">
+    <a class="wordmark" href="./" aria-label="MultiforaDB home">Multifora<span>DB</span></a>
+    <div>
+      <p>Zig 0.17, MIT license. Source and releases at <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>, and <a href="https://git.codelab.vc/dev/MultiforaDB/src/branch/main/SECURITY.md">the security notes</a>.</p>
+      <p>Copyright 2026 A. Shakhmatov. MongoDB is a trademark of MongoDB, Inc.; MultiforaDB is not affiliated with it.</p>
+    </div>
+  </div>
+</footer>
+
+<script src="./assets/site.js" defer></script>
+</body>
+</html>

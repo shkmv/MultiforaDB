@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Быстрый старт, документация MultiforaDB</title>
+<meta name="description" content="Установить бинарник, запустить сервер, подключить драйвер.">
+<link rel="alternate" hreflang="en" href="../../docs/">
+<link rel="alternate" hreflang="ru" href="./">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">К содержанию</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB, главная">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Основная навигация">
+      <a href="./" aria-current="page">Документация</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Исходники</a>
+      <span class="lang"><a href="../../docs/" hreflang="en" lang="en">EN</a><a href="./" hreflang="ru" aria-current="true">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Страницы документации">
+    <span class="side__label">Документация</span>
+    <ol>
+      <li><a href="./" aria-current="page">Быстрый старт</a></li>
+      <li><a href="./deploy.html">Развёртывание</a></li>
+      <li><a href="./backup.html">Бэкапы и файлы</a></li>
+      <li><a href="./compatibility.html">Совместимость</a></li>
+      <li><a href="./embedded.html">Библиотека на C</a></li>
+      <li><a href="./replication.html">Наборы реплик</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Быстрый старт</h1>
+    <p class="lead">Установить бинарник, запустить сервер, подключить драйвер.</p>
+<h2 id="install">Установка</h2>
+<p>Один готовый бинарник, сверенный с <code>SHA256SUMS</code> выпуска, ссылкой в <code>~/.multiforadb/bin</code>. Не нужен <code>sudo</code>, и ничего не пишется за пределы этого каталога.</p>
+<pre><code>curl -fsSL \
+  https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh</code></pre>
+<p>Повторный запуск той же строки обновляет. Параметры передаются после <code>sh -s --</code>, потому что скрипт из конвейера не получает аргументов:</p>
+<pre><code># конкретная версия
+curl -fsSL .../install.sh | sh -s -- --version 0.1.0-beta.1
+# не трогать rc оболочки
+curl -fsSL .../install.sh | sh -s -- --no-modify-path
+# установленные версии и активная
+sh install.sh --list
+# вернуть предыдущую версию
+sh install.sh --rollback</code></pre>
+<p>Сборки есть для Linux x86_64 и aarch64 (статически, musl) и macOS на Apple silicon и Intel. Для Windows сборки нет: слой хранения отображает файл данных в память через mmap. Используйте WSL2.</p>
+
+<h2 id="run">Запуск сервера</h2>
+<pre><code>multiforadb --port 27017 --db data/app.log</code></pre>
+<p>По умолчанию сервер слушает <code>127.0.0.1</code>. База состоит из указанного файла и файла <code>.data</code> рядом с ним:</p>
+<table>
+<thead><tr><th>Файл</th><th>Что хранит</th></tr></thead>
+<tbody>
+<tr><td><code>app.log</code></td><td>Журнал предзаписи: блоки LZ4 с контрольными суммами, fsync на каждой записи</td></tr>
+<tr><td><code>app.log.data</code></td><td>Контрольная точка: документы и страницы индексов B+дерева, отображённые в память</td></tr>
+</tbody>
+</table>
+
+<h2 id="connect">Подключение</h2>
+<p>Любой драйвер с поддержкой OP_MSG подключается обычной строкой подключения. Сервер сообщает wire version 9 и MongoDB 4.4.0, поэтому драйверы не используют то, чего здесь нет.</p>
+<pre><code>mongosh mongodb://127.0.0.1:27017/shop
+shop&gt; db.orders.insertOne({ sku: "A-12", qty: 3 })
+shop&gt; db.orders.createIndex({ expireAt: 1 }, { expireAfterSeconds: 3600 })
+shop&gt; db.orders.find({ qty: { $gt: 1 } }).sort({ qty: -1 })</code></pre>
+<p>По умолчанию сервер объявляет себя набором реплик из одного узла с именем <code>multifora</code>. Именно это включает в драйвере сессии, повторяемые записи, транзакции и потоки изменений. Запуск с <code>--repl-set ""</code> делает его обычным одиночным сервером.</p>
+
+<h2 id="source">Сборка из исходников</h2>
+<pre><code>mise install          # закреплённый Zig 0.17.0
+zig build             # zig-out/bin/multiforadb, ReleaseFast
+zig build test        # модульные тесты и проверка C API</code></pre>
+<p>Дальше: <a href="./deploy.html">поставить за шлюз</a> или <a href="./embedded.html">встроить в свой процесс</a>.</p>
+    <nav class="pager" aria-label="Страницы документации"><a href="./deploy.html"><small>Дальше</small>Развёртывание</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, лицензия MIT. Исходники и выпуски на <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>

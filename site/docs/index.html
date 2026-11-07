@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quick start, MultiforaDB docs</title>
+<meta name="description" content="Install the binary, start a server, connect a driver.">
+<link rel="alternate" hreflang="en" href="./">
+<link rel="alternate" hreflang="ru" href="../ru/docs/">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB home">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Main">
+      <a href="./" aria-current="page">Docs</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Source</a>
+      <span class="lang"><a href="./" hreflang="en" aria-current="true">EN</a><a href="../ru/docs/" hreflang="ru" lang="ru">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Documentation pages">
+    <span class="side__label">Documentation</span>
+    <ol>
+      <li><a href="./" aria-current="page">Quick start</a></li>
+      <li><a href="./deploy.html">Deployment</a></li>
+      <li><a href="./backup.html">Backups and files</a></li>
+      <li><a href="./compatibility.html">Compatibility</a></li>
+      <li><a href="./embedded.html">Embedded C library</a></li>
+      <li><a href="./replication.html">Replica sets</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Quick start</h1>
+    <p class="lead">Install the binary, start a server, connect a driver.</p>
+<h2 id="install">Install</h2>
+<p>One prebuilt binary, verified against the release&rsquo;s <code>SHA256SUMS</code>, linked into <code>~/.multiforadb/bin</code>. Nothing needs <code>sudo</code> and nothing is written outside that prefix.</p>
+<pre><code>curl -fsSL \
+  https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh</code></pre>
+<p>Re-running the same line upgrades. Options go after <code>sh -s --</code>, because a piped script receives no arguments:</p>
+<pre><code># pin a version
+curl -fsSL .../install.sh | sh -s -- --version 0.1.0-beta.1
+# leave the shell rc alone
+curl -fsSL .../install.sh | sh -s -- --no-modify-path
+# installed versions, and which is active
+sh install.sh --list
+# back to the version this one replaced
+sh install.sh --rollback</code></pre>
+<p>Builds exist for Linux x86_64 and aarch64 (static, musl), macOS on Apple silicon and Intel. Windows has no build, because the storage layer memory-maps its data file; use WSL2.</p>
+
+<h2 id="run">Start a server</h2>
+<pre><code>multiforadb --port 27017 --db data/app.log</code></pre>
+<p>The default bind is <code>127.0.0.1</code>. The database is the file you name and a <code>.data</code> file beside it:</p>
+<table>
+<thead><tr><th>File</th><th>What it holds</th></tr></thead>
+<tbody>
+<tr><td><code>app.log</code></td><td>The write-ahead log, LZ4 blocks with checksums, fsynced on every write</td></tr>
+<tr><td><code>app.log.data</code></td><td>The checkpoint: memory-mapped documents and B+tree index pages</td></tr>
+</tbody>
+</table>
+
+<h2 id="connect">Connect</h2>
+<p>Any driver that speaks OP_MSG connects with an ordinary connection string. The server reports wire version 9 and MongoDB 4.4.0, so drivers skip features it does not implement.</p>
+<pre><code>mongosh mongodb://127.0.0.1:27017/shop
+shop&gt; db.orders.insertOne({ sku: "A-12", qty: 3 })
+shop&gt; db.orders.createIndex({ expireAt: 1 }, { expireAfterSeconds: 3600 })
+shop&gt; db.orders.find({ qty: { $gt: 1 } }).sort({ qty: -1 })</code></pre>
+<p>By default the server advertises a replica set of one named <code>multifora</code>. That is what turns on sessions, retryable writes, transactions and change streams in a driver. Start it with <code>--repl-set ""</code> to run as a plain standalone.</p>
+
+<h2 id="source">Build from source</h2>
+<pre><code>mise install          # the pinned Zig 0.17.0
+zig build             # zig-out/bin/multiforadb, ReleaseFast
+zig build test        # unit tests and the C API gate</code></pre>
+<p>Next: <a href="./deploy.html">put it behind a gateway</a>, or <a href="./embedded.html">link it into your process</a>.</p>
+    <nav class="pager" aria-label="Documentation pages"><a href="./deploy.html"><small>Next</small>Deployment</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, MIT license. Source and releases at <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>

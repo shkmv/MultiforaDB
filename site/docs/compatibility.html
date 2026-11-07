@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compatibility, MultiforaDB docs</title>
+<meta name="description" content="What a driver gets, measured against a real server, and what is refused.">
+<link rel="alternate" hreflang="en" href="./compatibility.html">
+<link rel="alternate" hreflang="ru" href="../ru/docs/compatibility.html">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="slab">
+  <div class="container slab__in">
+    <a class="wordmark" href="../" aria-label="MultiforaDB home">Multifora<span>DB</span></a>
+    <nav class="slab__links" aria-label="Main">
+      <a href="./" aria-current="page">Docs</a>
+      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Source</a>
+      <span class="lang"><a href="./compatibility.html" hreflang="en" aria-current="true">EN</a><a href="../ru/docs/compatibility.html" hreflang="ru" lang="ru">RU</a></span>
+    </nav>
+  </div>
+</header>
+
+<div class="container doc">
+  <nav class="side" aria-label="Documentation pages">
+    <span class="side__label">Documentation</span>
+    <ol>
+      <li><a href="./">Quick start</a></li>
+      <li><a href="./deploy.html">Deployment</a></li>
+      <li><a href="./backup.html">Backups and files</a></li>
+      <li><a href="./compatibility.html" aria-current="page">Compatibility</a></li>
+      <li><a href="./embedded.html">Embedded C library</a></li>
+      <li><a href="./replication.html">Replica sets</a></li>
+    </ol>
+  </nav>
+  <main id="main" class="prose">
+    <h1>Compatibility</h1>
+    <p class="lead">What a driver gets, measured against a real server, and what is refused.</p>
+<h2 id="rule">The rule</h2>
+<p class="note">A construct this server does not implement is refused with an error, never answered with an empty result. &ldquo;No documents match&rdquo; from a missing feature looks exactly like a query that matched nothing, and a client cannot detect it.</p>
+
+<h2 id="wire">Wire protocol</h2>
+<p>OP_MSG, plus legacy OP_QUERY for the driver handshake, and OP_COMPRESSED with zlib negotiated in <code>hello</code>. <code>maxWireVersion</code> is 9 and the reported server version is 4.4.0, which makes drivers skip what is not here. mongosh, the Node.js driver and PyMongo are exercised in the test suites; the Go driver v2 connects as well.</p>
+
+<h2 id="supported">Supported</h2>
+<table>
+<thead><tr><th>Area</th><th>What works</th></tr></thead>
+<tbody>
+<tr><td>CRUD</td><td><code>insert</code>, <code>find</code> with sort, skip, limit and projection, <code>update</code> with multi and upsert, <code>delete</code>, <code>findAndModify</code>, <code>count</code>, <code>distinct</code></td></tr>
+<tr><td>Indexes</td><td>Single-field and compound; unique, sparse, partial, hashed and TTL; used by find, count, update, delete and a leading <code>$match</code></td></tr>
+<tr><td>Aggregation</td><td>24 stages and 117 expression operators, including <code>$lookup</code>, <code>$facet</code>, <code>$unionWith</code>, <code>$merge</code> and <code>$out</code>; 840 cases recorded from mongod 8.3.7</td></tr>
+<tr><td>Transactions</td><td>Snapshot isolation over MVCC, across collections; retryable writes; causal consistency</td></tr>
+<tr><td>Change streams</td><td><code>watch()</code> on a collection, a database or the client, with <code>resumeAfter</code> and <code>startAfter</code></td></tr>
+<tr><td>Admin</td><td><code>dbStats</code>, <code>collStats</code>, <code>serverStatus</code>, <code>currentOp</code>, <code>killOp</code>, <code>listDatabases</code></td></tr>
+<tr><td>Auth</td><td>SCRAM-SHA-256, five built-in roles, database-scoped grants</td></tr>
+</tbody>
+</table>
+
+<h2 id="differs">Where it differs</h2>
+<ul>
+<li>Transactions are optimistic. A write-write conflict is answered at the write, as mongod does; a read-write conflict is judged at commit and is stricter than mongod. Drivers retry both on the transient label.</li>
+<li>The change-stream history is in memory: 1024 events or 4 MiB. An older resume token, or one from before a restart, answers <code>ChangeStreamHistoryLost</code> (286).</li>
+<li>Documents nest at most 178 levels, the boundary mongod 8.3.7 actually enforces. One update names at most 512 distinct paths.</li>
+</ul>
+
+<h2 id="refused">Refused</h2>
+<ul>
+<li>Collation other than <code>{ locale: "simple" }</code></li>
+<li><code>$graphLookup</code>, <code>$setWindowFields</code>, <code>$redact</code>, <code>$densify</code>, <code>$fill</code>, <code>$geoNear</code> and the Atlas and sharding stages</li>
+<li><code>$where</code>, <code>$text</code>, <code>$jsonSchema</code>, the <code>$bits</code> and geo query operators</li>
+<li>Named time zones; fixed offsets and UTC work</li>
+<li>Tailable cursors and capped collections, <code>collMod</code></li>
+<li>snappy and zstd compression; a client offering only those talks plain OP_MSG</li>
+</ul>
+    <nav class="pager" aria-label="Documentation pages"><a href="./backup.html"><small>Previous</small>Backups and files</a><a href="./embedded.html"><small>Next</small>Embedded C library</a></nav>
+  </main>
+</div>
+
+<footer class="foot foot--slim">
+  <div class="container"><p>MultiforaDB, MIT license. Source and releases at <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+</footer>
+</body>
+</html>
