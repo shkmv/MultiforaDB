@@ -516,8 +516,32 @@ pub const Log = struct {
                 return error.InvalidLog;
             },
         }
+        // The block hash does not cover the codec byte. A torn header that kept
+        // total and hash but not the byte after a sector boundary reads an LZ4
+        // block as raw, and its records do not tile it (VOPR seed
+        // 12455205149509863745). Final block: torn tail. Earlier: corruption.
+        if (!records_tile(decomp.items)) {
+            const file_len = self.file.length(self.io) catch return error.InvalidLog;
+            if (pos + total >= file_len) {
+                std.log.warn("torn block at {d}: records do not fill it", .{pos});
+                return null;
+            }
+            return error.InvalidLog;
+        }
 
         return total;
+    }
+
+    /// Whether `bytes` is a whole number of records by their length fields.
+    fn records_tile(bytes: []const u8) bool {
+        var idx: usize = 0;
+        while (idx < bytes.len) {
+            if (bytes.len - idx < header_len) return false;
+            const len = std.mem.readInt(u32, bytes[idx..][0..4], .little);
+            if (len < header_len or len > bytes.len - idx) return false;
+            idx += len;
+        }
+        return true;
     }
 
     /// Parse one record from `bytes` (a block's decompressed record region)
@@ -1331,6 +1355,64 @@ test "reject corrupt interior block" {
     };
     var ctx = Ctx{ .count = &count, .gpa = gpa };
     try testing.expectError(error.InvalidLog, log2.replay(@ptrCast(&ctx), Ctx.apply, 0));
+}
+
+test "a final block whose codec byte was torn is a torn tail" {
+    // Mutation check: drop the records_tile check in read_block and replay
+    // returns InvalidLog here.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    const dir = std.Io.Dir.cwd();
+    defer dir.deleteFile(io, tmp.path) catch {};
+
+    // {s: "aaa...a"}: 200 equal bytes, so the block compresses.
+    var doc: [213]u8 = undefined;
+    std.mem.writeInt(u32, doc[0..4], doc.len, .little);
+    doc[4] = 0x02;
+    @memcpy(doc[5..7], "s\x00");
+    std.mem.writeInt(u32, doc[7..11], 201, .little);
+    @memset(doc[11..211], 'a');
+    doc[211] = 0;
+    doc[212] = 0;
+
+    var log = try Log.open(gpa, io, tmp.path);
+    try log.append_upsert("db", "c", &doc, 1, null);
+    try log.sync();
+    const second = log.end_pos;
+    try log.append_upsert("db", "c", &doc, 2, null);
+    try log.sync();
+    log.close();
+
+    {
+        var f = try dir.openFile(io, tmp.path, .{ .mode = .read_write });
+        defer f.close(io);
+        var codec: [1]u8 = undefined;
+        _ = try f.readPositionalAll(io, &codec, second + 12);
+        try testing.expectEqual(codec_lz4, codec[0]);
+        try f.writePositionalAll(io, &[_]u8{codec_raw}, second + 12);
+    }
+
+    var log2 = try Log.open(gpa, io, tmp.path);
+    defer log2.close();
+    var count: usize = 0;
+    const Ctx = struct {
+        count: *usize,
+        gpa: std.mem.Allocator,
+        fn apply(ctx: *anyopaque, _: Record, d: *bson.Document) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count.* += 1;
+            d.deinit();
+            self.gpa.destroy(d);
+        }
+    };
+    var ctx = Ctx{ .count = &count, .gpa = gpa };
+    try log2.replay(@ptrCast(&ctx), Ctx.apply, 0);
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(second, log2.end_pos);
 }
 
 test "torn tail truncates cleanly and appends overwrite it" {
