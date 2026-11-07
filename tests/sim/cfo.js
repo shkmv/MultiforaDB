@@ -81,13 +81,16 @@ function run_seed(seed, args, timeout_s, cluster) {
         let out = '';
         child.stdout.on('data', (d) => (out += d));
         child.stderr.on('data', (d) => (out += d));
-        const timer = setTimeout(() => child.kill('SIGKILL'), timeout_s * 1000);
+        let timed_out = false;
+        const timer = setTimeout(() => ((timed_out = true), child.kill('SIGKILL')), timeout_s * 1000);
         child.on('close', (code, signal) => {
             clearTimeout(timer);
             const ms = Date.now() - started;
-            const exit = signal ? `timeout` : code;
+            // An abort (a panic or a failed assertion) is a signal too, not a hang.
+            const exit = timed_out ? 'timeout' : signal ?? code;
             const verdict = out.split('\n').find((l) => /^(PASSED|FAILED)/.test(l)) ??
-                (signal ? `FAILED timed out after ${timeout_s}s` : `FAILED no verdict: ${out.slice(-300)}`);
+                (timed_out ? `FAILED timed out after ${timeout_s}s`
+                    : `FAILED ${signal ?? 'no verdict'}: ${out.split('\n').find((l) => / panic: /.test(l)) ?? out.slice(-300)}`);
             resolve({ seed: String(seed), exit, ok: code === 0, ms, summary: verdict, output: out });
         });
     });
