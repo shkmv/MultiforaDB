@@ -131,7 +131,7 @@ pub fn compress(gpa: std.mem.Allocator, message: []const u8, id: Compressor) ![]
     std.mem.writeInt(u32, out[0..4], @intCast(out.len), .little);
     return out;
 }
-pub const op_code_reply: i32 = 2001;
+pub const op_code_reply: i32 = 1; // OP_REPLY; 2001 is OP_UPDATE
 
 pub const max_message_size: usize = 48 * 1024 * 1024;
 pub const max_bson_object_size: i32 = 16 * 1024 * 1024;

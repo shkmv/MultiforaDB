@@ -61,6 +61,10 @@ features this engine does not implement, and `buildInfo` answers it.
   the spec runner.
 
 ### Fixed
+- The reply to a legacy `OP_QUERY` handshake carried opcode 2001, which is
+  `OP_UPDATE`, instead of `OP_REPLY` (1). The Go driver v2 checks it and could
+  not connect (`cannot decode result from OP_UPDATE`); Node and PyMongo did not
+  look.
 - A replica set whose initiator lost its majority, or crashed, before its first
   append reached another member never elected a primary again: a member that
   had not joined refused to vote, and only a leader's append let it join. A
