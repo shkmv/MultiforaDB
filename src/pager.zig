@@ -227,7 +227,17 @@ pub const Watermark = struct {
     dead_bytes: u64 = 0,
 };
 
-const wm_hashed_len: usize = page_size - 8;
+/// The slot's fields, hashed; the hash follows them. Fields and hash share the
+/// first 512-byte sector, the unit a disk writes atomically, so a torn slot write
+/// leaves the old sector or the new one and never a half: the rest of the page
+/// is zeroes either way. With the hash at the page's end, a first checkpoint
+/// torn between sectors 0 and 7 left gen 1's fields without their hash, slot B
+/// still zero, and the open refused that crash as damage (VOPR seed
+/// 9622741966906573067). pg_control keeps under 512 bytes for the same reason.
+const wm_hashed_len: usize = 88;
+comptime {
+    assert(wm_hashed_len + 8 <= 512);
+}
 
 /// Set once the first time a file system refuses `fallocate`, so the warning is
 /// one line and not one per megabyte.
@@ -2309,6 +2319,33 @@ test "both slots unreadable is refused, not opened as empty" {
         try f.writePositionalAll(io, &junk, page_size);
     }
     try testing.expectError(error.DamagedWatermark, reopen(io, tp.path));
+}
+
+test "a torn first checkpoint opens as never checkpointed" {
+    // A tear keeps any subset of the slot's sectors. Only sector 0 may differ from
+    // zero, so every tear is the whole slot or none of it, and none of it is a
+    // database that never checkpointed. The first-sector case is checked directly.
+    //
+    // Mutation check: put the hash back at the end of the page and the slot keeps
+    // bytes past sector 0, so this goes red.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tp = try TmpPager.init(io, 64 << 20);
+    defer tp.deinit();
+    try tp.pg().publish(.{ .seq = 5 });
+    for (tp.pg().page(page_watermark_a)[512..]) |byte| try testing.expectEqual(0, byte);
+    tp.close();
+
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, tp.path, .{ .mode = .read_write });
+        defer f.close(io);
+        const zero: [512]u8 = @splat(0);
+        try f.writePositionalAll(io, &zero, page_size); // sector 0 of slot A lost
+    }
+    var again = try reopen(io, tp.path);
+    defer again.deinit();
+    try testing.expectEqual(@as(u64, 0), again.generation);
 }
 
 test "a hash-valid but impossible slot is refused" {
