@@ -240,7 +240,9 @@ latest_version() {
     lstatus=$(api_get "$api/releases?per_page=1" "$list")
 
     if [ "$lstatus" = 200 ]; then
-        if [ ! -s "$list" ] || grep -q '^[[:space:]]*\[[[:space:]]*\]' "$list"; then
+        # GitHub spreads an empty list over lines ("[", "", "]"), so compare it
+        # with the whitespace gone rather than line by line.
+        if [ ! -s "$list" ] || [ "$(tr -d '[:space:]' < "$list")" = '[]' ]; then
             printf 'multiforadb: no release has been published yet.\n\n' >&2
             printf '  %s/%s/%s has no releases, so there is no binary to download.\n' \
                 "$host" "$owner" "$repo" >&2
