@@ -45,7 +45,7 @@ rather than chosen.
 calls, and what `wasm.zig` calls. Nothing under `execute` knows what a socket
 is. A third front-end is `Context` + those two calls, and A8 already proved that
 by diffing 24 commands byte-for-byte against a live TCP server
-(`web/tools/wire-diff.js`).
+(`tests/wasm/wire-diff.js`).
 
 **A `Message` needs no frame.** `wire.Message` is a struct — `arena`,
 `request_id`, `flags`, `op_code`, `body`, `seqs` (wire.zig:144) — and
@@ -102,9 +102,9 @@ need it — and the front-end reads the same clock line the monitor reads.
 
 **`wasm.zig` had the identical gap and it is closed** (`mfdb_sweep_ttl`,
 `mfdb_sweep_cursors`, and the host driving them once per snippet in
-`web/src/worker.js`), so the shape above is not a proposal any more: it is the
+`web/src/worker.js`, since removed with the tutorial), so the shape above is not a proposal any more: it is the
 one already running, and this row's job is to put a header on it. The gap was
-worth the finding — `web/tools/smoke.js` now creates a TTL index, watches the
+worth the finding — `tests/wasm/smoke.js` now creates a TTL index, watches the
 document survive, sweeps, and watches it go, and mutation-checking it (return
 `0` without sweeping) reds exactly those two lines.
 
@@ -181,7 +181,7 @@ could not open.
 one risk this row actually carries — a body rendered one step earlier than
 `wire.finish` renders it. So the gate is two things:
 
-1. **`tests/capi/diff.c`** — the shape of `web/tools/wire-diff.js`, in C: send
+1. **`tests/capi/diff.c`** — the shape of `tests/wasm/wire-diff.js`, in C: send
    the same command documents through `mfdb_command` and to
    `zig-out/bin/multiforadb` over a socket, and compare the reply **body**
    byte-for-byte, masking `cursor.id` while asserting it differs. The command
@@ -192,7 +192,7 @@ one risk this row actually carries — a body rendered one step earlier than
    handle survives close/reopen with its documents, `mfdb_reply` is invalidated
    by the next call (checked by keeping a copy), a TTL index expires only after
    `mfdb_sweep_ttl`, and `mfdb_error` names the failure for a bad handle and a
-   truncated document. `web/tools/smoke.js`'s TTL block is the shape to port;
+   truncated document. `tests/wasm/smoke.js`'s TTL block is the shape to port;
    the cursor half of it can only assert that a live cursor is *not* reaped
    until the options question below is settled, since reaching the reaping path
    needs an idle timeout the host can shorten.
@@ -264,7 +264,7 @@ with no flag, so every reply carried `$clusterTime` and `operationTime`, and all
 24 comparisons came out exactly 125 bytes apart. Both sides run standalone now —
 which is not a way of making the test easier: `add_cluster_time` returns early
 with no set name, so there is then nothing volatile in a reply at all and the
-comparison is against the bytes rather than against a mask. `web/tools/wire-diff.js`
+comparison is against the bytes rather than against a mask. `tests/wasm/wire-diff.js`
 passes `--repl-set ""` for the same reason and its comment says so; reading it
 first would have saved a run.
 

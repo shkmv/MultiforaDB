@@ -847,7 +847,7 @@ Existing beta database formats are unchanged.
 `docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md` now proposes the concrete Engine protocol:
 one atomic outcome redo unit, a checkpoint-bound applied anchor, pinned committed
 base and staged branch repair. The human approved this direction on 2026-10-14
-("да, делай"); Engine integration now proceeds under that protocol.
+("yes, go ahead"); Engine integration now proceeds under that protocol.
 New recovery observations are in `tests/spec/replication/recovery-reference-20261014.json`;
 they are reference measurements, not MultiforaDB multi-node passes.
 The expanded snapshot/stream reference is in
@@ -910,7 +910,7 @@ command integration, pinned rollback roots, generation installation, peer transf
 and consensus remain open. This does not close P4 or change the beta release.
 
 **P4 closed on 2026-10-25**, under the human's instruction to do the whole row
-("делай весь P4"). The choices the earlier reviews left open -- Raft as the
+("do the whole of P4"). The choices the earlier reviews left open -- Raft as the
 consensus, the empty Engine at genesis as the rollback base, Raft catch-up from
 index 1 as the initial sync, a shared key file with an HMAC proof as the peer
 credential, static membership fixed by `replSetInitiate`, and outcome capture at

@@ -1,5 +1,8 @@
 # MultiforaDB
 
+[![CI](https://github.com/shkmv/MultiforaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/shkmv/MultiforaDB/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A lightweight, embedded MongoDB-compatible document database written in
 Zig 0.17. Like SQLite, it stores everything in a single file and links into
 your process as a C library; unlike SQLite, it speaks the MongoDB wire
@@ -47,7 +50,8 @@ because one that differs from MongoDB's is worth a paragraph rather than a
 checkmark. PLAN §6 is the standing list of every divergence that is left, and
 which of them are decisions rather than gaps.
 
-**Stable v0.1.0 remains in progress; v0.1.0-beta.1 is published.** Connection and handshake
+**Stable v0.1.0 remains in progress.** v0.1.0-beta.1 was published on the
+project's earlier private forge; no release has been published on GitHub yet. Connection and handshake
 limits, query deadlines, clean shutdown, logging, configuration and measured
 backup procedures are implemented. Authorization enforces five built-in roles
 with database-scoped grants. Transport encryption is provided by a gateway
@@ -220,7 +224,10 @@ remains unverified. The launchd plist passes `plutil -lint`.
 curl -fsSL https://raw.githubusercontent.com/shkmv/MultiforaDB/main/install.sh | sh
 ```
 
-One binary, verified against the release's `SHA256SUMS`, into
+**No binary release is on GitHub yet**, so for now the installer can only build
+from source: add `| sh -s -- --build-from-source`, or follow "Build from a
+checkout" below. Once a release exists, the line above installs one binary,
+verified against the release's `SHA256SUMS`, into
 `~/.multiforadb/bin`. Nothing needs `sudo`, nothing is written outside that
 prefix, and re-running the same line is how you upgrade.
 
@@ -1007,3 +1014,18 @@ The project follows TigerBeetle's TigerStyle — see
 deliberate deviations. Highlights: `zig fmt` clean, 100-column hard limit,
 4-space indent, snake_case, functions under 70 lines, always-on
 assertions via `src/assert.zig`.
+
+## Contributing
+
+Issues and pull requests are welcome. Before sending a change under `src/`,
+run `zig build test` and `zig build test -Doptimize=safe`, and the e2e suites
+that cover what you touched ("E2E discipline" in [`AGENTS.md`](AGENTS.md) says
+which). [PLAN.md](PLAN.md) is the project's direction and decision record;
+a change that departs from it is worth an issue first.
+
+Report a vulnerability privately, not in an issue: see [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE). `docs/TIGER_STYLE.md` is TigerBeetle's (Apache-2.0
+/ MIT), and `tests/wasm/bson.mjs` carries its own license beside it.

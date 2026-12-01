@@ -3,7 +3,7 @@ Date: 2026-10-14. Parent: 2fc45b20c720af5d3978e772f6fd2e5654c56fdc.
 Scope: only MultiforaDB members; explicit experimental library format, no topology.
 
 Approved direction:
-  The human approved docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md with "да, делай".
+  The human approved docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md with "yes, go ahead".
   Consensus, peer credentials, transaction chunking and deployment remain separate gates.
 
 Implementation:

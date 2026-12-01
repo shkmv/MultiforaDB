@@ -39,6 +39,8 @@ features this engine does not implement, and `buildInfo` answers it.
   (`tests/sim/viz.html`). Recording it does not change the run.
 
 ### Removed
+- The Russian translation of the site (`site/ru/`) and its language switcher; the
+  project's documentation is English only.
 - The browser tutorial (`web/`, `zig build tutorial`, `zig build wasm`,
   `tools/serve.zig`). The wasm module stays as the single-node simulator's
   engine (`zig build sim`); its WASI host moved to `tests/wasm/`.
@@ -117,6 +119,10 @@ features this engine does not implement, and `buildInfo` answers it.
   pager's, skipped on copy-on-write file systems (btrfs, bcachefs, ZFS).
 
 ### Changed
+- The project is public on GitHub (`github.com/shkmv/MultiforaDB`). `install.sh`
+  and `tools/release.sh` default to it, releases are published with `gh`, CI runs
+  on GitHub Actions, and vulnerabilities are reported through GitHub's private
+  reporting. The copyright line reads "The MultiforaDB contributors".
 - A replica set member applies entries of document writes through the prepared
   path (`repl_apply.Gate.apply_durable`): every effect, change event and prior
   version is prepared before the redo record is written, and publication cannot

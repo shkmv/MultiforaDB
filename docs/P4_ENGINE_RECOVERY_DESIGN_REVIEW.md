@@ -7,7 +7,7 @@ records consensus, peers and remaining apply-path limitations.
 [Snapshot compaction](REPLICATION_SNAPSHOT_DESIGN_REVIEW.md) is the active follow-up;
 [PLAN §3](../PLAN.md#3-milestones-and-gates) owns acceptance.
 
-The direction below was approved by the human on 2026-10-14 ("да, делай").
+The direction below was approved by the human on 2026-10-14 ("yes, go ahead").
 It refines §4–5 of [the initial P4 review](P4_REPLICATION_DESIGN_REVIEW.md)
 for MultiforaDB members. Early source observations and references to unfinished
 integration describe that date; later implementation sections record what landed.

@@ -1,7 +1,7 @@
 # P4 cluster: consensus, transfer, rollback and the driver surface
 
 Status: decided and implemented on 2026-10-25 under the human's instruction
-"делай весь P4" (do the whole of P4); §7 records what was built and measured. This document records the choices the two
+"do the whole of P4"; §7 records what was built and measured. This document records the choices the two
 earlier reviews left open -- consensus, peer credentials, rollback base, initial
 sync, outcome capture -- so they can be reviewed after the fact rather than
 silently taken. It refines `P4_REPLICATION_DESIGN_REVIEW.md` §5-§7 and
