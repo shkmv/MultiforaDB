@@ -16,7 +16,7 @@
 
 [Unit]
 Description=MultiforaDB
-Documentation=https://git.codelab.vc/dev/MultiforaDB
+Documentation=https://github.com/shkmv/MultiforaDB
 After=network.target
 
 [Service]

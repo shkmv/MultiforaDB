@@ -33,7 +33,7 @@ inherits that rule.
 | State checker / auditor | An in-memory model. Every reply (`n`, `nModified`, `upserted`, duplicate keys, counts, query results through whatever index the planner picks) is checked. After a crash, every acknowledged write must be there, and each document the interrupted operation touched must be in its before or its after state. |
 | Liveness mode | After the workload, faults stop. A clean restart and a final crash must both recover and verify. Opening is retried under faults at most 3 times, then faults stop for that open. |
 | Seed + commit reproduces | `node tests/sim/vopr.js --seed N` at the same commit gives the same run. `--check-determinism` runs it twice and compares a digest of every command, every reply and the final disk bytes. |
-| CFO | `cfo.js`: parallel random seeds for a time budget or a count, each in its own process with a timeout. Results go to a JSONL log keyed by commit, and failures are grouped with reproduce commands. CI runs `--smoke` (fixed seeds) on every push, and `.gitea/workflows/vopr.yml` runs an hour of random seeds nightly. |
+| CFO | `cfo.js`: parallel random seeds for a time budget or a count, each in its own process with a timeout. Results go to a JSONL log keyed by commit, and failures are grouped with reproduce commands. CI runs `--smoke` (fixed seeds) on every push, and `.github/workflows/vopr.yml` runs an hour of random seeds nightly. |
 
 ## Running it
 

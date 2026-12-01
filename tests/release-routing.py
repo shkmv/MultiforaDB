@@ -30,10 +30,6 @@ elif name == 'ssh-keygen':
     if os.environ.get('RELEASE_SSH_FAIL'):
         sys.exit(1)
     Path(args[-1] + '.sig').write_text('SSH signature routing fixture')
-elif name == 'tea' and args[:2] == ['login', 'list']:
-    print('https://git.codelab.vc')
-elif name == 'curl' and '-d' in args:
-    print('{"id":123}')
 '''
 
 
@@ -48,20 +44,20 @@ def fixture(root, version):
     implementation = binary_dir / 'double.py'
     implementation.write_text(DOUBLE)
     implementation.chmod(0o755)
-    for name in ('git', 'zig', 'tea', 'curl', 'gpg', 'ssh-keygen'):
+    for name in ('git', 'zig', 'gh', 'gpg', 'ssh-keygen'):
         (binary_dir / name).symlink_to(implementation)
     env = dict(os.environ, PATH=f"{binary_dir}:{os.environ['PATH']}",
                TMPDIR=str(root), RELEASE_ROOT=str(root),
                RELEASE_EVENTS=str(root / 'events'),
-               MULTIFORADB_HOST='https://git.codelab.vc',
-               MULTIFORADB_OWNER='dev', MULTIFORADB_REPO='MultiforaDB',
-               MULTIFORADB_GPG_KEY='routing-fixture', GITEA_TOKEN='routing-fixture')
+               MULTIFORADB_HOST='https://github.com',
+               MULTIFORADB_OWNER='shkmv', MULTIFORADB_REPO='MultiforaDB',
+               MULTIFORADB_GPG_KEY='routing-fixture')
     env.pop('MULTIFORADB_MINISIGN_KEY', None)
     env.pop('MULTIFORADB_SSH_KEY', None)
     return env
 
 
-def check(script, version, via, signed=True, ssh=False, sign_fail=False):
+def check(script, version, signed=True, ssh=False, sign_fail=False):
     with tempfile.TemporaryDirectory(prefix='multiforadb-release-routing-') as directory:
         root = Path(directory)
         env = fixture(root, version)
@@ -74,7 +70,7 @@ def check(script, version, via, signed=True, ssh=False, sign_fail=False):
             env.pop('MULTIFORADB_MINISIGN_KEY', None)
         notes = root / 'notes.md'
         notes.write_text('Beta migration and known limitations.\n')
-        result = subprocess.run(['sh', str(script), version, '--via', via,
+        result = subprocess.run(['sh', str(script), version,
                                  '--notes-file', str(notes)],
                                 env=env, capture_output=True, text=True)
         events = [json.loads(line) for line in (root / 'events').read_text().splitlines()]
@@ -89,36 +85,27 @@ def check(script, version, via, signed=True, ssh=False, sign_fail=False):
             return
         assert result.returncode == 0, result.stderr
         prerelease = '-' in version
-        if via == 'tea':
-            args = next(args for name, args in events
-                        if name == 'tea' and args[:2] == ['releases', 'create'])
-            assert ('--prerelease' in args) == prerelease, args
-            assets = [args[i + 1] for i, arg in enumerate(args) if arg == '--asset']
-            assert len(assets) == 6, assets
-            assert any(asset.endswith('.sig' if ssh else '.asc') for asset in assets)
-            assert Path(args[args.index('--note-file') + 1]).read_text() == notes.read_text()
-        else:
-            args = next(args for name, args in events if name == 'curl' and '-d' in args)
-            request = args[args.index('-d') + 1]
-            body = json.loads(Path(request[1:]).read_text())
-            assert body['prerelease'] == prerelease, body
-            assert body['tag_name'] == f'v{version}', body
-            assert body['body'] == notes.read_text(), body
-            uploads = [args[-1] for name, args in events if name == 'curl' and '-F' in args]
-            assert len(uploads) == 6, uploads
-            assert any(item.endswith('.sig' if ssh else '.asc') for item in uploads)
-        print(f'PASS {version} via={via} prerelease={prerelease}')
+        args = next(args for name, args in events
+                    if name == 'gh' and args[:2] == ['release', 'create'])
+        assert args[2] == f'v{version}', args
+        assert '--verify-tag' in args, args
+        assert ('--prerelease' in args) == prerelease, args
+        assert args[args.index('--repo') + 1] == 'shkmv/MultiforaDB', args
+        assets = [arg for arg in args if arg.startswith('/')]
+        assert Path(args[args.index('--notes-file') + 1]).read_text() == notes.read_text()
+        assets.remove(args[args.index('--notes-file') + 1])
+        assert len(assets) == 6, assets
+        assert any(asset.endswith('.sig' if ssh else '.asc') for asset in assets)
+        print(f'PASS {version} prerelease={prerelease}')
 
 
 def main():
     script = Path(__file__).resolve().parents[1] / 'tools/release.sh'
     for version in ('0.1.0-beta.1', '0.1.0-rc.2', '1.2.3'):
-        for via in ('tea', 'api'):
-            check(script, version, via)
-    check(script, '0.1.0-beta.1', 'tea', signed=False)
-    for via in ('tea', 'api'):
-        check(script, '0.1.0-beta.1', via, ssh=True)
-    check(script, '0.1.0-beta.1', 'tea', ssh=True, sign_fail=True)
+        check(script, version)
+    check(script, '0.1.0-beta.1', signed=False)
+    check(script, '0.1.0-beta.1', ssh=True)
+    check(script, '0.1.0-beta.1', ssh=True, sign_fail=True)
     for version in ('1', '1.2', '01.2.3', '1.2.3-beta.0', '1.2.3-beta.01',
                     '1.2.3-beta', '1.2.3/unsafe', '1.2.3;unsafe',
                     '1.2.3\nunsafe', '1.2.3\n1.2.4'):

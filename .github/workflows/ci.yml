@@ -1,8 +1,8 @@
 # CI for MultiforaDB.
 #
-# A registered runner executes this workflow. Its first verified run after the
-# Zig 0.17 migration failed downloading the compiler, before any tests ran.
-# Keep downloads bounded and retry transient failures; do not hide test failures.
+# Runs on GitHub-hosted runners. A run after the Zig 0.17 migration once failed
+# downloading the compiler, before any tests ran. Keep downloads bounded and
+# retry transient failures; do not hide test failures.
 #
 # It runs what a person is expected to run by hand, in the same order, so a
 # green pipeline means the same thing a green laptop does.

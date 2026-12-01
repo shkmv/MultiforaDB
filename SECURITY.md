@@ -2,9 +2,9 @@
 
 ## Reporting a vulnerability
 
-Email **dev@shakhmatov.com** with `MultiforaDB security` in the
-subject. Please do not open a public issue on the Gitea repository for a
-vulnerability report.
+Report it privately through GitHub: **Security → Report a vulnerability** on
+<https://github.com/shkmv/MultiforaDB/security/advisories/new>. Please do not
+open a public issue for a vulnerability report.
 
 Include what you need to make the problem reproducible: the version
 (`multiforadb --version`), the command or wire traffic that triggers it, and

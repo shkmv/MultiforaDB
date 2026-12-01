@@ -2,9 +2,9 @@
 <!--
   launchd job for MultiforaDB on macOS.
 
-    sudo cp deploy/vc.codelab.multiforadb.plist /Library/LaunchDaemons/
+    sudo cp deploy/io.github.shkmv.multiforadb.plist /Library/LaunchDaemons/
     sudo mkdir -p /usr/local/var/multiforadb
-    sudo launchctl load /Library/LaunchDaemons/vc.codelab.multiforadb.plist
+    sudo launchctl load /Library/LaunchDaemons/io.github.shkmv.multiforadb.plist
 
   Bound to 127.0.0.1 for the same reason the systemd unit is: there is no TLS
   in this server, and the supported deployment puts a terminating gateway in
@@ -15,7 +15,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>vc.codelab.multiforadb</string>
+  <string>io.github.shkmv.multiforadb</string>
 
   <key>ProgramArguments</key>
   <array>

@@ -20,7 +20,7 @@
     <a class="wordmark" href="../" aria-label="MultiforaDB, главная">Multifora<span>DB</span></a>
     <nav class="slab__links" aria-label="Основная навигация">
       <a href="./" aria-current="page">Документация</a>
-      <a class="hide-s" href="https://git.codelab.vc/dev/MultiforaDB">Исходники</a>
+      <a class="hide-s" href="https://github.com/shkmv/MultiforaDB">Исходники</a>
       <span class="lang"><a href="../../docs/" hreflang="en" lang="en">EN</a><a href="./" hreflang="ru" aria-current="true">RU</a></span>
     </nav>
   </div>
@@ -44,7 +44,7 @@
 <h2 id="install">Установка</h2>
 <p>Один готовый бинарник, сверенный с <code>SHA256SUMS</code> выпуска, ссылкой в <code>~/.multiforadb/bin</code>. Не нужен <code>sudo</code>, и ничего не пишется за пределы этого каталога.</p>
 <pre><code>curl -fsSL \
-  https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh</code></pre>
+  https://raw.githubusercontent.com/shkmv/MultiforaDB/main/install.sh | sh</code></pre>
 <p>Повторный запуск той же строки обновляет. Параметры передаются после <code>sh -s --</code>, потому что скрипт из конвейера не получает аргументов:</p>
 <pre><code># конкретная версия
 curl -fsSL .../install.sh | sh -s -- --version 0.1.0-beta.1
@@ -85,7 +85,7 @@ zig build test        # модульные тесты и проверка C API<
 </div>
 
 <footer class="foot foot--slim">
-  <div class="container"><p>MultiforaDB, лицензия MIT. Исходники и выпуски на <a href="https://git.codelab.vc/dev/MultiforaDB">git.codelab.vc</a>.</p></div>
+  <div class="container"><p>MultiforaDB, лицензия MIT. Исходники и выпуски на <a href="https://github.com/shkmv/MultiforaDB">GitHub</a>.</p></div>
 </footer>
 </body>
 </html>

@@ -2,7 +2,7 @@
 #
 # MultiforaDB installer and updater.
 #
-#   curl -fsSL https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/shkmv/MultiforaDB/main/install.sh | sh
 #
 # The same script installs and upgrades: re-running it is the update mechanism.
 # It downloads one prebuilt binary, verifies it against the release's SHA256SUMS,
@@ -33,8 +33,8 @@ set -eu
 # Configuration
 # ---------------------------------------------------------------------------
 
-host=${MULTIFORADB_HOST:-https://git.codelab.vc}
-owner=${MULTIFORADB_OWNER:-dev}
+host=${MULTIFORADB_HOST:-https://github.com}
+owner=${MULTIFORADB_OWNER:-shkmv}
 repo=${MULTIFORADB_REPO:-MultiforaDB}
 
 # The source fallback reads the archive's compiler pin below. The current
@@ -51,7 +51,7 @@ keep_versions=3
 # Cleared only by a source build of a revision that has no --version to ask.
 verify_strict=1
 
-api="$host/api/v1/repos/$owner/$repo"
+api=${MULTIFORADB_API:-https://api.github.com/repos/$owner/$repo}
 
 # ---------------------------------------------------------------------------
 # Output. Diagnostics go to stderr so `... | sh` keeps stdout for real output.
@@ -237,7 +237,7 @@ latest_version() {
     # endpoint answers 200 with `[]` in the first case, which is unambiguous and
     # works even with wget, where a 404 is indistinguishable from a network error.
     list="$tmp/releases.json"
-    lstatus=$(api_get "$api/releases?limit=1" "$list")
+    lstatus=$(api_get "$api/releases?per_page=1" "$list")
 
     if [ "$lstatus" = 200 ]; then
         if [ ! -s "$list" ] || grep -q '^[[:space:]]*\[[[:space:]]*\]' "$list"; then
@@ -245,8 +245,8 @@ latest_version() {
             printf '  %s/%s/%s has no releases, so there is no binary to download.\n' \
                 "$host" "$owner" "$repo" >&2
             printf '  Build from source instead:\n\n' >&2
-            printf '    curl -fsSL %s/%s/%s/raw/branch/main/install.sh | sh -s -- --build-from-source\n\n' \
-                "$host" "$owner" "$repo" >&2
+            printf '    curl -fsSL https://raw.githubusercontent.com/%s/%s/main/install.sh | sh -s -- --build-from-source\n\n' \
+                "$owner" "$repo" >&2
             exit 1
         fi
         die "could not read a tag_name out of the release list at $api/releases"

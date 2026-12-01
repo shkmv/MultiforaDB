@@ -183,7 +183,7 @@ port on the host's loopback interface as shown below.
 
 ```sh
 sudo cp deploy/multiforadb.service /etc/systemd/system/   # Linux
-sudo cp deploy/vc.codelab.multiforadb.plist /Library/LaunchDaemons/   # macOS
+sudo cp deploy/io.github.shkmv.multiforadb.plist /Library/LaunchDaemons/   # macOS
 docker build -f deploy/Dockerfile -t multiforadb .
 docker run --rm -p 127.0.0.1:27017:27017 -v multifora-data:/data multiforadb
 ```
@@ -214,14 +214,10 @@ inherits that ownership from the image. The systemd unit has passed
 `systemd-analyze verify` with a staged executable; its installed service lifecycle
 remains unverified. The launchd plist passes `plutil -lint`.
 
-The forge repository is currently private. Anonymous installer/release URLs need
-an accessible release channel before public distribution; local builds and
-authenticated repository access work. Its visibility is a release decision.
-
 ## Install
 
 ```sh
-curl -fsSL https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/shkmv/MultiforaDB/main/install.sh | sh
 ```
 
 One binary, verified against the release's `SHA256SUMS`, into

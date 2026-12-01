@@ -25,7 +25,7 @@ Write-Host "What works today: WSL2." -ForegroundColor Green
 Write-Host ""
 Write-Host "    wsl --install"
 Write-Host "    wsl"
-Write-Host "    curl -fsSL https://git.codelab.vc/dev/MultiforaDB/raw/branch/main/install.sh | sh"
+Write-Host "    curl -fsSL https://raw.githubusercontent.com/shkmv/MultiforaDB/main/install.sh | sh"
 Write-Host ""
 
 exit 1

@@ -401,6 +401,6 @@ signature — it comes from the same host as the tarballs. No release signing, n
 service unit, no LICENSE, and the installer's Linux paths had never been
 executed on Linux.
 
-[Unreleased]: https://git.codelab.vc/dev/MultiforaDB/compare/v0.0.2...main
-[0.0.2]: https://git.codelab.vc/dev/MultiforaDB/releases/tag/v0.0.2
-[0.0.1]: https://git.codelab.vc/dev/MultiforaDB/releases/tag/v0.0.1
+[Unreleased]: https://github.com/shkmv/MultiforaDB/compare/v0.0.2...main
+[0.0.2]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.0.2
+[0.0.1]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.0.1

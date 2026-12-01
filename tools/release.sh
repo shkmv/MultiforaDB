@@ -1,8 +1,8 @@
 #!/bin/sh
 #
-# Build MultiforaDB for every shipped target and publish a Gitea release.
+# Build MultiforaDB for every shipped target and publish a GitHub release.
 #
-#   tools/release.sh 0.1.0 [--dry-run] [--skip-tests] [--via tea|api]
+#   tools/release.sh 0.1.0 [--dry-run] [--skip-tests]
 #   tools/release.sh 0.1.0-beta.1 --notes-file docs/releases/v0.1.0-beta.1.md
 #
 # Zig cross-compiles the whole matrix from one host with no sysroot and no
@@ -16,21 +16,14 @@
 # heap allocation and is documented as "not a deployment". A Win32
 # MapViewOfFile arm is deferred work, recorded in PLAN §6.
 #
-# Two ways to authenticate, detected in this order:
-#
-#   tea  -- Gitea's own CLI, when `tea login list` has an entry for the host.
-#           Preferred, because tea holds the credential: no token is passed to
-#           this script, stored in the environment, or left in shell history.
-#           One-time setup is `tea login add`.
-#   api  -- GITEA_TOKEN in the environment, posted to /api/v1. The fallback for
-#           a machine without tea, such as a CI runner.
-#
-# `--via` forces one of them instead of detecting. --dry-run needs neither.
+# Publishing goes through `gh`, GitHub's CLI, which holds its own credential:
+# `gh auth login` once on a workstation, or GH_TOKEN in a CI runner's
+# environment. No token passes through this script. --dry-run needs neither.
 
 set -eu
 
-host=${MULTIFORADB_HOST:-https://git.codelab.vc}
-owner=${MULTIFORADB_OWNER:-dev}
+host=${MULTIFORADB_HOST:-https://github.com}
+owner=${MULTIFORADB_OWNER:-shkmv}
 repo=${MULTIFORADB_REPO:-MultiforaDB}
 
 # triple:os:arch -- os/arch are the spelling install.sh computes from `uname`,
@@ -49,7 +42,6 @@ version=''
 dry_run=0
 skip_tests=0
 sign=yes
-publish_with=auto
 prerelease=false
 notes_file=''
 
@@ -63,17 +55,8 @@ while [ $# -gt 0 ]; do
             notes_file=$2
             shift
             ;;
-        --via)
-            [ $# -ge 2 ] || die "--via needs a value (tea or api)"
-            publish_with=$2
-            case $publish_with in
-                tea|api) ;;
-                *) die "--via takes tea or api, not '$publish_with'" ;;
-            esac
-            shift
-            ;;
         -h|--help)
-            sed -n '3,24p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         -*) die "unknown option '$1'" ;;
@@ -144,37 +127,17 @@ note "version $version agrees across build.zig.zon, src/commands.zig and the arg
 # tarball either carries terms or it is not built.
 [ -f LICENSE ] || die "no LICENSE in the repository; a release must carry terms"
 
-# How to publish. `tea` is preferred when it has a login for this host, because
-# then no token passes through the environment or this script at all -- tea holds
-# its own credential. GITEA_TOKEN over the API is the fallback for a machine
-# without tea, e.g. a CI runner.
-publish_via=none
-if [ "$publish_with" = tea ] || [ "$publish_with" = auto ]; then
-    if command -v tea >/dev/null 2>&1 \
-        && tea login list -o simple 2>/dev/null | grep -Fq "$host"; then
-        publish_via=tea
-    elif [ "$publish_with" = tea ]; then
-        die "--via tea was asked for, but tea has no login for $host (run: tea login add)"
-    fi
-fi
-if [ "$publish_via" = none ] && [ -n "${GITEA_TOKEN:-}" ]; then
-    publish_via=api
-fi
-
 if [ "$dry_run" -eq 0 ]; then
-    if [ "$publish_via" = none ]; then
-        printf 'release: no way to authenticate to %s.\n\n' "$host" >&2
-        printf '  Either give tea a login once, and nothing needs a token again:\n' >&2
-        printf '    tea login add --name %s --url %s\n\n' "$owner" "$host" >&2
-        printf '  or export a token for the API path:\n' >&2
-        printf '    GITEA_TOKEN=... tools/release.sh %s\n\n' "$version" >&2
+    if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
+        printf 'release: gh is missing or not logged in.\n\n' >&2
+        printf '  Log in once:  gh auth login\n' >&2
+        printf '  or, in CI:    GH_TOKEN=... tools/release.sh %s\n\n' "$version" >&2
         printf '  Use --dry-run to build and hash without publishing.\n' >&2
         exit 1
     fi
     if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
         die "tag v$version already exists; a published version is not rebuilt"
     fi
-    note "publishing via $publish_via"
 fi
 
 if [ "$skip_tests" -eq 1 ]; then
@@ -288,22 +251,19 @@ fi
 # Publish: tag, create the release, upload the assets.
 # ---------------------------------------------------------------------------
 
-api="$host/api/v1/repos/$owner/$repo"
-
-# The tag is pushed from here rather than left to Gitea, under either publish
-# path: a tag created server-side points at whatever the default branch was at
+# The tag is pushed from here rather than left to GitHub: a tag created server-side points at whatever the default branch was at
 # that moment, while this one is the commit that was actually built and gated,
 # and the local repository ends up holding it too.
 note "tagging v$version"
 git tag -a "v$version" -m "v$version"
 git push origin "v$version" || die "could not push tag v$version"
 
-# Release notes. Written to a file so neither publish path has to escape it.
+# Release notes. Written to a file so nothing has to escape it.
 notes="$stage/RELEASE_NOTES.md"
 {
     printf 'Install:\n\n'
-    printf '```sh\ncurl -fsSL %s/%s/%s/raw/branch/main/install.sh | sh\n```\n\n' \
-        "$host" "$owner" "$repo"
+    printf '```sh\ncurl -fsSL https://raw.githubusercontent.com/%s/%s/main/install.sh | sh\n```\n\n' \
+        "$owner" "$repo"
     printf 'Prebuilt for linux-x86_64, linux-aarch64 (static, musl), macos-arm64\n'
     printf 'and macos-x86_64. Verify a download against `SHA256SUMS`.\n\n'
     if [ "$signed_with" != none ]; then
@@ -322,52 +282,19 @@ fi
 
 note "creating release v$version"
 
-if [ "$publish_via" = tea ]; then
-    # tea holds its own credential, so nothing here handles a token. It attaches
-    # to the tag just pushed and uploads every asset in one call.
-    set -- --repo "$owner/$repo" --tag "v$version" --title "v$version" \
-        --note-file "$notes"
-    if [ "$prerelease" = true ]; then
-        set -- "$@" --prerelease
-    fi
-    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" \
-        "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc "$stage"/SHA256SUMS.sig; do
-        [ -f "$asset" ] || continue
-        set -- "$@" --asset "$asset"
-    done
-    tea releases create "$@" \
-        || die "tea could not create the release (the tag is pushed; delete it or attach to it by hand)"
-else
-    # The body is the only field carrying free text; escape it into one JSON
-    # string literal.
-    escaped_body=$(sed 's/\\/\\\\/g; s/"/\\"/g' "$notes" | awk '{printf "%s\\n", $0}')
-    request="$stage/RELEASE_REQUEST.json"
-    printf '{"tag_name":"v%s","name":"v%s","body":"%s","draft":false,"prerelease":%s}\n' \
-        "$version" "$version" "$escaped_body" "$prerelease" > "$request"
-
-    release_json=$(curl -fsS -X POST "$api/releases" \
-        -H "Authorization: token $GITEA_TOKEN" \
-        -H 'Content-Type: application/json' \
-        -d "@$request") \
-        || die "could not create the release (the tag was pushed; delete it or re-run against the existing release)"
-
-    release_id=$(printf '%s' "$release_json" \
-        | grep -o '"id"[[:space:]]*:[[:space:]]*[0-9]*' | head -1 \
-        | sed 's/.*:[[:space:]]*//')
-    [ -n "$release_id" ] || die "could not read the release id out of Gitea's reply"
-    note "release id $release_id"
-
-    for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" \
-        "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc "$stage"/SHA256SUMS.sig; do
-        [ -f "$asset" ] || continue
-        base=$(basename "$asset")
-        note "uploading $base"
-        curl -fsS -X POST "$api/releases/$release_id/assets?name=$base" \
-            -H "Authorization: token $GITEA_TOKEN" \
-            -F "attachment=@$asset" >/dev/null \
-            || die "upload of $base failed; the release exists -- remove the uploaded assets and re-run with --skip-tests"
-    done
+# gh holds its own credential, so nothing here handles a token. --verify-tag
+# attaches to the tag just pushed instead of letting GitHub create one.
+set -- --repo "$owner/$repo" --title "v$version" --notes-file "$notes" --verify-tag
+if [ "$prerelease" = true ]; then
+    set -- "$@" --prerelease
 fi
+for asset in "$stage"/*.tar.gz "$stage/SHA256SUMS" \
+    "$stage"/SHA256SUMS.minisig "$stage"/SHA256SUMS.asc "$stage"/SHA256SUMS.sig; do
+    [ -f "$asset" ] || continue
+    set -- "$@" "$asset"
+done
+gh release create "v$version" "$@" \
+    || die "gh could not create the release (the tag is pushed; delete it or attach to it by hand)"
 
 note "published $host/$owner/$repo/releases/tag/v$version"
-note "verify with: curl -fsSL $host/$owner/$repo/raw/branch/main/install.sh | sh"
+note "verify with: curl -fsSL https://raw.githubusercontent.com/$owner/$repo/main/install.sh | sh"
