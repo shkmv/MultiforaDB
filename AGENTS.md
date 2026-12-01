@@ -5,14 +5,16 @@ original conversation's context — can work here safely and verifiably.
 
 ## What this is
 
-MultiforaDB: a lightweight, embedded, MongoDB-compatible document database
+MultiforaDB: a MongoDB-compatible document database server
 in Zig 0.17. It speaks the MongoDB wire protocol (OP_MSG, maxWireVersion 9)
-so real drivers (`mongosh`, Node, PyMongo) connect over TCP. Everything
-lives in a single-file LZ4-block log with an in-memory engine, B+tree
-indexes, and TTL/unique/sparse/compound index support.
+so real drivers (`mongosh`, Node, PyMongo) connect over TCP, standalone or as
+a Raft replica set. Data lives in an mmap'd, copy-on-write data file behind a
+write-ahead log of LZ4 blocks, with B+tree indexes (TTL, unique, sparse,
+compound, partial, hashed), MVCC transactions and change streams. The same
+engine is also a C library (`include/multiforadb.h`).
 
-**Forward plan**: the project's direction — a full-fledged embedded,
-tens-of-GB, maximally MongoDB-compatible database — is decided and written
+**Forward plan**: the project's direction — a full-fledged, tens-of-GB, maximally
+MongoDB-compatible database, which began as an embedded MVP — is decided and written
 in **[PLAN.md](PLAN.md)**. Before starting any work, read PLAN.md; its
 decision record (D1-D9) and ground rules are binding.
 

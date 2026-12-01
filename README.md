@@ -3,13 +3,13 @@
 [![CI](https://github.com/shkmv/MultiforaDB/actions/workflows/ci.yml/badge.svg)](https://github.com/shkmv/MultiforaDB/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A lightweight, embedded MongoDB-compatible document database written in
-Zig 0.17. Like SQLite, it stores everything in a single file and links into
-your process as a C library; unlike SQLite, it speaks the MongoDB wire
-protocol, so real clients — `mongosh`, the Node.js driver, PyMongo — connect
-over TCP and just work.
+A MongoDB-compatible document database server written in Zig 0.17. It speaks
+the MongoDB wire protocol, so real clients — `mongosh`, the Node.js driver,
+PyMongo — connect over TCP and just work, and it runs as a standalone server or
+as a replica set: Raft elections, majority writes, multi-document transactions
+and change streams. The same engine also links into a process as a C library.
 
-Both are the same engine. The server and the library are two thin front-ends
+The server and the library are two thin front-ends
 over one dispatcher, and a gate compares their replies byte for byte, so an
 embedded answer is the answer a driver would have got.
 
@@ -18,8 +18,8 @@ Documentation: [design reviews and testing index](docs/README.md),
 
 ## Forward plan
 
-The direction from this MVP — a full-fledged embedded, tens-of-GB,
-maximally MongoDB-compatible database — its decision record, milestones
+The direction — a full-fledged, tens-of-GB, maximally MongoDB-compatible
+database, which began as an embedded MVP — its decision record, milestones
 and gates live in [PLAN.md](PLAN.md).
 
 **Every milestone has landed**, M0 through M9 and the C API row after them, and
