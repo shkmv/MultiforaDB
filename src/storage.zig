@@ -48,6 +48,7 @@ const std = @import("std");
 const bson = @import("bson.zig");
 const xxh3 = @import("xxh3.zig");
 const materialization = @import("materialization.zig");
+const prealloc = @import("prealloc.zig");
 
 pub const record_type_upsert: u8 = 1;
 pub const record_type_delete: u8 = 2;
@@ -206,6 +207,19 @@ pub const Log = struct {
     compressed: std.ArrayListUnmanaged(u8),
     /// LZ4 hash table (positions of recent 4-byte sequences).
     lz4_table: []u32,
+    /// Bytes, from the start of the file, that disk blocks are already claimed for.
+    /// Zero until the first `reserve_room`; the claim is `KEEP_SIZE`, so the file's
+    /// length is unaffected and a replay sees no preallocated tail.
+    allocated_end: u64 = 0,
+
+    /// How far past the writes pending a `reserve_room` claims, in one step. Bounds
+    /// the syscalls to one per megabyte of log.
+    const room_chunk: u64 = 1 << 20;
+    /// Room kept beyond what the record being appended needs, so that the records a
+    /// command appends *after* its writes (the retryable-write session record, which
+    /// is bounded) land in space already claimed and cannot be the one that finds
+    /// the volume full.
+    const room_headroom: u64 = 64 << 10;
 
     /// Whether an existing file's contents are kept or discarded.
     ///
@@ -826,6 +840,40 @@ pub const Log = struct {
         // runs once per write command and coalesces across connections.
     }
 
+    /// Claim disk blocks for what is about to be appended, or refuse for want of
+    /// space -- *before* the record is published.
+    ///
+    /// The refusal is the whole point. Without it the volume announces it is full
+    /// when `sync` writes the block, after every record in it has been applied to
+    /// memory and shown to readers, and that failure is an error for a write other
+    /// readers have already seen. A full disk is a condition the operator fixes by freeing
+    /// space, and the server should resume when they do; so it has to be caught here,
+    /// where nothing has happened yet and the write can simply be refused.
+    ///
+    /// `extra` is the record about to be appended; what is already buffered counts
+    /// too, because it is written at the same `end_pos`. Callers hold the log lock.
+    pub fn reserve_room(self: *Log, extra: usize) !void {
+        if (self.snapshot_builder) return error.SnapshotBuilderOnly;
+        if (self.sync_failed.load(.acquire)) return error.LogSyncFailed;
+        // Two block headers: the pending block can be sealed and a new one started
+        // by this very append.
+        const need = self.end_pos + 2 * block_header_len + self.block.items.len + extra + room_headroom;
+        if (need <= self.allocated_end) return;
+        const from = @max(self.allocated_end, self.end_pos);
+        const to = std.mem.alignForward(u64, need, room_chunk);
+        // A failure leaves `allocated_end` where it was: nothing is claimed, so the
+        // next attempt asks for the same range again.
+        try prealloc.back_range(self.file, from, to - from, true);
+        self.allocated_end = to;
+    }
+
+    /// The most room a record for `db`/`coll`/`doc` can take in the log, for
+    /// `reserve_room`: the framing, both names, the document, and the statement key
+    /// whether or not this one carries it.
+    pub fn record_room_max(db: []const u8, coll: []const u8, doc: []const u8) usize {
+        return header_len + db.len + 1 + coll.len + 1 + doc.len + StmtKey.encoded_len;
+    }
+
     /// Compress and write the current block, then reset it. No-op when it is
     /// empty. Blocks fall back to raw when compression does not help.
     fn seal_block(self: *Log) !void {
@@ -889,6 +937,8 @@ pub const Log = struct {
         self.end_pos = self.header_bytes;
         self.log_bytes = 0;
         self.data_bytes = 0;
+        // The truncation gave back the blocks claimed past the new end.
+        self.allocated_end = 0;
         try self.sync_file();
     }
 
@@ -1681,4 +1731,57 @@ test "a failed block write keeps the records for the next commit" {
     var ctx = Ctx{ .count = &count, .gpa = gpa };
     try log.replay(@ptrCast(&ctx), Ctx.apply, 0);
     try testing.expectEqual(@as(usize, 1), count);
+}
+
+/// Disk blocks allocated to `file`, in bytes, as the kernel counts them -- the number
+/// `du` prints. `file.length` cannot tell a claimed block from a hole, and past the
+/// end of the file it cannot see a claim at all.
+fn allocated_bytes(file: std.Io.File) !u64 {
+    var stx: std.os.linux.Statx = undefined;
+    const empty_path = 0x1000; // AT_EMPTY_PATH: stat the descriptor itself
+    const rc = std.os.linux.statx(file.handle, "", empty_path, .{ .BLOCKS = true }, &stx);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+    return stx.blocks * 512;
+}
+
+test "room is claimed past the end of the log without moving the end" {
+    // Space is refused up front, so the write that finds the volume full is the one
+    // that has not been appended yet. The claim must not show up as a zero-filled
+    // tail: a log's end is its length, and replay reads a zero where a block header
+    // should be as a corrupt block.
+    //
+    // Mutation check: make `prealloc.back_range` return at once and the allocated
+    // size stays at a few KB while `allocated_end` says a megabyte, so this goes red.
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    const doc_bytes = [_]u8{ 0x0E, 0, 0, 0, 0x10, '_', 'i', 'd', 0, 42, 0, 0, 0, 0 };
+
+    var log = try Log.open(gpa, io, tmp.path);
+    defer log.close();
+    // Not claimed there on purpose (`prealloc.copy_on_write_fs`).
+    if (prealloc.copy_on_write_fs(log.file)) return error.SkipZigTest;
+    try testing.expectEqual(@as(u64, 0), log.allocated_end);
+    try log.reserve_room(Log.record_room_max("db", "c", &doc_bytes));
+    try testing.expect(log.allocated_end >= log.end_pos + Log.room_headroom);
+    try testing.expect(try allocated_bytes(log.file) >= Log.room_chunk);
+    // Claimed, and the file is no longer for it.
+    try testing.expectEqual(@as(u64, file_header_len), try log.file.length(io));
+
+    try log.append_upsert("db", "c", &doc_bytes, 1, null);
+    try log.sync();
+    try testing.expectEqual(log.end_pos, try log.file.length(io));
+
+    // Room already claimed is not claimed again.
+    const claimed = log.allocated_end;
+    try log.reserve_room(Log.record_room_max("db", "c", &doc_bytes));
+    try testing.expectEqual(claimed, log.allocated_end);
+
+    // And a truncation gives it back, so the next claim starts from the new end.
+    try log.truncate_to_header();
+    try testing.expectEqual(@as(u64, 0), log.allocated_end);
 }

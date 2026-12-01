@@ -109,6 +109,12 @@ features this engine does not implement, and `buildInfo` answers it.
 - A prior document version that could not be allocated vanished silently, so a
   snapshot from before that write read the present. It now raises the version
   horizon and the snapshot is refused as too old.
+- Running out of space on the log's volume is refused before the record is applied,
+  not discovered when the block is written. The log claims its room ahead of each
+  append (`fallocate` with `KEEP_SIZE`, so the length, and what replay sees, do not
+  change), so a full volume is an `OutOfDiskSpace` reply to that one write instead
+  of a document that is visible though its insert failed. Linux only and, like the
+  pager's, skipped on copy-on-write file systems (btrfs, bcachefs, ZFS).
 
 ### Changed
 - A replica set member applies entries of document writes through the prepared

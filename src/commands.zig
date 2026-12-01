@@ -2379,6 +2379,17 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
                 "Interrupted",
                 "operation was interrupted",
             ) catch {};
+        } else if (err == error.LogSyncFailed) {
+            // An fsync of the log failed; the kernel may have dropped its pages, so
+            // nothing more is accepted until a restart rebuilds the state from disk.
+            // Not transient and not labelled: retrying cannot help, and the first
+            // failure was reported to its own client when it happened.
+            reply.put_error(
+                @backingInt(ErrorCode.internal_error),
+                "InternalError",
+                "the write-ahead log failed earlier and this server accepts no more " ++
+                    "writes until it is restarted",
+            ) catch {};
         } else if (err == error.NoSpaceLeft) {
             // The volume cannot back the pages this write needs. Not transient
             // and not labelled: a driver retrying into a full disk only fails

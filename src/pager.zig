@@ -62,6 +62,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
+const prealloc = @import("prealloc.zig");
 
 /// How the data file is made addressable.
 ///
@@ -237,74 +238,6 @@ pub const Watermark = struct {
 const wm_hashed_len: usize = 88;
 comptime {
     assert(wm_hashed_len + 8 <= 512);
-}
-
-/// Set once the first time a file system refuses `fallocate`, so the warning is
-/// one line and not one per megabyte.
-var fallocate_unsupported_warned: std.atomic.Value(bool) = .init(false);
-
-/// Back `[offset, offset + len)` of `file` with disk blocks, or fail with
-/// `NoSpaceLeft`. The range must lie inside the file. A no-op where there is no
-/// way to do it (see `Pager.back_with_blocks`).
-fn back_range(file: std.Io.File, offset: u64, len: u64) !void {
-    switch (builtin.os.tag) {
-        .linux => {
-            const linux = std.os.linux;
-            if (copy_on_write_fs(file)) return;
-            while (true) {
-                const rc = linux.fallocate(file.handle, 0, @intCast(offset), @intCast(len));
-                switch (linux.errno(rc)) {
-                    .SUCCESS => return,
-                    .INTR => continue,
-                    // ENOSPC, and the quota case which is the same shortage with a
-                    // different owner.
-                    .NOSPC, .DQUOT => return Error.NoSpaceLeft,
-                    // A file system with no fallocate (some network and FUSE
-                    // mounts): the file stays sparse, which is what it was before
-                    // this call existed. Say so once, because on such a mount a full
-                    // disk is SIGBUS again and an operator should know why.
-                    .OPNOTSUPP, .NOSYS, .INVAL => {
-                        if (!fallocate_unsupported_warned.swap(true, .monotonic)) {
-                            std.log.warn(
-                                "the data file's file system cannot preallocate; a full " ++
-                                    "disk will end this process with SIGBUS instead of an error",
-                                .{},
-                            );
-                        }
-                        return;
-                    },
-                    else => |e| return std.posix.unexpectedErrno(e),
-                }
-            }
-        },
-        else => {},
-    }
-}
-
-/// A file system that writes every rewritten block somewhere new: btrfs,
-/// bcachefs, ZFS.
-///
-/// There `fallocate` cannot keep its promise and costs the write path dearly.
-/// The pager dirties a page above the stable mark again after the kernel has
-/// written it back, and each such writeback allocates fresh space, so a full
-/// disk is still SIGBUS; only the first store into a preallocated block is
-/// covered. Meanwhile every log fsync waits for the preallocated extents the
-/// mmap has dirtied to be converted: measured on btrfs/NVMe, a 1 GiB bulk load
-/// spent 7.2 s of 11.4 s in log fsyncs with it and 1.2 s without.
-fn copy_on_write_fs(file: std.Io.File) bool {
-    const linux = std.os.linux;
-    // `struct statfs` starts with the word-sized `f_type`; the rest is unread.
-    var buf: [64]usize = undefined;
-    const rc = linux.syscall2(.fstatfs, @bitCast(@as(isize, file.handle)), @intFromPtr(&buf));
-    if (linux.errno(rc) != .SUCCESS) return false;
-    const fs_type: u32 = @truncate(buf[0]);
-    return switch (fs_type) {
-        0x9123683E, // BTRFS_SUPER_MAGIC
-        0xCA451A4E, // BCACHEFS_SUPER_MAGIC
-        0x2FC12FC1, // ZFS_SUPER_MAGIC
-        => true,
-        else => false,
-    };
 }
 
 pub const Error = error{
@@ -1300,7 +1233,7 @@ pub const Pager = struct {
         );
         const from: u64 = @as(u64, self.blocks_pages) << page_shift;
         const len: u64 = (@as(u64, target) << page_shift) - from;
-        try back_range(self.file, from, len);
+        try prealloc.back_range(self.file, from, len, false);
         self.blocks_pages = target;
     }
 
@@ -1603,13 +1536,13 @@ pub const Pager = struct {
     /// overwritten. Without it a dropped database kept its whole size on disk
     /// for the life of the file.
     ///
-    /// Copy-on-write file systems only (`copy_on_write_fs`). Elsewhere a page
+    /// Copy-on-write file systems only (`prealloc.copy_on_write_fs`). Elsewhere a page
     /// refilled into a hole needs a fresh block, and `back_with_blocks` has
     /// already promised that one, so a full disk would be SIGBUS again; there
     /// every rewrite allocates anyway and nothing new is risked.
     fn punch_free(self: *Pager, extents: []const Extent) void {
         if (backing != .mmap or builtin.os.tag != .linux or track_dirty) return;
-        if (extents.len == 0 or !copy_on_write_fs(self.file)) return;
+        if (extents.len == 0 or !prealloc.copy_on_write_fs(self.file)) return;
         const linux = std.os.linux;
         const punch_hole_keep_size = 0x02 | 0x01; // FALLOC_FL_PUNCH_HOLE | KEEP_SIZE
         for (extents) |e| {
@@ -2005,7 +1938,7 @@ test "a reservation is backed by disk blocks, not left as a hole" {
     // end-to-end gate (tests/e2e/diskfull.js) provokes the real thing; this is the
     // part a unit test can see, and it needs no special volume.
     //
-    // Mutation check: make `back_range` return at once and the allocated size
+    // Mutation check: make `prealloc.back_range` return at once and the allocated size
     // stays at a few pages while the file is 8 MiB long, so this goes red.
     if (builtin.os.tag != .linux or backing != .mmap) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init_single_threaded;
@@ -2014,8 +1947,8 @@ test "a reservation is backed by disk blocks, not left as a hole" {
     var tp = try TmpPager.init(io, 256 << 20);
     defer tp.deinit();
     const pg = tp.pg();
-    // Not claimed there on purpose (`copy_on_write_fs`).
-    if (copy_on_write_fs(pg.file)) return error.SkipZigTest;
+    // Not claimed there on purpose (`prealloc.copy_on_write_fs`).
+    if (prealloc.copy_on_write_fs(pg.file)) return error.SkipZigTest;
 
     // Even the header and the watermark slots have blocks: `write_header` stored
     // into page 0 before any reservation existed.
@@ -2044,7 +1977,7 @@ test "a reopened file is backed again from the first reservation" {
     const io = threaded.io();
     var tp = try TmpPager.init(io, 256 << 20);
     defer tp.deinit();
-    if (copy_on_write_fs(tp.pg().file)) return error.SkipZigTest;
+    if (prealloc.copy_on_write_fs(tp.pg().file)) return error.SkipZigTest;
     {
         const pg = tp.pg();
         var hold: Reservation = .{};

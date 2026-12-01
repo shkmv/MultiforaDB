@@ -73,10 +73,10 @@ function ok(label, cond, detail) {
     const how = () => (server === null ? 'never started'
         : `exit=${server.exitCode} signal=${server.signalCode}`);
 
-    async function start() {
+    async function start(db = dbPath) {
         launches += 1;
         const out = fs.openSync(path.join(logs, `server-${launches}.log`), 'w');
-        server = spawn(BIN, ['--port', String(PORT), '--db', dbPath], { stdio: ['ignore', out, out] });
+        server = spawn(BIN, ['--port', String(PORT), '--db', db], { stdio: ['ignore', out, out] });
         for (let i = 0; i < 80; i++) {
             if (!alive()) return null;
             try {
@@ -159,6 +159,68 @@ function ok(label, cond, detail) {
         ok('acknowledged documents are still all there', final === acked, `${final} of ${acked}`);
         ok('the write made after space was freed is durable',
             (await items(client).countDocuments({ _id: 'resumed' })) === 1);
+
+        // 5. Many writers at once, one document per command, until the *log's* volume
+        //    is full. The log is written when a command commits, after its record was
+        //    applied and shown to readers, so a volume that only announced itself
+        //    there left every writer's last document visible though its insert had
+        //    failed -- and the log unusable. Now the room is claimed before the record
+        //    is appended: a refused insert is not applied, and the log is not left
+        //    unusable, so freeing space is enough.
+        //
+        //    The log has to be what fills first, and on one volume it never is: the
+        //    pager claims its space a megabyte ahead and the log writes what it has.
+        //    So the log goes on a small volume of its own and the data file, which
+        //    the server finds through a symlink, on a large one.
+        await client.close().catch(() => {});
+        await crash();
+        const walvol = fs.mkdtempSync(path.join(os.tmpdir(), 'diskfull-wal-'));
+        const datavol = fs.mkdtempSync(path.join(os.tmpdir(), 'diskfull-data-'));
+        execFileSync('mount', ['-t', 'tmpfs', '-o', 'size=24m', 'tmpfs', walvol]);
+        execFileSync('mount', ['-t', 'tmpfs', '-o', 'size=400m', 'tmpfs', datavol]);
+        const dbPath2 = path.join(walvol, 'w.log');
+        fs.symlinkSync(path.join(datavol, 'w.data'), dbPath2 + '.data');
+        const filler2 = path.join(walvol, 'filler');
+        fs.writeFileSync(filler2, Buffer.alloc(4 << 20));
+        client = await start(dbPath2);
+        ok('the server starts with the log and the data file on different volumes', client !== null, how());
+        if (client === null) throw new Error('no server on the split volumes');
+
+        const conc = (c) => c.db('d').collection('conc');
+        const acked2 = new Set();
+        const outcomes = [];
+        await Promise.all(Array.from({ length: 16 }, async (_, w) => {
+            for (let i = 0; i < 100000; i++) {
+                const id = `c-${w}-${i}`;
+                try {
+                    await conc(client).insertOne({ _id: id, p: crypto.randomBytes(2000).toString('base64') },
+                        { writeConcern: { w: 1, j: true } });
+                    acked2.add(id);
+                } catch (e) { outcomes.push(e); return; }
+            }
+        }));
+        ok('every concurrent writer was eventually refused', outcomes.length === 16, `${outcomes.length} of 16`);
+        ok('each was refused with OutOfDiskSpace, none lost its connection',
+            outcomes.every((e) => e.code === 14031 && e.name !== 'MongoNetworkError'),
+            outcomes.map((e) => `${e.name}/${e.code}`).slice(0, 3).join(' '));
+        ok('some of their writes were acknowledged first', acked2.size > 0, `acked ${acked2.size}`);
+        ok('the server is still running after the concurrent fill', alive(), how());
+        const visible = await conc(client).countDocuments({});
+        ok('nothing is visible that was not acknowledged',
+            visible === acked2.size, `${visible} visible, ${acked2.size} acknowledged`);
+        fs.unlinkSync(filler2);
+        const again = await codeOf(() => conc(client).insertOne({ _id: 'c-resumed', p: 'x' },
+            { writeConcern: { w: 1, j: true } }));
+        ok('writes resume without a restart once space is freed', again === null, `code ${again}`);
+        await client.close().catch(() => {});
+        await crash();
+        client = await start(dbPath2);
+        ok('the database opens after the concurrent fill and a crash', client !== null, how());
+        if (client === null) throw new Error('no server after the concurrent fill');
+        const kept = await conc(client).countDocuments({ _id: { $in: [...acked2, 'c-resumed'] } });
+        ok('every acknowledged concurrent write survived the crash',
+            kept === acked2.size + 1, `${kept} of ${acked2.size + 1}`);
+        ok('and nothing else did', (await conc(client).countDocuments({})) === acked2.size + 1);
         await client.close().catch(() => {});
     } catch (e) {
         failures.push(`aborted: ${e.message}`);

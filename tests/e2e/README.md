@@ -58,12 +58,13 @@ E2E7_PORT=27310 node tests/e2e/e2e7.js   # different port if 27230 is taken
 refuses a write, and asserts what a database owes there: an `OutOfDiskSpace` (14031)
 reply rather than a dead process, reads that keep working, a reopen on the volume
 that is still full, no acknowledged document lost across `kill -9`, and writes that
-succeed once space is freed. The volume comes from `unshare -Urm`, so it needs no
+succeed once space is freed -- and, with 16 writers on a log that sits on a volume of its
+own, that a refused insert is not applied and the log is not left unusable. The volume comes from `unshare -Urm`, so it needs no
 root; where unprivileged user namespaces are off it prints `DISKFULL_SKIP` and exits
 0. Linux only, because the fix (`fallocate` in `Pager.back_with_blocks`) is.
 
 ```sh
-node tests/e2e/diskfull.js          # 16 checks, ~6 s, needs no running server
+node tests/e2e/diskfull.js          # 26 checks, ~20 s, needs no running server
 DISKFULL_PORT=27260 node tests/e2e/diskfull.js   # if 27250 is taken
 DISKFULL_VERBOSE=1 node tests/e2e/diskfull.js    # 80 lines of each server log on failure
 ```

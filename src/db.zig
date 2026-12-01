@@ -2045,6 +2045,10 @@ pub const Engine = struct {
         }
         try self.log_lock.lock(self.io);
         defer self.log_lock.unlock(self.io);
+        // Before the seq moves and before anything is appended, so a write the
+        // volume has no room for is refused whole: nothing is in the buffer, nothing
+        // is published, and no seq number is spent on it. See `Log.reserve_room`.
+        try self.log.reserve_room(storage.Log.record_room_max(db, coll, doc));
         self.seq += 1;
         // Seqs start at 1 and only ever increase; 0 means "nothing appended",
         // which is what committed_seq is compared against.
