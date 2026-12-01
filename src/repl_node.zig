@@ -1773,9 +1773,12 @@ pub const Node = struct {
     /// Spawn the member's background work into the server's group, on the
     /// server's `io` (the one the group is joined and canceled with).
     pub fn start(self: *Node, group: *std.Io.Group, io: std.Io) !void {
-        group.async(io, timer_main, .{self});
-        group.async(io, applier_main, .{self});
-        for (0..members_max) |i| group.async(io, peer_main, .{ self, i });
+        // Every worker loops until canceled, so none may be `async`: past the Io's
+        // async limit (cpu count - 1 by default) `async` runs the function inline
+        // and `start` never returns -- a hang on a 4-core CI runner.
+        try group.concurrent(io, timer_main, .{self});
+        try group.concurrent(io, applier_main, .{self});
+        for (0..members_max) |i| try group.concurrent(io, peer_main, .{ self, i });
         try group.concurrent(io, snapshot_main, .{self});
         try group.concurrent(io, receive_snapshot_main, .{self});
         try group.concurrent(io, checkpoint_main, .{self});
