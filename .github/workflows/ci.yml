@@ -74,9 +74,11 @@ jobs:
       - name: C API differential
         run: zig build capi-diff
 
+      # Not 22: its V8 segfaults running the wasm module under WASI
+      # (tests/wasm/smoke.js, right after the first hello). 24 and 26 pass.
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Install the driver
         working-directory: tests/e2e
