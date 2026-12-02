@@ -53,9 +53,7 @@ that led to the implementation.
   and [C API fixtures](../tests/capi/).
 - [Distribution design](DISTRIBUTION_DESIGN_REVIEW.md),
   [security policy](../SECURITY.md), [deployment files](../deploy/) and
-  [changelog](../CHANGELOG.md).
-- [v0.1.0-beta.1 release notes](releases/v0.1.0-beta.1.md) describe the published
-  prerelease, which predates P4. Stable v0.1.0 acceptance remains in PLAN §3.
+  [changelog](../CHANGELOG.md). Stable v0.1.0 acceptance remains in PLAN §3.
 
 ## Updating documentation
 

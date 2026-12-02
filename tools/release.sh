@@ -3,7 +3,7 @@
 # Build MultiforaDB for every shipped target and publish a GitHub release.
 #
 #   tools/release.sh 0.1.0 [--dry-run] [--skip-tests]
-#   tools/release.sh 0.1.0-beta.1 --notes-file docs/releases/v0.1.0-beta.1.md
+#   tools/release.sh 0.1.0-beta.1 --notes-file NOTES.md
 #
 # Zig cross-compiles the whole matrix from one host with no sysroot and no
 # emulation, and build.zig.zon has no dependencies, so a release is four
