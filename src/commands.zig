@@ -3411,7 +3411,7 @@ fn cmd_transaction_control(ctx: *Context, msg: *wire.Message, reply: *wire.Reply
 /// the wire behaviour this server implements. That leaves nothing in a
 /// `buildInfo` reply saying which build of this database answered, which bug
 /// reports and releases need. Kept in step with `build.zig.zon` by hand.
-pub const multifora_version = "0.1.0-beta.1";
+pub const multifora_version = "0.1.0-rc.1";
 
 fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("version", .{ .string = "4.4.0" });

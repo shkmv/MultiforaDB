@@ -13,6 +13,12 @@ does not implement.
 
 ## [Unreleased]
 
+## [0.1.0-rc.1] - unreleased
+
+Release candidate for v0.1.0, the first version meant to be deployed (PLAN §3).
+The first release published on GitHub. If nothing turns up, the same commit
+is promoted to 0.1.0.
+
 ### Added
 - Document checksums. Every document in the slab carries an xxh3 trailer,
   checked on each read. A mismatch is logged and answered with
@@ -137,6 +143,18 @@ does not implement.
   collections holding 4 MB took 322 MB with a flat 8 MiB and take 12-13 MB now
   (5-6 MB before the disk-block fix). A single large collection is unchanged
   within noise.
+
+### Known limitations
+Measured on 2026-11-06 and not fixed. They affect replica sets only and do not
+block this release (decided 2026-12-02):
+- When every member builds a snapshot at once on a shared disk, peak disk space
+  rises by about 35% and one checkpoint fsync stalled for 24 s.
+- The snapshot builder writes its scratch data back to disk without pacing.
+- Follower fsyncs take about 1 s while a snapshot is being built.
+- On the 20 GiB lifecycle run, the slowest single writes took 5.7-9.0 s during
+  builds.
+- A 4 MiB batch with majority write concern takes about 0.5 s, bounded by the
+  journal fsync. This predates the snapshot work.
 
 ## [0.1.0-beta.1] - 2026-10-13
 
@@ -403,6 +421,7 @@ signature, because it comes from the same host as the tarballs. No release
 signing, no service unit, no LICENSE, and the installer's Linux paths had never
 been run on Linux.
 
-[Unreleased]: https://github.com/shkmv/MultiforaDB/compare/v0.0.2...main
+[Unreleased]: https://github.com/shkmv/MultiforaDB/compare/v0.1.0-rc.1...main
+[0.1.0-rc.1]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.1.0-rc.1
 [0.0.2]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.0.2
 [0.0.1]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.0.1

@@ -1,6 +1,6 @@
 .{
     .name = .multiforadb,
-    .version = "0.1.0-beta.1",
+    .version = "0.1.0-rc.1",
     .minimum_zig_version = "0.17.0",
     .paths = .{""},
     .fingerprint = 0x8305abefdc9db3e3,

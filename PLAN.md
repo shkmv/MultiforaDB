@@ -1975,6 +1975,20 @@ of the original standalone release bar. P3's aggregation tail is still
 open. Dynamic membership, concurrent leader writes and native TLS are not added
 to the snapshot scope.
 
+**Stable v0.1.0 track started 2026-12-02.** The human's decisions:
+
+- The measured snapshot costs above **do not block** v0.1.0. They are listed
+  under "Known limitations" in CHANGELOG's release entry.
+- The distribution channel is settled: the repository is public on GitHub and
+  `install.sh`/`tools/release.sh` use it.
+- **0.1.0-rc.1 comes first.** It is the first release published on GitHub, so
+  it exercises that path. The same commit is promoted to 0.1.0 if nothing turns
+  up.
+- The systemd system-account lifecycle is verified by
+  `deploy/verify-systemd.sh`, which the human runs as root. It installs the unit
+  exactly as its header says, then checks client writes, restart, SIGKILL
+  recovery, clean stop and a second start, and removes everything on exit.
+
 ### v0.1.0: the release bar
 
 *Decided 2026-08-17, when the question "what besides TLS does v0.1.0 need" had
