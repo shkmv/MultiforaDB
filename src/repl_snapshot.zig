@@ -32,8 +32,8 @@ pub const Descriptor = struct {
 
     /// The one rule for an image a member may use as its base: it names the
     /// anchor expected of it (`null` when none is expected yet) and carries an
-    /// applied time. Five readers checked this by hand, so a later change to it
-    /// -- migrating version-1 images, say -- had five places to miss.
+    /// applied time. Five readers used to check this by hand, so a later change
+    /// (migrating version-1 images, for example) had five places to update.
     pub fn require_base(self: *const Descriptor, base: ?journal.Anchor) !void {
         if (base) |expected| {
             if (!std.meta.eql(self.base, expected)) return error.SnapshotAnchorMismatch;

@@ -1,16 +1,16 @@
 // The mfdb_* surface, with the byte marshalling folded away.
 //
-// One class for every host. The browser and the Node harnesses differ in exactly
-// one thing -- whose WASI implementation they hand the module -- so that is
-// injected (`instantiate`'s `host` option) and nothing else is. Running the Node
-// tools against Node's own WASI still proves the module against an implementation
-// nobody here wrote, which is the point of having two; it does not require two
-// copies of the alloc/dispatch/free contract, which is what it used to have.
+// One class for every host. The browser and the Node harnesses differ only in
+// which WASI implementation they hand the module, so that is injected
+// (`instantiate`'s `host` option) and nothing else is. Running the Node tools
+// against Node's own WASI tests the module against an independent
+// implementation, without a second copy of the alloc/dispatch/free contract
+// (there used to be two).
 //
 // Every reply is copied out of wasm memory before returning. `mfdb_reply_ptr`
-// borrows the instance's own buffer, which the next call is free to reuse, and
-// wasm memory can be detached entirely by a growth -- so a Uint8Array handed to
-// the caller would be a use-after-free waiting for a big enough result.
+// borrows the instance's own buffer, which the next call may reuse, and a
+// memory growth can detach wasm memory entirely. A Uint8Array handed to the
+// caller would become a use-after-free on a large enough result.
 
 import { WASI } from './wasi.js';
 import { MemoryFS } from './fs-memory.js';
@@ -25,7 +25,7 @@ export const DB_DIR = DB_PATH.slice(0, DB_PATH.lastIndexOf('/'));
 /// A file system with the database's directory already present.
 ///
 /// One place that knows `/db` has to exist before the engine opens a file in it,
-/// derived from DB_PATH rather than spelled again.
+/// derived from DB_PATH instead of spelled again.
 export function memory_fs() {
     return new MemoryFS(['/', DB_DIR]);
 }
@@ -45,9 +45,8 @@ export class Engine {
     ///
     /// `host` lets a caller supply its own WASI implementation: the browser gets
     /// the shim in wasi.js, and the Node harnesses pass Node's own. That is the
-    /// only thing that differs between them, so it is the only thing injected --
-    /// everything below this line, the whole `mfdb_*` marshalling contract, is
-    /// shared rather than written twice.
+    /// only difference between them, so it is the only thing injected; the whole
+    /// `mfdb_*` marshalling contract below is shared.
     static async instantiate(source, { fs = memory_fs(), host = null } = {}) {
         const wasi = host ?? new WASI(fs);
         const module = source instanceof WebAssembly.Module
@@ -134,8 +133,8 @@ export class Engine {
     }
 
     /// Abandon the engine without closing it: no flush, no unmap, nothing given a
-    /// chance to become durable. See mfdb_kill in src/wasm.zig -- this is what the
-    /// recovery lesson uses, and the whole point is that it is not a clean close.
+    /// chance to become durable. See mfdb_kill in src/wasm.zig. The recovery
+    /// lesson uses this because it is not a clean close.
     kill() {
         this.e.mfdb_kill(this.handle);
         this.handle = -1;

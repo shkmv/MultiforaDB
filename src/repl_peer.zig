@@ -2,11 +2,11 @@
 //! protocol to its internal commands. Authenticated with the shared key before
 //! any other command (docs/P4_CLUSTER_DESIGN_REVIEW.md §1, §4).
 //!
-//! **Timeouts are a watchdog, not socket options.** `std.Io.Threaded` treats
+//! Timeouts are a watchdog, not socket options. `std.Io.Threaded` treats
 //! EAGAIN from a timed-out blocking read as a bug, so `SO_RCVTIMEO` cannot be
-//! used. A call publishes its deadline; `expire` -- run by the member's timer
-//! -- shuts the socket down once it has passed, which makes the blocked read or
-//! write return and the call fail. That is `server.handshake_monitor`'s shape.
+//! used. A call publishes its deadline. `expire`, run by the member's timer,
+//! shuts the socket down once the deadline passes, so the blocked read or write
+//! returns and the call fails. `server.handshake_monitor` works the same way.
 const std = @import("std");
 const atomic = @import("atomic.zig");
 const bson = @import("bson.zig");
@@ -175,7 +175,7 @@ pub const Client = struct {
 
 /// A blocking socket connected within `timeout_ms`. `std.Io.Threaded` does not
 /// implement a connect timeout yet, and a peer address that drops SYNs would
-/// otherwise hold the caller for minutes; so the connect is non-blocking and
+/// otherwise hold the caller for minutes. So the connect is non-blocking and
 /// polled, and the socket is made blocking again for the I/O that follows.
 fn connect_bounded(address: std.Io.net.IpAddress, timeout_ms: i64) !std.posix.fd_t {
     const posix = std.posix;

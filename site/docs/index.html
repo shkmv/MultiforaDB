@@ -31,7 +31,7 @@
       <li><a href="./deploy.html">Deployment</a></li>
       <li><a href="./backup.html">Backups and files</a></li>
       <li><a href="./compatibility.html">Compatibility</a></li>
-      <li><a href="./embedded.html">Embedded C library</a></li>
+      <li><a href="./library.html">C library</a></li>
       <li><a href="./replication.html">Replica sets</a></li>
     </ol>
   </nav>
@@ -65,18 +65,18 @@ sh install.sh --rollback</code></pre>
 </table>
 
 <h2 id="connect">Connect</h2>
-<p>Any driver that speaks OP_MSG connects with an ordinary connection string. The server reports wire version 9 and MongoDB 4.4.0, so drivers skip features it does not implement.</p>
+<p>Any driver that speaks OP_MSG connects with an ordinary connection string. The server reports wire version 9 and MongoDB 4.4.0, so drivers do not use features it does not implement.</p>
 <pre><code>mongosh mongodb://127.0.0.1:27017/shop
 shop&gt; db.orders.insertOne({ sku: "A-12", qty: 3 })
 shop&gt; db.orders.createIndex({ expireAt: 1 }, { expireAfterSeconds: 3600 })
 shop&gt; db.orders.find({ qty: { $gt: 1 } }).sort({ qty: -1 })</code></pre>
-<p>By default the server advertises a replica set of one named <code>multifora</code>. That is what turns on sessions, retryable writes, transactions and change streams in a driver. Start it with <code>--repl-set ""</code> to run as a plain standalone.</p>
+<p>By default the server advertises a replica set of one named <code>multifora</code>. This enables sessions, retryable writes, transactions and change streams in a driver. Start it with <code>--repl-set ""</code> to run as a plain standalone.</p>
 
 <h2 id="source">Build from source</h2>
 <pre><code>mise install          # the pinned Zig 0.17.0
 zig build             # zig-out/bin/multiforadb, ReleaseFast
 zig build test        # unit tests and the C API gate</code></pre>
-<p>Next: <a href="./deploy.html">put it behind a gateway</a>, or <a href="./embedded.html">link it into your process</a>.</p>
+<p>Next: <a href="./deploy.html">put it behind a gateway</a>, or <a href="./library.html">link it into your process</a>.</p>
     <nav class="pager" aria-label="Documentation pages"><a href="./deploy.html"><small>Next</small>Deployment</a></nav>
   </main>
 </div>

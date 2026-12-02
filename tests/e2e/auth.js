@@ -1,11 +1,11 @@
-// M7's gate, and it is local because the upstream one cannot grade a server.
+// M7's gate. It is local because the upstream suite cannot test a server.
 //
-// `source/auth/tests/` is two things: `mongodb-oidc-no-retry.json`, which needs
-// an OIDC provider, and `connection-string.json`, which tests how a *driver*
-// parses a URI. Neither says anything about whether this server authenticates
-// anybody -- the same shape the retryable-writes row hit, where 31 of 35 upstream
-// files needed a failpoint. So the gate is here, it drives the official driver,
-// and it asserts rather than prints.
+// `source/auth/tests/` has two files: `mongodb-oidc-no-retry.json`, which needs
+// an OIDC provider, and `connection-string.json`, which tests how a driver
+// parses a URI. Neither tests whether this server authenticates anybody. The
+// retryable-writes row had the same problem, where 31 of 35 upstream files
+// needed a failpoint. So the gate is here: it drives the official driver and
+// asserts.
 //
 //   node tests/e2e/auth.js
 //
@@ -55,7 +55,7 @@ async function codeOf(f) {
     ok('hello needs no auth', (await codeOf(() => anon.db('admin').command({ hello: 1 }))) === null);
     ok('isMaster needs no auth', (await codeOf(() => anon.db('admin').command({ isMaster: 1 }))) === null);
 
-    // And the rest do, with mongod's code.
+    // The rest are refused, with mongod's code.
     for (const [name, cmd] of [
         ['find', { find: 'c', filter: {} }],
         ['insert', { insert: 'c', documents: [{}] }],
@@ -84,7 +84,7 @@ async function codeOf(f) {
     ok('usersInfo lists the user', info.users.some((u) => u._id === 'admin.alice'));
     ok('usersInfo hides credentials', info.users.every((u) => u.credentials === undefined));
 
-    // Unsupported built-ins remain a refusal, rather than an ignored grant.
+    // Unsupported built-ins are refused, not granted and ignored.
     const roleCode = await codeOf(() => c.db('admin').command({ createUser: 'bob', pwd: 'x', roles: ['readAnyDatabase'] }));
     ok('unsupported roles refused', roleCode === 31, `got ${roleCode}`);
 
@@ -105,8 +105,8 @@ async function codeOf(f) {
     ok('logout de-authenticates', (await codeOf(() => c.db('t').command({ dbStats: 1 }))) === 13);
     await c.close();
 
-    // **The two that must be indistinguishable.** A wrong password and a user that
-    // does not exist may differ in nothing a client can see, or the error tells an
+    // These two must be indistinguishable. A wrong password and a user that does
+    // not exist may differ in nothing a client can see, or the error tells an
     // attacker which half of a guess to change.
     const wrong = await codeOf(async () => {
         const b = await new MongoClient(url('alice:wrong'), { serverSelectionTimeoutMS: 2000 }).connect();
@@ -136,7 +136,7 @@ async function codeOf(f) {
     }
     // A kill-only gate misses authentication state omitted from a checkpoint:
     // the WAL still exists after SIGKILL, but SIGTERM checkpoints and truncates
-    // it. Wait for the process to exit and check the truncation really happened.
+    // it. Wait for the process to exit and check the truncation happened.
     const cleanExit = new Promise((resolve) => again.once('exit', resolve));
     again.kill('SIGTERM');
     const cleanTimer = setTimeout(() => again.kill('SIGKILL'), 20000);

@@ -1,14 +1,13 @@
-// The soak the churn gate cannot run: **what a long-open transaction costs.**
+// The soak the churn gate cannot run: what a long-open transaction costs.
 //
-// `reclaim_slabs` refuses to give a slab window back while any snapshot could
-// still read a version in it, which is what makes a snapshot read correct
-// (`docs/M4_5_MVCC_DESIGN_REVIEW.md` §4). The cost is that a transaction nobody
-// commits holds reclamation still -- and "the file grows while one client
-// forgets to commit" is the failure a benchmark never sees and an operator
-// always does.
+// `reclaim_slabs` does not give a slab window back while any snapshot could
+// still read a version in it; that keeps snapshot reads correct
+// (`docs/M4_5_MVCC_DESIGN_REVIEW.md` §4). The cost is that an uncommitted
+// transaction stops reclamation, so the file grows while one client forgets to
+// commit. Benchmarks do not show this; operators see it.
 //
-// This measures it rather than assuming it: churn the same documents with a
-// transaction open, then with none, and compare what the file does.
+// This measures it: churn the same documents with a transaction open, then
+// with none, and compare what the file does.
 //
 //   node tests/e2e/soak-horizon.js [--rounds 8] [--docs 2000] [--doc-size 4k]
 //
@@ -74,8 +73,8 @@ function fileBytes(base) {
     // -- with a transaction open the whole time --------------------------------
     const session = client.startSession();
     session.startTransaction();
-    // The transaction must actually *read*, so it takes a snapshot: an empty one
-    // pins nothing, which would make this measure the wrong thing.
+    // The transaction must read, so it takes a snapshot: an empty one pins
+    // nothing, and this would measure the wrong thing.
     await coll.find({ _id: 0 }, { session }).toArray();
     for (let r = 1; r <= ROUNDS; r++) await round(r);
     const held = fileBytes(dbPath);
@@ -91,18 +90,17 @@ function fileBytes(base) {
     const stats = await db.command({ collStats: 'c' });
     console.log(`collStats: count=${stats.count} size=${mb(stats.size)} MB storage=${mb(stats.storageSize)} MB free=${mb(stats.freeStorageSize)} MB`);
 
-    // The claim: churn with a snapshot open costs more file than the same churn
+    // Expected: churn with a snapshot open costs more file than the same churn
     // without one, and the second half does not keep growing at the first
-    // half's rate. Reported rather than asserted -- what "acceptable" is here is
-    // a judgement, and this prints the numbers it would be made from.
+    // half's rate. Reported, not asserted: what is acceptable here is a
+    // judgement, and this prints the numbers for it.
     const heldGrowth = held - base;
     const freeGrowth = freed - held;
     console.log(`growth with snapshot held: ${mb(heldGrowth)} MB; without: ${mb(freeGrowth)} MB`);
-    // **Inconclusive is a real outcome here**, and saying so beats a verdict.
-    // Reclamation gives back whole slab windows, so a run too small to fill one
-    // frees nothing in *either* half and the two halves come out equal -- which
-    // is not evidence that the horizon works and not evidence that it does not.
-    // The first version of this called that SUSPECT and cried at 500 documents.
+    // Inconclusive is a valid outcome here. Reclamation gives back whole slab
+    // windows, so a run too small to fill one frees nothing in either half and
+    // the two halves come out equal. That is evidence neither way. The first
+    // version reported that as SUSPECT, falsely, at 500 documents.
     const same = Math.abs(freeGrowth - heldGrowth) <= heldGrowth * 0.1;
     if (same) {
         console.log('HORIZON_INCONCLUSIVE (too little churn for a window to fill; try more --rounds or --docs)');

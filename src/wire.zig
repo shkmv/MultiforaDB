@@ -1,4 +1,4 @@
-//! MongoDB wire protocol — OP_MSG framing, request parsing, reply building.
+//! MongoDB wire protocol: OP_MSG framing, request parsing, reply building.
 //! All integers are little-endian. A message is:
 //!   int32 messageLength | int32 requestID | int32 responseTo | int32 opCode
 //!   [OP_MSG only] uint32 flagBits | sectionKind(0x00 body | 0x01 sequence) ...
@@ -12,12 +12,10 @@ pub const op_code_query: i32 = 2004;
 /// [uncompressedSize i32][compressorId u8][payload]`.
 pub const op_code_compressed: i32 = 2012;
 
-/// The compressor ids MongoDB assigns. Only `zlib` is offered, and that is a
-/// negotiation rather than a gap: `snappy` is not in Zig's standard library at
-/// all and `std.compress.zstd` only *decompresses*, so accepting either would be
-/// promising a reply this server cannot produce. A client that offers neither
-/// zlib nor nothing simply gets an uncompressed connection, which is what the
-/// handshake exists to arrange.
+/// The compressor ids MongoDB assigns. Only `zlib` is offered: `snappy` is not
+/// in Zig's standard library, and `std.compress.zstd` only decompresses, so this
+/// server could not compress a reply with either. A client that does not offer
+/// zlib gets an uncompressed connection, as negotiated in the handshake.
 pub const Compressor = enum(u8) {
     noop = 0,
     snappy = 1,
@@ -33,9 +31,9 @@ pub const Compressor = enum(u8) {
 
 /// Unwrap an OP_COMPRESSED body into the message it carries. The caller frees.
 ///
-/// The uncompressed size is the client's claim, so it is a *bound* and not a
-/// trust: a header saying 2 GB must not make this server allocate 2 GB, which is
-/// why it is checked against the same maximum an uncompressed message is.
+/// The uncompressed size comes from the client, so it is checked against the
+/// same maximum as an uncompressed message. A header that says 2 GB must not
+/// make this server allocate 2 GB.
 pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     if (bytes.len < 16 + 9) return error.InvalidMessage;
     const original: i32 = std.mem.readInt(i32, bytes[16..20], .little);
@@ -44,9 +42,8 @@ pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     if (size > max_message_size) return error.MessageTooLarge;
     const payload = bytes[25..];
 
-    // The rebuilt message needs its own 16-byte header, and it carries the
-    // *original* opcode -- the compression is a transport detail the rest of the
-    // server never sees.
+    // The rebuilt message needs its own 16-byte header with the original
+    // opcode. The rest of the server never sees the compression.
     var out = try gpa.alloc(u8, 16 + size);
     errdefer gpa.free(out);
     @memcpy(out[0..12], bytes[0..12]);
@@ -62,18 +59,18 @@ pub fn decompress(gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
         },
         .zlib => {
             var in: std.Io.Reader = .fixed(payload);
-            // At least one window, which `Decompress.init` asserts -- 4096 was
-            // the other half of the same mistake the compressor made, and the
-            // other assert only ReleaseSafe checks.
+            // At least one window, which `Decompress.init` asserts. A 4096-byte
+            // buffer was the same mistake the compressor made, and only
+            // ReleaseSafe checks that assert.
             var decomp_buf: [std.compress.flate.max_window_len]u8 = undefined;
             var decomp: std.compress.flate.Decompress = .init(&in, .zlib, &decomp_buf);
             // `readSliceAll`, not `readSliceShort`: the uncompressed size is
-            // exact, so a short read is a truncated payload rather than a partial
-            // one to loop over.
+            // exact, so a short read is a truncated payload, not a partial read
+            // to loop over.
             decomp.reader.readSliceAll(out[16..]) catch return error.InvalidMessage;
         },
-        // Offered to nobody, so reaching this means a client compressed with
-        // something the handshake did not agree on.
+        // Never offered, so a client used a compressor the handshake did not
+        // agree on.
         .snappy, .zstd => return error.UnsupportedCompressor,
     }
     return out;
@@ -90,16 +87,15 @@ pub fn compress(gpa: std.mem.Allocator, message: []const u8, id: Compressor) ![]
     switch (id) {
         .noop => try packed_body.appendSlice(gpa, body),
         .zlib => {
-            // **A buffered output writer, which is the whole of the bug that
-            // panicked here.** `Compress.init` asserts `output.buffer.len > 8`,
-            // and an `Allocating` writer starts with none -- so this aborted in
-            // ReleaseSafe while ReleaseFast ran the same test green. A fixed
-            // writer over a heap slice has a buffer by construction.
+            // The output writer must be buffered. `Compress.init` asserts
+            // `output.buffer.len > 8`, and an `Allocating` writer starts with no
+            // buffer, so this used to abort in ReleaseSafe while ReleaseFast
+            // passed the same test. A fixed writer over a heap slice always has
+            // a buffer.
             //
-            // Sized for the worst case rather than the expected one: deflate can
-            // exceed its input on incompressible data, and the bound zlib itself
-            // documents is input + 0.1% + 12 bytes. The header and footer are on
-            // top of that.
+            // Sized for the worst case: deflate can exceed its input on
+            // incompressible data, and zlib documents the bound as input + 0.1%
+            // + 12 bytes. The header and footer come on top of that.
             const cap = body.len + body.len / 1000 + 64;
             const scratch = try gpa.alloc(u8, cap);
             defer gpa.free(scratch);
@@ -109,8 +105,7 @@ pub fn compress(gpa: std.mem.Allocator, message: []const u8, id: Compressor) ![]
                 &w,
                 &window,
                 .zlib,
-                // Level 6, zlib's own default and what a driver expects to be
-                // talking to.
+                // Level 6, zlib's default, which drivers expect.
                 std.compress.flate.Compress.Options.level_6,
             );
             try comp.writer.writeAll(body);
@@ -158,7 +153,7 @@ pub const Message = struct {
     /// Whether the client declared it will not read a reply to this request
     /// (unacknowledged writes, `endSessions`). Answering one anyway leaves an
     /// unread reply in the socket and desyncs every later command on the
-    /// connection -- see the handler in server.zig.
+    /// connection. See the handler in server.zig.
     pub fn more_to_come(self: *const Message) bool {
         return self.flags & flag_more_to_come != 0;
     }
@@ -206,7 +201,7 @@ pub const Message = struct {
         errdefer seqs.deinit(arena.allocator());
 
         // Every successfully parsed document owns its own arena allocated
-        // from gpa. If parsing fails partway, they must all be freed —
+        // from gpa. If parsing fails partway, they must all be freed;
         // the message arena cleanup alone leaks them.
         var parsed_docs: std.ArrayListUnmanaged(bson.Document) = .empty;
         defer parsed_docs.deinit(gpa);
@@ -261,7 +256,7 @@ pub const Message = struct {
         }
 
         // Trailing CRC32C checksum, if present, is skipped by not consuming
-        // it — we treat it as part of the message length and ignore it.
+        // it: it counts as part of the message length and is ignored.
 
         return .{
             .arena = arena,
@@ -273,7 +268,7 @@ pub const Message = struct {
         };
     }
 
-    /// OP_QUERY — legacy framing, still used by drivers for the initial
+    /// OP_QUERY: legacy framing, still used by drivers for the initial
     /// handshake commands. Layout: flags | fullCollectionName(cstring) |
     /// numberToSkip | numberToReturn | query BSON doc.
     fn parse_query(gpa: std.mem.Allocator, bytes: []const u8) !Message {
@@ -328,9 +323,9 @@ pub const Message = struct {
     /// A logical session id: a UUID, so 16 bytes of binary subtype 4.
     pub const SessionId = [16]u8;
 
-    /// Every way an `lsid` can be malformed, named after what is wrong rather
-    /// than after the error the caller will send: the codes belong to the
-    /// command layer, which is where they were measured.
+    /// Every way an `lsid` can be malformed, named after the defect, not the
+    /// error code. The codes belong to the command layer, where they were
+    /// measured.
     pub const LsidError = error{
         LsidNotDocument,
         LsidUnknownField,
@@ -344,20 +339,15 @@ pub const Message = struct {
 
     /// The logical session id, or null when the command carries no `lsid`.
     ///
-    /// An accessor over the command envelope, like `db_name`: called from
-    /// dispatch, never from `parse`, because a malformed session id is a
-    /// command that gets an error reply and not a connection that gets torn
-    /// down.
+    /// An accessor over the command envelope, like `db_name`. It is called
+    /// from dispatch, never from `parse`: a malformed session id gets an error
+    /// reply and does not close the connection.
     ///
-    /// The fields it tolerates were measured against mongod 8.3.7, not
-    /// recalled, and the measurement contradicted the assumption it was
-    /// written on. mongod does *not* ignore unknown fields inside `lsid` --
-    /// it answers IDLUnknownField -- and it does accept `uid`, the hash of
-    /// the credentials that own the session, which a driver sends as soon as
-    /// authentication is on. Both matter to us: the first because tolerating
-    /// what the server rejects is the kind of divergence that only shows up
-    /// under a driver nobody tested, the second because M7 would otherwise
-    /// break every command.
+    /// The accepted fields were measured against mongod 8.3.7. mongod does not
+    /// ignore unknown fields inside `lsid`; it answers IDLUnknownField. It
+    /// accepts `uid`, the hash of the credentials that own the session, which
+    /// a driver sends once authentication is on. Without `uid`, M7 would break
+    /// every command.
     pub fn lsid(self: *const Message) LsidError!?SessionId {
         const v = bson.get_pair(self.body.pairs, "lsid") orelse return null;
         const doc = switch (v) {
@@ -376,7 +366,7 @@ pub const Message = struct {
                 };
             } else if (std.mem.eql(u8, pair.key, "uid")) {
                 // Accepted and ignored: it identifies the user a session
-                // belongs to, and this server has exactly one.
+                // belongs to, and this server has one.
             } else if (std.mem.eql(u8, pair.key, "txnNumber")) {
                 has_txn_number = true;
             } else if (std.mem.eql(u8, pair.key, "txnUUID")) {
@@ -387,10 +377,9 @@ pub const Message = struct {
         }
 
         // A `txnNumber` inside the session id is not the retryable-write one
-        // outside it: together with `txnUUID` the two name an *internal*
-        // session, which only exists to run a transaction on another
-        // session's behalf. Neither can mean anything here, and mongod
-        // refuses them on a standalone too.
+        // outside it. With `txnUUID` it names an internal session, which runs
+        // a transaction on another session's behalf. Neither applies here,
+        // and mongod refuses them on a standalone too.
         if (has_txn_number and !has_txn_uuid) return error.LsidTxnNumberWithoutTxnUuid;
         if (has_txn_uuid) return error.LsidInternalSession;
 
@@ -402,8 +391,8 @@ pub const Message = struct {
 
     /// Documents of a batch argument (`documents`, `updates`, `deletes`).
     /// Drivers send them either as an OP_MSG document sequence or as an array
-    /// inside the command body; callers should not have to care which. The
-    /// result borrows this message's storage — never deinit the documents.
+    /// inside the command body; this handles both. The result borrows this
+    /// message's storage: never deinit the documents.
     pub fn batch(self: *Message, name: []const u8) BatchError![]const bson.Document {
         for (self.seqs) |seq| {
             if (std.mem.eql(u8, seq.name, name) and seq.docs.len > 0) return seq.docs;
@@ -428,8 +417,8 @@ pub const Message = struct {
     /// Give each element of the body's `name` array the bytes it was parsed
     /// from, when the body has them (`bson.Document.raw`): the driver sends an
     /// insert's documents inside the body, not as a sequence, and without this
-    /// every one was re-encoded. Each gets its own bytes or none; the body was
-    /// validated when it was parsed, so the walk only has to find its way.
+    /// every one was re-encoded. Each gets its own bytes or none. The body was
+    /// validated when it was parsed, so the walk does no validation.
     fn attach_raw(body: []const u8, name: []const u8, docs: []bson.Document) void {
         if (body.len < 5) return;
         var i: usize = 4;
@@ -471,7 +460,7 @@ pub const BatchError = error{
 };
 
 /// Builder for a command reply document. Strings for keys and values must
-/// live long enough — allocate them from `arena()`.
+/// live long enough: allocate them from `arena()`.
 pub const Reply = struct {
     arena: std.heap.ArenaAllocator,
     pairs: std.ArrayListUnmanaged(bson.Pair),
@@ -489,15 +478,15 @@ pub const Reply = struct {
     }
 
     /// Ready this reply for the next request on the same connection. The
-    /// arena keeps up to a megabyte of pages instead of handing them back and
-    /// asking for fresh ones on every command -- and no more, or one large
-    /// reply pinned its peak for the life of a pooled connection.
+    /// arena keeps up to a megabyte of pages instead of freeing and
+    /// reallocating them on every command. The cap stops one large reply from
+    /// pinning its peak for the life of a pooled connection.
     pub fn reset(self: *Reply) void {
         _ = self.arena.reset(.{ .retain_with_limit = 1 << 20 });
         // Resetting the arena invalidated every allocation made from it,
-        // including the pairs buffer — so drop it rather than reusing the
-        // (now dangling) capacity. Regrowing it just bumps the arena
-        // pointer through memory we already hold.
+        // including the pairs buffer, so drop the dangling capacity instead of
+        // reusing it. Regrowing it bumps the arena pointer through memory the
+        // arena already holds.
         self.pairs = .empty;
     }
 
@@ -539,23 +528,23 @@ pub const Reply = struct {
 /// Answers `false` when the request set `moreToCome`. That is fire-and-forget: the
 /// driver will not read a reply, so sending one leaves it unread in the socket and
 /// every later command on that connection reads the wrong one. The command still
-/// runs -- only the reply is suppressed.
+/// runs; only the reply is suppressed.
 ///
-/// This is not an obscure corner. The Node driver sends `endSessions` with
-/// `writeConcern: {w: 0}` when a client closes, and every unacknowledged write uses
-/// the same mechanism. Ignoring the flag desynced the connection on first use,
-/// which surfaced as an unrelated-looking timeout on the *next* command:
+/// The Node driver sends `endSessions` with `writeConcern: {w: 0}` when a client
+/// closes, and every unacknowledged write uses the same mechanism. Ignoring the
+/// flag desynced the connection on first use, and the symptom was a timeout on
+/// the next command:
 ///
 ///   insert crud-v1.coll ... Command failed, durationMS: 8004,
 ///   failure: 'connection 2 to 127.0.0.1:27222 timed out'
 ///
-/// The engine was answering in microseconds the whole time; the driver was waiting
-/// for a reply it had already been sent, out of order.
+/// The engine answered in microseconds; the driver was reading replies out of
+/// order.
 ///
-/// Here rather than in each front-end because it is a property of the protocol,
-/// not of the transport -- and because the request id must only advance when a
-/// reply is actually sent, which a caller that has to remember both rules will
-/// eventually get wrong in one of them.
+/// This lives here, not in each front-end, because it is a property of the
+/// protocol, not of the transport. The request id must also advance only when
+/// a reply is sent, and keeping both rules in one place avoids getting one
+/// wrong.
 pub fn finish(
     gpa: std.mem.Allocator,
     msg: *const Message,
@@ -595,29 +584,26 @@ fn begin_message(
 /// Patch in the total length of the message started at `len_pos`.
 ///
 /// The bound is `max_message_size`, the same 48 MiB we advertise to drivers as
-/// `maxMessageSizeBytes`, not `maxInt(u32)`. A reply past what we told the
-/// client to expect is not a large reply, it is a desynchronized connection:
-/// the driver reads the length, refuses or mis-frames it, and every later
-/// command on that socket reads the wrong bytes. Failing here turns that into
-/// one honest error on the request that caused it.
+/// `maxMessageSizeBytes`, not `maxInt(u32)`. A reply larger than that
+/// desynchronizes the connection: the driver reads the length, refuses or
+/// mis-frames it, and every later command on that socket reads the wrong bytes.
+/// Failing here gives one error on the request that caused it.
 ///
-/// Reachable today: nothing caps how many documents a `find` puts in its single
-/// batch, so ~3000 documents of 16 KiB clears 48 MB. The cursor batch budget
-/// makes it unreachable, which is the point of keeping this as the backstop.
+/// Without the cursor batch budget, nothing would cap how many documents a
+/// `find` puts in one batch, and ~3000 documents of 16 KiB exceed 48 MB. The
+/// budget keeps replies under the limit; this check is the backstop.
 fn end_message(out: *std.ArrayListUnmanaged(u8), len_pos: usize) !void {
     const total = out.items.len - len_pos;
     if (total > max_message_size) return error.MessageTooLarge;
     std.mem.writeInt(u32, out.items[len_pos..][0..4], @intCast(total), .little);
 }
 
-/// Serialize an OP_MSG reply: header + flags + single body section.
 /// What a client is told about a request whose body would not parse.
 ///
 /// Measured against mongod 8.3.7: a document nested past its limit answers
 /// `Overflow` (15), "BSONObj exceeds maximum nested object depth in element with
-/// field name '<path>'". The path is left out here -- this parser knows the
-/// depth it stopped at and not the field chain that got there, and a sentence
-/// that names the wrong field is worse than one that names none.
+/// field name '<path>'". The path is left out: this parser knows the depth it
+/// stopped at, not the field chain that led there.
 ///
 /// Everything else a body can fail on is `InvalidBSON` (22), which is mongod's
 /// code for bytes it cannot read as a document.
@@ -636,6 +622,7 @@ pub fn parse_error_text(err: anyerror) []const u8 {
         "the request body is not a readable BSON document";
 }
 
+/// Serialize an OP_MSG reply: header + flags + single body section.
 pub fn write_message(
     gpa: std.mem.Allocator,
     request_id: u32,
@@ -688,7 +675,7 @@ test "reply serializes to a parseable message" {
     defer out.deinit(testing.allocator);
     try reply.build(testing.allocator, 1, 42, &out);
 
-    // Parse the reply as if it were a request — body section only.
+    // Parse the reply as if it were a request, body section only.
     var msg = try Message.parse(testing.allocator, out.items);
     defer msg.deinit();
     try testing.expectEqual(@as(u32, 1), msg.request_id);
@@ -698,8 +685,8 @@ test "reply serializes to a parseable message" {
     try testing.expectEqual(@as(usize, 0), msg.seqs.len);
 }
 
-/// An OP_MSG carrying one body section, for tests that care about the command
-/// envelope rather than about framing.
+/// An OP_MSG carrying one body section, for tests of the command envelope, not
+/// of framing.
 fn fake_op_msg(gpa: std.mem.Allocator, pairs: []const bson.Pair) !Message {
     var doc: std.ArrayListUnmanaged(u8) = .empty;
     defer doc.deinit(gpa);
@@ -733,10 +720,8 @@ test "a command with no lsid has no session" {
 }
 
 test "a session id carrying a user hash is still a session id" {
-    // `uid` arrives as soon as authentication is on (M7). Rejecting it as an
-    // unknown field would break every command the moment that lands, which is
-    // exactly the kind of divergence a measurement against a real server is
-    // for -- mongod 8.3.7 answers ok:1 to this.
+    // `uid` arrives once authentication is on (M7). Rejecting it as an unknown
+    // field would break every command. mongod 8.3.7 answers ok:1 to this.
     const uuid = @as([16]u8, @splat(0x11));
     var msg = try fake_op_msg(testing.allocator, &.{
         .{ .key = "ping", .value = .{ .int32 = 1 } },
@@ -790,16 +775,15 @@ test "every malformed session id is named" {
 }
 
 test "a message survives a compression round trip, and a lie about its size does not" {
-    // The round trip is the whole claim: what comes out of `decompress` must be
-    // byte-identical to what went into `compress`, carrying the *original*
-    // opcode -- compression is a transport detail the rest of the server never
-    // sees.
+    // The output of `decompress` must be byte-identical to the input of
+    // `compress`, with the original opcode. The rest of the server never sees
+    // the compression.
     //
     // Mutation check: write `op_code_compressed` into the rebuilt header instead
     // of the original and the opcode assertion fails; drop the size check and the
     // second half of this test allocates whatever a client claims.
-    // Built here rather than through `fake_op_msg`, because the round trip needs
-    // the *bytes*, and a parsed `Message` does not keep them.
+    // Built here, not through `fake_op_msg`, because the round trip needs the
+    // bytes, and a parsed `Message` does not keep them.
     var doc: std.ArrayListUnmanaged(u8) = .empty;
     defer doc.deinit(testing.allocator);
     try bson.write_doc(&.{
@@ -832,7 +816,7 @@ test "a message survives a compression round trip, and a lie about its size does
         try testing.expectEqual(@as(i32, op_code_msg), parsed.op_code);
     }
 
-    // **The uncompressed size is a claim, not a fact.** A header naming more than
+    // The uncompressed size comes from the client. A header naming more than
     // this server accepts uncompressed must be refused before anything is
     // allocated for it.
     const wrapped = try compress(testing.allocator, original, .noop);
@@ -842,7 +826,7 @@ test "a message survives a compression round trip, and a lie about its size does
     std.mem.writeInt(u32, forged[20..24], max_message_size + 1, .little);
     try testing.expectError(error.MessageTooLarge, decompress(testing.allocator, forged));
 
-    // A compressor this server does not have is refused rather than guessed at.
+    // A compressor this server does not have is refused.
     try testing.expectError(error.UnsupportedCompressor, compress(testing.allocator, original, .snappy));
     var wrong = try testing.allocator.dupe(u8, wrapped);
     defer testing.allocator.free(wrong);
@@ -910,10 +894,9 @@ test "parse OP_QUERY handshake" {
 }
 
 test "a reply past the advertised message size fails to build" {
-    // The guard exists because exceeding it desynchronizes the connection
-    // rather than merely making one reply large, so it must be an error return
-    // and not a truncation. One oversized string is the cheapest way past it
-    // without allocating 48 MB of documents.
+    // Exceeding the bound desynchronizes the connection, so it must be an
+    // error return, not a truncation. One oversized string is the cheapest way
+    // past it without allocating 48 MB of documents.
     const gpa = testing.allocator;
     var reply = Reply.init(gpa);
     defer reply.deinit();
@@ -927,8 +910,8 @@ test "a reply past the advertised message size fails to build" {
     defer out.deinit(gpa);
     try testing.expectError(error.MessageTooLarge, reply.build(gpa, 1, 1, &out));
 
-    // And a reply comfortably inside the bound still builds, so the guard is
-    // not simply rejecting everything.
+    // A reply well inside the bound still builds, so the guard does not reject
+    // everything.
     var small = Reply.init(gpa);
     defer small.deinit();
     try small.put_ok();

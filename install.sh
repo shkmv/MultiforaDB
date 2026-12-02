@@ -4,7 +4,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/shkmv/MultiforaDB/main/install.sh | sh
 #
-# The same script installs and upgrades: re-running it is the update mechanism.
+# The same script installs and upgrades: re-run it to update.
 # It downloads one prebuilt binary, verifies it against the release's SHA256SUMS,
 # and links it into ~/.multiforadb/bin. Nothing needs sudo and nothing is
 # installed outside the prefix.
@@ -157,7 +157,7 @@ pick_downloader() {
     fi
 }
 
-# download <url> <outfile> -- fails the script on any non-2xx.
+# download <url> <outfile>: fails the script on any non-2xx.
 download() {
     if [ "$downloader" = curl ]; then
         curl -fsSL -o "$2" "$1"
@@ -166,12 +166,12 @@ download() {
     fi
 }
 
-# api_get <url> <outfile> -- echoes the HTTP status, or 000 when it could not
+# api_get <url> <outfile>: echoes the HTTP status, or 000 when it could not
 # be determined. Never fails the script: callers interpret the status.
 api_get() {
     if [ "$downloader" = curl ]; then
-        # curl writes the code even when it fails, so take its output and only
-        # substitute when there was none -- appending on failure yields "000000".
+        # curl writes the code even when it fails, so take its output and
+        # substitute only when it is empty. Appending on failure yields "000000".
         code=$(curl -sS -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || true
         [ -n "$code" ] || code=000
         printf '%s' "$code"
@@ -183,7 +183,7 @@ api_get() {
 }
 
 json_field() {
-    # json_field <field> <file> -- first match, compact or spaced JSON.
+    # json_field <field> <file>: first match, compact or spaced JSON.
     grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$2" \
         | head -1 | sed 's/.*:[[:space:]]*"//; s/"$//'
 }
@@ -202,9 +202,9 @@ sha256_of() {
 # Version discovery
 # ---------------------------------------------------------------------------
 
-# The version currently active, or empty. The binary is asked first, because it
-# is the truth even if someone replaced it by hand; the symlink's directory name
-# is the fallback for a build that predates --version.
+# The version currently active, or empty. Ask the binary first, because it is
+# correct even if someone replaced it by hand. Fall back to the symlink's
+# directory name for a build that predates --version.
 installed_version() {
     if [ -x "$link" ]; then
         v=$("$link" --version 2>/dev/null | cut -d' ' -f2) || v=''
@@ -220,7 +220,7 @@ installed_version() {
     fi
 }
 
-# Resolve the newest published release, or explain precisely why there is none.
+# Resolve the newest published release, or say why there is none.
 latest_version() {
     body="$tmp/latest.json"
     status=$(api_get "$api/releases/latest" "$body")
@@ -234,8 +234,8 @@ latest_version() {
     fi
 
     # Distinguish "nothing published" from "cannot reach the host". The list
-    # endpoint answers 200 with `[]` in the first case, which is unambiguous and
-    # works even with wget, where a 404 is indistinguishable from a network error.
+    # endpoint answers 200 with `[]` in the first case. This also works with
+    # wget, where a 404 looks the same as a network error.
     list="$tmp/releases.json"
     lstatus=$(api_get "$api/releases?per_page=1" "$list")
 
@@ -261,7 +261,7 @@ latest_version() {
 # Activation: versioned directories plus one atomic symlink swap
 # ---------------------------------------------------------------------------
 
-# activate <version> -- point bin/multiforadb at it, remembering what it replaced.
+# activate <version>: point bin/multiforadb at it and remember what it replaced.
 activate() {
     v=$1
     target="$versions_dir/$v/multiforadb"
@@ -270,10 +270,9 @@ activate() {
     old=$(installed_version)
 
     mkdir -p "$bin_dir"
-    # Write the link under a temp name and rename it over the old one: rename(2)
-    # is atomic, so a reader either sees the old binary or the new one and never
-    # a missing bin/multiforadb. `ln -sfn` straight onto the path is not atomic
-    # everywhere.
+    # Write the link under a temp name and rename it over the old one. rename(2)
+    # is atomic, so a reader sees the old binary or the new one, never a missing
+    # bin/multiforadb. `ln -sfn` onto the path is not atomic everywhere.
     stage_link="$bin_dir/.multiforadb.$$"
     rm -f "$stage_link"
     ln -s "../versions/$v/multiforadb" "$stage_link"
@@ -289,9 +288,9 @@ activate() {
 # it is fatal. `verify_strict=0` is set only for a source build of a revision
 # older than --version, where there is nothing to ask.
 #
-# This runs on the *staged* binary, before the symlink moves. Verifying after
-# activation would leave a rejected binary as the active one -- which it did,
-# until a mismatched asset was fed to it deliberately.
+# This runs on the staged binary, before the symlink moves. Verifying after
+# activation left a rejected binary active; a test with a mismatched asset
+# found that.
 verify_version() {
     expected=$1
     exe="$versions_dir/$expected/multiforadb"
@@ -308,9 +307,9 @@ verify_version() {
     fi
 
     if [ "$got" != "$expected" ]; then
-        # Report and return non-zero rather than exiting: what to do about a
-        # mismatch differs between a fresh download (discard it) and an already
-        # installed rollback target (leave it alone), so the caller decides.
+        # Report and return non-zero instead of exiting. A fresh download is
+        # discarded on a mismatch and an installed rollback target is left
+        # alone, so the caller decides.
         printf 'multiforadb: %s claims version %s but reports %s\n' "$exe" "$expected" "$got" >&2
         return 1
     fi
@@ -322,12 +321,11 @@ prune_versions() {
     keep_previous=''
     [ -f "$previous_file" ] && keep_previous=$(cat "$previous_file")
 
-    # What is kept, exactly: the active version, the rollback target, and
-    # `keep_extra` older ones -- so `keep_versions` directories at most.
+    # Kept: the active version, the rollback target and `keep_extra` older
+    # ones, so `keep_versions` directories at most.
     #
-    # Newest-first by mtime, because version strings cannot be sorted portably
-    # (`sort -V` is absent from BSD sort) and install order is what rollback
-    # actually means.
+    # Sorted newest-first by mtime: version strings cannot be sorted portably
+    # (BSD sort has no `sort -V`), and rollback follows install order.
     keep_extra=$((keep_versions - 2))
     [ "$keep_extra" -ge 0 ] || keep_extra=0
 
@@ -370,8 +368,8 @@ update_path() {
         step "added $bin_dir to PATH in $rc"
     fi
 
-    # A piped script cannot change the caller's live shell, so say so rather than
-    # letting `multiforadb` appear to be missing.
+    # A piped script cannot change the caller's live shell. Say so, so that
+    # `multiforadb` does not look missing.
     note "for this shell, run: $export_line"
 }
 
@@ -484,7 +482,7 @@ install_release() {
 
     got=$(sha256_of "$tmp/$tarball")
     if [ -n "${MULTIFORADB_TEST_CORRUPT:-}" ]; then
-        # Test hook: prove the comparison actually fires. Not a real code path.
+        # Test hook: proves the comparison fires. Not a real code path.
         got="${got%?}x"
     fi
 
@@ -499,18 +497,17 @@ install_release() {
     # ---------------------------------------------------------------------
     # Signature, when one is published and a public key is configured.
     #
-    # **The checksum above proves the transfer, not the origin**: SHA256SUMS
-    # comes from the same host as the tarball, so a compromised forge serves a
-    # matching pair. A signature is what separates the two, and it is only
-    # worth anything against a key obtained somewhere other than that host --
-    # which is why this reads one from the environment rather than shipping
-    # one inside a script the same host serves.
+    # The checksum above proves the transfer, not the origin: SHA256SUMS comes
+    # from the same host as the tarball, so a compromised forge serves a
+    # matching pair. A signature proves the origin only against a key obtained
+    # from somewhere else. That is why the key comes from the environment and
+    # is not shipped in a script the same host serves.
     #
     #   MULTIFORADB_MINISIGN_PUBKEY='RWQ...'      (the key string, or a path)
     #   MULTIFORADB_GPG_KEY=<key id>              (already in your keyring)
     #
-    # With neither set the signature is downloaded and *not* checked, and that
-    # is reported rather than passed over in silence.
+    # With neither set, the signature is downloaded but not checked, and the
+    # script reports that.
     # ---------------------------------------------------------------------
     verify_signature "$base" "$tmp"
 
@@ -532,8 +529,7 @@ install_source() {
     v=$1
     have tar || die "tar is required to build from source"
 
-    # A tag when one is being asked for, the default branch otherwise -- which is
-    # the case that matters today, since no release exists yet.
+    # A tag when a version is requested, the default branch otherwise.
     if [ -n "$want_version" ]; then
         src_ref="v$want_version"
     else
@@ -565,8 +561,8 @@ install_source() {
     download "$zig_index" "$tmp/zig-index.json" \
         || die "could not fetch $zig_index"
 
-    # One target's object out of the index, without a JSON parser: cut the file
-    # down to this version's entry, then to this host pair's tarball and shasum.
+    # Extract one target's object from the index without a JSON parser: cut the
+    # file to this version's entry, then to this host pair's tarball and shasum.
     zig_url=$(tr ',' '\n' < "$tmp/zig-index.json" \
         | grep -A2 -F "\"$zig_pair\"" \
         | grep -o 'https://[^"]*\.tar\.xz' \
@@ -607,13 +603,13 @@ install_source() {
         || die "the build failed"
     [ -x "$tmp/out/bin/multiforadb" ] || die "the build produced no bin/multiforadb"
 
-    # The built binary is the authority on its own version; a source build from
-    # `main` has no tag to take it from.
+    # Ask the built binary for its version; a source build from `main` has no
+    # tag to take it from.
     v=$("$tmp/out/bin/multiforadb" --version 2>/dev/null | cut -d' ' -f2) || v=''
     if [ -z "$v" ]; then
-        # A ref older than --version itself. The source tree is right here and
-        # was verified, so read the manifest rather than refusing to install a
-        # commit that predates the flag.
+        # A ref older than --version itself. The source tree is here and was
+        # verified, so read the manifest instead of refusing a commit that
+        # predates the flag.
         v=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
             "$src_root/build.zig.zon" | head -1)
         [ -n "$v" ] \
@@ -663,7 +659,7 @@ do_rollback() {
     verify_version "$prev" || die "refusing to roll back to $prev"
     activate "$prev"
     # Rolling back makes the version just left the next rollback target, so a
-    # second --rollback returns rather than going nowhere.
+    # second --rollback returns to it.
     printf '%s\n' "$current" > "$previous_file"
     step "rolled back to $prev (was $current)"
     exit 0
@@ -722,11 +718,11 @@ else
     install_release "$version"
 fi
 
-# Verify first, then swap: a binary that fails its own check must never become
-# the active one, even briefly.
+# Verify first, then swap: a binary that fails its check never becomes active,
+# even briefly.
 if ! verify_version "$version"; then
     # Discard the staged directory, or a later --rollback could activate the
-    # very binary just refused.
+    # refused binary.
     rm -rf "$versions_dir/$version"
     die "the downloaded asset does not match its name; nothing was activated"
 fi

@@ -4,20 +4,19 @@
 //! the state machine that checks a proof against them
 //! (`docs/M7_AUTH_DESIGN_REVIEW.md` §3, §4).
 //!
-//! **Only SCRAM-SHA-256 is offered**, and that is a refusal rather than a gap:
-//! `saslSupportedMechs` answers the mechanisms a user has credentials *for*, so
-//! advertising one and storing two would be a claim this server cannot honour.
-//! Every current driver negotiates SHA-256 when it is offered; SHA-1 exists in
-//! `scram.zig` because the derivation had to be proved against mongod's stored
-//! credential for both, and it is not advertised.
+//! Only SCRAM-SHA-256 is offered, on purpose. `saslSupportedMechs` answers the
+//! mechanisms a user has credentials for, so advertising one and storing two
+//! would be a false claim. Every current driver negotiates SHA-256 when it is
+//! offered. SHA-1 exists in `scram.zig` only to check the derivation against
+//! mongod's stored credentials for both; it is not advertised.
 const std = @import("std");
 const bson = @import("bson.zig");
 const scram = @import("scram.zig");
 const assert_mod = @import("assert.zig");
 const assert_msg = assert_mod.assert_msg;
 
-/// How many users the table holds. A bound rather than a promise, like every
-/// other table here: a server that cannot add the next user says so.
+/// How many users the table holds. A hard bound, like every other table here:
+/// when the table is full, adding a user fails with an error.
 pub const max_users: usize = 1024;
 
 pub const User = struct {
@@ -233,18 +232,18 @@ pub const Table = struct {
         return self.map.count();
     }
 
-    /// Whether any user exists at all. `--auth` with an empty table would lock
-    /// out every client including the one that would create the first user, so
-    /// the caller uses this to allow `createUser` on an empty table -- mongod's
-    /// localhost exception, narrowed to "there is nobody yet".
+    /// Whether any user exists. `--auth` with an empty table would lock out
+    /// every client, including the one that would create the first user, so the
+    /// caller uses this to allow `createUser` on an empty table. This is
+    /// mongod's localhost exception, narrowed to "no users yet".
     pub fn is_empty(self: *Table, io: std.Io) bool {
         self.mutex.lock(io) catch return false;
         defer self.mutex.unlock(io);
         return self.map.count() == 0;
     }
 
-    /// One row of `list`, named so a caller can declare the same type rather
-    /// than an anonymous struct the compiler treats as a different one.
+    /// One row of `list`. Named so a caller can declare the same type; an
+    /// anonymous struct would be a different type to the compiler.
     pub const Row = struct {
         db: []const u8,
         name: []const u8,
@@ -284,13 +283,12 @@ pub const Table = struct {
 /// One connection's in-flight SCRAM exchange. Two round trips: `saslStart`
 /// answers the server-first message, `saslContinue` checks the proof.
 ///
-/// It lives on the connection rather than in a registry because that is what it
-/// is scoped to -- a conversation cannot outlive the socket that opened it, and a
-/// registry would be state to reap for no gain.
+/// It lives on the connection, not in a registry: a conversation cannot outlive
+/// the socket that opened it, and a registry would add state to reap.
 pub const Conversation = struct {
     /// mongod numbers conversations from 1 per connection; a client echoes it
     /// back and this checks it, because a `saslContinue` naming a conversation
-    /// that never started is a client error rather than a failed proof.
+    /// that never started is a client error, not a failed proof.
     id: i32 = 0,
     db: [64]u8 = undefined,
     db_len: u8 = 0,
@@ -313,10 +311,9 @@ pub const Conversation = struct {
 };
 
 /// The user name a client-first payload names, without starting a conversation.
-/// It exists so the table can be consulted *before* `start`, which is what lets a
-/// missing user be answered with a decoy credential rather than with a different
-/// error -- §7's rule that a nonexistent user must cost what a wrong password
-/// costs.
+/// It lets the table be consulted before `start`, so a missing user gets a
+/// decoy credential instead of a different error. Review §7: a nonexistent user
+/// must cost what a wrong password costs.
 pub fn peek_user(payload: []const u8) ?[]const u8 {
     if (payload.len < 3) return null;
     const bare = payload[3..];
@@ -357,9 +354,9 @@ pub const StartError = error{ BadPayload, TooLong };
 /// Parse a client-first payload (`n,,n=<user>,r=<nonce>`) and build the
 /// server-first reply into `out`. Returns the reply's length.
 ///
-/// The GS2 header is skipped rather than parsed: this server supports no channel
-/// binding, so `n,,` is the only prefix a conforming client sends and anything
-/// else is a payload it cannot honour.
+/// The GS2 header is skipped, not parsed: this server supports no channel
+/// binding, so `n,,` is the only prefix a conforming client sends. Anything
+/// else is a payload it cannot serve.
 pub fn start(
     conv: *Conversation,
     payload: []const u8,
@@ -411,8 +408,8 @@ pub fn start(
 pub const ContinueError = error{ BadPayload, NotAuthenticated };
 
 /// Check a client-final payload and build the server-final reply. The proof is
-/// verified in constant time, and a wrong one is `NotAuthenticated` with nothing
-/// else said -- the caller turns that into mongod's single sentence.
+/// verified in constant time. A wrong proof is `NotAuthenticated` with no other
+/// detail; the caller turns that into mongod's one-sentence error.
 pub fn finish(
     conv: *const Conversation,
     payload: []const u8,
@@ -471,9 +468,9 @@ pub fn finish(
 }
 
 test "a proof built the way a client builds it authenticates, and a wrong one does not" {
-    // The whole exchange, both halves, with the client side written out -- which
-    // is the only way to test the server side without a driver, and the reason
-    // the review says this row needs a raw-wire harness.
+    // The whole exchange, with the client side written out. This is the only
+    // way to test the server side without a driver, and the reason the review
+    // says this row needs a raw-wire harness.
     const salt = "0123456789abcdef0123456789ab";
     const cred = try scram.derive(.sha256, "u", "secret", salt, 4096);
 
@@ -514,12 +511,12 @@ test "a proof built the way a client builds it authenticates, and a wrong one do
     const v_len = try finish(&conv, payload, &final_out);
     try std.testing.expect(std.mem.startsWith(u8, final_out[0..v_len], "v="));
 
-    // A proof for a different password is refused, and refused the same way a
-    // malformed one is not: this is the failure mongod answers with one sentence.
+    // A proof for a different password is refused, differently from a malformed
+    // one: this is the failure mongod answers with one sentence.
     var bad = payload_buf;
-    // A byte *inside* the proof, not the last one: base64 padding lives at the
-    // end, so flipping that is a malformed payload rather than a wrong proof --
-    // and the two are different answers.
+    // Flip a byte inside the proof, not the last one: base64 padding is at the
+    // end, so flipping that gives a malformed payload, not a wrong proof, and
+    // the two get different answers.
     const inside = payload.len - 8;
     bad[inside] = if (bad[inside] == 'A') 'B' else 'A';
     try std.testing.expectError(error.NotAuthenticated, finish(&conv, bad[0..payload.len], &final_out));

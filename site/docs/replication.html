@@ -31,7 +31,7 @@
       <li><a href="./deploy.html">Deployment</a></li>
       <li><a href="./backup.html">Backups and files</a></li>
       <li><a href="./compatibility.html">Compatibility</a></li>
-      <li><a href="./embedded.html">Embedded C library</a></li>
+      <li><a href="./library.html">C library</a></li>
       <li><a href="./replication.html" aria-current="page">Replica sets</a></li>
     </ol>
   </nav>
@@ -56,7 +56,7 @@ mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", members: [
 <li><strong>Elections.</strong> A member that hears no leader within the election timeout (10 s by default) asks for a dry-run vote, then a real one. <code>replSetStepDown</code> and <code>replSetFreeze</code> work.</li>
 <li><strong>Writes</strong> go to the primary and are acknowledged after its journal and WAL are fsynced. <code>w: N</code>, <code>w: "majority"</code> and <code>wtimeout</code> wait for the set. Retryable writes and transactions keep their results across a failover.</li>
 <li><strong>Reads</strong> on a secondary need a non-primary read preference. <code>majority</code>, <code>linearizable</code> and <code>afterClusterTime</code> are honoured; change streams work on every member.</li>
-<li><strong>Rollback and resync.</strong> A member whose writes lose rebuilds from the journal; one whose data directory is gone resyncs from the primary.</li>
+<li><strong>Rollback and resync.</strong> A member whose writes are rolled back rebuilds its state from the journal; one whose data directory is gone resyncs from the primary.</li>
 <li><strong>Peers</strong> prove the key file to each other in both directions. Traffic is in clear, so keep members on a private network.</li>
 </ul>
 
@@ -65,7 +65,7 @@ mongosh --port 27017 --eval 'rs.initiate({_id: "rs0", members: [
 
 <h2 id="refused">Refused</h2>
 <p><code>replSetReconfig</code> (membership is fixed at initiation), arbiters, hidden or delayed members, more than seven members, and converting an existing standalone database. A member starts from an empty <code>--db</code>; move data in with <code>mongodump</code> and <code>mongorestore</code>.</p>
-    <nav class="pager" aria-label="Documentation pages"><a href="./embedded.html"><small>Previous</small>Embedded C library</a></nav>
+    <nav class="pager" aria-label="Documentation pages"><a href="./library.html"><small>Previous</small>C library</a></nav>
   </main>
 </div>
 

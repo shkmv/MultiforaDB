@@ -37,8 +37,7 @@ Code checks:
   repl_snapshot.zig v2 carries applied_time separately from cluster_time.
   repl_node.zig still opens Ledger directly, reads the config from entry 1 and
     refuses writes near the journal cap; it does not invoke the snapshot Store.
-  cd311ec and 7102b8e confirm the completed cluster/prepared-apply implementation
-    and carry Claude co-author trailers.
+  cd311ec and 7102b8e contain the completed cluster/prepared-apply implementation.
 
 Limits of this verification:
   No new invariant mutations, full Fast/Safe, running-cluster, upstream reference,

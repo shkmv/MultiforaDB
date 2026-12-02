@@ -1,8 +1,8 @@
-# MultiforaDB installer for Windows -- which does not exist yet, and says so.
+# MultiforaDB installer for Windows. There is no Windows build yet; this script
+# prints why.
 #
-# This file is here because a Windows user looks for install.ps1, and a 404 does
-# not explain anything. The reason is not lack of packaging work: the server
-# cannot be built for Windows at all today.
+# A Windows user looks for install.ps1, and a 404 explains nothing. The server
+# does not compile for Windows today; packaging is not the blocker.
 
 Write-Host ""
 Write-Host "MultiforaDB has no Windows build." -ForegroundColor Yellow

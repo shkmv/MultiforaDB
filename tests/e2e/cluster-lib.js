@@ -2,8 +2,8 @@
 //
 // Every member is a real server process on loopback with its own data
 // directory under a fresh temporary root. `kill` is SIGKILL: the gates are
-// about what survives a crash, so nothing here ever asks a member to shut
-// down politely unless the test says `stop`.
+// about what survives a crash, so nothing here asks a member to shut down
+// cleanly unless the test calls `stop`.
 'use strict';
 const { spawn } = require('child_process');
 const fs = require('fs');

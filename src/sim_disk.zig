@@ -1,6 +1,6 @@
 //! The simulated disk behind `sim_io`: files in memory, a page cache that only
 //! `fileSync` makes durable, and a crash that keeps an arbitrary, sometimes
-//! torn, subset of what was not synced -- tests/sim/vopr.js's `SimFS`, in Zig.
+//! torn, subset of what was not synced. A Zig port of tests/sim/vopr.js's `SimFS`.
 //!
 //! shortcut: creating, renaming and deleting are durable at once (no directory
 //! fsync is modelled). Model them as pending if a crash test ever needs to see

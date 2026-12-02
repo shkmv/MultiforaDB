@@ -2,7 +2,7 @@
 //
 // The engine's front door is `commands.dispatch`, which takes a parsed
 // wire.Message. Getting there needs a 16-byte header, a 4-byte flag word, a
-// section kind and a BSON document -- and that is the whole protocol for every
+// section kind and a BSON document. That is the whole protocol for every
 // command the simulator sends.
 
 export const OP_MSG = 2013;
@@ -10,7 +10,7 @@ export const OP_QUERY = 2004;
 export const OP_REPLY = 2001;
 
 /// flagBits bit 1: the client will not read a reply. Unacknowledged writes and
-/// endSessions use it, and answering one anyway desyncs the connection -- see the
+/// endSessions use it, and answering one anyway desyncs the connection. See the
 /// long comment on the same flag in src/server.zig.
 export const FLAG_MORE_TO_COME = 1 << 1;
 

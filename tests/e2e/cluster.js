@@ -1,7 +1,7 @@
 // P4's own gate: a three-member MultiforaDB replica set driven through the
-// official driver and raw commands. Self-contained -- it spawns its members
-// (needs no server running) and kills them with SIGKILL where a crash is the
-// point. Usage:
+// official driver and raw commands. Self-contained: it spawns its members
+// (needs no server running) and kills them with SIGKILL to test crashes.
+// Usage:
 //
 //   node tests/e2e/cluster.js            # every section
 //   node tests/e2e/cluster.js failover   # sections whose name contains "failover"
@@ -27,7 +27,7 @@ const failpoint = async (cl, i, name, mode, data) => {
 };
 const others = (p, n = 3) => [...Array(n).keys()].filter((i) => i !== p);
 // The driver writes its own session fields over a command's, so statements
-// whose session and transaction number are the point go over `cl.raw`.
+// that test the session and transaction number go over `cl.raw`.
 const newLsid = () => ({ id: new Binary(crypto.randomBytes(16), 4) });
 // A write concern failure is thrown by the driver even though the write
 // happened; the reply it carries is what is asserted.
@@ -37,8 +37,8 @@ async function section(name, size, fn, opts = {}) {
   if (only && !name.includes(only)) return;
   console.log(`-- ${name}`);
   const cl = new Cluster({ size, basePort: nextPorts(), extraArgs: ['--enable-test-commands'], ...opts });
-  // A section that hangs -- a write waiting on a majority that never forms --
-  // is a failure, not a wait: each one gets five minutes.
+  // A section that hangs (a write waiting on a majority that never forms) is a
+  // failure: each one gets five minutes.
   let timer;
   const watchdog = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error('section exceeded 300 s')), 300000);
@@ -466,9 +466,10 @@ async function main() {
 
   await section('auth across members', 3, async (cl) => {
     // `--auth` set: no unauthenticated replSetInitiate or createUser, loopback
-    // included -- behind a gateway on the same host every client is loopback.
-    // The first login is the --bootstrap-user, root until the set has a user;
-    // then every member authenticates the first real one -- users replicate.
+    // included, since behind a gateway on the same host every client is
+    // loopback. The first login is the --bootstrap-user, root until the set has
+    // a user; then every member authenticates the first real one, because
+    // users replicate.
     {
       const { MongoClient } = require('mongodb');
       const anon = new MongoClient(`mongodb://${cl.host(0)}/?directConnection=true`, { serverSelectionTimeoutMS: 5000 });

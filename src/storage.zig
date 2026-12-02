@@ -3,23 +3,23 @@
 //! File layout:
 //!   [0..4)    u32 magic "MLOG"
 //!   [4]       u8 version (1)
-//!   [5]       u8 codec (0 raw, 1 lz4) — the preferred codec for new blocks
+//!   [5]       u8 codec (0 raw, 1 lz4): the preferred codec for new blocks
 //!   [6..8)    reserved
-//!   [8..16)   u64 block_target — soft fill target per block (256 KiB)
+//!   [8..16)   u64 block_target: soft fill target per block (256 KiB)
 //!   [16..)    blocks...
 //!
 //! Block layout:
-//!   [0..4)    u32 total — block bytes including this header
-//!   [4..12)   u64 hash over bytes [12..total) — the stored (compressed)
-//!             payload exactly as it sits on disk, so the decompressor only
-//!             ever sees input already proven intact
+//!   [0..4)    u32 total: block bytes including this header
+//!   [4..12)   u64 hash over bytes [12..total): the stored (compressed)
+//!             payload as it sits on disk, so the decompressor only sees
+//!             input already checked
 //!   [12]      u8 codec (0 raw, 1 lz4); a block falls back to raw when
 //!             compression does not help
 //!   [13..16)  reserved
-//!   [16..)    payload — the block's records, raw or LZ4-compressed
+//!   [16..)    payload: the block's records, raw or LZ4-compressed
 //!
-//! Each block holds the pre-existing record framing unchanged:
-//!   [0..4)   u32 len — total record bytes
+//! Each block holds records in the original record framing:
+//!   [0..4)   u32 len: total record bytes
 //!   [4..12)  u64 hash over bytes [12..len)
 //!   [12..20) u64 seq
 //!   [20]     u8 type
@@ -28,21 +28,19 @@
 //! All integers little-endian. Records never straddle blocks: appends
 //! accumulate into an in-memory block that is sealed (compressed, written,
 //! and, when not group-committed, synced) once the next record would push
-//! it past the target. Engine.apply_record is untouched — it still sees the
-//! same records.
+//! it past the target. Engine.apply_record sees the same records as before
+//! blocks existed.
 //!
-//! Torn tail versus interior corruption stay distinguishable, exactly as
-//! before: a short read, an impossible length, or a hash mismatch in the
-//! final block means a crash mid-append — replay stops there and later
-//! appends overwrite the garbage. A hash mismatch in any earlier block is
-//! error.InvalidLog.
+//! A torn tail and interior corruption are told apart: a short read, an
+//! impossible length, or a hash mismatch in the final block means a crash
+//! mid-append. Replay stops there and later appends overwrite the garbage. A
+//! hash mismatch in any earlier block is error.InvalidLog.
 //!
-//! The integrity hash is XxHash3, not CRC32. Both are checked for the same
-//! thing — did these bytes survive intact — but std.hash.Crc32 is the
+//! The integrity hash is XxHash3, not CRC32. std.hash.Crc32 is the
 //! table-driven byte-at-a-time Crc32IsoHdlc, measured here at 408 MB/s
 //! against XxHash3's 31 GB/s. On a 16 KiB document that is 38 us versus
-//! 0.5 us, which was roughly two thirds of the entire bulk-insert cost. The
-//! hash is `xxh3.zig`'s: Zig 0.17's std computes the same value at 0.65 GB/s.
+//! 0.5 us, which was about two thirds of the bulk-insert cost. The hash is
+//! `xxh3.zig`'s: Zig 0.17's std computes the same value at 0.65 GB/s.
 
 const std = @import("std");
 const bson = @import("bson.zig");
@@ -55,24 +53,23 @@ pub const record_type_delete: u8 = 2;
 pub const record_type_index_create: u8 = 3;
 pub const record_type_index_drop: u8 = 4;
 /// A retryable-write session's record: which statements of `(lsid, txnNumber)`
-/// have run and what they answered. Carries no namespace -- a session spans
-/// collections -- so its `db` and `coll` are empty and `apply_record` is the
-/// only thing that reads its payload.
+/// have run and what they answered. It carries no namespace (a session spans
+/// collections), so its `db` and `coll` are empty. Only `apply_record` reads
+/// its payload.
 pub const record_type_session: u8 = 5;
-/// A dropped collection, and a dropped database. Neither used to be logged at
-/// all, so a drop was announced to the client and then undone by the next
-/// replay: the collection came back with every document in it. The record
-/// carries only the namespace -- `coll` is empty for a database drop, which is
-/// what tells the two apart on the way back in.
+/// A dropped collection, and a dropped database. Drops used to go unlogged, so
+/// the next replay brought the collection back with all its documents. The
+/// record carries only the namespace. `coll` is empty for a database drop;
+/// replay uses that to tell the two apart.
 pub const record_type_drop_collection: u8 = 6;
 pub const record_type_drop_database: u8 = 7;
 /// A collection renamed. `db`/`coll` name the source; the document carries the
-/// target and whether an existing target was dropped, because replay has to
-/// make the same decision the command made rather than re-decide it.
+/// target and whether an existing target was dropped, because replay must
+/// repeat the command's decision instead of deciding again.
 pub const record_type_rename: u8 = 8;
-/// A user created. Held as a record rather than as a document in a collection: a
-/// credential a client could reach with an ordinary `update` is a larger surface
-/// than authentication needs (`docs/M7_AUTH_DESIGN_REVIEW.md` §3).
+/// A user created. Stored as a record, not as a document in a collection, so a
+/// client cannot reach a credential with an ordinary `update`
+/// (`docs/M7_AUTH_DESIGN_REVIEW.md` §3).
 pub const record_type_user: u8 = 9;
 /// Experimental format only: namespace creation with a persistent collection UUID.
 pub const record_type_collection_identity: u8 = 10;
@@ -80,28 +77,28 @@ pub const record_type_redo: u8 = 11;
 
 pub const header_len: usize = 24; // per-record: len + hash + seq + type + flags + reserved
 
-/// Header byte 21, which was reserved and zero in every record ever written.
+/// Header byte 21, previously reserved and zero in every record written.
 ///
-/// Bit 0 says the record carries a statement key after its document. The rest
-/// stay zero; an old log reads as "no flags", which is what it means.
+/// Bit 0 says the record carries a statement key after its document. The other
+/// bits stay zero. An old log reads as "no flags".
 pub const record_flag_stmt_key: u8 = 1 << 0;
 
 /// A retryable write's identity, carried by the write record itself.
 ///
-/// **Why it is on the record and not only in the session record.** The session
-/// record is appended after the writes it describes, so a command whose records
-/// span more than one 256 KiB block can be torn: the block holding the writes is
-/// durable, the block holding the record is not, and a retry re-executes a write
-/// that already happened. Writing the record first only trades that for a retry
-/// answering success for a write that is not there, which is silent data loss
-/// instead of a duplicate. The key on each write record is what makes the two
-/// inseparable -- it is what mongod's oplog carries for the same reason.
+/// Why it is on the write record and not only in the session record: the
+/// session record is appended after the writes it describes, so a command whose
+/// records span more than one 256 KiB block can be torn. The block with the
+/// writes is durable, the block with the session record is not, and a retry
+/// re-executes a write that already happened. Writing the session record first
+/// only changes this into a retry that reports success for a missing write,
+/// which is silent data loss. A key on each write record keeps the two
+/// together. mongod's oplog carries the same key for the same reason.
 ///
-/// Fixed width and appended *after* the document, which is what makes this a
-/// compatible change in both directions: `bson.Document.parse` reads its length
-/// prefix and ignores trailing bytes, so a reader that does not know about the
-/// trailer parses the same record it always did, and a log written before this
-/// existed has the flag clear and no trailer.
+/// The key is fixed width and appended after the document, so the change is
+/// compatible in both directions. `bson.Document.parse` reads its length prefix
+/// and ignores trailing bytes, so a reader that does not know the trailer
+/// parses the same record. A log written before the key existed has the flag
+/// clear and no trailer.
 pub const StmtKey = extern struct {
     lsid: [16]u8,
     txn: i64,
@@ -183,9 +180,9 @@ pub const Log = struct {
     path: []const u8,
     end_pos: u64,
     log_bytes: u64, // bytes written since the log was last rewritten
-    /// Uncompressed record bytes appended since the log was last rewritten —
-    /// the data volume, which the compaction threshold is really about (the
-    /// on-disk size shrinks with compression and would under-trigger).
+    /// Uncompressed record bytes appended since the log was last rewritten.
+    /// The compaction threshold uses this data volume, because the on-disk size
+    /// shrinks with compression and would trigger too rarely.
     data_bytes: u64 = 0,
     codec: u8,
     identity: ?materialization.Identity = null,
@@ -208,31 +205,32 @@ pub const Log = struct {
     /// LZ4 hash table (positions of recent 4-byte sequences).
     lz4_table: []u32,
     /// Bytes, from the start of the file, that disk blocks are already claimed for.
-    /// Zero until the first `reserve_room`; the claim is `KEEP_SIZE`, so the file's
-    /// length is unaffected and a replay sees no preallocated tail.
+    /// Zero until the first `reserve_room`. The claim uses `KEEP_SIZE`, so the
+    /// file's length does not change and a replay sees no preallocated tail.
     allocated_end: u64 = 0,
 
-    /// How far past the writes pending a `reserve_room` claims, in one step. Bounds
-    /// the syscalls to one per megabyte of log.
+    /// How far past the pending writes one `reserve_room` step claims. Limits the
+    /// syscalls to one per megabyte of log.
     const room_chunk: u64 = 1 << 20;
-    /// Room kept beyond what the record being appended needs, so that the records a
-    /// command appends *after* its writes (the retryable-write session record, which
-    /// is bounded) land in space already claimed and cannot be the one that finds
-    /// the volume full.
+    /// Room kept beyond what the appended record needs. The records a command
+    /// appends after its writes (the bounded retryable-write session record) then
+    /// land in space already claimed and cannot be the ones that find the volume
+    /// full.
     const room_headroom: u64 = 64 << 10;
 
     /// Whether an existing file's contents are kept or discarded.
     ///
     /// `.keep` is the database's own log: its bytes are the database, and
-    /// `replay` reads them. `.truncate` is for a file being written from
-    /// scratch (compaction's tmp), where leftover bytes from an earlier,
-    /// longer file would survive past the new content as intact blocks and be
-    /// replayed as live records.
+    /// `replay` reads them. `.truncate` is for a file written from scratch
+    /// (compaction's tmp). There, leftover bytes from an earlier, longer file
+    /// would remain past the new content as intact blocks and replay as live
+    /// records.
     const OpenMode = enum { keep, truncate, snapshot_builder };
 
-    /// Exclusive scratch file. Version four refuses ordinary opens, even if a
-    /// crash leaves its uncheckpointed data beside it. Persist that marker and
-    /// its directory entry before the caller may create any scratch data.
+    /// Creates an exclusive scratch file. Format version four refuses ordinary
+    /// opens, even if a crash leaves its uncheckpointed data beside it. The
+    /// marker and its directory entry are synced before the caller may create
+    /// any scratch data.
     pub fn create_snapshot_builder(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -256,7 +254,8 @@ pub const Log = struct {
         return open_mode(gpa, io, path, .keep, null, false);
     }
 
-    /// Explicit opt-in. Refuses legacy files and a different cluster/member/generation.
+    /// Explicit opt-in. Refuses legacy files and a different cluster, member or
+    /// generation.
     pub fn open_materialized(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -280,11 +279,11 @@ pub const Log = struct {
     /// Open `path` as a brand-new empty log, discarding anything already there.
     ///
     /// Compaction's tmp file must start empty. `open` keeps an existing file's
-    /// bytes and only rewinds end_pos to the header, so a longer previous tmp
-    /// (a retried or crashed compaction) would leave valid, hash-correct
-    /// blocks past the new content -- which `replay` applies as live records
-    /// once the rename publishes the file as the database, resurrecting
-    /// documents that were deleted.
+    /// bytes and only rewinds end_pos to the header. A longer previous tmp (from
+    /// a retried or crashed compaction) would leave valid, hash-correct blocks
+    /// past the new content. Once the rename publishes the file as the
+    /// database, `replay` would apply them as live records and bring deleted
+    /// documents back.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Log {
         return open_mode(gpa, io, path, .truncate, null, false);
     }
@@ -309,8 +308,8 @@ pub const Log = struct {
 
         const dir = std.Io.Dir.cwd();
         const file: std.Io.File = switch (mode) {
-            // createFile truncates by default, so this both creates a missing
-            // file and empties an existing one -- the whole point of .truncate.
+            // createFile truncates by default, so this creates a missing file
+            // and empties an existing one.
             .truncate => try dir.createFile(io, abs_path, .{ .read = true, .truncate = true }),
             .snapshot_builder => try dir.createFile(io, abs_path, .{
                 .read = true,
@@ -355,10 +354,11 @@ pub const Log = struct {
     fn open_header(self: *Log) !void {
         var hdr: [materialized_header_len]u8 = @splat(0);
         const n = try self.file.readPositionalAll(self.io, hdr[0..self.header_bytes], 0);
-        // A header of zeroes was never synced -- every fsync of this file covers
-        // the header, written first -- so nothing after it was ever acknowledged
-        // either: a power loss kept a later block and lost the header. Start
-        // over, as for an empty file. Found by the simulator (tests/sim).
+        // A header of zeroes was never synced. The header is written first and
+        // every fsync of this file covers it, so nothing after it was
+        // acknowledged either: a power loss kept a later block and lost the
+        // header. Start over, as for an empty file. Found by the simulator
+        // (tests/sim).
         const never_synced = n > 0 and std.mem.allEqual(u8, hdr[0..n], 0);
         if (never_synced) {
             try self.file.setLength(self.io, 0);
@@ -415,14 +415,13 @@ pub const Log = struct {
         self.gpa.free(self.path);
     }
 
-    /// Replay all valid records from the beginning of the file.
-    /// Replay every record with `seq > from_seq`. Zero replays everything, which
-    /// is what an engine with no checkpoint does.
+    /// Replays every valid record with `seq > from_seq`. Zero replays
+    /// everything, as an engine with no checkpoint needs.
     ///
-    /// The walk still visits every block regardless, because that is what leaves
-    /// `end_pos` correct for the next append. Skipping is about not *applying*
-    /// records the data file already contains; making opens fast is the job of
-    /// truncating the log once a checkpoint covers it.
+    /// The walk visits every block anyway, because that leaves `end_pos`
+    /// correct for the next append. The skip only avoids applying records the
+    /// data file already contains. Fast opens come from truncating the log once
+    /// a checkpoint covers it.
     pub fn replay(self: *Log, ctx: *anyopaque, callback: ReplayFn, from_seq: u64) !void {
         return self.replay_internal(ctx, callback, null, from_seq);
     }
@@ -464,10 +463,11 @@ pub const Log = struct {
             pos += total;
             self.end_pos = pos;
         }
-        // Past the last valid block is an append no fsync covered. Leaving it
-        // for later appends to overwrite let it outlive them: the next torn
-        // append then had these bytes after it and read as interior corruption,
-        // and the database refused to open. Found by the simulator (tests/sim).
+        // Bytes past the last valid block are an append no fsync covered. When
+        // they were left for later appends to overwrite, they could outlive
+        // them: the next torn append had these bytes after it, read as interior
+        // corruption, and the database refused to open. Found by the simulator
+        // (tests/sim).
         if (self.end_pos < try self.file.length(self.io)) {
             try self.file.setLength(self.io, self.end_pos);
             try self.file.sync(self.io);
@@ -507,11 +507,10 @@ pub const Log = struct {
         const hash_stored: u64 = std.mem.readInt(u64, hdr[4..12], .little);
         const hash_actual = record_hash(payload);
         if (hash_stored != hash_actual) {
-            // A mismatch in the final block is a torn append (the block
-            // was partially flushed); a mismatch before more bytes
-            // follow is interior corruption. The block header hash
-            // covers the stored bytes, so the decompressor below only
-            // runs on input already proven intact.
+            // A mismatch in the final block is a torn append (the block was
+            // partially flushed). A mismatch with more bytes after it is
+            // interior corruption. The block hash covers the stored bytes, so
+            // the decompressor below only runs on checked input.
             const file_len = self.file.length(self.io) catch return error.InvalidLog;
             if (pos + total >= file_len) return null;
             return error.InvalidLog;
@@ -558,10 +557,10 @@ pub const Log = struct {
         return true;
     }
 
-    /// Parse one record from `bytes` (a block's decompressed record region)
-    /// and deliver it. Returns the record's byte length. Any framing failure
-    /// here is interior corruption: a block was sealed only with complete
-    /// records, and its hash proved the stored bytes intact.
+    /// Parses one record from `bytes` (a block's decompressed record region)
+    /// and delivers it. Returns the record's byte length. Any framing failure
+    /// here is interior corruption: blocks are sealed only with complete
+    /// records, and the block hash already matched.
     fn parse_record(
         self: *Log,
         bytes: []const u8,
@@ -606,8 +605,8 @@ pub const Log = struct {
         var idx: usize = header_len - 4;
         const seq: u64 = std.mem.readInt(u64, payload[8..16], .little);
         if (!self.redo_enabled and seq <= from_seq) return;
-        // Below the checkpoint: the data file already holds its effect. Skipped
-        // before the BSON parse, which is the expensive part.
+        // At or below the checkpoint the data file already holds the effect.
+        // Skip before the BSON parse, which is the expensive part.
         const rtype = payload[16];
         const flags = payload[17];
         const db = read_cstring(payload, &idx) orelse return error.InvalidLog;
@@ -664,7 +663,8 @@ pub const Log = struct {
         try self.append(record_type_redo, "", "", bytes, seq);
     }
 
-    /// The live apply gate must reserve framing/compression before journal persistence.
+    /// Reserves framing and compression buffers. The live apply gate calls this
+    /// before journal persistence.
     pub fn reserve_redo(self: *Log, len: usize) !void {
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         if (!self.redo_enabled or self.block.items.len != 0) return error.InvalidRedoPreparation;
@@ -721,14 +721,13 @@ pub const Log = struct {
 
     /// The payload is the session record document; only apply_record reads it.
     ///
-    /// Appended *after* the writes it describes, and the order is a choice with
-    /// a cost either way. A torn commit truncates the log at a block boundary,
-    /// so the two possible losses are "writes without their record" and "a
-    /// record without its writes". The first makes a retry re-execute; the
-    /// second makes it answer success for a write that is not there. Losing an
-    /// unacknowledged write silently is worse than doing it twice, so the
-    /// record goes last. See PLAN §6 for the exact window, which needs a batch
-    /// larger than one block *and* a crash inside its own commit.
+    /// Appended after the writes it describes. Either order has a cost. A torn
+    /// commit truncates the log at a block boundary, so it can lose "writes
+    /// without their record" or "a record without its writes". The first makes
+    /// a retry re-execute. The second makes a retry report success for a write
+    /// that is not there. Silently losing an unacknowledged write is worse than
+    /// running it twice, so the record goes last. PLAN §6 has the exact window:
+    /// a batch larger than one block and a crash inside its own commit.
     pub fn append_session(self: *Log, doc: []const u8, seq: u64) !void {
         try self.append(record_type_session, "", "", doc, seq);
     }
@@ -744,9 +743,6 @@ pub const Log = struct {
         try self.append(record_type_index_drop, db, coll, doc, seq);
     }
 
-    /// A namespace that no longer exists. The payload is an empty document:
-    /// the namespace in the header is the whole record, and `coll` being empty
-    /// is what makes it a database drop rather than a collection one.
     pub fn append_user(
         self: *Log,
         db: []const u8,
@@ -767,6 +763,9 @@ pub const Log = struct {
         try self.append(record_type_rename, db, coll, doc, seq);
     }
 
+    /// A namespace that no longer exists. The payload is an empty document:
+    /// the namespace in the header is the whole record. An empty `coll` makes
+    /// it a database drop instead of a collection drop.
     pub fn append_drop(
         self: *Log,
         db: []const u8,
@@ -804,16 +803,16 @@ pub const Log = struct {
         }
         const stmt_len: usize = if (stmt_key != null) StmtKey.encoded_len else 0;
         const len = header_len + db.len + 1 + coll.len + 1 + doc.len + stmt_len;
-        // Nothing is written that replay would refuse: a record past this
-        // bound made the next open fail.
+        // Never write a record that replay would refuse: one past this bound
+        // made the next open fail.
         if (len - 4 > max_record_payload) return error.LogTooLarge;
         // Seal the current block when the next record would push it past the
         // target; a single oversized record keeps its own block.
         if (self.block.items.len > 0 and self.block.items.len + len > block_target) {
             try self.seal_block();
         }
-        // Framed in place at the end of the block. It used to be built in
-        // `scratch` and copied over: a second copy of every document.
+        // Framed in place at the end of the block, to avoid the second copy of
+        // every document that building it in `scratch` used to cost.
         const rec = try self.block.addManyAsSlice(self.gpa, len);
         @memset(rec[0..header_len], 0);
         std.mem.writeInt(u32, rec[0..4], @intCast(len), .little);
@@ -831,8 +830,8 @@ pub const Log = struct {
         at += 1;
         @memcpy(rec[at..][0..doc.len], doc);
         at += doc.len;
-        // After the document, so a reader that does not know about it parses
-        // the document exactly as before and stops at its length prefix.
+        // After the document, so a reader that does not know the key parses
+        // the document as before and stops at its length prefix.
         if (stmt_key) |key| key.write(rec[at..][0..StmtKey.encoded_len]);
         std.mem.writeInt(u64, rec[4..12], record_hash(rec[12..]), .little);
         self.data_bytes += len;
@@ -840,23 +839,24 @@ pub const Log = struct {
         // runs once per write command and coalesces across connections.
     }
 
-    /// Claim disk blocks for what is about to be appended, or refuse for want of
-    /// space -- *before* the record is published.
+    /// Claims disk blocks for what is about to be appended, or refuses for lack
+    /// of space, before the record is published.
     ///
-    /// The refusal is the whole point. Without it the volume announces it is full
-    /// when `sync` writes the block, after every record in it has been applied to
-    /// memory and shown to readers, and that failure is an error for a write other
-    /// readers have already seen. A full disk is a condition the operator fixes by freeing
-    /// space, and the server should resume when they do; so it has to be caught here,
-    /// where nothing has happened yet and the write can simply be refused.
+    /// Without this check a full volume is reported when `sync` writes the
+    /// block. By then every record in it has been applied to memory and shown to
+    /// readers, so the error is for a write other readers already saw. The
+    /// operator fixes a full disk by freeing space, and the server should then
+    /// resume. So the condition is caught here, where nothing has happened yet
+    /// and the write can be refused.
     ///
-    /// `extra` is the record about to be appended; what is already buffered counts
-    /// too, because it is written at the same `end_pos`. Callers hold the log lock.
+    /// `extra` is the record about to be appended. Already buffered bytes count
+    /// too, because they are written at the same `end_pos`. Callers hold the log
+    /// lock.
     pub fn reserve_room(self: *Log, extra: usize) !void {
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         if (self.sync_failed.load(.acquire)) return error.LogSyncFailed;
-        // Two block headers: the pending block can be sealed and a new one started
-        // by this very append.
+        // Two block headers: this append can seal the pending block and start a
+        // new one.
         const need = self.end_pos + 2 * block_header_len + self.block.items.len + extra + room_headroom;
         if (need <= self.allocated_end) return;
         const from = @max(self.allocated_end, self.end_pos);
@@ -868,14 +868,14 @@ pub const Log = struct {
     }
 
     /// The most room a record for `db`/`coll`/`doc` can take in the log, for
-    /// `reserve_room`: the framing, both names, the document, and the statement key
-    /// whether or not this one carries it.
+    /// `reserve_room`: the framing, both names, the document, and the statement
+    /// key whether or not this record carries one.
     pub fn record_room_max(db: []const u8, coll: []const u8, doc: []const u8) usize {
         return header_len + db.len + 1 + coll.len + 1 + doc.len + StmtKey.encoded_len;
     }
 
-    /// Compress and write the current block, then reset it. No-op when it is
-    /// empty. Blocks fall back to raw when compression does not help.
+    /// Compresses and writes the current block, then resets it. No-op when it
+    /// is empty. Blocks fall back to raw when compression does not help.
     fn seal_block(self: *Log) !void {
         if (self.block.items.len == 0) return;
 
@@ -902,38 +902,33 @@ pub const Log = struct {
         try self.file.writePositionalAll(self.io, payload, self.end_pos + block_header_len);
         self.end_pos += total;
         self.log_bytes += total;
-        // Cleared only once written. The block holds every concurrent writer's
-        // records: dropping it on a failed write let the next commit leader
-        // seal an empty block, fsync and acknowledge records that never
+        // Cleared only after the write. The block holds every concurrent
+        // writer's records. Dropping it on a failed write let the next commit
+        // leader seal an empty block, fsync, and acknowledge records that never
         // reached the file. Kept, the next commit rewrites it at the same spot.
         self.block.clearRetainingCapacity();
     }
 
-    /// The log's only commit point: seal the open block, then one fsync.
+    /// Discards every record, keeping only the file header.
     ///
-    /// Appends never sync (see `append_record`), so nothing is durable until
-    /// this returns -- which is why Engine.commit calls it exactly once per
-    /// write command, coalescing every writer in flight into a single fsync.
-    /// Discard every record, keeping only the file header.
+    /// Only a checkpoint may call this, and only after the watermark that
+    /// covers these records is durable. A lagging checkpoint exists so the log
+    /// can be reclaimed once the data file holds its effect. The order is
+    /// required: if the log is truncated before the watermark is durable, a
+    /// crash in between loses records from the log that are also absent from
+    /// the image.
     ///
-    /// Only a checkpoint may call this, and only after the watermark that covers
-    /// these records is durable. The whole point of a lagging checkpoint is that
-    /// the log can be reclaimed once the data file holds its effect -- and the
-    /// order is not negotiable: truncate before the watermark is durable and a
-    /// crash in between leaves records gone from the log and absent from the
-    /// image.
-    ///
-    /// Caller holds the log lock. The open block is dropped rather than sealed:
-    /// its records are below the watermark too, so writing them out would only
-    /// be work the next open throws away.
+    /// Caller holds the log lock. The open block is dropped, not sealed: its
+    /// records are below the watermark too, and the next open would discard
+    /// them.
     pub fn truncate_to_header(self: *Log) !void {
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         self.block.clearRetainingCapacity();
         try self.file.setLength(self.io, self.header_bytes);
-        // Before the sync: once the length is set, the next block belongs at
-        // the header whether or not the sync succeeds. Left at the old end, a
-        // failed sync made the next commit write past a zero-filled hole that
-        // the next open reads as a torn tail, dropping every write after it.
+        // Reset before the sync: once the length is set, the next block goes
+        // at the header whether or not the sync succeeds. Left at the old end,
+        // a failed sync made the next commit write past a zero-filled hole. The
+        // next open read that as a torn tail and dropped every later write.
         self.end_pos = self.header_bytes;
         self.log_bytes = 0;
         self.data_bytes = 0;
@@ -942,17 +937,22 @@ pub const Log = struct {
         try self.sync_file();
     }
 
+    /// The log's only commit point: seals the open block, then one fsync.
+    ///
+    /// Appends never sync (see `append_keyed`), so nothing is durable until this
+    /// returns. Engine.commit calls it once per write command, coalescing every
+    /// writer in flight into a single fsync.
     pub fn sync(self: *Log) !void {
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         try self.seal_block();
         try self.sync_file();
     }
 
-    /// `sync` in two halves, for a group commit: `seal` writes the open block
-    /// under the log lock, and `sync_sealed` makes every block written so far
-    /// durable without it, so appends for the next commit proceed meanwhile.
-    /// Blocks sealed while it runs may or may not be covered; the caller claims
-    /// only what it sealed before.
+    /// `sync` in two halves, for a group commit. `seal` writes the open block
+    /// under the log lock. `sync_sealed` makes every block written so far
+    /// durable without the lock, so appends for the next commit proceed
+    /// meanwhile. Blocks sealed while it runs may or may not be covered; the
+    /// caller claims only what it sealed before.
     pub fn seal(self: *Log) !void {
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
         try self.seal_block();
@@ -997,7 +997,7 @@ fn write_file_header(hdr: *[file_header_len]u8, codec: u8) void {
 // match-length) items. The token's high nibble is the literal length
 // (15 = extended by bytes), the low nibble is the match length minus 4
 // (15 = extended). Matches reference earlier output by a 16-bit offset and
-// may overlap it. Self-contained: only this decoder reads this log.
+// may overlap it. Self-contained, because only this decoder reads this log.
 
 const lz4_table_size: usize = 4096;
 
@@ -1005,7 +1005,7 @@ fn lz4_hash(v: u32) u32 {
     return (v *% 2654435761) >> 20;
 }
 
-/// Compress `src` into `dst`, which must hold at least
+/// Compresses `src` into `dst`, which must hold at least
 /// src.len + src.len/255 + 16 bytes. Returns the compressed length.
 pub fn lz4_compress(src: []const u8, dst: []u8, table: []u32) usize {
     if (src.len == 0) return 0;
@@ -1013,8 +1013,8 @@ pub fn lz4_compress(src: []const u8, dst: []u8, table: []u32) usize {
     var out: usize = 0;
     var anchor: usize = 0; // start of the pending literal run
     var ip: usize = 0;
-    // Matches may not start in the final 5 bytes (they end there), keeping
-    // the stream standard-compliant: the last 5 bytes are always literals.
+    // Matches may not start in the final 5 bytes, so the stream stays
+    // standard-compliant: the last 5 bytes are always literals.
     const limit = if (src.len >= 5) src.len - 5 else 0;
 
     while (ip < limit) {
@@ -1027,9 +1027,10 @@ pub fn lz4_compress(src: []const u8, dst: []u8, table: []u32) usize {
             if (cand != 0) {
                 const cp = cand - 1;
                 const back = ip - cp;
-                // Any offset from 1: the decoder copies an overlapping match
-                // forward, and a run of one byte only ever finds itself one
-                // back. Refusing offsets below 4 left such runs as literals.
+                // Any offset from 1 is allowed: the decoder copies an
+                // overlapping match forward, and a run of one byte only finds
+                // itself one back. Refusing offsets below 4 left such runs as
+                // literals.
                 if (back <= 65535 and
                     std.mem.readInt(u32, src[cp..][0..4], .little) == std.mem.readInt(u32, src[ip..][0..4], .little))
                 {
@@ -1042,7 +1043,7 @@ pub fn lz4_compress(src: []const u8, dst: []u8, table: []u32) usize {
         // Extend the match, stopping at the end or the 5-byte literal tail.
         var match_len: usize = lz4_min_match;
         const match_limit = src.len - 5;
-        // Eight bytes at a time, then bytewise: the same length, found without a
+        // Eight bytes at a time, then bytewise. Same result, without one
         // compare per byte of a long run.
         while (ip + match_len + 8 <= match_limit) {
             const a = std.mem.readInt(u64, src[ip + match_len ..][0..8], .little);
@@ -1065,7 +1066,7 @@ pub fn lz4_compress(src: []const u8, dst: []u8, table: []u32) usize {
 
 const lz4_min_match: usize = 4;
 
-/// Emit one (token, literals, offset, match length) item.
+/// Emits one (token, literals, offset, match length) item.
 fn emit_sequence(dst: []u8, literals: []const u8, offset: u16, match_len: usize) usize {
     var out: usize = 0;
     const lit_len = literals.len;
@@ -1099,7 +1100,7 @@ fn emit_sequence(dst: []u8, literals: []const u8, offset: u16, match_len: usize)
     return out;
 }
 
-/// Emit a trailing literal run (a final item with no match).
+/// Emits a trailing literal run (a final item with no match).
 fn emit_literals(dst: []u8, literals: []const u8) usize {
     if (literals.len == 0) return 0;
     var out: usize = 0;
@@ -1119,9 +1120,9 @@ fn emit_literals(dst: []u8, literals: []const u8) usize {
     return out;
 }
 
-/// Decompress an LZ4 block into `out` (appended). The block hash has
-/// already proven the input intact when this runs during replay, so
-/// structural failures here mean a bug or a raw-codec mismatch.
+/// Decompresses an LZ4 block, appending to `out`. During replay the block
+/// hash has already matched, so a structural failure here means a bug or a
+/// raw-codec mismatch.
 fn lz4_decompress(
     gpa: std.mem.Allocator,
     src: []const u8,
@@ -1166,17 +1167,17 @@ fn lz4_decompress(
         match_len += lz4_min_match;
         if (match_len > max_block_payload - (out.items.len - start)) return error.CorruptLz4;
         const base = out.items.len - offset;
-        // Grow once, then copy in place: the source cannot alias the
+        // Grow once, then copy in place, so the source cannot alias the
         // destination's old buffer across a realloc. The non-overlapping
-        // prefix copies in one shot; the overlapping tail (offset < match
-        // length) copies itself forward byte by byte.
+        // prefix copies in one shot. The overlapping tail (offset < match
+        // length) copies itself forward.
         const region = try out.addManyAsSlice(gpa, match_len);
         const non_overlap = @min(match_len, offset);
         @memcpy(region[0..non_overlap], out.items[base .. base + non_overlap]);
-        // @min(usize, u16) may infer u16. A match can extend far beyond 64 KiB.
-        // The tail repeats with period `offset`, and `k` stays a multiple of
-        // it, so the written prefix copies forward in doubling chunks rather
-        // than a byte at a time.
+        // @min(usize, u16) may infer u16, and a match can extend far beyond
+        // 64 KiB. The tail repeats with period `offset`, and `k` stays a
+        // multiple of it, so the written prefix copies forward in doubling
+        // chunks instead of a byte at a time.
         var k: usize = non_overlap;
         while (k < match_len) {
             const n = @min(k, match_len - k);
@@ -1240,15 +1241,15 @@ test "lz4 round-trips, including long runs and incompressible input" {
     const dst = try gpa.alloc(u8, worst);
     defer gpa.free(dst);
     const n = lz4_compress(src.items, dst, table);
-    try testing.expect(n < src.items.len / 3); // actually compressed
+    try testing.expect(n < src.items.len / 3); // compressed
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(gpa);
     try lz4_decompress(gpa, dst[0..n], &out);
     try testing.expectEqualSlices(u8, src.items, out.items);
 
     // Short periods: a run of one byte only matches one back, and the decoder
-    // replays such an overlapping match in doubling chunks. Each must shrink to
-    // a sliver and come back byte for byte.
+    // replays such an overlapping match in doubling chunks. Each must compress
+    // to under 1% and round-trip exactly.
     for ([_]usize{ 1, 2, 3, 5 }) |period| {
         src.clearRetainingCapacity();
         out.clearRetainingCapacity();
@@ -1523,10 +1524,10 @@ test "torn tail truncates cleanly and appends overwrite it" {
 }
 
 test "recovery cuts a torn tail, so the next torn append is a tail too" {
-    // The simulator's shape (tests/sim): a power loss keeps a later block of an
-    // unsynced append and loses its header; the next append is torn as well,
-    // with the first one's leftovers after it -- which read as interior
-    // corruption while recovery left them in the file.
+    // The case the simulator found (tests/sim): a power loss keeps a later
+    // block of an unsynced append and loses its header. The next append is
+    // torn as well, with the first one's leftovers after it. Those read as
+    // interior corruption while recovery left them in the file.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -1614,10 +1615,10 @@ test "a log header of zeroes is a create that never synced" {
 
 test "Log.create discards a leftover file; Log.open keeps it" {
     // Compaction reuses one tmp path, so a crashed or retried rewrite can leave
-    // a *longer* file there. `open` only rewinds end_pos to the header, so the
-    // predecessor's trailing blocks would survive past the new content -- and
-    // they are intact and hash-correct, so replay applies them as live records
-    // once the rename publishes the file. `create` is what prevents that.
+    // a longer file there. `open` only rewinds end_pos to the header, so the old
+    // file's trailing blocks would remain past the new content. They are intact
+    // and hash-correct, so replay applies them as live records once the rename
+    // publishes the file. `create` prevents that.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -1653,7 +1654,7 @@ test "Log.create discards a leftover file; Log.open keeps it" {
     defer seen.deinit(gpa);
     var ctx = Ctx{ .seen = &seen, .gpa = gpa };
 
-    // `open` keeps the leftover bytes: this is the hazard being guarded against.
+    // `open` keeps the leftover bytes: the hazard this test guards against.
     {
         var kept = try Log.open(gpa, io, path);
         defer kept.close();
@@ -1670,8 +1671,8 @@ test "Log.create discards a leftover file; Log.open keeps it" {
         try testing.expectEqual(@as(u64, file_header_len), try fresh.file.length(io));
         try testing.expectEqual(@as(u64, file_header_len), fresh.end_pos);
 
-        // One short record where three used to be: replay must see only it,
-        // proving the old tail is gone rather than merely skipped.
+        // One short record where there were three: replay must see only it,
+        // which shows the old tail is gone and not just skipped.
         try fresh.append_upsert("db", "c", &doc_bytes, 9, null);
         try fresh.sync();
         try testing.expectEqual(try fresh.file.length(io), fresh.end_pos);
@@ -1733,8 +1734,8 @@ test "a failed block write keeps the records for the next commit" {
     try testing.expectEqual(@as(usize, 1), count);
 }
 
-/// Disk blocks allocated to `file`, in bytes, as the kernel counts them -- the number
-/// `du` prints. `file.length` cannot tell a claimed block from a hole, and past the
+/// Disk blocks allocated to `file`, in bytes, as the kernel counts them (the number
+/// `du` prints). `file.length` cannot tell a claimed block from a hole, and past the
 /// end of the file it cannot see a claim at all.
 fn allocated_bytes(file: std.Io.File) !u64 {
     var stx: std.os.linux.Statx = undefined;
@@ -1745,10 +1746,10 @@ fn allocated_bytes(file: std.Io.File) !u64 {
 }
 
 test "room is claimed past the end of the log without moving the end" {
-    // Space is refused up front, so the write that finds the volume full is the one
-    // that has not been appended yet. The claim must not show up as a zero-filled
-    // tail: a log's end is its length, and replay reads a zero where a block header
-    // should be as a corrupt block.
+    // Space is refused up front, so the write that finds the volume full is one
+    // that has not been appended yet. The claim must not appear as a zero-filled
+    // tail: a log's end is its length, and replay reads a zero where a block
+    // header should be as a corrupt block.
     //
     // Mutation check: make `prealloc.back_range` return at once and the allocated
     // size stays at a few KB while `allocated_end` says a megabyte, so this goes red.
@@ -1769,7 +1770,7 @@ test "room is claimed past the end of the log without moving the end" {
     try log.reserve_room(Log.record_room_max("db", "c", &doc_bytes));
     try testing.expect(log.allocated_end >= log.end_pos + Log.room_headroom);
     try testing.expect(try allocated_bytes(log.file) >= Log.room_chunk);
-    // Claimed, and the file is no longer for it.
+    // Claimed, and the file length is unchanged.
     try testing.expectEqual(@as(u64, file_header_len), try log.file.length(io));
 
     try log.append_upsert("db", "c", &doc_bytes, 1, null);
@@ -1781,7 +1782,7 @@ test "room is claimed past the end of the log without moving the end" {
     try log.reserve_room(Log.record_room_max("db", "c", &doc_bytes));
     try testing.expectEqual(claimed, log.allocated_end);
 
-    // And a truncation gives it back, so the next claim starts from the new end.
+    // A truncation gives it back, so the next claim starts from the new end.
     try log.truncate_to_header();
     try testing.expectEqual(@as(u64, 0), log.allocated_end);
 }

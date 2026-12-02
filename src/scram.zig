@@ -1,15 +1,14 @@
 //! SCRAM credentials: what is stored for a user, and how it is derived.
 //!
-//! Nothing here is hand-rolled cryptography -- PBKDF2, HMAC and the hashes all
-//! come from `std.crypto`. What this file owns is the *shape* MongoDB puts around
-//! them, and that shape has one surprise per mechanism
-//! (`docs/M7_AUTH_DESIGN_REVIEW.md` §2).
+//! No cryptography is implemented here: PBKDF2, HMAC and the hashes come from
+//! `std.crypto`. This file implements how MongoDB combines them, which differs
+//! per mechanism (`docs/M7_AUTH_DESIGN_REVIEW.md` §2).
 //!
-//! The password itself is never stored, and neither is anything that verifies it
-//! directly: `storedKey` is a hash of the client key and `serverKey` is derived
-//! separately, so a stolen database yields neither the password nor a proof that
-//! replays under a different nonce. That is the whole reason to implement SCRAM
-//! rather than compare a hash.
+//! Neither the password nor anything that verifies it directly is stored.
+//! `storedKey` is a hash of the client key and `serverKey` is derived
+//! separately, so a stolen database yields neither the password nor a proof
+//! that replays under a different nonce. That is why SCRAM is used instead of
+//! comparing a hash.
 const std = @import("std");
 const assert_mod = @import("assert.zig");
 const assert_msg = assert_mod.assert_msg;
@@ -25,8 +24,8 @@ pub const Mechanism = enum {
         };
     }
 
-    /// mongod's defaults, and they differ per mechanism. Stored per credential
-    /// rather than assumed, because one made by an older server carries its own.
+    /// mongod's defaults, which differ per mechanism. Stored per credential,
+    /// because one made by an older server carries its own.
     pub fn default_iterations(self: Mechanism) u32 {
         return switch (self) {
             .sha1 => 10_000,
@@ -52,7 +51,7 @@ pub const Mechanism = enum {
 };
 
 /// The longest key either mechanism produces, so a credential is a fixed struct
-/// rather than an allocation.
+/// and needs no allocation.
 pub const max_key = 32;
 pub const max_salt = 28;
 
@@ -76,13 +75,12 @@ pub const Credential = struct {
     }
 };
 
-/// **The per-mechanism surprise.** SCRAM-SHA-256 salts the password as given;
-/// SCRAM-SHA-1 salts `hex(MD5("<user>:mongo:<password>"))` instead, which is
-/// MongoDB's pre-SCRAM password hash carried forward so that upgrading a
-/// deployment did not require every password again. Deriving SHA-1 from the raw
-/// password produces keys that are perfectly self-consistent and that no mongod
-/// will ever accept -- which is why the test below checks against a credential a
-/// real mongod wrote rather than against this code's own output.
+/// SCRAM-SHA-256 salts the password as given. SCRAM-SHA-1 salts
+/// `hex(MD5("<user>:mongo:<password>"))` instead: MongoDB's pre-SCRAM password
+/// hash, kept so that upgrading a deployment did not require resetting every
+/// password. Deriving SHA-1 from the raw password gives self-consistent keys
+/// that no mongod accepts. So the test below checks against a credential a real
+/// mongod wrote, not against this code's own output.
 fn secret(
     mechanism: Mechanism,
     user: []const u8,
@@ -108,9 +106,9 @@ fn secret(
 pub const DeriveError = error{ WeakParameters, OutputTooLong };
 
 /// Derive what is stored for `user` with `password`, given a salt and an
-/// iteration count. Salt and iterations are parameters rather than generated
-/// here so that verifying an existing credential and creating a new one go
-/// through one function -- two derivations would be two chances to disagree.
+/// iteration count. Salt and iterations are parameters, not generated here, so
+/// verifying an existing credential and creating a new one use the same
+/// function and cannot disagree.
 pub fn derive(
     mechanism: Mechanism,
     user: []const u8,
@@ -170,12 +168,11 @@ pub fn derive(
 }
 
 test "the derivation matches a credential a real mongod wrote" {
-    // The vector is not invented: mongod 8.3.7 was asked to
-    // `createUser({user: "u", pwd: "p", roles: ["root"]})` on `admin`, and these
-    // are the salt, iteration count and keys it stored for both mechanisms. A
-    // test against this code's own output would prove only that it is consistent
-    // with itself -- and the SHA-1 pre-hash is exactly the kind of mistake that
-    // is self-consistent and rejected by every server.
+    // The vector comes from mongod 8.3.7: after
+    // `createUser({user: "u", pwd: "p", roles: ["root"]})` on `admin`, these are
+    // the salt, iteration count and keys it stored for both mechanisms. A test
+    // against this code's own output would only show self-consistency, and a
+    // wrong SHA-1 pre-hash is self-consistent but rejected by every server.
     const b64 = std.base64.standard.Decoder;
 
     {
@@ -208,9 +205,9 @@ test "a wrong password derives different keys, and the mechanisms differ" {
     const right = try derive(.sha256, "u", "p", &salt, 15_000);
     const wrong = try derive(.sha256, "u", "q", &salt, 15_000);
     try std.testing.expect(!std.mem.eql(u8, right.stored(), wrong.stored()));
-    // A different *user* is a different credential under SHA-1, because the user
-    // name is inside the pre-hash -- and is not under SHA-256, where only the
-    // password is salted. That asymmetry is measured, not chosen.
+    // A different user gives a different credential under SHA-1, because the
+    // user name is inside the pre-hash. Under SHA-256 it does not, because only
+    // the password is salted. This asymmetry was measured against mongod.
     var s1: [16]u8 = undefined;
     try std.base64.standard.Decoder.decode(&s1, "xB4o7gBUVGOogC9pTbQIaA==");
     const a = try derive(.sha1, "u", "p", &s1, 10_000);

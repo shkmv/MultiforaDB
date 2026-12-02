@@ -5,13 +5,13 @@
 //
 // Run it against a ReleaseSafe build too (`zig build -Doptimize=safe -p DIR`):
 // there the published image is hardware read-only, so a store into it is a
-// crash rather than a silent corruption.
+// crash instead of a silent corruption.
 //
 // Part 1, the two-phase insert (`db.Engine.InsertBatch`): four writers load
 // batches above its megabyte threshold, with incompressible payloads so the log
-// fills and checkpoints publish *between* a batch's two phases, into
-// collections carrying a secondary index. Each cycle kills the server -- every
-// other cycle after quiescing and checking the live index first -- reopens, and
+// fills and checkpoints publish between a batch's two phases, into
+// collections carrying a secondary index. Each cycle kills the server (every
+// other cycle after quiescing and checking the live index first), reopens, and
 // requires every acknowledged document present, intact, contiguous and found by
 // both `_id` and the index.
 //

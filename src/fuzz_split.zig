@@ -1,11 +1,11 @@
-//! Randomised differential over Index with wildly varying key sizes.
+//! Randomised differential test of Index with widely varying key sizes.
 //!
-//! The tree's split logic is where record sizes and slot counts interact:
-//! a page can be full of bytes or full of slots, and the record that caused
-//! the split has to fit the half it lands in. Fixed-shape tests never mix
-//! those, so this hammers the same index with keys from 4 bytes to past the
-//! inline limit, interleaves removals (which leave dead bytes behind), and
-//! checks the whole tree against a model.
+//! Record sizes and slot counts interact in the tree's split logic: a page can
+//! be full of bytes or full of slots, and the record that caused the split must
+//! fit the half it lands in. Fixed-shape tests never mix those, so this fills
+//! one index with keys from 4 bytes to past the inline limit, interleaves
+//! removals (which leave dead bytes behind), and checks the whole tree against
+//! a model.
 //!
 //! Run: zig test src/fuzz_split.zig
 

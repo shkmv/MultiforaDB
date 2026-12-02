@@ -87,8 +87,8 @@ Broader verification:
       44/44 files, zero files errored, CSOT enabled.
   Both MULTIFORADB_BIN and MFDB_BIN named the isolated binary for upstream runs.
   Totals match the earlier recorded runs; no fresh mongod or failing-case-list
-  comparison is claimed. run.js exits zero when it ran, so the actual totals,
-  file counts and SPEC_RUNNER_OK were inspected rather than trusting exit zero.
+  comparison is claimed. run.js exits zero when it ran, so the totals, file
+  counts and SPEC_RUNNER_OK were inspected; the exit code alone proves nothing.
 
   Lifecycle e2e6.js initially failed 1 check (71/72): the sampled WAL peak equalled
   the final size (~3.0 MB), failing its compaction-size-drop assertion. A fresh-file

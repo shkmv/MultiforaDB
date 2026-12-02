@@ -269,7 +269,7 @@ pub const Journal = struct {
         errdefer gpa.free(boundaries);
         boundaries[0] = .{};
         const parent_path = std.Io.Dir.path.dirname(path) orelse ".";
-        // iterate=true gives a real directory fd, rather than Linux O_PATH (not fsyncable).
+        // iterate=true gives a real directory fd instead of Linux O_PATH (not fsyncable).
         var parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{ .iterate = true });
         defer parent.close(io);
         var created = false;

@@ -1,14 +1,13 @@
 // Record an update-operator corpus by asking a real mongod what the answer is.
 //
-// Eight operators PLAN §3 lists for M3 -- `$setOnInsert`, `$addToSet`, `$mul`,
-// `$min`, `$max`, `$pop`, `$pullAll`, `$currentDate` -- plus `$push`'s
-// `$slice`/`$position`/`$sort` modifiers. The pinned crud corpus contains
-// almost nothing about any of them, and a probe against both servers found
-// every one of the eight answering `bad update` here, and the three `$push`
-// modifiers *silently ignored*: `{$each: [3, 4], $slice: -3}` appended without
-// slicing and answered ok: 1. Same discipline as `tests/spec/positional/` and
-// `tests/spec/aggregate/`: inputs are authored in `sources/`, expectations are
-// measured here.
+// Eight operators PLAN §3 lists for M3 (`$setOnInsert`, `$addToSet`, `$mul`,
+// `$min`, `$max`, `$pop`, `$pullAll`, `$currentDate`), plus `$push`'s
+// `$slice`/`$position`/`$sort` modifiers. The pinned crud corpus covers almost
+// none of them. A probe against both servers found all eight answering
+// `bad update` here, and the three `$push` modifiers silently ignored:
+// `{$each: [3, 4], $slice: -3}` appended without slicing and answered ok: 1.
+// As in `tests/spec/positional/` and `tests/spec/aggregate/`, inputs are
+// authored in `sources/` and expectations are measured here.
 //
 //   node tests/spec/operators/record.js --mongod-port 27099
 //
@@ -44,11 +43,10 @@ const UPDATE_KEYS = ['matchedCount', 'modifiedCount', 'upsertedCount'];
 
 /// Values nobody can predict, replaced by an assertion about their type.
 ///
-/// Two kinds, and both are the corpus staying honest rather than the corpus
-/// looking away: a `$currentDate` field is whatever the clock said, and an
-/// upsert that inserts gets a generated ObjectId. Everything else about the
-/// document -- which fields exist, in what order, holding what -- is still
-/// compared exactly, so a case that lost a field still fails.
+/// Two kinds: a `$currentDate` field is whatever the clock said, and an upsert
+/// that inserts gets a generated ObjectId. Everything else about the document
+/// (which fields exist, in what order, holding what) is still compared
+/// exactly, so a case that lost a field still fails.
 ///
 /// The ObjectId rule is automatic because it is unambiguous: no source file
 /// authors one. A date is not: `volatile` names those per case, so a corpus
@@ -129,7 +127,7 @@ async function record(client, name, src) {
         await coll.drop().catch(() => {});
         if (documents.length) await coll.insertMany(structuredClone(documents));
 
-        // A case that brings its own documents reseeds through *operations*:
+        // A case that brings its own documents reseeds through operations:
         // the unified format's `initialData` is per file, and the runner seeds
         // it once per test.
         const setup = [];
@@ -151,9 +149,9 @@ async function record(client, name, src) {
         try {
             op.expectResult = maskGenerated(await invoke(coll, c.operation, structuredClone(c.arguments)));
         } catch (e) {
-            // The code, not the message: message text is mongod's to change
-            // between releases, and several of these embed a rendering of the
-            // offending BSON that no formatter here produces.
+            // The code, not the message: mongod may change message text between
+            // releases, and several of these include a rendering of the offending
+            // BSON that no formatter here produces.
             delete op.expectResult;
             op.expectError = { isError: true, errorCode: e.code };
         }
@@ -206,12 +204,12 @@ async function invoke(coll, name, args) {
             // `{value}`. run.js tolerates both the same way.
             return r && typeof r === 'object' && 'value' in r && 'ok' in r ? r.value : r;
         }
-        // The read side. A filter's refusals belong to the shared query path
-        // rather than to one command, so a case about one has to be able to
-        // ask several -- which is why these are here and the file is not only
-        // about update operators any more.
-        // The batch shapes. `ordered` lives in `rest`, which is the whole point
-        // of these: an ordered batch stops at its first failure.
+        // The read side. A filter's refusals belong to the shared query path,
+        // not to one command, so a case about one must be able to ask several.
+        // That is why these are here and the file is no longer only about
+        // update operators.
+        // The batch shapes. `ordered` lives in `rest`; these test that an
+        // ordered batch stops at its first failure.
         case 'insertMany':
             return pick(await coll.insertMany(documents, rest), ['insertedCount']);
         case 'bulkWrite':

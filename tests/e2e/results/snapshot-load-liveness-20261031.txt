@@ -3,8 +3,8 @@ Date: 2026-10-31; HEAD acc382b; snapshot work remains uncommitted
 
 Scope:
   P4 replication is implemented, including Raft, prepared follower application,
-  authenticated peers, failover, rollback and resync. Claude co-author trailers
-  are present on cd311ec (members) and 7102b8e (prepared application).
+  authenticated peers, failover, rollback and resync.
+  It is in cd311ec (members) and 7102b8e (prepared application).
   Existing current-source cluster gate is 81/81. This investigation concerns
   operational acceptance of the snapshot work; it does not reopen P4's scope.
 

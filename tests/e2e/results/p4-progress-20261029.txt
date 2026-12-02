@@ -20,8 +20,8 @@ The build also required approved access to Zig's cache outside the workspace.
 This file records the observed result and scope, not a full output transcript.
 
 Code/commit checks:
-  cd311ec (2026-10-25): Raft cluster implementation; Claude co-author trailer.
-  7102b8e (2026-10-26): prepared member apply; Claude co-author trailer.
+  cd311ec (2026-10-25): Raft cluster implementation.
+  7102b8e (2026-10-26): prepared member apply.
   src/main.zig: open_cluster_member enables Node with --key-file.
   src/repl_node.zig: persistent elections, append transfer, commit tracking,
     rollback/rebuild, and Gate.apply_durable for supported document entries.

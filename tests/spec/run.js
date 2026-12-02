@@ -2,11 +2,9 @@
 // MongoDB unified-test-format runner, pointed at MultiforaDB.
 //
 // PLAN D2 makes the official spec suites the gate for command semantics, and
-// PLAN D7.6 asks for the harness to exist at M0 with a red baseline -- so this
-// is deliberately a *measuring* tool, not a passing one. What it must never do
-// is report a pass it did not earn: a compatibility scorecard that flatters
-// the engine is worse than no scorecard. Everything unimplemented is reported
-// as SKIP with a reason, never as PASS.
+// PLAN D7.6 asks for the harness to exist at M0 with a red baseline. This is a
+// measuring tool: it must never report a pass the engine did not earn.
+// Everything unimplemented is reported as SKIP with a reason, never as PASS.
 //
 //   bash tests/spec/fetch.sh                 # pinned suites
 //   node tests/spec/run.js                   # spawns its own server
@@ -15,9 +13,8 @@
 //   node tests/spec/run.js --scorecard       # rewrite tests/spec/scorecard.txt
 //
 // Matching follows the pseudo-code in the spec's "Evaluating Matches"
-// section verbatim, including the two rules that are easy to get wrong and
-// that decide whether a result is a real pass: extra keys are tolerated only
-// in a *root* document, and numeric types compare flexibly.
+// section verbatim, including two rules that are easy to get wrong: extra keys
+// are tolerated only in a root document, and numeric types compare flexibly.
 
 const fs = require('fs');
 const path = require('path');
@@ -30,9 +27,8 @@ const { EJSON, Long, Int32, Double, Decimal128, ObjectId, Binary, Timestamp } = 
 const SCORECARD = path.join(__dirname, 'scorecard.txt');
 const REPO = path.join(__dirname, '..', '..');
 
-// The runner implements the schema features that CRUD tests actually use, up
-// to this version. A file declaring more than this is skipped whole rather
-// than half-run.
+// The runner implements the schema features that CRUD tests use, up to this
+// version. A file declaring a later version is skipped whole, not half-run.
 const MAX_SCHEMA = [1, 24];
 
 const argv = process.argv.slice(2);
@@ -43,14 +39,12 @@ function opt(name, dflt) {
     return v === undefined || v.startsWith('--') ? true : v;
 }
 const VERBOSE = !!opt('verbose', false);
-// The corpus. Defaults to the pinned crud suite; `--suite-dir` points the same
-// runner at another one, which is how `tests/spec/aggregate/`,
+// The corpus. Defaults to the pinned crud suite. `--suite-dir` points the same
+// runner at another one; that is how `tests/spec/aggregate/`,
 // `tests/spec/positional/`, `tests/spec/operators/` and `tests/spec/indexes/`
-// are run -- each exists because the pinned suite has a hole where a whole
-// feature should be. Sharing
-// the runner rather than writing a second one is the point: the entity model,
-// the matchers, the skip accounting and `expectEvents` all come for free, and a
-// second runner would drift from this one exactly where it mattered.
+// are run. Each covers a feature the pinned suite lacks. One shared runner
+// keeps the entity model, matchers, skip accounting and `expectEvents` in one
+// place; a second runner would drift from this one.
 const CUSTOM_SUITE = opt('suite-dir', null);
 const SUITE_DIR = CUSTOM_SUITE
     ? path.resolve(CUSTOM_SUITE)
@@ -58,9 +52,8 @@ const SUITE_DIR = CUSTOM_SUITE
 const ONLY_FILE = opt('file', null);
 const WRITE_SCORECARD = !!opt('scorecard', false);
 // `scorecard.txt` is the crud corpus's number and the milestones are compared
-// against it. Writing it from a run over some other corpus would silently
-// replace that record with an unrelated one, so the combination is refused
-// rather than made to mean something.
+// against it. Writing it from a run over another corpus would silently replace
+// that record, so the combination is refused.
 if (WRITE_SCORECARD && CUSTOM_SUITE) {
     console.error('--scorecard writes the crud corpus\'s record; it cannot be combined with --suite-dir');
     process.exit(2);
@@ -68,16 +61,15 @@ if (WRITE_SCORECARD && CUSTOM_SUITE) {
 const EXTERNAL_URL = opt('url', null);
 // `--topology replicaset` stands up a three-member MultiforaDB replica set
 // (tests/e2e/cluster-lib.js, `--enable-test-commands` for the fail points) and
-// runs the suite against it through a replica-set URL -- P4's gate for the
-// upstream suites that need a real topology.
+// runs the suite against it through a replica-set URL. This is P4's gate for
+// the upstream suites that need a real topology.
 const TOPOLOGY = opt('topology', 'single');
-// Client-side operation timeouts (CSOT) on every client entity, which is the
-// runner's default (see OP_TIMEOUT_MS). `--no-csot` replaces them with socket
-// timeouts, for the retryable-writes suite: under CSOT a driver retries until
-// the budget runs out instead of once, and those cases count retries. The
-// transactions suite keeps CSOT, because without it the driver adds a
-// `wtimeout` to every commit that names a write concern and the cases assert
-// the commit's exact write concern.
+// By default every client entity gets client-side operation timeouts (CSOT,
+// see OP_TIMEOUT_MS). `--no-csot` replaces them with socket timeouts, for the
+// retryable-writes suite: under CSOT a driver retries until the budget runs
+// out instead of once, and those cases count retries. The transactions suite
+// keeps CSOT: without it the driver adds a `wtimeout` to every commit that
+// names a write concern, and the cases assert the commit's exact write concern.
 const CSOT = !opt('no-csot', false);
 const PORT = parseInt(opt('port', '27222'), 10);
 const BIN = process.env.MFDB_BIN || path.join(REPO, 'zig-out', 'bin', 'multiforadb');
@@ -85,48 +77,42 @@ const DB_PATH = process.env.MFDB_SPEC_DB || path.join(REPO, '.zig-cache', 'spec.
 
 // ---------------------------------------------------------------------------
 // Server lifecycle (mirrors tests/e2e/e2e6.js: poll with a real ping, and
-// treat an exited child as a hard failure so we cannot silently measure a
-// stale server on the same port).
+// treat an exited child as a hard failure, so a stale server on the same port
+// is never measured by mistake).
 // ---------------------------------------------------------------------------
 
 let server = null;
 let serverDead = false;
 let serverExit = null;
 let serverOut = [];
-// Persisted, not just buffered in memory: when the server dies mid-run its
-// panic is the only thing that explains the hundreds of ECONNREFUSED failures
-// that follow, and an in-memory buffer is lost if the runner itself is killed.
+// Written to disk, not only buffered: when the server dies mid-run, its panic
+// explains the hundreds of ECONNREFUSED failures that follow, and an in-memory
+// buffer is lost if the runner itself is killed.
 const SERVER_LOG = path.join(REPO, '.zig-cache', 'spec-server.out');
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// A single case must not be able to stall the baseline run. A timeout is
-// reported as a FAIL, not a SKIP: "the engine never answered" is a result, and
-// hiding it in the skip column would overstate compatibility.
+// A single case must not stall the baseline run. A timeout is reported as a
+// FAIL, not a SKIP: counting it as a skip would overstate compatibility.
 //
 // Per-operation, enforced by the driver (CSOT `timeoutMS`) so the promise
-// settles instead of being abandoned. The budget exists because some commands
-// produce no reply at all rather than an error, and a driver would otherwise
-// wait indefinitely.
+// settles instead of being abandoned. Some commands produce no reply at all,
+// and a driver would otherwise wait indefinitely.
 //
-// 10 s, not the 3 s that seems ample for an in-process engine on loopback
-// where a clean suite file runs in well under a second. A tight budget makes
-// the scorecard a function of machine load rather than of the engine: with a
-// concurrent `zig build test` (which compiles and runs multi-threaded tests),
-// a 3 s budget turned 166 perfectly good cases into timeout FAILs, and the
-// same files passed alone. A generous budget costs wall-clock only on cases
-// that genuinely hang, which are few. Don't tighten it to speed up a run.
+// 10 s, not 3 s. A clean suite file runs in well under a second, but with a
+// concurrent `zig build test` (which compiles and runs multi-threaded tests) a
+// 3 s budget turned 166 passing cases into timeout FAILs that passed alone.
+// A generous budget costs wall-clock only on cases that hang, which are few.
+// Don't tighten it to speed up a run.
 const OP_TIMEOUT_MS = parseInt(opt('op-timeout-ms', '10000'), 10);
 // Backstop only, for a hang the driver's own timeout cannot see. It should
-// essentially never fire -- when it does, the case is abandoned, and abandoned
-// work is what corrupted two earlier baselines, so it is deliberately far
-// above OP_TIMEOUT_MS rather than close to it.
+// almost never fire: when it does, the case is abandoned, and abandoned work
+// corrupted two earlier baselines. So it is set far above OP_TIMEOUT_MS.
 const CASE_TIMEOUT_MS = parseInt(opt('case-timeout-ms', '60000'), 10);
 
-// Live handle census. Two baselines were wrecked by the runner accumulating
-// something across a single process's 175 files, and a count taken only at the
-// end could not say *when* it started. Printed per file so the transition is
-// visible in the log.
+// Live handle census. Two baselines were ruined by the runner accumulating
+// something across one process's 175 files, and a count taken only at the end
+// could not show when it started. Printed per file so the log shows it.
 function resourceTag() {
     if (!process.getActiveResourcesInfo) return '';
     const counts = {};
@@ -138,9 +124,9 @@ function resourceTag() {
     return interesting ? `   [${interesting}]` : '';
 }
 
-// Server round-trip time, so "the engine is getting slower as the run goes on"
-// is a number in the log rather than a guess. Also counts databases, since
-// state accumulating on the server is the obvious candidate.
+// Server round-trip time, so a slowdown over the run shows up as a number in
+// the log. Also counts databases, since state accumulating on the server is
+// the likely cause of one.
 async function pingTag() {
     try {
         const t0 = process.hrtime.bigint();
@@ -218,7 +204,7 @@ process.on('exit', stopServer);
 process.on('SIGINT', () => { stopServer(); process.exit(130); });
 
 // ---------------------------------------------------------------------------
-// Matching -- the spec's Evaluating Matches algorithm.
+// Matching: the spec's Evaluating Matches algorithm.
 // ---------------------------------------------------------------------------
 
 class MatchError extends Error {}
@@ -270,10 +256,8 @@ function matchesType(actual, alias) {
 
 function scalarEqual(expected, actual) {
     const en = numeric(expected), an = numeric(actual);
-    // NaN is the one number that is not equal to itself, so `===` reported a
-    // recorded NaN as differing from the identical NaN it was compared with --
-    // "expected NaN, got NaN". `{$ceil: NaN}` is a legitimate case and the
-    // runner, not the server, was wrong about it.
+    // NaN is not equal to itself, so `===` reported "expected NaN, got NaN".
+    // `{$ceil: NaN}` is a legitimate case; the runner was wrong, not the server.
     if (en !== null && an !== null) return (Number.isNaN(en) && Number.isNaN(an)) || en === an;
     if (expected === null) return actual === null;
     if (expected instanceof Date) return actual instanceof Date && +expected === +actual;
@@ -286,8 +270,8 @@ function scalarEqual(expected, actual) {
     return expected === actual;
 }
 
-// `root` implements the one rule that separates a real pass from a lenient
-// one: only a root document may carry keys the expectation does not mention.
+// `root` implements the rule that only a root document may carry keys the
+// expectation does not mention.
 function match(expected, actual, entities, pathStr = '', root = true) {
     const sk = specialKey(expected);
     if (sk) return special(sk, expected[sk], actual, entities, pathStr, true, root);
@@ -351,11 +335,10 @@ function special(op, arg, actual, entities, pathStr, present, root) {
             match(entities.map[arg], actual, entities, pathStr, root);
             return false;
         }
-        // `$$sessionLsid: "session0"` asserts that a command carried *that*
-        // session's id. The driver keeps it on the session object, so this is a
-        // comparison rather than anything the server has to provide -- and five
-        // cases in `abort.json` alone were skipping on it, which is how a
-        // harness gap hides behind a server one.
+        // `$$sessionLsid: "session0"` asserts that a command carried that
+        // session's id. The driver keeps it on the session object, so this is
+        // a runner-side comparison. Five cases in `abort.json` alone were
+        // skipping on it before it was implemented.
         case '$$sessionLsid': {
             const sess = entities.map[arg];
             if (sess === undefined) fail(pathStr, `session entity ${arg} not found`);
@@ -383,21 +366,20 @@ class Unsupported extends Error {}
 // Operations
 // ---------------------------------------------------------------------------
 
-// Argument keys the spec passes positionally rather than as driver options.
+// Argument keys the spec passes positionally instead of as driver options.
 const POSITIONAL = new Set(['filter', 'document', 'documents', 'update', 'replacement', 'pipeline', 'fieldName', 'models', 'requests', 'keys', 'name', 'indexes', 'command', 'entity', 'to']);
 
 // Driver options the driver only honours as a JavaScript number. The suites are
 // parsed with `EJSON.parse(text, {relaxed: false})` so that `$numberLong` and
-// friends keep their exact BSON type in *data* -- but that also turns a plain
-// JSON `2` in an *option* into a BSON Int32 object, and the driver gates every
-// one of these on `typeof options.skip === 'number'`
-// (node_modules/mongodb/lib/operations/find.js:68-95). A BSON wrapper therefore
-// failed the check and the option was dropped on the floor: `skip`, `limit` and
-// `batchSize` never reached the wire at all, and three find.json cases failed
-// with the *unclipped* match count while the engine was applying both correctly.
-// Read as an engine bug for a whole milestone. Coerce by name, not by shape:
-// unwrapping every numeric-looking value would rewrite the wire type of the
-// `comment` and `hint` values that other suites assert on.
+// similar keep their exact BSON type in data. That also turns a plain JSON `2`
+// in an option into a BSON Int32 object, and the driver gates each of these on
+// `typeof options.skip === 'number'`
+// (node_modules/mongodb/lib/operations/find.js:68-95). The driver silently
+// dropped the option: `skip`, `limit` and `batchSize` never reached the wire,
+// and three find.json cases failed with the unclipped match count. This was
+// misread as an engine bug for a whole milestone. Coerce by name, not by
+// shape: unwrapping every numeric-looking value would change the wire type of
+// the `comment` and `hint` values that other suites assert on.
 const NUMERIC_OPTIONS = new Set([
     'skip',
     'limit',
@@ -417,14 +399,12 @@ function options(args, drop = []) {
     const o = {};
     for (const [k, v] of Object.entries(args || {})) {
         if (POSITIONAL.has(k) || drop.includes(k)) continue;
-        // **`returnDocument` is `"Before"`/`"After"` in the corpus and
-        // `'before'`/`'after'` in the driver**, and the mismatch is silent: the
-        // driver compares against `'after'`, finds `"After"` is not it, and
-        // returns the document as it was -- which for an upsert that just
-        // created it is `null`. So `findOneAndUpdate` and `findOneAndReplace`
-        // failed with "expected a document, got null", and they failed the same
-        // way **against a real mongod**, which is what says the fault is here
-        // and not in the engine.
+        // `returnDocument` is `"Before"`/`"After"` in the corpus and
+        // `'before'`/`'after'` in the driver, and the mismatch is silent: the
+        // driver does not match `"After"` and returns the document as it was,
+        // which for an upsert that just created it is `null`. So
+        // `findOneAndUpdate` and `findOneAndReplace` failed with "expected a
+        // document, got null", the same way against a real mongod.
         o[k] = k === 'returnDocument' && typeof v === 'string'
             ? v.toLowerCase()
             : (NUMERIC_OPTIONS.has(k) ? numeric_option(v) : v);
@@ -471,20 +451,18 @@ async function runOperation(op, entities) {
         case 'runCommand': return await target.command(args.command, options(args, ['commandName']));
 
         // -- change streams -------------------------------------------------
-        // `createChangeStream` makes an *entity*, not a result: the case then
+        // `createChangeStream` makes an entity, not a result: the case then
         // sends writes and asks the stream for them, so the returned handle is
         // saved by `saveResultAsEntity` like a session is. The driver's
         // `watch()` on a client, a database or a collection is the same call
-        // with a wider scope, which is why one line covers all three.
+        // with a wider scope, so one line covers all three.
         //
-        // Registered for closing the moment it exists, because an open change
-        // stream is a cursor on the server *and* a poll loop in the driver: a
-        // case that fails midway would otherwise leave both running, and the
-        // suite would hang rather than fail.
-        // `rename` names only the target *collection*: the database is the one
-        // the entity is already in. The command itself takes two fully qualified
-        // namespaces and runs on `admin`, which is the conversion this does --
-        // the driver has no helper for it.
+        // Registered for closing as soon as it exists. An open change stream is
+        // a cursor on the server and a poll loop in the driver; a case that
+        // fails midway would otherwise leave both running and hang the suite.
+        // `rename` names only the target collection; the database is the
+        // entity's own. The command takes two fully qualified namespaces and
+        // runs on `admin`, and the driver has no helper for that conversion.
         case 'rename': {
             const from = `${target.dbName}.${target.collectionName}`;
             const to = `${target.dbName}.${args.to}`;
@@ -497,28 +475,26 @@ async function runOperation(op, entities) {
         case 'createChangeStream': {
             const stream = target.watch(args.pipeline || [], options(args, ['pipeline']));
             entities.streams.push(stream);
-            // **Establishing it here is the operation, not an optimisation.**
-            // The driver's `watch()` is lazy: the `aggregate` is not sent until
-            // the first read, and a stream that has not been established has no
-            // start point -- so every write a case makes between creating the
-            // stream and iterating it happens *before* the stream begins, and
-            // the iteration then waits forever for an event that is already in
-            // the past. Measured against a real mongod: without this line
-            // `next()` never returns, and with it the same event arrives in 2ms.
+            // The stream must be established here; this is required, not an
+            // optimisation. The driver's `watch()` is lazy: the `aggregate` is
+            // not sent until the first read, and an unestablished stream has no
+            // start point. Every write the case makes before iterating would
+            // then precede the stream, and the iteration would wait forever.
+            // Measured against a real mongod: without this line `next()` never
+            // returns; with it the same event arrives in 2ms.
             //
-            // `tryNext` rather than `next` because it must not block: the
-            // stream is created before the writes it is meant to observe, so at
-            // this moment there is legitimately nothing to read.
+            // `tryNext` instead of `next` because it must not block: the
+            // stream is created before the writes it observes, so there is
+            // nothing to read yet.
             //
-            // Establishing costs an `aggregate` **and** a `getMore`: the
+            // Establishing sends an `aggregate` and a `getMore`: the
             // aggregate's first batch is empty, so the driver asks once more.
-            // The aggregate is the case's -- the spec's model is that creating a
-            // change stream sends exactly that, and three cases assert its
-            // `comment` -- while the getMore is the runner's, an artifact of
-            // having no public way to send the aggregate alone. So the getMores
-            // this call produced are removed from the observed buffers and the
-            // aggregate is left in place. Without that, those same three cases
-            // fail on a command no client asked for.
+            // The aggregate belongs to the case (creating a change stream sends
+            // it, and three cases assert its `comment`). The getMore is a
+            // runner artifact, since there is no public way to send the
+            // aggregate alone. So the getMores this call produced are removed
+            // from the observed buffers and the aggregate stays. Without that,
+            // those three cases fail on a command no client asked for.
             const buffers = [...entities.events.values()];
             const before = buffers.map((b) => b.length);
             await stream.tryNext();
@@ -530,9 +506,8 @@ async function runOperation(op, entities) {
             return stream;
         }
         // The spec's iteration primitive: block until an event arrives or the
-        // stream errors. It is the one operation here that *must* be allowed to
-        // wait -- a change stream that answers immediately is a change stream
-        // that missed the event.
+        // stream errors. It is the only operation here that must be allowed to
+        // wait.
         case 'iterateUntilDocumentOrError': return await target.next();
         case 'iterateOnce': return await target.tryNext();
         case 'close': return await target.close();
@@ -551,9 +526,9 @@ async function runOperation(op, entities) {
         case 'findOneAndDelete': return unwrapFam(await target.findOneAndDelete(args.filter, options(args)));
 
         // -- collection / index management ----------------------------------
-        // `name` is positional for `dropIndex` and an *option* for this one,
-        // so it is put back after `options` strips it -- without that, a
-        // corpus asking for a named index silently gets a derived name.
+        // `name` is positional for `dropIndex` and an option for this one, so
+        // it is put back after `options` strips it. Without that, a corpus
+        // asking for a named index silently gets a derived name.
         case 'createIndex': return await target.createIndex(args.keys, {
             ...options(args),
             ...(args.name !== undefined ? { name: args.name } : {}),
@@ -569,9 +544,9 @@ async function runOperation(op, entities) {
 }
 
 // The test runner's own operations (unified-test-format.md, "Special Test
-// Operations"). Fail points are configured through the named client -- on a
-// replica set that reaches the primary -- and every one configured is turned
-// off when the case ends, pass or fail.
+// Operations"). Fail points are configured through the named client (on a
+// replica set that reaches the primary), and each one is turned off when the
+// case ends, pass or fail.
 const TXN_STATES = {
     NO_TRANSACTION: 'none',
     STARTING_TRANSACTION: 'starting',
@@ -671,11 +646,10 @@ function unmetRequirement(reqs, server) {
         const why = [];
         if (r.minServerVersion && cmpVersion(server.version, r.minServerVersion) < 0) why.push(`needs server >= ${r.minServerVersion}`);
         if (r.maxServerVersion && cmpVersion(server.version, r.maxServerVersion) > 0) why.push(`needs server <= ${r.maxServerVersion}`);
-        // The topology this server actually presents, not a constant. It was
-        // `single` from the beginning and stayed `single` through M4.5's
-        // advertisement, which is why every transaction file went on skipping
-        // for a reason that had stopped being true -- the M4 review noticed the
-        // hardcoding and the advertisement is what invalidated it.
+        // The topology this server presents, not a constant. It was hardcoded
+        // to `single` until after M4.5's replica-set advertisement, so every
+        // transaction file kept skipping for a reason that was no longer true.
+        // The M4 review noticed the hardcoding.
         if (r.topologies && !r.topologies.some((t) => server.topologies.includes(t))) {
             why.push(`needs topology ${r.topologies.join('/')}`);
         }
@@ -696,16 +670,15 @@ function unmetRequirement(reqs, server) {
 // One client for the whole run, used for seeding and outcome checks.
 //
 // It used to be one client per seed and per outcome check. That, plus per-test
-// entity clients that leaked whenever a case timed out before buildEntities
-// returned, meant hundreds of live MongoClients accumulated -- each with its
-// own pool and heartbeat timer. Node's event loop starved, the per-case timer
-// then fired before operations could complete, and every case from that point
-// on "failed" with a timeout. A ping from a separate process still answered,
-// which made it look convincingly like a server-side wedge. It was the runner.
+// entity clients that leaked when a case timed out before buildEntities
+// returned, accumulated hundreds of live MongoClients, each with its own pool
+// and heartbeat timer. Node's event loop starved, the per-case timer fired
+// before operations could complete, and every later case failed with a
+// timeout. A ping from a separate process still answered, so it looked like a
+// server-side hang. The runner was the cause.
 //
-// The lesson worth keeping: a harness whose own failures look like engine
-// failures will silently invent a compatibility gap. Hence also the assertion
-// below that clients never accumulate.
+// Harness failures that look like engine failures produce false compatibility
+// gaps. Hence the assertion below that clients never accumulate.
 let harness = null;
 
 async function seedInitialData(initialData) {
@@ -727,9 +700,9 @@ async function seedInitialData(initialData) {
 
 // The three event types a `client` entity can ask to observe that this runner
 // can produce, mapped to the driver's own event names. `cmap` and `sdam` types
-// are simply not collected; a test that goes on to *assert* them is reported
-// unsupported at that point rather than here, so declaring an observation this
-// runner ignores costs a case nothing.
+// are not collected. A test that asserts them is reported unsupported at that
+// point, not here, so declaring an observation this runner ignores costs a
+// case nothing.
 const COMMAND_EVENTS = {
     commandStartedEvent: 'commandStarted',
     commandSucceededEvent: 'commandSucceeded',
@@ -738,10 +711,9 @@ const COMMAND_EVENTS = {
 
 // Sensitive commands, per the command-logging-and-monitoring spec's Security
 // section. Events for these are dropped unless the entity sets
-// `observeSensitiveCommands` (unified-test-format.md:3070-3075). None of them
-// can be issued by this engine yet -- there is no auth and no user management
-// before M7 -- so this is here to keep the rule where the rule belongs rather
-// than to filter anything today.
+// `observeSensitiveCommands` (unified-test-format.md:3070-3075). This engine
+// could issue none of them before M7 (no auth and no user management); the rule
+// was implemented here so it is in place, not because it filtered anything.
 const SENSITIVE_COMMANDS = new Set([
     'authenticate', 'saslstart', 'saslcontinue', 'getnonce', 'createuser',
     'updateuser', 'copydbgetnonce', 'copydbsaslstart', 'copydb',
@@ -751,9 +723,9 @@ function isSensitive(ev) {
     const name = String(ev.commandName || '').toLowerCase();
     if (SENSITIVE_COMMANDS.has(name)) return true;
     // `hello` and legacy hello are sensitive only when they carry
-    // `speculativeAuthenticate`, which the driver does not report either way --
-    // it redacts both the command and the reply to an empty document, and the
-    // spec says to infer sensitivity from exactly that.
+    // `speculativeAuthenticate`, which the driver does not report. It redacts
+    // both the command and the reply to an empty document, and the spec says to
+    // infer sensitivity from that.
     if (name === 'hello' || name === 'ismaster') {
         const body = ev.command || ev.reply;
         return !!body && Object.keys(body).length === 0;
@@ -761,10 +733,9 @@ function isSensitive(ev) {
     return false;
 }
 
-// Listeners are disabled rather than removed, and disabled before the outcome
-// check rather than after it (unified-test-format.md:3081): the teardown that
-// follows a case issues commands of its own, and a buffer that kept growing
-// through it would make the assertion a function of the harness.
+// Listeners are disabled, not removed, and disabled before the outcome check
+// (unified-test-format.md:3081): the teardown after a case issues commands of
+// its own, and a buffer that kept growing through it would record them.
 function disableEvents(events) {
     if (process.env.MFDB_DUMP_EVENTS) {
         for (const [id, buf] of events) console.log(`      events ${id}: ${buf.map((e) => `${e.kind}:${e.ev.commandName}`).join(', ')}`);
@@ -773,16 +744,16 @@ function disableEvents(events) {
 }
 
 // `collectionOrDatabaseOptions` (unified-test-format.md, entity definitions).
-// Anything outside this set is refused rather than silently ignored -- that is
-// the whole lesson of the bug this function exists to fix.
+// Anything outside this set is refused, not silently ignored; silently ignored
+// options are the bug this function was written to fix.
 const ENTITY_OPTIONS = new Set(['readConcern', 'readPreference', 'writeConcern']);
 
 // These documents are parsed with `relaxed: false` like everything else in the
-// file, so a plain JSON `0` arrives as a BSON Int32 -- and the driver gates
-// `writeConcern.w` on `typeof w === 'number'`, which is exactly the trap
-// NUMERIC_OPTIONS documents for operation options. Unwrapping wholesale is safe
-// here in a way it is not there: these are settings the driver consumes, not
-// values any assertion ever compares.
+// file, so a plain JSON `0` arrives as a BSON Int32, and the driver gates
+// `writeConcern.w` on `typeof w === 'number'`. This is the trap
+// NUMERIC_OPTIONS describes for operation options. Unwrapping everything is
+// safe here, unlike there: these are settings the driver consumes, not values
+// an assertion compares.
 function plainOptions(spec, what) {
     for (const k of Object.keys(spec || {})) {
         if (!ENTITY_OPTIONS.has(k)) throw new Unsupported(`${what} ${k}`);
@@ -799,9 +770,9 @@ function plainOptions(spec, what) {
 }
 
 // `clients` is supplied by the caller so that entities created before a
-// failure are still closed: returning them only on success is what leaked.
-// `events` is supplied for the same reason -- a case that dies partway still
-// has to be able to turn its listeners off.
+// failure are still closed; returning them only on success leaked them.
+// `events` is supplied for the same reason: a case that dies partway still
+// has to turn its listeners off.
 async function buildEntities(url, createEntities, clients, events, sessions) {
     const map = {};
     for (const spec of createEntities || []) {
@@ -810,12 +781,10 @@ async function buildEntities(url, createEntities, clients, events, sessions) {
             case 'client': {
                 if (def.useMultipleMongoses === true) { /* single topology: harmless */ }
                 // `timeoutMS` (CSOT) makes each operation reject on its own
-                // rather than being abandoned by an outer race. That matters
-                // more than it looks: an abandoned operation keeps running,
-                // keeps its client alive, and -- since it may still be inside
-                // buildEntities -- can create further clients *after* cleanup
-                // has already run. That is what leaked, and what turned into
-                // 190 phantom timeout FAILs.
+                // instead of being abandoned by an outer race. An abandoned
+                // operation keeps running and keeps its client alive, and if it
+                // is still inside buildEntities it can create more clients
+                // after cleanup ran. That leak caused 190 false timeout FAILs.
                 const observed = (def.observeEvents || []).filter((e) => e in COMMAND_EVENTS);
                 // See CSOT: the per-operation budget, or (`--no-csot`) a
                 // per-socket-read one with the per-case backstop above it.
@@ -869,10 +838,9 @@ async function buildEntities(url, createEntities, clients, events, sessions) {
             case 'session': {
                 // `session` is the only entity that is not a handle onto the
                 // server: it is client-side state the driver attaches to every
-                // command it is passed to. Which is why it went unimplemented
-                // for four milestones and why 174 of the transaction suite's
-                // 258 cases were skipping on it -- nothing about it needs the
-                // engine, it needs the runner to thread an argument.
+                // command it is passed to. It went unimplemented for four
+                // milestones, and 174 of the transaction suite's 258 cases
+                // skipped on it. It needs only the runner to pass an argument.
                 const sess = map[def.client].startSession(
                     plainOptions(def.sessionOptions, 'sessionOptions'),
                 );
@@ -888,33 +856,31 @@ async function buildEntities(url, createEntities, clients, events, sessions) {
     return { map, clients, events, sessions };
 }
 
-// Two rules decide how much of the corpus this assertion can reach, and both
-// come from the spec rather than from taste:
+// Two rules from the spec decide how much of the corpus this assertion can
+// reach:
 //
 //   - `command` and `reply` are matched as *root* documents
 //     (unified-test-format.md:1020-1022 and :1037-1039). The driver puts
 //     `lsid`, `$db` and `$readPreference` on nearly everything it sends;
 //     matched as nested documents, almost every case in the corpus would fail
-//     on keys its expectation was never written to mention.
+//     on keys its expectation does not mention.
 //   - the event list is exact in number and order, not a prefix
 //     (unified-test-format.md:3088-3091). 23 cases here expect an empty list,
-//     and a prefix rule would pass every one of them without looking.
+//     and a prefix rule would pass all of them trivially.
 function verifyEvents(expectEvents, entities) {
     if (!expectEvents) return;
     for (const spec of expectEvents) {
         const type = spec.eventType || 'command';
         if (type !== 'command') throw new Unsupported(`${type} events`);
-        // `ignoreExtraEvents` makes the expectation a *prefix* of what was
-        // observed rather than the whole of it. Implemented rather than skipped
-        // because a change stream's client emits commands the case does not
-        // care about -- the `killCursors` a closed stream sends, for one -- and
-        // seven cases were skipping on it against mongod as well as here.
+        // `ignoreExtraEvents` makes the expectation a prefix of what was
+        // observed. A change stream's client emits commands the case does not
+        // care about (for example the `killCursors` a closed stream sends), and
+        // seven cases skipped on it against mongod as well as here.
         const prefixOnly = spec.ignoreExtraEvents === true;
         const buf = entities.events.get(spec.client);
-        // Not treated as an empty list: a client that never subscribed and a
-        // client that saw nothing are the same thing to a comparison and very
-        // different things to a runner, and the second one is a runner bug
-        // that would quietly pass the 23 empty-list cases.
+        // Not treated as an empty list. A client that never subscribed is a
+        // runner bug, and treating it as "saw nothing" would quietly pass the
+        // 23 empty-list cases.
         if (!buf) fail(`events ${spec.client}`, 'the client entity is not observing command events');
         const expected = spec.events || [];
         if (prefixOnly ? expected.length > buf.length : expected.length !== buf.length) {
@@ -928,11 +894,10 @@ function verifyEvents(expectEvents, entities) {
 // A monitored event hands over the command as the driver holds it in memory,
 // which is not always the shape it puts on the wire: a sort is a JS `Map`
 // (driver lib/sort.js). `Object.keys` on a Map is empty, so the matcher
-// reported every key of an expected sort as missing from a command that in
-// fact carried it. EJSON serializes a Map exactly like a document, which is
-// why a dump of the event looks perfectly correct and this had to be measured
-// rather than read. Converted only for the comparison, and at every depth,
-// since a sort also appears inside `updates[i]`.
+// reported every key of an expected sort as missing from a command that
+// carried it. EJSON serializes a Map like a document, so a dump of the event
+// looks correct. Converted only for the comparison, and at every depth, since
+// a sort also appears inside `updates[i]`.
 function wireShape(v) {
     if (v instanceof Map) {
         const out = {};
@@ -954,16 +919,14 @@ function matchEvent(expected, actual, entities, pathStr) {
     for (const [k, v] of Object.entries(body || {})) {
         switch (k) {
             case 'command':
-                // The one assertion this runner cannot make, and the only
-                // escape hatch in it. Every client entity carries CSOT
-                // `timeoutMS` (see OP_TIMEOUT_MS), and CSOT overwrites
-                // `maxTimeMS` on every command with what is left of that
-                // budget -- so the value on the wire is the harness's, not the
-                // test's. Dropping `timeoutMS` is not the alternative: it is
-                // what replaced the outer race that produced ~190 phantom
-                // timeout FAILs, and it would cost far more than one case.
-                // Refused unconditionally rather than only when the values
-                // differ, so this can never turn into a pass by coincidence.
+                // The one assertion this runner cannot make. Every client
+                // entity carries CSOT `timeoutMS` (see OP_TIMEOUT_MS), and CSOT
+                // overwrites `maxTimeMS` on every command with what is left of
+                // that budget, so the value on the wire is the harness's, not
+                // the test's. Dropping `timeoutMS` is not an option: it replaced
+                // the outer race that produced ~190 false timeout FAILs.
+                // Refused unconditionally, not only when the values differ, so
+                // this never passes by coincidence.
                 if (isPlainDoc(v) && Object.prototype.hasOwnProperty.call(v, 'maxTimeMS')) {
                     throw new Unsupported('maxTimeMS in an expected command (CSOT rewrites it)');
                 }
@@ -1021,8 +984,8 @@ async function runFile(file, url, server) {
         const events = new Map();
         const sessions = [];
         // Open change streams, closed before their clients for the same reason
-        // sessions are: each one is a live cursor on the server and a poll loop
-        // in the driver, and leaving one running outlives the case.
+        // as sessions: each one is a live cursor on the server and a poll loop
+        // in the driver, and one left running outlives the case.
         const streams = [];
         const failpoints = [];
         try {
@@ -1053,10 +1016,10 @@ async function runFile(file, url, server) {
             // client, which buildEntities closes itself on seeing this.
             clients.abandoned = true;
             disableEvents(events);
-            // Sessions before their clients, and *after* `disableEvents`: a
-            // session that is still open when its client closes leaves the
-            // driver's pool waiting on it, and an `endSessions` emitted into a
-            // live buffer would be an event no expectation mentions.
+            // Sessions before their clients, and after `disableEvents`: a
+            // session still open when its client closes leaves the driver's
+            // pool waiting on it, and an `endSessions` emitted into a live
+            // buffer would be an event no expectation mentions.
             for (const st of streams) await st.close().catch(() => { });
             for (const name of failpoints) {
                 await harness.db('admin').command({ configureFailPoint: name, mode: 'off' }).catch(() => { });
@@ -1137,8 +1100,8 @@ function checkError(exp, err, entities, where) {
     let files = fs.readdirSync(SUITE_DIR).filter((f) => f.endsWith('.json'))
         .filter((f) => !ONLY_FILE || f === ONLY_FILE || f === ONLY_FILE + '.json')
         .sort();
-    // --skip/--limit exist for bisecting a run whose failures depend on
-    // position rather than content, which has happened more than once.
+    // --skip/--limit are for bisecting a run whose failures depend on position
+    // instead of content, which has happened more than once.
     const skip = parseInt(opt('skip', '0'), 10);
     if (skip > 0) files = files.slice(skip);
     const limit = parseInt(opt('limit', '0'), 10);
@@ -1155,16 +1118,14 @@ function checkError(exp, err, entities, where) {
     // `setName` is a replica set to every driver, so it is one to the suite's
     // requirement filter too.
     //
-    // It used to claim `single` as well, on the reasoning that a one-node set
-    // satisfies anything written for a standalone. It does not: a case can
-    // require `single` precisely because the behaviour it asserts is the one a
-    // *standalone* has, and change-streams-errors has exactly that -- "the
-    // watch helper must not throw ... against a single server topology, but
-    // instead depend on a server error", which a replica set answers by
-    // succeeding. Counted across all four pinned suites: one requirement asks
-    // for `single` alone, and every other mention of it also allows
-    // `replicaset`, so dropping it loses nothing and stops running one case
-    // that was never about this server.
+    // It used to claim `single` as well, assuming a one-node set satisfies
+    // anything written for a standalone. It does not: a case can require
+    // `single` because it asserts standalone behaviour. change-streams-errors
+    // has one: "the watch helper must not throw ... against a single server
+    // topology, but instead depend on a server error", which a replica set
+    // answers by succeeding. Across all four pinned suites, one requirement asks
+    // for `single` alone and every other mention also allows `replicaset`, so
+    // dropping it loses nothing and stops running that one case.
     const topologies = hello.setName ? ['replicaset'] : ['single'];
     const server = {
         version: bi.version || '0.0.0',
@@ -1175,9 +1136,9 @@ function checkError(exp, err, entities, where) {
     const results = [];
     let died = null;
     for (const f of files) {
-        // A dead server turns every remaining case into ECONNREFUSED, which
-        // would land in the scorecard as ~700 engine failures and bury the one
-        // fact that matters: it crashed, and where. Stop at the crash instead.
+        // A dead server turns every remaining case into ECONNREFUSED, ~700
+        // engine failures in the scorecard that hide where it crashed. Stop at
+        // the crash instead.
         if (serverDead && !EXTERNAL_URL) {
             died = { after: results.length ? results[results.length - 1].file : '<startup>', next: f };
             break;
@@ -1211,9 +1172,9 @@ function checkError(exp, err, entities, where) {
         fs.writeFileSync(SCORECARD, scorecardText(results, tot, errored, server, files.length));
         console.log(`wrote ${path.relative(REPO, SCORECARD)}`);
     }
-    // A runner leak once turned into ~77 phantom "engine timeouts" (see the
-    // comment on `harness`). This is the tripwire for that class of bug: if the
-    // harness is the only client left standing, nothing accumulated.
+    // A runner leak once produced ~77 false "engine timeouts" (see the comment
+    // on `harness`). This check catches that class of bug: if the harness is
+    // the only client left, nothing accumulated.
     const leaked = process.getActiveResourcesInfo
         ? process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length
         : 0;
@@ -1223,9 +1184,9 @@ function checkError(exp, err, entities, where) {
     }
     await harness.close(true).catch(() => { });
 
-    // The runner's own exit code reports whether it *ran*, not whether the
-    // engine passed -- M0's gate is a recorded baseline, and a red baseline is
-    // the expected state. A non-zero exit here would make it useless as a gate.
+    // The exit code reports whether the runner ran, not whether the engine
+    // passed. M0's gate is a recorded baseline, and a red baseline is expected;
+    // a non-zero exit here would make it useless as a gate.
     console.log('SPEC_RUNNER_OK');
     stopServer();
     process.exit(0);
@@ -1238,7 +1199,7 @@ function checkError(exp, err, entities, where) {
 
 function scorecardText(results, tot, errored, server, nfiles) {
     const L = [];
-    L.push('# MongoDB spec-test scorecard (PLAN D2) -- crud + aggregate, unified format');
+    L.push('# MongoDB spec-test scorecard (PLAN D2): crud + aggregate, unified format');
     L.push(`# specs: mongodb/specifications @ 615e0f9 (pinned in tests/spec/fetch.sh)`);
     L.push(`# driver: mongodb@${require(path.join(DRIVER, 'package.json')).version} (pinned in tests/e2e/package-lock.json)`);
     L.push(`# server: MultiforaDB reporting version ${server.version}, maxWireVersion ${server.maxWireVersion}`);

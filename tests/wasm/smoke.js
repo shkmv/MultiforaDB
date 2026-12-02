@@ -80,8 +80,8 @@ try {
     });
     check('aggregate $min', agg.cursor.firstBatch[0].oldest, 1815);
 
-    // The two sweeps, which are fibers in the server and exports here. This is
-    // the case a front-end that only forwards commands gets silently wrong: the
+    // The two sweeps, which are fibers in the server and exports here. A
+    // front-end that only forwards commands gets this silently wrong: the
     // createIndexes answers ok: 1 and the document then never expires.
     const ttl = run(engine, {
         createIndexes: 'sessions',
@@ -97,10 +97,10 @@ try {
     check('ttl doc is gone after the sweep', after_sweep.cursor.firstBatch.length, 0);
 
     // A live cursor is not reaped: the store's idle timeout is ten minutes and
-    // this one was used a moment ago. What reaping does once that has passed is
-    // cursor.zig's own unit tests -- reaching it from here needs an idle timeout
+    // this one was used a moment ago. Reaping after the timeout is covered by
+    // cursor.zig's own unit tests; reaching it from here needs an idle timeout
     // the host can shorten, which is the open options-struct question in
-    // docs/C_API_DESIGN_REVIEW.md. What this asserts is the wiring.
+    // docs/C_API_DESIGN_REVIEW.md. This asserts the wiring.
     const batched = run(engine, { find: 'users', filter: {}, batchSize: 1, $db: 'test' });
     check('cursor stayed open', Number(batched.cursor.id) > 0, true);
     check('sweep reaped no live cursor', engine.sweep().cursors, 0);

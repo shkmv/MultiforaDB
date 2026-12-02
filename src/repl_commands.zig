@@ -110,8 +110,8 @@ pub fn dispatch_engine_free(ctx: *Context, msg: *wire.Message, reply: *wire.Repl
 }
 
 /// Administration needs a user when `--auth` is on, except the first
-/// `replSetInitiate` from this machine -- the localhost exception again, for
-/// the one command a fresh set cannot be used without.
+/// `replSetInitiate` from this machine: the localhost exception, for the one
+/// command a fresh set needs before it can be used.
 fn admin_refused(ctx: *Context, reply: *wire.Reply, node: *Node) !bool {
     if (!ctx.auth_required or ctx.authenticated) return false;
     if (!node.initialized() and ctx.client_is_loopback) return false;
@@ -266,8 +266,8 @@ fn cmd_step_down(ctx: *Context, node: *Node, msg: *wire.Message, reply: *wire.Re
     try reply.put_ok();
 }
 
-/// A client's seconds that overflow as milliseconds: an unchecked multiply
-/// here was a panic in a safe build and undefined in a fast one.
+/// A client's seconds that overflow as milliseconds. An unchecked multiply here
+/// panicked in a safe build and was undefined behaviour in a fast one.
 fn seconds_out_of_range(reply: *wire.Reply) !void {
     return reply.put_error(2, "BadValue", "the number of seconds is out of range");
 }

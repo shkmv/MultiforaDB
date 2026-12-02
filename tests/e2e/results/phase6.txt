@@ -39,7 +39,7 @@ db on disk                                  97MB                    88MB
 #     lock.
 #   - durability semantics: acknowledged writes are fsynced before their
 #     reply (crash pair verified); an unacknowledged write may vanish, and
-#     a reader can observe a write before its fsync completes — ordinary
+#     a reader can observe a write before its fsync completes: ordinary
 #     w:1 j:true semantics, no longer "the log describes >= memory".
 #
 # Concurrent-write throughput (sequential insertOne per client, durable):

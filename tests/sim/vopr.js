@@ -14,18 +14,18 @@
 //     thing that makes them durable, and a crash keeps an arbitrary subset of
 //     unsynced writes, some of them torn at sector granularity.
 //   * Swarm testing. Each seed draws its own fault probabilities, op mix, key
-//     space and document sizes, and switches whole op kinds off, so the space of
-//     configurations is explored rather than one average configuration.
-//   * Crash anywhere. A crash is an exception thrown out of a WASI call -- the
+//     space and document sizes, and switches whole op kinds off, so many
+//     configurations are explored instead of one average configuration.
+//   * Crash anywhere. A crash is an exception thrown out of a WASI call: in the
 //     middle of a log append, a checkpoint, a compaction, or recovery itself.
 //   * A model to check against. Every reply (n, nModified, upserted, duplicate
 //     keys, query results) is compared with an in-memory model. After a crash,
 //     every acknowledged write must survive and the one in flight must be either
 //     fully there or fully absent, per document.
-//   * Single node, so only crash faults. TigerBeetle never corrupts a lone
-//     replica's synced data either -- there is no peer to repair it from. Torn
-//     and lost *unsynced* writes are the fault model, and the database must open
-//     after every one of them (AGENTS.md ground rule 4).
+//   * Single node, so only crash faults. TigerBeetle does not corrupt a lone
+//     replica's synced data either, since there is no peer to repair it from.
+//     Torn and lost unsynced writes are the fault model, and the database must
+//     open after every one of them (AGENTS.md ground rule 4).
 //   * Liveness. When the workload is done the faults stop, and the database must
 //     restart cleanly and verify.
 //
@@ -417,9 +417,9 @@ class Simulator {
     // -- process lifecycle --------------------------------------------------
 
     async start() {
-        // A crash during recovery is the nastiest crash there is, so faults stay
-        // armed while opening -- for a bounded number of attempts, after which
-        // they stop, so that a run always reaches a verdict.
+        // A crash during recovery is the hardest case, so faults stay armed while
+        // opening, for a bounded number of attempts. After that they stop, so a
+        // run always reaches a verdict.
         for (let attempt = 0; ; attempt++) {
             const wasi = new SimWASI(this.fs, this);
             this.engine = await Engine.instantiate(this.module, { host: wasi });
@@ -474,7 +474,7 @@ class Simulator {
         const first = this.ok({ find: name, filter, sort: { _id: 1 }, batchSize: batch_size });
         const docs = [...first.cursor.firstBatch];
         // js-bson hands back a small int64 as a number, and a number goes back
-        // out as int32 or double -- which getMore rightly refuses.
+        // out as int32 or double, which getMore correctly refuses.
         const long = (v) => (typeof v === 'number' ? BSON.Long.fromNumber(v) : v);
         let id = long(first.cursor.id);
         while (!id.isZero()) {
@@ -864,7 +864,7 @@ class Simulator {
             }
         }
 
-        // Liveness: the faults stop, and the database must come back whole --
+        // Liveness: the faults stop, and the database must come back whole
         // after a clean restart, and after a final crash with whatever the page
         // cache held.
         this.fs.armed = false;

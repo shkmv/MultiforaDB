@@ -3,7 +3,7 @@
 // The volatile backend: everything here dies with the tab. `fs-opfs.js` is the
 // other implementation of the same contract and survives a reload.
 //
-// **The contract**, since there are now two of it:
+// The contract, shared by both implementations:
 //
 //   static async open(paths)  acquire whatever the backend needs for these paths,
 //                             before the module is instantiated
@@ -11,14 +11,14 @@
 //                             all synchronous, all callable mid-wasm-call
 //   wipe, close               lifecycle
 //
-// The synchronous half is not a style choice: `wasi.js` answers `fd_pread` while
-// the wasm module is mid-call, and there is nowhere to await. The async `open` is
-// what lets a backend whose *acquisition* is async (OPFS, whose handles all arrive
-// through promises) still satisfy the synchronous half afterwards.
+// The synchronous methods are required: `wasi.js` answers `fd_pread` while the
+// wasm module is mid-call and cannot await. The async `open` lets a backend
+// whose acquisition is async (OPFS, whose handles arrive through promises)
+// still serve the synchronous methods afterwards.
 //
-// The engine only ever asks for two files (`<db>` and `<db>.data`), so this is not
-// a general file system and does not try to be one. Directories exist only far
-// enough for path_filestat_get to answer for the mount points.
+// The engine only asks for two files (`<db>` and `<db>.data`), so this is not a
+// general file system. Directories exist only so path_filestat_get can answer
+// for the mount points.
 
 /// Files grow by doubling, like the ArrayList they are standing in for. A data
 /// file that reaches its 256 MiB reservation would otherwise be reallocated once
@@ -43,7 +43,7 @@ export class MemoryFile {
     truncate(len) {
         this.#reserve(len);
         // Growing a file exposes zeroes, and shrinking then regrowing must not
-        // bring the old bytes back -- the pager reads a range it just extended and
+        // bring the old bytes back: the pager reads a range it just extended and
         // would take stale content for real content.
         if (len > this.size) this.data.fill(0, this.size, len);
         else this.data.fill(0, len, this.size);
@@ -75,8 +75,8 @@ export class MemoryFS {
     }
 
     /// Nothing to acquire: a heap allocation needs no handle. Present so the two
-    /// backends are chosen between rather than special-cased, and so the caller
-    /// cannot forget the step that the OPFS one genuinely needs.
+    /// backends are interchangeable, and so the caller cannot forget the step the
+    /// OPFS one needs.
     static async open(paths) {
         const dirs = ['/'];
         for (const path of paths) {
@@ -131,8 +131,8 @@ export class MemoryFS {
     /// wasi.js knowing which it has.
     flush() {}
 
-    /// Start over. The OPFS backend cannot simply be dropped and rebuilt -- its
-    /// handles are expensive to reacquire -- so both empty themselves in place.
+    /// Start over. The OPFS backend cannot be dropped and rebuilt cheaply (its
+    /// handles are expensive to reacquire), so both empty themselves in place.
     wipe() {
         this.files.clear();
     }
@@ -141,10 +141,9 @@ export class MemoryFS {
 
     /// What the storage lessons show: the files, and how big they are.
     ///
-    /// Deliberately the only method beyond the ones `wasi.js` calls. Anything
-    /// richer -- handing back a whole file's bytes, say -- would be the hardest
-    /// thing for the planned OPFS backend to provide, so it does not get added
-    /// until a lesson genuinely needs it.
+    /// The only method beyond the ones `wasi.js` calls. Anything richer (such as
+    /// returning a whole file's bytes) would be the hardest thing for the planned
+    /// OPFS backend to provide, so it is not added until a lesson needs it.
     list() {
         return [...this.files.entries()]
             .map(([path, f]) => ({ path, size: f.size }))

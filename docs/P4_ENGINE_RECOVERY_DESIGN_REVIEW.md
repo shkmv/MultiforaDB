@@ -7,14 +7,15 @@ records consensus, peers and remaining apply-path limitations.
 [Snapshot compaction](REPLICATION_SNAPSHOT_DESIGN_REVIEW.md) is the active follow-up;
 [PLAN §3](../PLAN.md#3-milestones-and-gates) owns acceptance.
 
-The direction below was approved by the human on 2026-10-14 ("yes, go ahead").
+The direction below was approved by the project owner on 2026-10-14
+("yes, go ahead").
 It refines §4–5 of [the initial P4 review](P4_REPLICATION_DESIGN_REVIEW.md)
 for MultiforaDB members. Early source observations and references to unfinished
 integration describe that date; later implementation sections record what landed.
 
 ## 1. Evidence that constrains the design
 
-Current source, not an assumption about its architecture:
+Observed in the source:
 
 - `db.Engine.upsert` reserves one document's indexes/slab, appends its WAL record,
   then publishes its document/index entries. The command later calls `Engine.commit`.
@@ -50,7 +51,7 @@ Five new groups in `tests/spec/replication/recovery-reference-20261014.json` sho
 5. The old primary rejoins with the majority data and new branch, without the
    losing transaction or pending document.
 
-These are measured reference observations, not MultiforaDB replication passes.
+These are observations of mongod, not MultiforaDB replication passes.
 The separate receive-versus-apply pause experiment remains inconclusive. MongoDB
 8.3 documents durable oplog receipt and later asynchronous application for ordinary
 majority writes; this design therefore keeps receipt/application independent.
@@ -69,7 +70,8 @@ retry identity returns `IncompleteTransactionHistory` (217), leaving current val
 
 Consequences for the proposal: snapshot migration must distinguish a completed
 statement whose response is no longer reconstructable from a statement that never
-ran. Preserve that incomplete marker; refuse a retry rather than execute it again.
+ran. Preserve that incomplete marker, and refuse the retry instead of executing it
+again.
 Retained full outcomes still supply exact replies. A snapshot cannot manufacture
 old journal/change events from current documents. Advertise/validate the retained
 history boundary and explicitly refuse an unavailable token. The current live
@@ -77,8 +79,8 @@ codec's refusal of incomplete outcomes does not solve snapshot migration.
 
 The tail index uses explicit `commitQuorum: "majority"`: default `votingMembers`
 waits for every data-bearing voter, including the paused initial-sync member.
-Index build commit quorum and write concern are distinct. Clustered DDL needs a
-separate judged quorum, not an ignored option or an always-default reply.
+Index build commit quorum and write concern are distinct. Clustered DDL needs its
+own quorum check. The option must not be ignored or answered with a fixed default.
 [MongoDB createIndexes](https://www.mongodb.com/docs/manual/reference/method/db.collection.createindexes/).
 
 ## 2. Coordinates and authority
@@ -133,10 +135,10 @@ Initial capture/application protocol:
 4. Publish the prepared write set and history atomically to readers, then advance
    in-memory A. Publication after durable redo must be infallible: all allocation,
    uniqueness and capacity checks precede it. An unexpected failure fences serving;
-   recovery completes the outcome, rather than acknowledging partial application.
+   recovery completes the outcome. Partial application is never acknowledged.
 5. Reply to a local `w: 1` write after this node has published its durable outcome.
    Majority acknowledgment additionally waits for the coordinator's durable
-   quorum proof. `wtimeout` leaves the accepted local outcome, not an undo.
+   quorum proof. `wtimeout` does not undo the accepted local outcome.
 
 Receipt on a secondary only validates, appends and fsyncs J before its durable
 receipt acknowledgment. Slow Engine application runs separately, so its locks
@@ -184,7 +186,7 @@ Recommend a **pinned committed COW checkpoint root** B, with all reachable pages
 catalog/security/history streams and its own allocation/free-list protection.
 Reclamation, compaction and watermark-slot rotation must honor that pin across
 restart. Pinning only a catalog pointer is insufficient: pages reachable from
-it must never be reused. This is new pager work, not an existing capability.
+it must never be reused. The pager cannot do this yet; it is new work.
 
 Do not promote a working checkpoint with `A > C` to the rollback base. Advance B
 only to a snapshot on the committed prefix. When the working Engine contains a
@@ -236,7 +238,7 @@ passing small tests nor a fixed-primary experiment establishes beta replication.
 
 Recovery direction approved for Engine implementation:
 
-- Journal authority, one complete Engine redo unit and an applied anchor embedded
+- Journal authority, one complete Engine redo unit and an applied anchor stored
   in the checkpoint; explicit opt-in clustered storage version.
 - Pinned committed root as the rollback base, with staged-generation repair and
   bounded retention/backpressure; accept only after pager/performance measurements.
@@ -262,8 +264,8 @@ point in §8.
   and XxHash3 of bytes 0..72 at 72. Record/block framing remains the existing codec.
 - Pager header UUID is the supplied Engine-generation UUID. Opening an existing
   materialization requires an existing nonempty `.data`; a fresh WAL refuses an
-  existing `.data`. A half-created pair needs explicit recovery/initialization,
-  rather than being adopted as an empty synchronized member.
+  existing `.data`. A half-created pair needs explicit recovery/initialization.
+  It is not adopted as an empty synchronized member.
 - Collection identity is a typed WAL record (10), with exactly
   `{uuid: Binary(subtype 4, 16 bytes)}`. It precedes collection publication/data;
   name/map/index allocations precede its append. Replaying data/index records
@@ -271,11 +273,11 @@ point in §8.
 - Checkpoint catalog v2 prefixes the existing fields with the complete 48-byte
   materialization identity and stores 16 UUID bytes after each collection name.
   Rename preserves UUID; drop/recreate changes it; slab rebuild preserves it.
-  Foreign/corrupt catalogs are refused rather than replaced with empty state.
+  Foreign/corrupt catalogs are refused. They are not replaced with empty state.
 - Default standalone WAL/catalog v1 bytes remain unchanged. Both open paths
   refuse the other mode; legacy files are never upgraded implicitly.
 
-This is the identity prerequisite, not the complete strict recovery protocol.
+This is the identity prerequisite. It is not the complete strict recovery protocol.
 Atomic redo/applied anchors, strict restoration of every session/index effect,
 damaged-watermark eligibility, pinned rollback roots, generation installation and
 directory durability still owe the gates above before any replicated serving mode.
@@ -285,13 +287,13 @@ directory durability still owe the gates above before any replicated serving mod
 `Engine.open_recovery` is an explicit, single-owner library prototype. Its ledger
 must already be opened and remain unchanged during construction. A ledger with
 an undurable tail is refused. This entry point creates/opens WAL/catalog v3 and
-refuses v1/v2 rather than migrating them. The server and C API keep v1.
+refuses v1/v2; it does not migrate them. The server and C API keep v1.
 
 WAL v3 keeps the identity-bound 80-byte header from v2, with version byte 3.
 Record type 11 is raw binary, never BSON. One record contains one complete resolved
 outcome, including all transaction operations and saved replies. The existing
 block checksum, compression, length bounds and fsync cover the entire record.
-Oversized outcomes stay one record rather than splitting into document records.
+An oversized outcome stays one record. It is not split into document records.
 
 The 64-byte redo envelope is little-endian:
 
@@ -322,9 +324,10 @@ Gaps, a checkpoint ahead of the journal, a different branch at the same index,
 different payload bytes and conflicting saved statement results are errors.
 
 The torn WAL suffix is truncated and surviving complete records are fsynced before
-adoption, so a shorter replacement cannot leave old bytes behind it. For each durable journal
-entry still missing from the Engine, validate the entire codec and supported options,
-append one redo record, fsync, apply privately and advance the in-memory anchor.
+adoption, so a shorter replacement cannot leave old bytes behind it. For each
+durable journal entry still missing from the Engine, validate the entire codec
+and supported options, append one redo record, fsync, apply privately and advance
+the in-memory anchor.
 All twelve action kinds restore resolved effects. Indexes and UUIDs are checked
 strictly; user restoration uses stored SCRAM credentials. Session capacity/budget
 errors propagate. The original filters, updates, randomness and TTL decisions are
@@ -404,8 +407,8 @@ unchanged; closing and `open_recovery` reconstructs any complete durable outcome
 An exact repeated applied anchor validates kind/payload and returns without another
 append. A different branch at the same index fences the Engine. Before changing a
 journal branch, the owner must call `Gate.fence`, which drains compliant readers,
-writers and checkpoints. This is refusal, not automatic rollback. v3 compaction is
-also refused pending a reviewed replicated rewrite protocol.
+writers and checkpoints. The Gate refuses; it does not roll back automatically.
+v3 compaction is also refused until a replicated rewrite protocol is reviewed.
 
 Eleven tests cover all four document actions, intermediate unique conflicts,
 multi-collection publication, repeated effects, history reuse, checkpoint-frozen

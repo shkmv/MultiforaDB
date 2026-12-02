@@ -89,9 +89,9 @@ pub const Storage = struct {
 
 /// That `selected` is the member meta naming `ledger`: its storage directory,
 /// its cluster and member, and a journal protected exactly to the commit its
-/// state saved. Returns that state. Cleanup and publication both stand on it,
-/// and they used to check it separately -- drifting, one would reap directories
-/// under a selection the other refuses.
+/// state saved. Returns that state. Cleanup and publication both depend on it.
+/// They used to check it separately, and if the checks drifted, one would reap
+/// directories under a selection the other refuses.
 pub fn check_selects(
     gpa: std.mem.Allocator,
     root_path: []const u8,
@@ -114,8 +114,8 @@ pub fn check_selects(
 }
 
 /// What an Engine at `db_path` keeps beside it: `<db_path>.data` and the log at
-/// `db_path` itself, in the order a reset deletes them. The one list every
-/// member check and reset reads, so a third file cannot be missed by one of them.
+/// `db_path` itself, in the order a reset deletes them. Every member check and
+/// reset reads this one list, so a third file cannot be missed by one of them.
 pub const engine_suffixes = [_][]const u8{ ".data", "" };
 
 /// The suffix of the first Engine file at `db_path` that exists, or null.

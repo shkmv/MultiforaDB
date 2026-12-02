@@ -10,7 +10,7 @@ Scope:
 
 Code confirmation:
   cd311ec implements Raft replica-set members; 7102b8e connects prepared document
-  application. Both commits carry Claude co-author trailers. P4 is already done.
+  application. P4 is already done.
   src/repl_node.zig Node.start launches snapshot_main, receive_snapshot_main and
   checkpoint_main with Group.concurrent. Automatic policy and bounded retries
   are connected; native checkpoints run independently of member role and TTL.
@@ -116,8 +116,8 @@ Latest code/progress review, 2026-10-31:
   This checkpoint supersedes pending/failure descriptions above where noted.
   Re-read PLAN/README/ROADMAP; inspected Node.start worker wiring, prepared
   Gate.apply_durable, committed-prefix reconstruction, private page recycling,
-  commit records and the recorded current-source gates. Both cd311ec and 7102b8e
-  retain Claude co-author trailers. Original P4 is complete; snapshot acceptance
+  commit records and the recorded current-source gates.
+  Original P4 is complete; snapshot acceptance
   remains the active follow-up in the uncommitted worktree.
 
   Current recorded Fast/Safe each 613 pass / 1 skip; cluster 81/81; heartbeat

@@ -1,68 +1,62 @@
-//! Retryable-write session state: what the server has to remember so that the
-//! same `(lsid, txnNumber, stmtId)` arriving twice writes once.
+//! Retryable-write session state: what the server remembers so that the same
+//! `(lsid, txnNumber, stmtId)` arriving twice writes once.
 //!
-//! Pure, in the sense `cursor.zig` next door is pure: it owns state and policy
-//! and never executes anything, so it imports neither `db.zig` nor
-//! `commands.zig`, and every rule below is testable with no engine, no socket
-//! and no allocator beyond its own. What a recorded outcome *means* is the
-//! caller's business -- this module only promises that the same key gets the
-//! same answer back, and that it cannot forget one silently.
+//! Pure in the same sense as `cursor.zig`: it owns state and policy and executes
+//! nothing. It imports neither `db.zig` nor `commands.zig`, and every rule below
+//! is testable without an engine, a socket, or an allocator beyond its own. The
+//! caller decides what a recorded outcome means. This module only guarantees
+//! that the same key gets the same answer back and that no outcome is dropped
+//! silently.
 //!
-//! ## The four things that decided this shape
+//! ## The four measurements behind this shape
 //!
 //! All measured against mongod 8.3.7 in a single-node replica set over raw
-//! OP_MSG on 2026-08-11, the way `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md`
-//! measured the rest of the feature. None of them is a guess.
+//! OP_MSG on 2026-08-11, as in `docs/M4_5_RETRYABLE_WRITES_DESIGN_REVIEW.md`.
 //!
 //!   - **One live transaction number per session.** A number below the highest
-//!     seen answers TransactionTooOld (225) whether or not it was ever used, so
-//!     the table holds one row per session rather than one per `(session,
-//!     number)`, and a higher number discards the statements under the one
-//!     before it.
-//!   - **A full table refuses the newcomer and never evicts.** mongod started
+//!     seen answers TransactionTooOld (225), whether or not it was used. The
+//!     table holds one row per session, not one per `(session, number)`, and a
+//!     higher number discards the statements recorded under the previous one.
+//!   - **A full table refuses the new session and never evicts.** mongod started
 //!     with `maxSessions=5` answered every session past the cap with
-//!     TooManyLogicalSessions (261), and went on replaying the retries of the
-//!     sessions it had already admitted. That is the opposite of what
-//!     `cursor.Store` does, and the difference is what the victim loses: an
-//!     evicted cursor costs its client a `CursorNotFound` every driver already
-//!     handles, an evicted session costs it a second copy of a write that
-//!     nothing detects.
-//!   - **Ageing out is a silent double-apply in mongod too.** With the session
-//!     timeout cut to a minute, the record was reaped somewhere between 60 s and
-//!     90 s, and the retry that followed simply ran again: no error, a second
-//!     document. So the guarantee has a cliff at the timeout *by design*, and
-//!     refusing at the cap is a stronger promise than mongod makes rather than a
-//!     weaker one.
+//!     TooManyLogicalSessions (261) and kept replaying retries for the sessions
+//!     it had admitted. `cursor.Store` does the opposite. An evicted cursor costs
+//!     the client a `CursorNotFound` that drivers handle; an evicted session
+//!     costs it an undetected second copy of a write.
+//!   - **Expiry causes a silent double-apply in mongod too.** With the session
+//!     timeout set to one minute, the record was reaped between 60 s and 90 s,
+//!     and the next retry ran again: no error, a second document. The guarantee
+//!     ends at the timeout by design, so refusing at the cap is stronger than
+//!     what mongod promises.
 //!   - **A second command on a busy session waits.** Two sockets sent the same
-//!     key at once; the second answered 13 ms after the first with
+//!     key at once. The second answered 13 ms after the first with
 //!     `retriedStmtIds` covering all 60000 statements, and the collection held
-//!     60000 documents. There is no error code for the collision because there
-//!     is no collision -- the loser blocks, then replays.
+//!     60000 documents. There is no error code for this case: the second command
+//!     blocks, then replays.
 //!
 //! ## Why `reserve` exists
 //!
-//! A statement must not be able to execute and then fail to be remembered:
-//! that is precisely the double-apply this module is here to prevent, and it
-//! would arrive as an out-of-memory at the worst possible moment. So room is
-//! taken before the write runs and `record` is infallible, with the assertion to
-//! say so. Every refusal this module can make happens before anything is
-//! written.
+//! A statement must not execute and then fail to be recorded: that is the
+//! double-apply this module prevents, and it would surface as an out-of-memory
+//! error. So room is reserved before the write runs, and `record` is
+//! infallible (asserted). Every refusal this module makes happens before
+//! anything is written.
 
 const std = @import("std");
 const authz = @import("authz.zig");
-// Always active, including in the default ReleaseFast build -- see assert.zig.
+// Always active, including in the default ReleaseFast build. See assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
 
 /// A logical session id: the 16 bytes of the UUID in the command's `lsid`.
-/// Structurally `wire.SessionId`, which is where one comes from; kept separate
-/// so this module owes the wire format nothing.
+/// Same shape as `wire.SessionId`, where it comes from. Kept separate so this
+/// module does not depend on the wire format.
 pub const Id = [16]u8;
 
-/// Minutes a session survives untouched. MongoDB's
-/// `localLogicalSessionTimeoutMinutes`, and also the number `hello` advertises
-/// as `logicalSessionTimeoutMinutes` -- `commands.zig` reads it from here, so
-/// the promise on the wire and the reap behind it cannot drift apart.
+/// Minutes a session survives unused. MongoDB's
+/// `localLogicalSessionTimeoutMinutes`, and the value `hello` advertises as
+/// `logicalSessionTimeoutMinutes`. `commands.zig` reads it from here, so the
+/// advertised value and the reaper cannot disagree.
 pub const timeout_minutes: i32 = 30;
 
 pub const default_idle_timeout_ms: i64 = @as(i64, timeout_minutes) * 60 * 1000;
@@ -70,37 +64,34 @@ pub const default_idle_timeout_ms: i64 = @as(i64, timeout_minutes) * 60 * 1000;
 /// How long a transaction may stay open before it is aborted. mongod's
 /// `transactionLifetimeLimitSeconds`, and its default of 60 seconds.
 ///
-/// **Why this is not just the session timeout.** An open transaction pins a
-/// snapshot, and a pinned snapshot stops the slab reclaiming anything a version
-/// it might read lives in -- measured at 2000 documents rewritten eight times,
-/// +66.9 MB with one transaction open against +9.6 MB with none. A client that
-/// opens a transaction and goes away therefore costs disk for as long as its
-/// session survives, and a session survives 30 minutes. Sixty seconds is
-/// mongod's answer to the same problem.
+/// This is separate from the session timeout because an open transaction pins
+/// a snapshot, and the slab cannot reclaim any version that snapshot might
+/// read. Measured with 2000 documents rewritten eight times: +66.9 MB with one
+/// transaction open, +9.6 MB with none. A client that opens a transaction and
+/// disconnects costs disk for as long as its session lives, which is 30
+/// minutes. mongod uses 60 seconds for the same reason.
 pub const default_txn_lifetime_ms: i64 = 60 * 1000;
 
-/// Sessions held at once. The same 4096 as the cursor registry, and for the
-/// same reason -- it is a client-driven count, not a data-driven one.
+/// Sessions held at once. The same 4096 as the cursor registry, for the same
+/// reason: the count is driven by clients, not by data.
 pub const default_capacity: u32 = 4096;
 pub const HistoryEpoch = enum { legacy, retained };
 
 /// Recorded statements held across every session, in bytes.
 ///
-/// The second bound, and the one that actually binds: a session is a row, but a
-/// row may carry a statement per document in a batch, and mongod accepts 100000
-/// documents in one `insert`. At `@sizeOf(Statement)` that is ~2 MB for a single
-/// command, so capacity alone would bound this table at gigabytes. 64 MiB is
-/// ~30 such batches live at once, which is far past what a client that is
-/// actually retrying does.
+/// This is the bound that matters in practice. A session is one row, but a row
+/// may hold one statement per document in a batch, and mongod accepts 100000
+/// documents in one `insert`. At `@sizeOf(Statement)` that is ~2 MB for one
+/// command, so the capacity bound alone would allow gigabytes. 64 MiB holds ~30
+/// such batches at once, far more than a retrying client needs.
 pub const default_budget_bytes: u64 = 64 * 1024 * 1024;
 
 /// What one statement did, in the shape a reply needs it back.
 ///
-/// `n`/`n_modified` rather than opaque bytes because they are what every one of
-/// the four retryable commands reports and what makes the memory bound
-/// provable. `doc` is for the two places a value has to come back whole -- an
-/// upsert's generated `_id`, and `findAndModify`'s image -- and is empty in the
-/// common case.
+/// `n`/`n_modified` instead of opaque bytes: all four retryable commands report
+/// them, and fixed fields keep the memory bound provable. `doc` holds a value
+/// that must come back whole (an upsert's generated `_id`, or `findAndModify`'s
+/// image) and is usually empty.
 pub const Outcome = struct {
     n: u32 = 0,
     n_modified: u32 = 0,
@@ -109,29 +100,27 @@ pub const Outcome = struct {
     doc: []const u8 = &.{},
     /// The statement ran, and what it answered is not known.
     ///
-    /// Only replay produces this, and only from a write record's statement key:
-    /// the key says a statement happened, the session record that carried its
-    /// reply was lost to a torn commit, and no amount of reading the write back
-    /// reconstructs `n` for a multi-document update or the pre-image a
-    /// `findAndModify` returned. A retry must not re-execute -- that is the
-    /// duplicate the key exists to prevent -- and must not invent an answer
-    /// either, so it is told the history is incomplete. mongod answers the same
-    /// way when a retryable write's oplog entry is there and its image is not.
+    /// Only replay produces this, from a write record's statement key: the key
+    /// shows the statement ran, but the session record with its reply was lost
+    /// to a torn commit. Reading the write back cannot reconstruct `n` for a
+    /// multi-document update or the pre-image `findAndModify` returned. A retry
+    /// must not re-execute (that is the duplicate the key prevents) and must not
+    /// invent an answer, so it is told the history is incomplete. mongod does the
+    /// same when a retryable write's oplog entry exists and its image does not.
     incomplete: bool = false,
 };
 
-/// A recorded statement. Offsets into the session's `docs` rather than a slice,
-/// so appending to it cannot invalidate what is already stored.
+/// A recorded statement. Holds offsets into the session's `docs` instead of a
+/// slice, so appending cannot invalidate what is already stored.
 const Statement = struct {
     stmt_id: i32,
     n: u32,
     n_modified: u32,
     doc_off: u32,
     doc_len: u32,
-    /// See `Outcome.incomplete`. A byte per statement, and it has to live here
-    /// rather than be inferred from `n == 0`: a delete that matched nothing is
-    /// a real, complete outcome with `n: 0`, and answering it as incomplete
-    /// would turn a correct retry into an error.
+    /// See `Outcome.incomplete`. Stored explicitly, not inferred from `n == 0`:
+    /// a delete that matched nothing is a complete outcome with `n: 0`, and
+    /// treating it as incomplete would turn a correct retry into an error.
     incomplete: bool = false,
 };
 
@@ -141,93 +130,85 @@ pub const statement_bytes = @sizeOf(Statement);
 
 pub const Session = struct {
     id: Id,
-    /// The highest transaction number this session has been seen at. Anything
-    /// below it is TransactionTooOld; anything above it forgets the statements
-    /// recorded here.
+    /// The highest transaction number seen on this session. A lower number is
+    /// TransactionTooOld; a higher one discards the statements recorded here.
     txn_number: i64,
     last_use_ms: i64,
     /// This ID's epoch has canonical journal history. Sticky across memory-only
     /// higher transaction intents; it does not certify their current floor.
     canonical_id: bool = false,
-    /// A command holds this session right now. A second one waits rather than
-    /// failing, which is what mongod does.
+    /// A command holds this session now. A second command waits instead of
+    /// failing, as in mongod.
     busy: bool = false,
-    /// Commands blocked on `busy`. A session with waiters must survive the
-    /// reaper: the waiter is holding a pointer to it across the wait, and the
-    /// mutex is dropped while it sleeps.
+    /// Commands blocked on `busy`. The reaper must not remove a session with
+    /// waiters: each waiter holds a pointer to it while it sleeps with the
+    /// mutex released.
     waiters: u32 = 0,
     /// Where this session's transaction stands, for the `txn_number` above.
     ///
-    /// One transaction per session at most: a *newer* number silently abandons
-    /// an open one -- measured, and the same one-live-number shape the
-    /// retryable-write statements above already have, which is why the state
-    /// hangs off this table rather than a registry of its own
-    /// (`docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6).
+    /// At most one transaction per session: a newer number silently abandons an
+    /// open one (measured). Retryable-write statements follow the same
+    /// one-live-number rule, so the state lives in this table instead of a
+    /// separate registry (`docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §6).
     txn_state: TxnState = .none,
-    /// The write sequence this transaction reads as of. Taken when it opens, so
-    /// every read it makes sees the same world -- which is what "repeatable"
-    /// means and what a snapshot is for. Zero outside a transaction.
+    /// The write sequence this transaction reads at. Taken when it opens, so all
+    /// its reads see the same state. Zero outside a transaction.
     txn_snapshot: u64 = 0,
-    /// When this transaction opened, for the lifetime limit. Distinct from
+    /// When this transaction opened, for the lifetime limit. Separate from
     /// `last_use_ms`, which every operation refreshes: mongod's
-    /// `transactionLifetimeLimitSeconds` bounds how long a transaction may be
-    /// *open*, not how long it may be idle, so a busy transaction that never
-    /// commits is expired just the same. Meaningful only while
-    /// `txn_state == .open`.
+    /// `transactionLifetimeLimitSeconds` limits how long a transaction is open,
+    /// not how long it is idle, so a busy transaction that never commits also
+    /// expires. Meaningful only while `txn_state == .open`.
     txn_started_ms: i64 = 0,
     /// What an open transaction has written and not yet applied.
     ///
-    /// A transaction cannot apply as it goes: there is no undo in this engine
-    /// -- a write reaches the slab, every index and the log at once, and
+    /// A transaction cannot apply writes as it goes because the engine has no
+    /// undo: a write reaches the slab, every index and the log at once, and
     /// `abortTransaction` would have to reverse all three
-    /// (`docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §3). So it buffers, which is the
-    /// `$out` shape one size up, and `commitTransaction` applies the whole
-    /// buffer under the collection locks `Engine.LockSet` orders.
+    /// (`docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §3). So it buffers, like `$out`,
+    /// and `commitTransaction` applies the whole buffer under the collection
+    /// locks ordered by `Engine.LockSet`.
     ///
-    /// Framed rather than structured because the namespace strings arrive in a
-    /// message that dies with the command: each entry is
-    /// `[u8 kind][u16 db][u16 coll][u16 id][u32 doc]` and their bytes, appended
-    /// in the order the client wrote them, which is the order they are applied
-    /// in -- and, for a document written twice, the order that decides which
-    /// write wins.
+    /// Stored as framed bytes because the namespace strings live in a message
+    /// freed with the command. Each entry is
+    /// `[u8 kind][u32 db][u32 coll][u32 id][u32 doc]` followed by those bytes,
+    /// appended in client order. Commit applies them in that order, so for a
+    /// document written twice the later write wins.
     txn_writes: std.ArrayListUnmanaged(u8) = .empty,
-    /// How many entries `txn_writes` holds, so a reply can count them without
-    /// walking the frame.
+    /// Number of entries in `txn_writes`, so a reply can count them without
+    /// walking the frames.
     txn_write_count: u32 = 0,
-    /// What an open transaction has *read*, so the commit can tell whether any
-    /// of it moved underneath.
+    /// What an open transaction has read, so the commit can check whether any
+    /// of it changed.
     ///
-    /// This is §5's optimistic half: nothing is locked while the transaction
-    /// runs, and at commit every document it read is compared against what is
-    /// there now. A document that changed is a WriteConflict; one that did not
-    /// is proof the transaction's reasoning still holds.
+    /// This is the optimistic half of §5: nothing is locked while the
+    /// transaction runs, and at commit every document it read is compared with
+    /// the current one. A changed document is a WriteConflict.
     ///
-    /// Identity and a hash, not the bytes: `[u16 db][u16 coll][u16 id][u64
-    /// hash]` and their bytes, where the hash is XxHash3 of the stored
-    /// document. Keeping the bytes would make the read set as large as the
-    /// documents read, and the only question asked of it is "is this still what
-    /// it was".
+    /// Stores identity and a hash, not the bytes: `[u32 db][u32 coll][u32 id]`,
+    /// those bytes, then a u64 XxHash3 of the stored document. Keeping the bytes
+    /// would make the read set as large as the documents read, and the only
+    /// question asked of it is whether each document is unchanged.
     ///
-    /// **Deliberately a superset of what was returned**: every document the
-    /// scan *matched* is recorded, not only the page that came back. A read set
-    /// that is too large produces a conflict that need not have happened; one
-    /// that is too small misses a real one. Slow beats wrong, which is the same
-    /// trade `index.zig`'s candidate rule makes.
+    /// Deliberately a superset of what was returned: every document the scan
+    /// matched is recorded, not only the returned batch. A read set that is too
+    /// large causes an unneeded conflict; one that is too small misses a real
+    /// one. `index.zig`'s candidate rule makes the same trade.
     txn_reads: std.ArrayListUnmanaged(u8) = .empty,
     /// Privileges used by a transaction, including reads that matched nothing.
     /// Fixed and deduplicated: no new long-lived allocation on a read path.
     txn_permissions: [128]authz.Required = undefined,
     txn_permission_count: u8 = 0,
-    /// Sorted by `stmt_id`, so a lookup is a binary search and the sortedness
-    /// itself is an assertion. Usually appended to in order; a client naming its
-    /// own `stmtIds` may not.
+    /// Sorted by `stmt_id`, so a lookup is a binary search and sortedness can be
+    /// asserted. Usually appended in order, but a client that sets its own
+    /// `stmtIds` may send them out of order.
     statements: std.ArrayListUnmanaged(Statement) = .empty,
     docs: std.ArrayListUnmanaged(u8) = .empty,
     /// Exact committed reply, owned in `docs` and charged by its existing budget.
     txn_reply_off: u32 = 0,
     txn_reply_len: u32 = 0,
     /// What this session is charged against the table's budget: the capacity of
-    /// both lists, not their length, because capacity is what is actually held.
+    /// its lists, not their length, because capacity is what is allocated.
     charged: u64 = 0,
 
     fn deinit(self: *Session, gpa: std.mem.Allocator) void {
@@ -243,9 +224,9 @@ pub const Session = struct {
     }
 
     /// Buffer one write for an open transaction. Call it through
-    /// `Table.txn_buffer`, which holds the mutex the table's budget is counted
-    /// under -- the capacity this grows is charged against it, and `take_room`
-    /// asserts that what a session holds is what the table thinks it holds.
+    /// `Table.txn_buffer`, which holds the mutex that guards the table's budget.
+    /// The capacity this grows is charged to that budget, and `take_room`
+    /// asserts that the session's footprint matches the table's accounting.
     fn txn_buffer(
         self: *Session,
         gpa: std.mem.Allocator,
@@ -257,9 +238,9 @@ pub const Session = struct {
     ) !void {
         assert_msg(self.busy, "a transaction write was buffered without checking the session out");
         assert_msg(self.txn_state == .open, "a transaction write was buffered outside an open transaction");
-        // u32 lengths: an `_id` has no limit of its own below the document's,
-        // and a u16 truncated one past 64 KiB, so the next frame was read out
-        // of the middle of the `_id`'s bytes.
+        // u32 lengths: an `_id` is limited only by the document size. A u16
+        // length truncated an `_id` past 64 KiB, and the next frame was then
+        // read from the middle of the `_id`'s bytes.
         var head: [txn_write_head]u8 = undefined;
         head[0] = @backingInt(op);
         std.mem.writeInt(u32, head[1..5], @intCast(db_name.len), .little);
@@ -278,10 +259,10 @@ pub const Session = struct {
         self.txn_write_count += 1;
     }
 
-    /// Record one document this transaction read. Idempotent on `(db, coll,
-    /// id)`: reading the same document twice records it once, and the *first*
-    /// hash is the one kept -- what the transaction saw when it started
-    /// reasoning about the document is what has to still be true.
+    /// Record one document this transaction read. Idempotent on
+    /// `(db, coll, id)`: a second read of the same document is ignored and the
+    /// first hash is kept, because the first version seen is the one the
+    /// transaction's logic depends on.
     fn txn_read(
         self: *Session,
         gpa: std.mem.Allocator,
@@ -348,9 +329,8 @@ pub const Session = struct {
         return .{ .bytes = self.txn_reads.items };
     }
 
-    /// Walk the buffer in the order it was written.
-    /// Frame heads of the two in-memory buffers: an op byte and four u32
-    /// lengths, and three u32 lengths.
+    /// Frame head sizes of the two buffers: writes have an op byte and four u32
+    /// lengths, reads have three u32 lengths.
     const txn_write_head = 17;
     const txn_read_head = 12;
 
@@ -389,13 +369,14 @@ pub const Session = struct {
         }
     };
 
+    /// Walk the write buffer in the order it was written.
     pub fn txn_iter(self: *const Session) TxnWrites {
         return .{ .bytes = self.txn_writes.items };
     }
 
-    /// Drop the buffer, on commit as well as on abort: what a committed
-    /// transaction wrote is in the engine, and what an aborted one wrote never
-    /// happened. Capacity is kept -- the session may open another.
+    /// Drop the buffers on commit and on abort: a committed transaction's
+    /// writes are in the engine, and an aborted one's are discarded. Capacity is
+    /// kept because the session may open another transaction.
     pub fn txn_clear(self: *Session) void {
         self.txn_writes.clearRetainingCapacity();
         self.txn_write_count = 0;
@@ -425,9 +406,9 @@ pub const Session = struct {
         return .{ .at = lo, .found = false };
     }
 
-    /// What this statement did last time, or null if it has not run. Valid only
-    /// while the session is checked out, which is what makes the `doc` slice
-    /// safe to hand back without copying.
+    /// What this statement returned last time, or null if it has not run. Valid
+    /// only while the session is checked out, so the `doc` slice is returned
+    /// without copying.
     pub fn recorded(self: *const Session, stmt_id: i32) ?Outcome {
         assert_msg(self.busy, "a session was read without being checked out");
         const hit = self.seek(stmt_id);
@@ -441,10 +422,9 @@ pub const Session = struct {
         };
     }
 
-    /// One recorded statement, for the two places that have to write the table
-    /// out: the log record a command appends beside its writes, and the catalog
-    /// section a checkpoint writes. Both read it, neither may see the offsets
-    /// `Statement` stores it with.
+    /// One recorded statement, for the two places that serialize the table: the
+    /// log record a command appends with its writes, and the catalog section a
+    /// checkpoint writes. Neither sees the offsets `Statement` stores.
     pub const Recorded = struct { stmt_id: i32, outcome: Outcome };
 
     pub fn count(self: *const Session) usize {
@@ -461,20 +441,20 @@ pub const Session = struct {
         } };
     }
 
-    /// Forget everything recorded, which is what a higher transaction number
-    /// does. Capacity is kept, so the charge against the budget does not move.
+    /// Forget everything recorded, as a higher transaction number requires.
+    /// Capacity is kept, so the budget charge does not change.
     fn forget(self: *Session) void {
-        // canonical_id survives: an unjournaled higher intent cannot authorize
-        // local deletion of an ID whose earlier history still belongs to the journal.
+        // canonical_id is kept: an unjournaled higher intent cannot authorize
+        // local deletion of an ID whose earlier history is in the journal.
         self.txn_reply_off = 0;
         self.txn_reply_len = 0;
         self.statements.clearRetainingCapacity();
         self.docs.clearRetainingCapacity();
         self.txn_clear();
-        // A newer transaction number abandons whatever the old one was doing.
-        // Measured: committing the abandoned one afterwards is TransactionTooOld,
-        // which the number comparison in `checkout` already answers -- so the
-        // state simply goes, rather than being remembered as abandoned.
+        // A newer transaction number abandons the old transaction. Measured:
+        // committing the abandoned one afterwards is TransactionTooOld, which
+        // the number check in `checkout` already returns, so the state is
+        // dropped instead of being kept as abandoned.
         self.txn_state = .none;
     }
 
@@ -483,42 +463,38 @@ pub const Session = struct {
     }
 };
 
-/// The four states a session's transaction can be in, and the whole of what
-/// makes one code rather than another. Measured on a single-node replica set
-/// running mongod 8.3.7; every transition is in `tests/spec/transactions/`.
-///
-/// The asymmetry worth knowing before reading the transitions: **commit is
-/// idempotent and abort is not.** Committing twice answers ok both times,
-/// which is what makes a retried `commitTransaction` safe and is the same
-/// reasoning the retryable writes beside it are built on. Aborting twice is
-/// NoSuchTransaction.
-/// What one buffered write does. A transaction cannot apply as it goes, so the
-/// three verbs the engine has are recorded and replayed at commit.
+/// What one buffered write does. A transaction cannot apply writes as it goes,
+/// so the engine's operations are recorded and replayed at commit.
 pub const TxnOp = enum(u8) {
     /// A document that did not exist: `engine.insert`.
     insert = 0,
-    /// A document that did, with new contents under the same `_id`. Also what
-    /// an update inside a transaction produces -- the operators are applied
-    /// here and the *result* is buffered, because the engine has no way to
-    /// record "apply these operators later" and re-applying them at commit
-    /// would run them against a document that may have moved.
+    /// An existing document with new contents under the same `_id`. An update
+    /// inside a transaction also produces this: the operators are applied now
+    /// and the result is buffered. The engine cannot record "apply these
+    /// operators later", and applying them at commit would run them against a
+    /// document that may have changed.
     replace = 1,
     /// A document that should no longer exist: `engine.remove_by_id`.
     remove = 2,
-    /// A namespace that should exist. Carries neither a document nor an `_id`:
-    /// `create` inside a transaction buffers the *intent*, which is what makes
-    /// it possible at all -- the objection to DDL in a transaction is that it
-    /// takes the catalog lock exclusively, and a buffered intent takes no lock
-    /// until the commit already holds that one.
+    /// A namespace that should exist. Carries no document and no `_id`.
+    /// `create` inside a transaction buffers the intent. DDL normally takes the
+    /// catalog lock exclusively; a buffered intent takes no lock until the
+    /// commit, which already holds that lock.
     create = 3,
     /// An index to build. Carries the spec document; the `_id` slot is unused.
     ///
-    /// Only ever on a namespace the transaction itself creates -- which is
-    /// mongod's rule, and the reason it is allowed at all: a new collection is
-    /// empty, so there is nothing to scan under a lock.
+    /// Only on a namespace the same transaction creates. This is mongod's rule:
+    /// a new collection is empty, so there is nothing to scan under a lock.
     create_index = 4,
 };
 
+/// The four states of a session's transaction, which decide the error code a
+/// command gets. Measured on a single-node replica set running mongod 8.3.7;
+/// every transition is in `tests/spec/transactions/`.
+///
+/// Commit is idempotent and abort is not. Committing twice answers ok both
+/// times, so a retried `commitTransaction` is safe, as retryable writes are.
+/// Aborting twice is NoSuchTransaction.
 pub const TxnState = enum {
     /// No transaction on this number. An operation carrying `autocommit`
     /// without having started one is NoSuchTransaction (251).
@@ -528,10 +504,10 @@ pub const TxnState = enum {
     /// Committed. A further commit is ok; anything else is
     /// TransactionCommitted (256).
     committed,
-    /// Aborted, by the client or by a conflict. Everything, commit included,
-    /// is NoSuchTransaction (251) -- and mongod's sentence for it says "has
-    /// been aborted", which is how a client tells this apart from a
-    /// transaction that never existed.
+    /// Aborted by the client or by a conflict. Every operation, commit
+    /// included, is NoSuchTransaction (251). mongod's message says "has been
+    /// aborted", which tells a client this apart from a transaction that never
+    /// existed.
     aborted,
 };
 
@@ -539,9 +515,9 @@ pub const CheckoutError = error{
     /// A transaction number below the highest this session has seen. mongod's
     /// TransactionTooOld (225).
     TransactionTooOld,
-    /// The table is full, of sessions or of recorded statements. mongod's
-    /// TooManyLogicalSessions (261) -- one error for both bounds because mongod
-    /// only has the one, and both mean the same thing to a client.
+    /// The table is full of sessions or of recorded statements. mongod's
+    /// TooManyLogicalSessions (261). One error for both bounds because mongod
+    /// has only one, and both mean the same to a client.
     TooManySessions,
     OutOfMemory,
     Canceled,
@@ -555,20 +531,19 @@ pub const Table = struct {
     /// this mutex through journal/native redo persistence. That path never
     /// acquires catalog/collection locks; checkpoints also take the gate first.
     ///
-    /// It is *not* held while a checked-out session's command runs -- `busy` is
-    /// what excludes the second command, and it is set and cleared under this
-    /// mutex. So the descent is session -> collection -> log, and it cannot
-    /// cycle: a command holds at most one session, and a session at most one
-    /// command.
+    /// It is not held while a checked-out session's command runs. `busy`
+    /// excludes a second command and is set and cleared under this mutex. The
+    /// lock order is session -> collection -> log, with no cycle: a command
+    /// holds at most one session, and a session at most one command.
     mutex: std.Io.Mutex = .init,
     /// Woken when a session is checked back in.
     idle: std.Io.Condition = std.Io.Condition.init,
-    /// Boxed for the same reason cursors are: a checked-out session is held
-    /// across a write, and the map may rehash under a concurrent checkout.
+    /// Boxed, like cursors: a checked-out session is held across a write, and
+    /// the map may rehash under a concurrent checkout.
     ///
-    /// An array map rather than a plain one so `sweep` can remove as it walks:
-    /// the reap is the only operation that touches every row, and the ordering
-    /// a swap-remove destroys is ordering this table never had.
+    /// An array map so `sweep` can remove while it iterates. The reap is the
+    /// only operation that visits every row, and the table has no ordering for
+    /// a swap-remove to break.
     map: std.AutoArrayHashMapUnmanaged(Id, *Session) = .empty,
     capacity: u32 = default_capacity,
     budget_bytes: u64 = default_budget_bytes,
@@ -611,21 +586,20 @@ pub const Table = struct {
         defer self.mutex.unlock(io);
 
         const s = try self.entry(id, txn, now_ms);
-        // The wait drops the mutex, so the session must be pinned against the
-        // reaper for its duration -- `busy` is not set yet and cannot be, since
-        // the point of waiting is that someone else holds it.
+        // The wait releases the mutex, so `waiters` pins the session against
+        // the reaper. `busy` cannot be set yet: another command holds it.
         while (s.busy) {
             s.waiters += 1;
             defer s.waiters -= 1;
             try self.idle.wait(io, &self.mutex);
         }
-        // Re-read rather than trust what `entry` saw: whoever we waited for may
-        // have moved the transaction number on.
+        // Check again: the command we waited for may have advanced the
+        // transaction number.
         if (txn < s.txn_number) return error.TransactionTooOld;
         if (txn > s.txn_number) {
             s.forget();
-            // `forget` drops an abandoned transaction's buffer, which is
-            // capacity the table is still charging for until it is re-priced.
+            // `forget` drops an abandoned transaction's buffer, whose capacity
+            // is still charged until it is recomputed.
             self.recharge(s);
             s.txn_number = txn;
         }
@@ -637,10 +611,10 @@ pub const Table = struct {
     /// Hand a session back and wake anything waiting on it.
     pub fn checkin(self: *Table, io: std.Io, s: *Session, now_ms: i64) void {
         self.mutex.lock(io) catch {
-            // Cancelled while returning a session would otherwise leave it busy
-            // forever: unreachable, un-reapable, and blocking every later write
-            // on it. Clearing without the mutex is the lesser evil -- the field
-            // is only ever written by the one command that holds it.
+            // Cancellation here would otherwise leave the session busy forever:
+            // unreachable, never reaped, and blocking every later write on it.
+            // Clearing without the mutex is safe enough: only the command that
+            // holds the session writes this field.
             s.busy = false;
             return;
         };
@@ -651,17 +625,12 @@ pub const Table = struct {
         self.idle.broadcast(io);
     }
 
-    /// Make room for `count` more statements carrying `doc_bytes` between them.
-    ///
-    /// Called before the statements execute, so that `record` cannot fail after
-    /// the write. An over-estimate is fine and costs only budget.
     /// Buffer one of an open transaction's writes, charged against the table's
     /// budget like everything else a session holds.
     ///
-    /// A transaction that outgrows the budget is refused rather than allowed to
-    /// push the table past it -- the same answer a session that records too
-    /// many statements gets, and for the same reason: the bound is a fact about
-    /// this process's memory, not an estimate.
+    /// A transaction that outgrows the budget is refused instead of pushing the
+    /// table past it, as for a session that records too many statements: the
+    /// budget is a hard bound on this process's memory, not an estimate.
     pub fn txn_buffer(
         self: *Table,
         io: std.Io,
@@ -678,19 +647,16 @@ pub const Table = struct {
         if (self.used_bytes - s.charged + s.footprint() + need > self.budget_bytes) {
             return error.TooManySessions;
         }
-        // **Another open transaction's intent on this document is a conflict,
-        // now, not at the commit.** This is the check that makes a
-        // write-against-write conflict arrive on the statement that caused it,
-        // which is where mongod raises it from its snapshot -- and it needs no
-        // snapshot, only the knowledge of who else has written to this `_id`
-        // and not yet committed. That knowledge is right here: every open
-        // transaction's buffer is in this table, under this mutex.
+        // A write to a document another open transaction has buffered is a
+        // conflict now, not at commit. This reports a write-write conflict on
+        // the statement that caused it, where mongod reports it. No snapshot
+        // is needed, only the uncommitted writers of this `_id`, and every open
+        // transaction's buffer is in this table under this mutex.
         //
-        // It is in `txn_buffer` rather than in the four call sites so that a
-        // path which learns to buffer a write cannot forget to ask. Only the
-        // document ops are checked: `create` and `create_index` name a
-        // namespace rather than a document, and two transactions creating the
-        // same collection are settled at the commit by the catalog lock.
+        // The check is here, not in the four call sites, so a new buffering
+        // path cannot skip it. Only document ops are checked: `create` and
+        // `create_index` name a namespace, and two transactions creating the
+        // same collection are resolved at commit by the catalog lock.
         if (op != .create and op != .create_index) {
             if (self.intent_held_by_other(s, db_name, coll_name, id_enc)) return error.WriteConflict;
         }
@@ -701,10 +667,9 @@ pub const Table = struct {
     /// Whether some *other* open transaction has buffered a write to this
     /// document. Caller holds the table mutex.
     ///
-    /// Linear in open transactions times their buffered writes, which is the
-    /// shape this table already is: it is capped at `capacity` sessions and
-    /// each transaction is capped by the byte budget, so the walk is bounded by
-    /// construction rather than by hope.
+    /// Linear in open transactions times their buffered writes. Both are
+    /// bounded: the table by `capacity` sessions, each transaction by the byte
+    /// budget.
     fn intent_held_by_other(
         self: *Table,
         self_session: *Session,
@@ -726,16 +691,9 @@ pub const Table = struct {
         return false;
     }
 
-    /// Record one document an open transaction read, charged against the
-    /// table's budget. A transaction that reads past it is refused: a read set
-    /// this cannot hold is a validation it cannot perform, and performing none
-    /// while answering `ok` is the shape §5 refuses.
-    /// Whether any session holds an open transaction, which is what the
-    /// engine's reclamation horizon asks: while one does, a superseded document
-    /// version may still be read and its slab window may not be given back.
-    /// The oldest snapshot any open transaction reads as of, or null when none
-    /// is open. The reclamation horizon: nothing a snapshot at or above this
-    /// could still need may be given back.
+    /// The oldest snapshot any open transaction reads at, or null when none is
+    /// open. This is the reclamation horizon: nothing a snapshot at or above it
+    /// could still need may be freed.
     pub fn oldest_snapshot(self: *Table, io: std.Io) ?u64 {
         self.mutex.lock(io) catch return 0;
         defer self.mutex.unlock(io);
@@ -748,6 +706,9 @@ pub const Table = struct {
         return oldest;
     }
 
+    /// Whether any session has an open transaction. The engine's reclamation
+    /// horizon asks this: while one is open, a superseded document version may
+    /// still be read and its slab window must not be freed.
     pub fn any_open_transaction(self: *Table, io: std.Io) bool {
         self.mutex.lock(io) catch return true;
         defer self.mutex.unlock(io);
@@ -757,6 +718,10 @@ pub const Table = struct {
         return false;
     }
 
+    /// Record one document an open transaction read, charged against the
+    /// table's budget. A transaction that reads past the budget is refused: a
+    /// read set that cannot be stored cannot be validated, and committing
+    /// without validation is what §5 rules out.
     pub fn txn_read(
         self: *Table,
         io: std.Io,
@@ -779,10 +744,9 @@ pub const Table = struct {
     /// Drop an open transaction's buffer and give its room back.
     pub fn txn_clear(self: *Table, io: std.Io, s: *Session) void {
         self.mutex.lock(io) catch {
-            // The same lesser evil `checkin` takes: losing the mutex here
-            // would otherwise leave a session holding a buffer nothing will
-            // ever apply, and the field is only written by the command that
-            // holds the session.
+            // Same reasoning as `checkin`: otherwise the session keeps a buffer
+            // nothing will apply. Only the command holding the session writes
+            // these fields.
             s.txn_clear();
             return;
         };
@@ -791,6 +755,10 @@ pub const Table = struct {
         self.recharge(s);
     }
 
+    /// Make room for `count` more statements carrying `doc_bytes` in total.
+    ///
+    /// Called before the statements execute, so `record` cannot fail after the
+    /// write. An overestimate only costs budget.
     pub fn reserve(
         self: *Table,
         io: std.Io,
@@ -804,25 +772,23 @@ pub const Table = struct {
         return self.take_room(s, count, doc_bytes);
     }
 
-    /// The body of `reserve`, with the mutex already held. `restore` shares it,
-    /// which is what keeps an open's accounting the same accounting a running
-    /// server does rather than a second copy of it. Caller holds the mutex.
+    /// The body of `reserve`. `restore` uses it too, so opening a database and a
+    /// running server share one accounting path. Caller holds the mutex.
     fn take_room(self: *Table, s: *Session, count: u32, doc_bytes: usize) ReserveError!void {
         assert(s.footprint() == s.charged);
         const statements_need = s.statements.items.len + count;
         const docs_need = s.docs.items.len + doc_bytes;
         const after = statements_need * @sizeOf(Statement) + docs_need;
 
-        // Judged before anything grows, so a refusal costs nothing and needs no
-        // rollback -- and a rollback here could only shrink the session below
-        // room it had already been granted.
+        // Checked before anything grows, so a refusal needs no rollback. A
+        // rollback here could only shrink the session below room it was
+        // already granted.
         if (after > s.charged and self.used_bytes - s.charged + after > self.budget_bytes) {
             return error.TooManySessions;
         }
-        // Precise rather than amortised: a doubling allocator would put the
-        // table over its budget by the growth factor, which turns the bound
-        // from a fact into an estimate. One command reserves once, so the
-        // repeated-growth cost this gives up is not paid on any real path.
+        // Precise, not amortized: doubling growth would put the table over its
+        // budget by the growth factor. A command reserves once, so no real path
+        // pays for repeated growth.
         errdefer self.recharge(s);
         try s.statements.ensureTotalCapacityPrecise(self.gpa, statements_need);
         try s.docs.ensureTotalCapacityPrecise(self.gpa, docs_need);
@@ -830,8 +796,8 @@ pub const Table = struct {
         assert(self.used_bytes <= self.budget_bytes);
     }
 
-    /// Remember what a statement did. Infallible by construction: `reserve` has
-    /// already taken the room, and the assertions below are what say so.
+    /// Record what a statement did. Infallible: `reserve` already took the
+    /// room, and `write` asserts it.
     pub fn record(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
         assert_msg(s.busy, "a statement was recorded without checking the session out");
         self.write(s, stmt_id, outcome);
@@ -856,36 +822,34 @@ pub const Table = struct {
 
     /// Note that a statement ran, without knowing what it answered.
     ///
-    /// Replay's own entry point, and it is the reason `write` cannot simply be
-    /// reused: the write records carrying a statement key come *before* the
-    /// session record that describes the same statements, so replay meets the
-    /// same statement twice and the second time is the authoritative one. An
-    /// entry that is already there wins, complete or not -- a key repeats once
-    /// per write record and a multi-document update emits several.
+    /// Used only by replay, which cannot call `write` directly: write records
+    /// carrying a statement key come before the session record for the same
+    /// statements, so replay sees each statement twice and the second is
+    /// authoritative. An existing entry wins, complete or not, because a key
+    /// repeats once per write record and a multi-document update emits several.
     pub fn note_ran(self: *Table, s: *Session, stmt_id: i32) void {
         if (s.seek(stmt_id).found) return;
         if (s.statements.items.len >= s.statements.capacity) return;
         self.write(s, stmt_id, .{ .incomplete = true });
     }
 
-    /// Replace a provisional entry with the outcome the session record carried.
-    /// Called only by `restore`, and only for a statement `note_ran` left
-    /// behind: the record is the truth and the key was a placeholder for it.
+    /// Replace a provisional entry with the outcome from the session record.
+    /// Called only by `restore`, for a statement `note_ran` added: the record
+    /// is authoritative and the key was a placeholder.
     pub fn supersede(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
         const hit = s.seek(stmt_id);
         if (hit.found) {
-            // Already complete: the first writer wins, as it always has.
+            // Already complete: the first writer wins.
             if (!s.statements.items[hit.at].incomplete) return;
-            // A provisional entry holds a slot and no document bytes, so
-            // removing it gives the slot straight back to the write below and
-            // the room accounting does not move.
+            // A provisional entry holds a slot and no document bytes, so the
+            // write below reuses the slot and the accounting does not change.
             _ = s.statements.orderedRemove(hit.at);
         }
         self.write(s, stmt_id, outcome);
     }
 
-    /// The body of `record`, without the check-out assertion, so `restore` can
-    /// use it during an open when nothing is checked out at all.
+    /// The body of `record` without the checkout assertion, so `restore` can use
+    /// it while opening, when nothing is checked out.
     fn write(self: *Table, s: *Session, stmt_id: i32, outcome: Outcome) void {
         const hit = s.seek(stmt_id);
         assert_msg(!hit.found, "a statement was recorded twice under one transaction number");
@@ -907,22 +871,22 @@ pub const Table = struct {
             .doc_len = @intCast(outcome.doc.len),
             .incomplete = outcome.incomplete,
         });
-        // Capacity cannot have moved -- both appends were assume-capacity -- so
-        // the budget the table thinks this session holds is still the truth.
+        // Both appends were assume-capacity, so capacity did not change and the
+        // table's charge for this session is still correct.
         assert(s.footprint() == s.charged);
         assert(self.used_bytes >= s.charged);
     }
 
-    /// Reap sessions idle past the timeout. Returns how many went.
+    /// Reap sessions idle past the timeout. Returns how many were removed.
     ///
-    /// This is the double-apply cliff, and it is mongod's too: a retry arriving
-    /// after its session is reaped runs a second time, with no error to say so.
+    /// A retry that arrives after its session is reaped runs a second time,
+    /// with no error. mongod behaves the same way.
     pub fn sweep(self: *Table, io: std.Io, now_ms: i64) u32 {
         self.mutex.lock(io) catch return 0;
         defer self.mutex.unlock(io);
         var reaped: u32 = 0;
-        // Backwards, because a swap-remove moves the last row into the hole:
-        // walking forwards would step straight over it.
+        // Backwards, because a swap-remove moves the last row into the hole and
+        // a forward walk would skip it.
         var i = self.map.count();
         while (i > 0) {
             i -= 1;
@@ -1012,19 +976,17 @@ pub const Table = struct {
     }
 
     /// Abort every transaction that has been open past `txn_lifetime_ms`, and
-    /// report how many. mongod's periodic transaction cleanup.
+    /// return how many. mongod's periodic transaction cleanup.
     ///
-    /// **Aborted, not reaped.** Removing the session would make a client that
-    /// comes back look like one that never had a transaction; leaving the row
-    /// in `.aborted` answers NoSuchTransaction (251) with the sentence that
-    /// says "has been aborted", which is how a client tells the two apart --
-    /// and is what mongod answers after the same timeout. The row itself is
-    /// still reaped later by `sweep`, on the session timeout, as it would be
-    /// if the transaction had been aborted by its client.
+    /// The transaction is aborted, not reaped. Removing the session would make
+    /// a returning client look like one that never had a transaction. A row in
+    /// `.aborted` answers NoSuchTransaction (251) with "has been aborted",
+    /// which tells the two cases apart and matches mongod after the same
+    /// timeout. `sweep` still reaps the row later on the session timeout, as
+    /// for a transaction the client aborted.
     ///
-    /// A busy session is skipped: a command is running inside that transaction
-    /// right now, and tearing its buffer out from under it is the failure
-    /// `destroy` asserts against.
+    /// A busy session is skipped: a command is running inside that transaction,
+    /// and freeing its buffer under it is what `destroy` asserts against.
     pub fn abort_expired_transactions(self: *Table, io: std.Io, now_ms: i64) u32 {
         if (self.txn_lifetime_ms <= 0) return 0;
         self.mutex.lock(io) catch return 0;
@@ -1035,9 +997,9 @@ pub const Table = struct {
             if (s.busy or s.waiters > 0) continue;
             if (now_ms -| s.txn_started_ms < self.txn_lifetime_ms) continue;
             s.txn_state = .aborted;
-            // The buffered writes go with it -- this is the half that gives the
-            // slab its windows back, since the snapshot stops being counted by
-            // `oldest_snapshot` the moment the state is no longer `.open`.
+            // Drop the buffered writes too. Once the state is not `.open`,
+            // `oldest_snapshot` stops counting this snapshot and the slab can
+            // reclaim its windows.
             s.txn_clear();
             self.recharge(s);
             aborted += 1;
@@ -1045,10 +1007,9 @@ pub const Table = struct {
         return aborted;
     }
 
-    /// Abort open transactions -- every one, or only those of `only` -- the
-    /// way `killAllSessions` and `endSessions` do in mongod. A session a
-    /// command holds right now is left alone: its transaction ends with that
-    /// command's own answer, and the next command finds it aborted anyway.
+    /// Abort open transactions, all of them or only those in `only`, as
+    /// `killAllSessions` and `endSessions` do in mongod. A session a command
+    /// holds now is skipped: its transaction ends with that command's reply.
     pub fn abort_transactions(self: *Table, io: std.Io, only: ?[]const Id) u32 {
         self.mutex.lock(io) catch return 0;
         defer self.mutex.unlock(io);
@@ -1069,17 +1030,17 @@ pub const Table = struct {
         return aborted;
     }
 
-    /// Put a session back as an open found it: from the catalog section a
-    /// checkpoint wrote, or from a log record replayed on top of that.
+    /// Restore a session while opening the database, from the catalog section
+    /// a checkpoint wrote or from a log record replayed after it.
     ///
-    /// Not `checkout`: nothing is claimed, no transaction number is refused,
-    /// and no `busy` flag is set. An open is replaying history, and history
-    /// does not get to be rejected -- a number *below* what is already restored
-    /// is simply an older record, and the newer one already won.
+    /// Unlike `checkout`, nothing is claimed, no transaction number is refused,
+    /// and `busy` is not set. Opening replays history, which cannot be
+    /// rejected: a number below the restored one is an older record, and the
+    /// newer one already won.
     ///
-    /// The whole record is handed over at once so a partially restored session
-    /// cannot exist: `reserve` takes the room before anything is written into
-    /// it, exactly as the live path does.
+    /// The whole record is passed at once so a partially restored session
+    /// cannot exist: room is taken before anything is written, as on the live
+    /// path.
     pub fn restore(
         self: *Table,
         io: std.Io,
@@ -1144,20 +1105,18 @@ pub const Table = struct {
         for (stmts) |st| doc_bytes += st.outcome.doc.len;
         try self.take_room(s, @intCast(stmts.len), doc_bytes);
         for (stmts) |st| {
-            // A log record may repeat what the catalog section already held --
-            // the checkpoint and the record it overlaps are both truthful. The
-            // first writer wins, which is the same statement either way.
+            // A log record may repeat what the catalog section already holds;
+            // both are correct. The first writer wins, since the statement is
+            // the same.
             //
-            // With one exception, and it is what the statement keys are for: a
-            // provisional entry left by `note_ran` says only that the statement
-            // ran, so a record that says what it *answered* replaces it. The two
-            // do not disagree, one of them simply knows more.
+            // The exception: a provisional entry from `note_ran` only says the
+            // statement ran, so a record with its reply replaces it.
             self.supersede(s, st.stmt_id, st.outcome);
         }
     }
 
     /// Reserve a fresh restoring row once before streaming its statements.
-    /// This keeps snapshot import linear rather than reallocating each reply.
+    /// This keeps snapshot import linear instead of reallocating per reply.
     pub fn reserve_restore(
         self: *Table,
         io: std.Io,
@@ -1177,13 +1136,12 @@ pub const Table = struct {
     }
 
     /// `note_ran` for replay, which has no session checked out and only the raw
-    /// key off a write record. Takes the lock and the room itself, so
+    /// key from a write record. Takes the lock and the room itself, so
     /// `apply_record` stays a one-liner.
     ///
-    /// A key below the session's known transaction number is dropped rather than
-    /// noted, which is `restore`'s rule and for the same reason: history that a
-    /// newer transaction already superseded is history, not a statement anybody
-    /// can retry.
+    /// A key below the session's known transaction number is dropped, as in
+    /// `restore`: a statement superseded by a newer transaction cannot be
+    /// retried.
     pub fn note_ran_replay(self: *Table, io: std.Io, id: Id, txn: i64, stmt_id: i32) CheckoutError!void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
@@ -1364,17 +1322,16 @@ pub const Table = struct {
     }
 
     /// Every live session, for a checkpoint to write out. Caller holds the
-    /// mutex -- the checkpoint holds it across the whole walk, so a writer
-    /// cannot record into a session that has already been half serialized.
+    /// mutex for the whole walk, so no writer can record into a session that
+    /// is partly serialized.
     pub fn rows(self: *const Table) []const *Session {
         return self.map.values();
     }
 
-    /// The highest transaction number a session has been seen at, which the
-    /// TransactionTooOld message has to quote. Only ever read on that error
-    /// path, so a second acquisition of the mutex is the right trade for not
-    /// threading an out-parameter through the success path -- the same trade
-    /// `cursor.Store.ns_of` makes next door.
+    /// The highest transaction number seen on a session, quoted in the
+    /// TransactionTooOld message. Read only on that error path, so taking the
+    /// mutex again is cheaper than threading an out-parameter through the
+    /// success path. `cursor.Store.ns_of` does the same.
     pub fn floor(self: *Table, io: std.Io, id: Id) ?i64 {
         self.mutex.lock(io) catch return null;
         defer self.mutex.unlock(io);
@@ -1404,9 +1361,8 @@ pub const Table = struct {
     ) CheckoutError!*Session {
         if (self.map.get(id)) |s| {
             if (!allow_expiry or !self.expired(s, now_ms)) return s;
-            // Expired but still here, because the sweep is periodic. Reaping it
-            // on the way past is what keeps the cap from being reached by
-            // sessions nobody is using.
+            // Expired but not yet swept, because the sweep is periodic. Reaping
+            // it here keeps unused sessions from filling the cap.
             self.destroy(s);
             assert(self.map.swapRemove(id));
         }
@@ -1418,11 +1374,12 @@ pub const Table = struct {
         return s;
     }
 
-    /// Room for a new ID of version-one history, which has no durable
-    /// retirement: a v1 member reaped rows by their recorded use, and its own
-    /// restart could only do the same. Only at capacity, the oldest row already
-    /// idle as of the incoming entry's time; null when there is room or none.
-    /// Every row is v1-origin then, because v1 entries never follow v2 ones.
+    /// A row to evict to make room for a new ID of version-one history, which
+    /// has no durable retirement: a v1 member reaped rows by their recorded
+    /// use, and its restart could only do the same. Only at capacity: the
+    /// oldest row already idle as of the incoming entry's time. Null when there
+    /// is room or no such row. All rows are v1-origin then, because v1 entries
+    /// never follow v2 ones.
     fn legacy_victim(self: *const Table, now_ms: i64) ?*Session {
         if (self.map.count() < self.capacity) return null;
         var oldest: ?*Session = null;
@@ -1446,8 +1403,8 @@ pub const Table = struct {
         return now_ms -| s.last_use_ms >= self.idle_timeout_ms;
     }
 
-    /// Free a session and return its charge. Does *not* remove it from the map;
-    /// the two callers differ in how they can. Caller holds the mutex.
+    /// Free a session and return its charge. Does not remove it from the map,
+    /// because the callers remove it in different ways. Caller holds the mutex.
     fn destroy(self: *Table, s: *Session) void {
         assert_msg(!s.busy, "a session was reaped under the command holding it");
         assert_msg(s.waiters == 0, "a session was reaped under a command waiting for it");
@@ -1457,7 +1414,8 @@ pub const Table = struct {
         self.gpa.destroy(s);
     }
 
-    /// Re-price a session whose capacity moved outside `reserve`'s accounting.
+    /// Recompute the charge of a session whose capacity changed outside
+    /// `reserve`'s accounting.
     /// Caller holds the mutex.
     fn recharge(self: *Table, s: *Session) void {
         assert(self.used_bytes >= s.charged);
@@ -1509,8 +1467,8 @@ const TestTable = struct {
         self.threaded.deinit();
     }
 
-    /// The whole shape of one retryable statement, so a test can say what it
-    /// means rather than how the table is driven.
+    /// One retryable statement end to end, so a test states its intent instead
+    /// of how the table is driven.
     fn run(self: *TestTable, id: Id, txn: i64, stmt: i32, now_ms: i64) !?Outcome {
         const s = try self.table.checkout(self.io(), id, txn, now_ms);
         defer self.table.checkin(self.io(), s, now_ms);
@@ -1612,8 +1570,8 @@ test "a transaction number below the highest seen is refused, used or not" {
 
     _ = try tt.run(sid(1), 5, 0, 0);
     _ = try tt.run(sid(1), 6, 0, 0);
-    // 4 was never used and is still too old -- measured on mongod, and the
-    // reason the table keeps a floor rather than a set of numbers.
+    // 4 was never used and is still too old (measured on mongod). This is why
+    // the table keeps a floor instead of a set of numbers.
     try testing.expectError(error.TransactionTooOld, tt.run(sid(1), 4, 0, 0));
     try testing.expectError(error.TransactionTooOld, tt.run(sid(1), 5, 0, 0));
     // The floor is per session; another session is untouched by it.
@@ -1637,15 +1595,15 @@ test "a statement's document comes back whole" {
     const first = s.recorded(0).?;
     try testing.expectEqual(@as(u32, 1), first.n_modified);
     try testing.expectEqualStrings(image, first.doc);
-    // The statement with no document must not borrow its neighbour's bytes,
-    // which is the failure an offset-and-length pair invites.
+    // The statement with no document must not return its neighbour's bytes,
+    // a typical bug with offset-and-length pairs.
     try testing.expectEqual(@as(usize, 0), s.recorded(1).?.doc.len);
     try testing.expectEqual(@as(u32, 3), s.recorded(1).?.n);
 }
 
 test "statements named out of order stay searchable" {
     // A client may supply its own `stmtIds`, and mongod honours them as the key.
-    // Nothing makes them arrive sorted, and the binary search needs them to be.
+    // They may arrive unsorted, and the binary search needs them sorted.
     var tt = TestTable.init(default_capacity, default_budget_bytes);
     defer tt.deinit();
 
@@ -1666,17 +1624,17 @@ test "statements named out of order stay searchable" {
 }
 
 test "a full table refuses the newcomer and keeps replaying the sessions it has" {
-    // The measured behaviour, and the opposite of the cursor registry's. An
-    // evicted session is a write applied twice with nothing to report it, so a
-    // refusal the client can see is the only safe answer.
+    // Measured mongod behaviour, the opposite of the cursor registry's. An
+    // evicted session means a write applied twice with nothing reporting it,
+    // so a visible refusal is the only safe answer.
     var tt = TestTable.init(2, default_budget_bytes);
     defer tt.deinit();
 
     _ = try tt.run(sid(1), 1, 0, 0);
     _ = try tt.run(sid(2), 1, 0, 0);
     try testing.expectError(error.TooManySessions, tt.run(sid(3), 1, 0, 0));
-    // Mutation guard: were this an eviction, session 1's statement would have
-    // gone with it and this would record afresh rather than replay.
+    // Mutation guard: with eviction, session 1's statement would be gone and
+    // this would record again instead of replaying.
     try testing.expect((try tt.run(sid(1), 1, 0, 0)) != null);
     try testing.expect((try tt.run(sid(2), 1, 0, 0)) != null);
 }
@@ -1692,8 +1650,8 @@ test "the budget refuses before the write, and refusing costs nothing" {
 
     const charged = tt.table.used_bytes;
     try testing.expectError(error.TooManySessions, tt.table.reserve(tt.io(), s, 1, 1 << 20));
-    // The refusal must not leave the table paying for room it gave back, or the
-    // next caller is refused for a reason that no longer exists.
+    // The refusal must not leave the table charged for room it gave back, or
+    // the next caller is refused for no reason.
     try testing.expectEqual(charged, tt.table.used_bytes);
     try testing.expectEqual(tt.table.used_bytes, s.charged);
     // And what was already recorded is still there.
@@ -1712,12 +1670,11 @@ test "a reaped session forgets, and the sweep spares one in use" {
     try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 1000));
     try testing.expectEqual(@as(u32, 0), tt.table.live(tt.io()));
 
-    // The cliff, written down as a test rather than left to be discovered: the
-    // retry runs a second time, and the floor that refused number 1 a moment
-    // ago is gone with it. mongod does both -- see the module comment.
+    // After expiry the retry runs a second time, and the floor that refused
+    // number 1 is gone too. mongod does both; see the module comment.
     try testing.expectEqual(@as(?Outcome, null), try tt.run(sid(1), 1, 0, 1000));
 
-    // Checked out, so the sweep must leave it alone however idle it looks.
+    // Checked out, so the sweep must skip it however long it has been idle.
     const s = try tt.table.checkout(tt.io(), sid(2), 1, 1000);
     try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 900_000));
     try testing.expectEqual(@as(u32, 1), tt.table.live(tt.io()));
@@ -1725,10 +1682,10 @@ test "a reaped session forgets, and the sweep spares one in use" {
 }
 
 test "an abandoned transaction is aborted, and stops pinning a snapshot" {
-    // The failure this prevents is not a wrong answer, it is a growing file: an
-    // open transaction pins a slab snapshot, so a client that opens one and
-    // goes away costs disk until something ends it. `oldest_snapshot` is what
-    // reclamation asks, so that is what this asserts on.
+    // This prevents file growth, not a wrong answer: an open transaction pins
+    // a slab snapshot, so a client that opens one and disconnects costs disk
+    // until something ends it. Reclamation reads `oldest_snapshot`, so the
+    // test asserts on it.
     var tt = TestTable.init(default_capacity, default_budget_bytes);
     tt.table.txn_lifetime_ms = 1000;
     defer tt.deinit();
@@ -1742,7 +1699,7 @@ test "an abandoned transaction is aborted, and stops pinning a snapshot" {
     }
     try testing.expectEqual(@as(?u64, 42), tt.table.oldest_snapshot(tt.io()));
 
-    // Inside its lifetime: left alone.
+    // Within its lifetime: not aborted.
     try testing.expectEqual(@as(u32, 0), tt.table.abort_expired_transactions(tt.io(), 999));
     try testing.expectEqual(@as(?u64, 42), tt.table.oldest_snapshot(tt.io()));
 
@@ -1750,16 +1707,16 @@ test "an abandoned transaction is aborted, and stops pinning a snapshot" {
     try testing.expectEqual(@as(u32, 1), tt.table.abort_expired_transactions(tt.io(), 1000));
     try testing.expectEqual(@as(?u64, null), tt.table.oldest_snapshot(tt.io()));
 
-    // Aborted rather than reaped, so a client that comes back is told the
-    // transaction was aborted instead of being told it never existed.
+    // Aborted, not reaped, so a returning client is told the transaction was
+    // aborted instead of that it never existed.
     {
         const s = try tt.table.checkout(tt.io(), sid(1), 1, 1000);
         defer tt.table.checkin(tt.io(), s, 1000);
         try testing.expectEqual(TxnState.aborted, s.txn_state);
     }
 
-    // And a transaction under a running command is spared however old it looks:
-    // tearing the buffer out from under it is what `destroy` asserts against.
+    // A transaction with a running command is skipped however old it is:
+    // freeing its buffer under the command is what `destroy` asserts against.
     const busy = try tt.table.checkout(tt.io(), sid(2), 1, 1000);
     busy.txn_state = .open;
     busy.txn_started_ms = 1000;
@@ -1780,15 +1737,15 @@ test "reaping a session gives its budget back" {
     }
     try testing.expect(tt.table.used_bytes > 0);
     try testing.expectEqual(@as(u32, 1), tt.table.sweep(tt.io(), 10_000));
-    // A leak here is invisible until the table refuses a write months later,
-    // which is why it is asserted rather than watched.
+    // A leak here shows up only when the table refuses a write months later,
+    // so it is asserted.
     try testing.expectEqual(@as(u64, 0), tt.table.used_bytes);
 }
 
 test "a second command on a busy session waits for the first" {
-    // Measured: mongod blocks the loser and then replays it, rather than
-    // answering an error. Without the wait, both commands see an unrecorded
-    // statement and the write lands twice.
+    // Measured: mongod blocks the second command and then replays it instead
+    // of returning an error. Without the wait, both commands see an
+    // unrecorded statement and the write is applied twice.
     var tt = TestTable.init(default_capacity, default_budget_bytes);
     defer tt.deinit();
 
@@ -1807,8 +1764,8 @@ test "a second command on a busy session waits for the first" {
 
     var racer = Racer{ .tt = &tt };
     const thread = try std.Thread.spawn(.{}, Racer.go, .{&racer});
-    // Park on `waiters` rather than on a sleep, so the test provably exercises
-    // the wait instead of racing the fast path on a slow machine.
+    // Wait on `waiters` instead of sleeping, so the test always exercises the
+    // wait instead of racing the fast path on a slow machine.
     while (true) {
         try tt.table.mutex.lock(tt.io());
         const parked = holder.waiters > 0;
@@ -1967,8 +1924,8 @@ test "session metadata epochs retain prepared replies across idle intervals" {
 
 test "a transaction write with an _id past 64 KiB reads back whole" {
     // The frame lengths were u16. A 70,000-byte `_id` was truncated in the head
-    // while all of it was appended, so the walk read its next frame out of the
-    // middle of the `_id` -- and commit applied whatever that said.
+    // while all of it was appended, so the walk read the next frame from the
+    // middle of the `_id`, and commit applied whatever that decoded to.
     const gpa = testing.allocator;
     var s: Session = .{ .id = sid(1), .txn_number = 1, .last_use_ms = 0 };
     defer s.deinit(gpa);

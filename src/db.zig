@@ -1,20 +1,20 @@
-//! Database engine over an mmap'd data file with the append-only log in front
+//! Database engine over an mmap'd data file, with the append-only log in front
 //! of it as the write-ahead log. Maps db -> collection -> `_id_` B+tree ->
-//! absolute slab offset; documents, tree pages and overflow records all live in
-//! the data file, so resident memory is the working set rather than the size of
-//! the database. All mutations are logged and synced before they become visible,
-//! so a crash never loses a committed write, and a checkpoint publishes the data
-//! file and truncates the log so an open does not replay everything ever
-//! written. Callers must hold the write lock (`lock`) around any command that
-//! mutates state, and the read lock (`lock_read`) around read-only commands so
-//! reads overlap with each other.
+//! absolute slab offset. Documents, tree pages and overflow records all live in
+//! the data file, so resident memory is the working set, not the size of the
+//! database. Every mutation is logged and synced before it becomes visible, so a
+//! crash never loses a committed write. A checkpoint publishes the data file and
+//! truncates the log so an open does not replay everything ever written.
+//! Callers hold the write lock (`lock`) around any command that mutates state,
+//! and the read lock (`lock_read`) around read-only commands so reads overlap.
 //!
-//! Two invariants the rest of this file depends on. A checkpoint never renumbers
-//! slab offsets, because index leaves hold them physically -- only `compact`
-//! moves documents, and it rebuilds every index in the same pass. And an index
-//! must never under-approximate: it generates candidates and the full filter is
-//! re-applied to those, so a missing entry is a missing query result that
-//! nothing else detects (see `assert_indexes_cover_every_document`).
+//! Two invariants the rest of this file depends on:
+//! - A checkpoint never renumbers slab offsets, because index leaves hold them.
+//!   Only `compact` moves documents, and it rebuilds every index in the same
+//!   pass.
+//! - An index never under-approximates. It generates candidates and the full
+//!   filter is re-applied to them, so a missing entry is a missing query result
+//!   that nothing else detects (see `assert_indexes_cover_every_document`).
 
 const std = @import("std");
 const atomic = @import("atomic.zig");
@@ -39,8 +39,8 @@ const repl_redo = @import("repl_redo.zig");
 const repl_recovery = @import("repl_recovery.zig");
 const repl_capture = @import("repl_capture.zig");
 const repl_outcome = @import("repl_outcome.zig");
-// Always active, including in the default ReleaseFast build -- see assert.zig
-// for why std.debug.assert is the wrong tool for these invariants.
+// Always active, including in the default ReleaseFast build. See assert.zig
+// for why std.debug.assert is wrong for these invariants.
 const assert = @import("assert.zig").assert;
 // For the durability invariants: a panic carries no expression text, so the
 // message is all an operator gets.
@@ -51,10 +51,10 @@ const assert_msg = @import("assert.zig").assert_msg;
 pub const max_document_bytes: usize = 16 * 1024 * 1024;
 
 /// Bytes after each document's BSON in the slab: the low 32 bits of its xxh3.
-/// A document never changes once placed, so the trailer is written with it and
-/// checked on read -- a damaged document is refused, never returned. B+tree
+/// A placed document never changes, so the trailer is written with it and
+/// checked on read; a damaged document is refused, never returned. B+tree
 /// pages are not covered: they are rewritten in place after a checkpoint
-/// publishes them, so a page hash taken at any one moment can disagree with a
+/// publishes them, so a page hash taken at one moment can disagree with a
 /// recoverable page after a crash.
 pub const doc_trailer_len: usize = 4;
 
@@ -75,18 +75,18 @@ const slab_extent_pages: u32 = (8 * 1024 * 1024) / pgr.page_size;
 
 /// Pages in a collection's first slab extent: 256 KiB.
 ///
-/// An extent is claimed whole and filled document by document, and since the pager
-/// began backing what it hands out with disk blocks (`Pager.back_with_blocks`) the
-/// unwritten end of every collection's current extent costs real disk. At a flat
-/// 8 MiB that was 322 MB for 40 collections holding 4 MB between them. So a
-/// collection starts small and each extent is about as large as the slab it
-/// already has (`next_extent_pages`), reaching the standard size once it holds
-/// that much: the unwritten remainder stays under half of what is written.
+/// An extent is claimed whole and filled document by document. Since the pager
+/// backs what it hands out with disk blocks (`Pager.back_with_blocks`), the
+/// unwritten end of every collection's current extent costs real disk. At a
+/// flat 8 MiB that was 322 MB for 40 collections holding 4 MB between them. So
+/// a collection starts small and each new extent is about as large as the slab
+/// it already has (`next_extent_pages`), up to the standard size. The unwritten
+/// remainder stays under half of what is written.
 const slab_extent_first_pages: u32 = 64;
 
 /// Shortest run worth taking off the free list for a slab, 1 MiB. Below this
-/// the extent is exhausted after a few documents, and every exhaustion writes
-/// off whatever is left of the one before it.
+/// the extent runs out after a few documents, and each time it runs out the
+/// rest of the previous one is written off.
 const slab_run_min_pages: u32 = slab_extent_pages / 8;
 
 /// The five bytes of an empty BSON document, for the records whose whole
@@ -106,46 +106,45 @@ const LogKind = enum {
     collection_identity,
 };
 
-/// Dead bytes in one `map_align` window. The window is the unit of reclamation
-/// -- a whole system page is the smallest thing `mark_appendable` and
-/// `protect_stable` can hand back -- so a counter never exceeds `map_align`,
-/// and the width follows from that rather than being chosen.
+/// Dead bytes in one `map_align` window. The window is the unit of
+/// reclamation, because a whole system page is the smallest thing
+/// `mark_appendable` and `protect_stable` can hand back. A counter therefore
+/// never exceeds `map_align`, and that fixes the width.
 ///
-/// Two bytes per window on the usual platforms. That is the entire memory cost
-/// of knowing where a collection's garbage is: 2.7 MB for a 21 GB slab on
-/// 16 KiB pages, 10.6 MB on 4 KiB ones. The alternative shapes -- an interval
-/// set, a free-run list -- cost memory proportional to the number of *dead
-/// documents*, which for 200-byte documents at that scale is gigabytes, and
-/// would make `evict_doc` allocate after the write is already committed.
+/// Two bytes per window on the usual platforms. That is the whole memory cost
+/// of tracking a collection's garbage: 2.7 MB for a 21 GB slab on 16 KiB
+/// pages, 10.6 MB on 4 KiB ones. The alternatives (an interval set, a free-run
+/// list) cost memory proportional to the number of dead documents, which for
+/// 200-byte documents at that scale is gigabytes, and would make `evict_doc`
+/// allocate after the write is already committed.
 const WindowDead = if (pgr.map_align <= std.math.maxInt(u16)) u16 else u32;
 
 /// A run of pages a collection's slab owns, plus where its garbage is.
 ///
 /// This replaced a bare `pgr.Extent` because an extent can only be given back
 /// whole, and a churning collection almost never empties one. A run is split
-/// instead: the windows inside it with nothing live left go to the pager and
-/// the run becomes two shorter ones. So the list is kept sorted by page number,
-/// which makes `run_of` a binary search and the sortedness itself an assert --
-/// allocation order stopped being meaningful once a run could be recycled to a
-/// *lower* address than one already owned.
+/// instead: its windows with nothing live go to the pager, and the run becomes
+/// two shorter ones. The list is kept sorted by page number, so `run_of` is a
+/// binary search and the order is asserted. Allocation order is not usable,
+/// because a run can be recycled to a lower address than one already owned.
 const SlabRun = struct {
     first: u32,
     pages: u32,
-    /// Dead bytes per window, `dead[i]` covering
-    /// `[window_first() + i*map_align, +map_align)`. `map_align` means the
-    /// window holds nothing live and can be handed back.
+    /// Dead bytes per window; `dead[i]` covers
+    /// `[window_first() + i*map_align, +map_align)`. A value of `map_align`
+    /// means the window holds nothing live and can be handed back.
     dead: []WindowDead,
-    /// How many of those have reached `map_align`, so a reclamation scan can
-    /// skip a run with nothing to give without touching its counters. Always
+    /// How many counters have reached `map_align`, so a reclamation scan can
+    /// skip a run with nothing to give without reading its counters. Always
     /// zero in a run that survived a reclamation, because every full window is
     /// taken.
     full: u32,
 
     /// Windows wholly inside the pages `[first, first+pages)`. The bytes
-    /// outside them -- below `window_first`, and the tail after the last whole
-    /// window -- are real slab that documents do live in; their garbage is
-    /// counted in `Collection.dead_unlocated` instead, because it can never be
-    /// reclaimed on its own.
+    /// outside them (below `window_first`, and the tail after the last whole
+    /// window) are real slab that holds documents. Their garbage is counted in
+    /// `Collection.dead_unlocated` instead, because it can never be reclaimed
+    /// on its own.
     fn window_count(first: u32, pages: u32) usize {
         const from = @as(u64, first) << pgr.page_shift;
         const to = from + (@as(u64, pages) << pgr.page_shift);
@@ -160,8 +159,8 @@ const SlabRun = struct {
 
     /// The run's start, rounded up to `map_align`: the first offset that begins
     /// a whole window. `alloc_pages` works in 4 KiB pages, so a run need not
-    /// start on a system page. Derived rather than stored, so it cannot
-    /// disagree with `first`.
+    /// start on a system page. Derived, not stored, so it cannot disagree with
+    /// `first`.
     fn window_first(self: SlabRun) u64 {
         return std.mem.alignForward(u64, self.start(), pgr.map_align);
     }
@@ -177,7 +176,7 @@ const SlabRun = struct {
 };
 
 /// Whether any pinned offset falls in `[from, to)`. Linear in the pinned list,
-/// which is empty on every ordinary reclamation -- so this is a length check
+/// which is empty on every ordinary reclamation, so this is a length check
 /// unless a snapshot is open.
 fn offset_in_range(pinned: []const u64, from: u64, to: u64) bool {
     for (pinned) |off| {
@@ -191,18 +190,17 @@ pub const Collection = struct {
     /// Rename and slab rebuild preserve it; dropping/recreating changes it.
     uuid: ?[16]u8 = null,
     /// Documents live as canonical BSON bytes in the data file, in extents this
-    /// collection owns; the map holds each document's offset. Those are
-    /// *absolute file offsets* now, which is what makes doc_bytes a single add
-    /// rather than a binary search over segment starts -- and what removes the
-    /// dangling-pointer hazard the old segment list had, since the mapping's
-    /// base never moves.
+    /// collection owns; the `_id_` index holds each document's absolute file
+    /// offset. Absolute offsets make `doc_bytes` a single add instead of a
+    /// binary search over segment starts, and remove the dangling-pointer
+    /// hazard of the old segment list, since the mapping's base never moves.
     ///
     /// Removed documents leave garbage bytes until a rebuild rewrites them. A
     /// checkpoint must never renumber these offsets: every index leaf holds one
     /// (PLAN amendment A3).
-    /// Live documents. The `_id_` index is the lookup now, so this is only a
-    /// count -- kept because the compaction trigger and `collStats` want it and
-    /// the tree cannot answer it in O(1).
+    /// Live documents. The `_id_` index is the lookup, so this is only a count,
+    /// kept because the compaction trigger and `collStats` need it and the
+    /// tree cannot answer it in O(1).
     doc_count: u64,
     /// The data file this collection's documents live in.
     pager: *pgr.Pager,
@@ -214,63 +212,59 @@ pub const Collection = struct {
     slab_tail: u64,
     slab_end: u64,
     /// Slab this collection has consumed and not yet given back. `slab_tail`
-    /// cannot answer that -- it is an absolute file offset, so it jumps forward
+    /// cannot answer that: it is an absolute file offset, so it jumps forward
     /// whenever a fresh extent is taken.
     ///
     /// It used to mean "bytes ever appended since the last rebuild", which was
     /// the same thing while a rebuild was the only way to get slab back. Window
-    /// reclamation subtracts from it, and that is what keeps
-    /// `slab_used - live_bytes` equal to the garbage the collection still has
-    /// -- with no new persistent field, since both halves are already in the
-    /// catalog.
+    /// reclamation subtracts from it, which keeps `slab_used - live_bytes`
+    /// equal to the collection's remaining garbage with no new persistent
+    /// field, since both values are already in the catalog.
     slab_used: u64,
-    /// This collection's outstanding page promise, for the document slab. Per
-    /// collection because concurrent writers must not release each other's --
-    /// see `pager.Reservation`.
+    /// This collection's outstanding page promise for the document slab. Per
+    /// collection because concurrent writers must not release each other's.
+    /// See `pager.Reservation`.
     hold: pgr.Reservation,
     /// Of those bytes, the ones still reachable. `slab_used - live_bytes` is
-    /// this collection's slab garbage, which only a rebuild reclaims. Kept per
-    /// collection so dropping one can move the right amount from the engine's
-    /// live total to its dead total.
+    /// this collection's slab garbage. Kept per collection so dropping one can
+    /// move the right amount from the engine's live total to its dead total.
     live_bytes: u64,
-    /// Garbage this collection knows it has but cannot place in a window: the
-    /// edges of a run that fall outside any whole window, and -- the larger
-    /// share -- everything that died before the last restart, since the window
-    /// map is not persisted.
+    /// Garbage this collection has but cannot place in a window: the edges of
+    /// a run outside any whole window, and (the larger share) everything that
+    /// died before the last restart, since the window map is not persisted.
     ///
-    /// It exists to keep one identity exact:
+    /// It keeps one identity exact:
     ///
     ///     sum of every window counter + dead_unlocated == slab_used - live_bytes
     ///
-    /// Without it the two halves of the accounting would drift apart at every
-    /// open, and there would be no assert that could tell drift from a lost
-    /// update. What it costs is only that garbage from before a restart is not
-    /// reclaimed window-wise; it still arms compaction like any other.
+    /// Without it the two sides would drift apart at every open, and no assert
+    /// could tell drift from a lost update. The cost is that garbage from
+    /// before a restart is not reclaimed by window; it still triggers
+    /// compaction like any other.
     dead_unlocated: u64,
-    /// The other half of it: garbage that *is* in a window, i.e. the sum of
-    /// every run's counters. Maintained rather than summed, so the identity
-    /// above is an O(1) check on a path that runs in every build -- summing it
-    /// walked every window of the slab, doubling the scan the reclamation was
-    /// about to make anyway (1.38M counters at the 21 GB the gate targets).
-    /// The scan cross-checks it while it is there.
+    /// The other side of the identity: garbage that is in a window, i.e. the
+    /// sum of every run's counters. Maintained, not summed, so the identity is
+    /// an O(1) check on a path that runs in every build. Summing walked every
+    /// window of the slab, doubling the scan the reclamation was about to do
+    /// anyway (1.38M counters at the 21 GB the gate targets). The scan
+    /// cross-checks it.
     dead_located: u64,
-    /// Windows whose counter has reached `map_align`, i.e. how much there is
-    /// for the next checkpoint to give back.
+    /// Windows whose counter has reached `map_align`, i.e. how much the next
+    /// checkpoint can give back.
     ///
-    /// It exists so that a checkpoint costs nothing on a collection with
-    /// nothing to reclaim. Scanning would otherwise be O(slab) per checkpoint
-    /// whatever the workload -- and the workload this design is *known* not to
-    /// help, small documents on large system pages, is exactly the one that
-    /// would pay that for no return.
+    /// It makes a checkpoint free on a collection with nothing to reclaim.
+    /// Otherwise scanning would cost O(slab) per checkpoint for every workload,
+    /// including the one this design does not help (small documents on large
+    /// system pages), which would pay that for nothing.
     full_windows: u32,
     /// Secondary indexes (persisted through the log). Heap-allocated, so an
-    /// `*Index` handed out by `find_index` or `create_index` stays valid when
-    /// a sibling index is dropped. Held by value, `orderedRemove` memmoved the
-    /// whole ~5 KB struct and every live pointer into the list -- a query
-    /// plan's `index` field, or a slice into an index's promoted-key buffer --
-    /// silently aimed at a different index or past the end. Nothing exercised
-    /// that concurrently yet; the mmap work makes it worse, since an Index
-    /// will own a mapping.
+    /// `*Index` returned by `find_index` or `create_index` stays valid when a
+    /// sibling index is dropped. When held by value, `orderedRemove` moved the
+    /// whole ~5 KB struct, and every live pointer into the list (a query plan's
+    /// `index` field, or a slice into an index's promoted-key buffer) silently
+    /// pointed at a different index or past the end. Nothing exercised that
+    /// concurrently yet; the mmap work makes it worse, since an Index will own
+    /// a mapping.
     indexes: std.ArrayListUnmanaged(*index.Index),
     /// Guards this collection's docs/slab/indexes. Writers take it
     /// exclusive, readers shared; never held while taking the catalog lock,
@@ -280,27 +274,27 @@ pub const Collection = struct {
     /// (duplicate-key error path); per-collection so concurrent writers on
     /// other collections cannot clobber it mid-command.
     dup_index: ?[]const u8 = null,
-    /// The implicit _id_ index: every document has an _id and it is not
+    /// The implicit _id_ index. Every document has an _id and the index is not
     /// sparse, so entry count equals document count and a full scan of it
-    /// cannot miss a document — which is what the sort planner's full-scan
-    /// plan relies on. Kept out of `indexes` so the listing/drop commands
-    /// and the log format are unchanged (it is rebuilt on open like
-    /// everything else). `bson.encode_key` keys are canonical, so it also
-    /// replaces the old serialization-guarded docs-map fast path for
-    /// integer/string/etc. _id lookups.
+    /// cannot miss a document; the sort planner's full-scan plan relies on
+    /// that. Kept out of `indexes` so the listing/drop commands and the log
+    /// format are unchanged (it is rebuilt on open like everything else).
+    /// `bson.encode_key` keys are canonical, so it also replaces the old
+    /// serialization-guarded docs-map fast path for integer/string/etc. _id
+    /// lookups.
     id_index: index.Index,
     /// Identity-and-layout token for open cursors. Drawn from
-    /// `Engine.layout_epoch_seq`, so it is unique across the engine's life and
-    /// bumped again by every rebuild.
+    /// `Engine.layout_epoch_seq`, so it is unique for the engine's lifetime,
+    /// and bumped again by every rebuild.
     ///
-    /// It answers two questions a cursor cannot answer any other way. A rebuild
-    /// moves every document, so a saved slab offset (or a saved index anchor's
-    /// offset) is stale -- and the keys surviving unchanged makes that *worse*,
-    /// because a lookup then succeeds and quietly resolves to the wrong bytes.
-    /// And a cursor holds namespace *strings*, not a `*Collection`, so a
-    /// drop-and-recreate under the same name would otherwise be invisible to it;
-    /// drawing from an engine-wide sequence rather than starting each collection
-    /// at zero is what makes the recreated one compare unequal.
+    /// It answers two questions a cursor cannot answer otherwise:
+    /// - A rebuild moves every document, so a saved slab offset (or a saved
+    ///   index anchor's offset) is stale. Unchanged keys make that worse,
+    ///   because a lookup then succeeds and resolves to the wrong bytes.
+    /// - A cursor holds namespace strings, not a `*Collection`, so it cannot
+    ///   see a drop-and-recreate under the same name. Drawing from an
+    ///   engine-wide sequence instead of starting each collection at zero
+    ///   makes the recreated one compare unequal.
     layout_epoch: u64,
 
     fn init(gpa: std.mem.Allocator, pager: *pgr.Pager, layout_epoch: u64) !Collection {
@@ -321,18 +315,17 @@ pub const Collection = struct {
             .layout_epoch = layout_epoch,
         };
         const keys = [_]index.IndexKey{.{ .path = "_id" }};
-        // unique: the tree, not the docs map, is what enforces _id uniqueness
-        // now (PLAN A3/A4). It is keyed on bson.encode_key, which is canonical
-        // where serialize_value is not, so int32 1 / int64 1 / double 1.0
-        // collide as they do in MongoDB -- see the migration note in
-        // apply_record.
+        // unique: the tree, not the docs map, enforces _id uniqueness (PLAN
+        // A3/A4). It is keyed on bson.encode_key, which is canonical where
+        // serialize_value is not, so int32 1 / int64 1 / double 1.0 collide as
+        // they do in MongoDB. See the migration note in apply_record.
         self.id_index = try index.Index.init(gpa, pager, "_id_", &keys, true, false, null);
         return self;
     }
 
-    /// The secondary index with this name, or null. The single by-name
-    /// lookup: index lifetime (who calls Index.deinit, and when) is decided
-    /// here rather than at each caller.
+    /// The secondary index with this name, or null. The only by-name lookup,
+    /// so index lifetime (who calls Index.deinit, and when) is decided here
+    /// instead of at each caller.
     pub fn find_index(self: *Collection, name: []const u8) ?*index.Index {
         for (self.indexes.items) |ix| {
             if (std.mem.eql(u8, ix.name, name)) return ix;
@@ -348,9 +341,9 @@ pub const Collection = struct {
         errdefer gpa.free(dead);
         @memset(dead, 0);
         const at = self.run_lower_bound(first);
-        // A recycled run must not overlap one this collection already owns:
-        // that would be the pager handing out pages twice, and the symptom
-        // would be a document quietly overwritten rather than anything failing.
+        // A recycled run must not overlap one this collection already owns.
+        // That would be the pager handing out pages twice, and the symptom
+        // would be a silently overwritten document, not a failure.
         if (at > 0) {
             const prev = self.slab_runs.items[at - 1];
             assert_msg(prev.first + prev.pages <= first, "a slab run overlaps the one below it");
@@ -370,9 +363,9 @@ pub const Collection = struct {
     /// `run_of` adds a range test to it and `insert_run` uses it as the
     /// insertion point, so the ordering is interpreted in one place.
     ///
-    /// Binary rather than linear, which matters at both ends: `mark_dead` runs
-    /// once per evicted document, and `read_catalog` inserts every run of a
-    /// fragmented collection at open.
+    /// Binary search, because both callers are hot: `mark_dead` runs once per
+    /// evicted document, and `read_catalog` inserts every run of a fragmented
+    /// collection at open.
     fn run_lower_bound(self: *const Collection, page: u32) usize {
         var lo: usize = 0;
         var hi: usize = self.slab_runs.items.len;
@@ -387,7 +380,7 @@ pub const Collection = struct {
     fn run_of(self: *const Collection, off: u64) ?usize {
         const page: u32 = @intCast(off >> pgr.page_shift);
         // `lower_bound` lands on the run starting at `page` if there is one,
-        // otherwise on the one after it -- so the candidate is that one or its
+        // otherwise on the one after it. So the candidate is that run or its
         // predecessor, and only the predecessor can contain an interior page.
         const at = self.run_lower_bound(page);
         if (at < self.slab_runs.items.len and self.slab_runs.items[at].first == page) return at;
@@ -398,14 +391,14 @@ pub const Collection = struct {
 
     /// Record that `[off, off+len)` of slab is garbage.
     ///
-    /// Infallible, and that is the constraint the whole representation was
-    /// chosen around: the two callers are `evict_doc`, which runs after the
-    /// log record is already durable, and the appender's skip accounting. An
-    /// allocation here would be a failure with nowhere to report it.
+    /// Infallible; the representation was chosen for this. The two callers are
+    /// `evict_doc`, which runs after the log record is durable, and the
+    /// appender's skip accounting. An allocation failure here would have
+    /// nowhere to be reported.
     ///
-    /// Bytes that fall outside a whole window -- the head of a run before its
-    /// first window boundary, and the tail after its last -- go to
-    /// `dead_unlocated`. They are not lost, only unreclaimable on their own.
+    /// Bytes outside a whole window (the head of a run before its first window
+    /// boundary, and the tail after its last) go to `dead_unlocated`. They are
+    /// not lost, only not reclaimable on their own.
     fn mark_dead(self: *Collection, off: u64, len: u64) void {
         if (len == 0) return;
         const ri = self.run_of(off) orelse {
@@ -414,11 +407,10 @@ pub const Collection = struct {
         };
         const r = &self.slab_runs.items[ri];
         const stop = off + len;
-        // A document is written inside one extent by construction
-        // (`slab_reserve` never lets an append cross `slab_end`), so a dead
-        // range that crosses a run boundary means an offset from a different
-        // layout -- a stale index entry, which is the failure the layout epoch
-        // exists to prevent.
+        // A document is written inside one extent (`slab_reserve` never lets
+        // an append cross `slab_end`), so a dead range that crosses a run
+        // boundary is an offset from a different layout: a stale index entry,
+        // which the layout epoch exists to prevent.
         assert_msg(stop <= r.end(), "a dead slab range crosses the end of the run holding it");
         const window_first = r.window_first();
         var pos = off;
@@ -432,9 +424,9 @@ pub const Collection = struct {
             const w: usize = @intCast((pos - window_first) / pgr.map_align);
             const w_end = window_first + (w + 1) * pgr.map_align;
             const n = @min(stop, w_end) - pos;
-            // A window cannot hold more dead bytes than it has bytes. Tripping
-            // this means the same range was marked twice -- a double eviction,
-            // or a recycled offset marked against the previous owner's map.
+            // A window cannot hold more dead bytes than it has bytes. If this
+            // trips, the same range was marked twice: a double eviction, or a
+            // recycled offset marked against the previous owner's map.
             assert_msg(r.dead[w] + n <= pgr.map_align, "a slab window holds more dead bytes than it has");
             r.dead[w] += @intCast(n);
             if (r.dead[w] == pgr.map_align and n > 0) {
@@ -450,8 +442,8 @@ pub const Collection = struct {
     }
 
     /// Drop the window maps and the run list, and forget where the garbage was.
-    /// The pages themselves are the caller's business -- a drop hands them to
-    /// the pager, a rebuild has already done so.
+    /// The caller handles the pages: a drop hands them to the pager, a rebuild
+    /// has already done so.
     fn free_runs(self: *Collection, gpa: std.mem.Allocator) void {
         free_window_maps(gpa, self.slab_runs.items);
         self.slab_runs.clearRetainingCapacity();
@@ -459,21 +451,20 @@ pub const Collection = struct {
         self.dead_located = 0;
     }
 
-    /// Release the window map of every run in `runs`. The one place a map is
-    /// freed, because there are four callers and missing one is a leak nothing
+    /// Release the window map of every run in `runs`. The only place a map is
+    /// freed: there are four callers, and a missed one is a leak nothing
     /// would notice.
     fn free_window_maps(gpa: std.mem.Allocator, runs: []const SlabRun) void {
         for (runs) |r| gpa.free(r.dead);
     }
 
-    /// One piece of a run that survives reclamation, with a window map of its
-    /// own copied out of the original.
+    /// One piece of a run that survives reclamation, with its own window map
+    /// copied out of the original.
     ///
     /// Every kept piece gets a fresh array, including a run nothing was taken
-    /// from. Moving the original array instead would save a copy and make the
-    /// failure path have to know which arrays it still owns -- the version that
-    /// tried it had a double free in the out-of-memory case, which is the one
-    /// case nothing exercises.
+    /// from. Moving the original array would save a copy but make the failure
+    /// path track which arrays it still owns. The version that tried it had a
+    /// double free in the out-of-memory case, which nothing exercises.
     fn keep_piece(
         out: *std.ArrayListUnmanaged(SlabRun),
         gpa: std.mem.Allocator,
@@ -487,7 +478,7 @@ pub const Collection = struct {
         errdefer gpa.free(dead);
         // A piece boundary is either the run's own start/end or a window
         // boundary, so the piece's windows line up with a contiguous stretch of
-        // the original's and the counters can be copied rather than rebuilt.
+        // the original's and the counters can be copied instead of rebuilt.
         const base: usize = @intCast((piece.window_first() - r.window_first()) / pgr.map_align);
         @memcpy(dead, r.dead[base..][0..count]);
         // `full` stays zero: every full window is taken, so what survives has
@@ -498,23 +489,23 @@ pub const Collection = struct {
     /// Give back every window with nothing live left in it, splitting the runs
     /// around what is kept. Returns the bytes handed to the pager.
     ///
-    /// Counting is the whole test: a window reaches `map_align` dead only once
-    /// every document with a byte in it has been through `evict_doc`, which
-    /// removes its index entries before marking it. So "no live bytes" and "no
-    /// reference to these bytes" are the same statement, and nothing has to be
-    /// scanned to establish it.
+    /// The counters are the whole test. A window reaches `map_align` dead only
+    /// once every document with a byte in it has been through `evict_doc`,
+    /// which removes its index entries before marking it. So "no live bytes"
+    /// and "no reference to these bytes" are the same condition, and nothing
+    /// has to be scanned to establish it.
     ///
-    /// Fallible, and arranged so a failure changes nothing: the replacement
-    /// list is built whole before the old one is touched. The garbage simply
-    /// stays and the next checkpoint tries again.
+    /// Fallible, and a failure changes nothing: the replacement list is built
+    /// whole before the old one is touched. The garbage stays and the next
+    /// checkpoint tries again.
     fn reclaim_windows(self: *Collection, gpa: std.mem.Allocator, pinned: []const u64) !u64 {
         assert_msg(
             self.slab_used >= self.live_bytes,
             "a collection cannot hold more live bytes than it ever appended",
         );
-        // The identity the window map rests on. O(1), because both halves are
-        // maintained by `mark_dead`; the scan below cross-checks the located
-        // half against the counters themselves.
+        // The identity the window map rests on. O(1), because `mark_dead`
+        // maintains both sides; the scan below cross-checks the located side
+        // against the counters.
         assert_msg(
             self.dead_located + self.dead_unlocated == self.slab_used - self.live_bytes,
             "the collection's placed and unplaced garbage must add up to its garbage",
@@ -531,18 +522,18 @@ pub const Collection = struct {
         var full_seen: u32 = 0;
         for (self.slab_runs.items) |r| {
             full_seen += r.full;
-            // The common case, and what `full` is for: a run with nothing to
-            // give is copied without its counters being looked at.
+            // The common case, and the reason for `full`: a run with nothing
+            // to give is copied without reading its counters.
             if (r.full == 0) {
                 try keep_piece(&out, gpa, r, r.first, r.first + r.pages);
                 continue;
             }
             freed += try self.reclaim_run(gpa, r, &out, &give, pinned);
         }
-        // `full_windows` is the gate that decides whether a collection is
-        // scanned at all, so a drift low silently stops reclaiming it -- and the
-        // symptom would be "the ratio did not move", which is the one conclusion
-        // this milestone had to work hardest to tell apart from a real result.
+        // `full_windows` decides whether a collection is scanned at all, so if
+        // it drifts low the collection silently stops being reclaimed. The only
+        // symptom would be "the ratio did not move", which is hard to tell
+        // apart from a real measurement result.
         assert_msg(full_seen == self.full_windows, "the collection's full-window count disagrees with its runs");
         if (freed == 0) {
             free_window_maps(gpa, out.items);
@@ -551,16 +542,15 @@ pub const Collection = struct {
         }
 
         // Past the last fallible step: swap the list in, then hand the pages
-        // over. A `free_pages` that fails here leaks the run -- it is no longer
-        // the collection's and not yet the pager's -- which costs space and
-        // nothing else. The other order would leave the same pages owned twice.
+        // over. If `free_pages` fails here the run leaks (it is no longer the
+        // collection's and not yet the pager's), which costs space and nothing
+        // else. The other order would leave the same pages owned twice.
         free_window_maps(gpa, self.slab_runs.items);
         self.slab_runs.deinit(gpa);
         self.slab_runs = out;
-        // What survived, not zero: a window pinned by a live snapshot is still
-        // full and the next checkpoint must still find it. Assuming none
-        // survived is what would have broken the invariant this function opens
-        // by asserting.
+        // Count what survived instead of assuming zero: a window pinned by a
+        // live snapshot is still full and the next checkpoint must find it.
+        // Assuming zero would break the invariant asserted at the top.
         var still_full: u32 = 0;
         for (self.slab_runs.items) |r| still_full += r.full;
         self.full_windows = still_full;
@@ -594,17 +584,17 @@ pub const Collection = struct {
             while (j < r.dead.len and r.dead[j] == pgr.map_align) j += 1;
             const from = window_first + i * pgr.map_align;
             const to = window_first + j * pgr.map_align;
-            // The appender's own extent is off limits, and not by filtering:
-            // bytes above the cursor have never been written, so no window
-            // covering them can have reached `map_align` dead. Tripping this
-            // means a range was marked dead twice.
+            // The appender's own extent is excluded without filtering: bytes
+            // above the cursor have never been written, so no window covering
+            // them can have reached `map_align` dead. If this trips, a range was
+            // marked dead twice.
             assert_msg(
                 to <= self.slab_tail or from >= self.slab_end,
                 "reclaiming a slab window the append cursor is still walking",
             );
             // A window holding a version some snapshot still reads stays, even
-            // though every byte in it is dead by the accounting: "dead" means
-            // unreachable from the `_id` index, and a snapshot reaches past it.
+            // though every byte in it is dead by the accounting. "Dead" means
+            // unreachable from the `_id` index, and a snapshot reads past that.
             if (offset_in_range(pinned, from, to)) {
                 i = j;
                 continue;
@@ -621,15 +611,13 @@ pub const Collection = struct {
         return freed;
     }
 
-    /// Append `bytes` to the slab, returning its flat offset. The last
-    /// segment holds up to `slab_segment_size`; a full one starts the next.
     /// Make room for a document of `len` bytes, so the append that follows
     /// cannot fail.
     ///
-    /// Separated from the append because the append runs *after* the log
-    /// record is durable, where failure has nowhere to go: the write is already
-    /// committed and reporting an error for it would be a lie the next open
-    /// contradicts. Reserving first keeps the fallible half before the log.
+    /// Separate from the append because the append runs after the log record
+    /// is durable, where a failure cannot be reported: the write is already
+    /// committed, and an error for it would be contradicted by the next open.
+    /// Reserving first keeps the fallible part before the log.
     ///
     /// Returns the slab bytes it wrote off along the way, for the caller to
     /// charge to the engine's dead total. See `note_skip`.
@@ -645,33 +633,33 @@ pub const Collection = struct {
     ) !u64 {
         // A checkpoint can land in the middle of an extent, which freezes the
         // page the tail points into. Appending there would store inside the
-        // durable image, so abandon the rest of the extent and start a fresh
-        // one. The waste is bounded by one extent per collection per checkpoint.
+        // durable image, so the tail moves past it (below) or to a fresh
+        // extent. The waste is bounded by one extent per collection per
+        // checkpoint.
         //
-        // `is_unpublished_at` rather than a comparison against the stable mark:
-        // an extent recycled off the free list starts *below* the mark and is
-        // still writable. Asking the mark meant every recycled extent was thrown
-        // away after one document, so churn never reused anything.
+        // This uses `is_unpublished_at` instead of a comparison against the
+        // stable mark: an extent recycled off the free list starts below the
+        // mark and is still writable. Comparing with the mark threw away every
+        // recycled extent after one document, so churn never reused anything.
         //
-        // Room is checked from the *rounded-up* cursor rather than the cursor
-        // itself, so the round-up `slab_append` may have to do is guaranteed to
-        // fit. Without that the append's own re-check could discover it needs a
-        // fresh extent, which is fallible, after the log record is already
-        // durable. Costs under one system page per extent.
+        // Room is checked from the rounded-up cursor, so the round-up
+        // `slab_append` may have to do is guaranteed to fit. Otherwise the
+        // append's own re-check could find it needs a fresh extent, which is
+        // fallible, after the log record is already durable. Costs under one
+        // system page per extent.
         if (self.pager.is_unpublished_at(self.slab_tail) and self.appendable_end(len)) return 0;
-        // The page holding the tail is frozen, but the *rest* of the extent is
-        // not: nothing above the live cursor is referenced by the image or by an
-        // index. So skip to the next system page and keep the extent, instead of
-        // throwing away what is left of 8 MiB.
+        // The page holding the tail is frozen, but the rest of the extent is
+        // not: nothing above the live cursor is referenced by the image or by
+        // an index. So skip to the next system page and keep the extent instead
+        // of throwing away what is left of 8 MiB.
         //
-        // This is what the plan called for ("append cursors are rounded up to the
-        // system page size at each checkpoint") and it matters more than it
-        // sounds: abandoning the extent costs ~8 MiB per collection per
-        // checkpoint, and a pure-insert workload generates no garbage, so
-        // compaction never fires and nothing ever gives it back. Measured at 40
-        // collections: the data file reached 11.8x the live data and grew by
-        // ~335 MB per checkpoint, heading for DatabaseTooLarge at around 6 GB of
-        // real data.
+        // PLAN called for this ("append cursors are rounded up to the system
+        // page size at each checkpoint"). Abandoning the extent costs ~8 MiB
+        // per collection per checkpoint, and a pure-insert workload makes no
+        // garbage, so compaction never fires and nothing gives it back.
+        // Measured at 40 collections: the data file reached 11.8x the live data
+        // and grew by ~335 MB per checkpoint, heading for DatabaseTooLarge at
+        // around 6 GB of real data.
         if (self.appendable_end(len)) {
             const resumed = std.mem.alignForward(u64, self.slab_tail, pgr.map_align);
             const skipped = self.note_skip(resumed - self.slab_tail);
@@ -689,18 +677,17 @@ pub const Collection = struct {
         preferred_pages: ?u32,
     ) !u64 {
         // Nothing will ever be written between the cursor and the end of the
-        // extent this collection is walking away from -- the extent stays
-        // allocated to it and every byte above the cursor is unreachable. That
-        // is garbage, in the whole 8 MiB, and the reservation is the only place
-        // that knows about it.
+        // extent this collection is leaving. The extent stays allocated to it
+        // and every byte above the cursor is unreachable, so that is garbage
+        // (up to the whole 8 MiB), and only the reservation knows about it.
         assert_msg(self.slab_tail <= self.slab_end, "the slab cursor is past the end of its extent");
-        // Measured now, charged only once the new extent is ours. Everything between
-        // here and the cursor move can fail -- the reservation with `NoSpaceLeft`
-        // on a full disk, `insert_run` with `OutOfMemory` -- and a failure leaves the
-        // cursor where it was, so the next write walks away from the same tail
-        // again. Charging first made that a double charge, and the second one
-        // tripped `mark_dead`'s window assert: the first write to a full disk was
-        // refused cleanly and the second killed the server.
+        // Measured now, charged only once the new extent is ours. Everything
+        // between here and the cursor move can fail (the reservation with
+        // `NoSpaceLeft` on a full disk, `insert_run` with `OutOfMemory`), and a
+        // failure leaves the cursor where it was, so the next write leaves the
+        // same tail again. Charging first made that a double charge, and the
+        // second one tripped `mark_dead`'s window assert: the first write to a
+        // full disk was refused cleanly and the second killed the server.
         const abandoned = self.slab_end - self.slab_tail;
         // A document larger than the standard extent gets one of its own; BSON
         // reaches 16 MB and the standard extent is 8 MiB.
@@ -709,12 +696,12 @@ pub const Collection = struct {
             pgr.pages_for(len),
         );
         try self.pager.reserve_pages(&self.hold, want_pages);
-        // Off the free list first, or window reclamation is decorative: the
-        // pages come back, nothing asks for them in a shape they arrive in, and
-        // the file grows by the whole write volume anyway. A floor of 1 MiB,
-        // because a shorter extent is exhausted after a handful of documents
-        // and every exhaustion abandons what is left of it -- and because the
-        // floor is what makes trimming a larger run harmless.
+        // Take from the free list first; otherwise window reclamation is
+        // useless: freed pages come back, nothing asks for them in the shape
+        // they arrive in, and the file grows by the whole write volume anyway.
+        // The floor is 1 MiB because a shorter extent runs out after a few
+        // documents and each time abandons what is left of it, and because the
+        // floor makes trimming a larger run harmless.
         const min_pages: u32 = @min(want_pages, @max(pgr.pages_for(len), slab_run_min_pages));
         const run = self.pager.alloc_slab_run(&self.hold, min_pages, want_pages) orelse pgr.Extent{
             .first = self.pager.alloc_pages_assume_reserved(&self.hold, want_pages),
@@ -724,35 +711,36 @@ pub const Collection = struct {
             self.pager.free_pages(run.first, run.pages) catch {};
             return err;
         };
-        // Against the old run, which `insert_run` left alone: runs are
+        // Charged against the old run, which `insert_run` left alone. Runs are
         // independent, each with its own window map, so charging after the new
-        // one is in the list changes nothing about where the dead bytes land.
+        // one is in the list does not change where the dead bytes land.
         const skipped = self.note_skip(abandoned);
         self.slab_tail = @as(u64, run.first) << pgr.page_shift;
         self.slab_end = self.slab_tail + (@as(u64, run.pages) << pgr.page_shift);
         return skipped;
     }
 
-    /// Count `bytes` of slab that no document will ever occupy, and hand the
-    /// same number back so the caller can charge the engine's dead total.
+    /// Count `bytes` of slab that no document will ever occupy, and return the
+    /// same number so the caller can charge the engine's dead total.
     ///
-    /// The appender skips slab in two places -- rounding the cursor up to a
+    /// The appender skips slab in two places: rounding the cursor up to a
     /// system page after a checkpoint froze the page it pointed into, and
-    /// abandoning the tail of an extent that no longer has room. Neither used to
-    /// be counted anywhere: not in `slab_used`, which only ever grew by a
-    /// document's length, and so not in the engine's `dead_bytes` either. It is
-    /// garbage all the same -- only a rebuild gets it back -- and it was
-    /// invisible to the trigger that decides whether a rebuild is worth doing.
+    /// abandoning the tail of an extent that no longer has room. Before this,
+    /// neither was counted: not in `slab_used`, which only grew by document
+    /// lengths, and so not in the engine's `dead_bytes`. It is garbage all the
+    /// same (only a rebuild gets it back), and the compaction trigger could not
+    /// see it.
     ///
     /// Two collections churning against a checkpoint every 32 MiB skip up to a
     /// system page each per checkpoint, and an abandoned extent tail can be
-    /// most of 8 MiB. Counted here, that garbage arms compaction like any other.
+    /// most of 8 MiB. Counted here, that garbage triggers compaction like any
+    /// other.
     ///
-    /// Skipped slab always starts at the cursor -- all three callers write off
-    /// the bytes in front of it and then move it -- so this is also where the
-    /// window map learns about it. That matters more for the abandoned tail
-    /// than for the round-up: most of 8 MiB of a run is whole windows, dead on
-    /// arrival, and reclaiming them is free.
+    /// Skipped slab always starts at the cursor (all three callers write off
+    /// the bytes in front of it and then move it), so this is also where the
+    /// window map learns about it. That matters most for the abandoned tail:
+    /// most of 8 MiB of a run is whole windows, dead on arrival and free to
+    /// reclaim.
     fn note_skip(self: *Collection, bytes: u64) u64 {
         self.slab_used += bytes;
         self.mark_dead(self.slab_tail, bytes);
@@ -761,9 +749,8 @@ pub const Collection = struct {
 
     /// Pages to ask for when this collection needs another slab extent: as many
     /// as it has already used, rounded up to a power of two, between the first
-    /// extent's size and the standard one. Derived from `slab_used` rather than
-    /// kept, so it needs no persisting and a reopened collection finds its own
-    /// size again.
+    /// extent's size and the standard one. Derived from `slab_used`, so it needs
+    /// no persisting and a reopened collection gets the same size.
     fn next_extent_pages(self: *const Collection) u32 {
         const used_pages = std.math.divCeil(u64, self.slab_used, pgr.page_size) catch unreachable;
         const doubled = std.math.ceilPowerOfTwoAssert(u64, @max(used_pages, slab_extent_first_pages));
@@ -785,16 +772,16 @@ pub const Collection = struct {
     /// Infallible: slab_reserve must have run for at least this many bytes.
     fn slab_append(self: *Collection, bytes: []const u8, trailer: [doc_trailer_len]u8) Appended {
         // The cursor was checked in `slab_reserve`, but a checkpoint can have
-        // published since -- the reservation runs before the log append and this
+        // published since: the reservation runs before the log append and this
         // runs after it, with an fsync in between. `publish` clears the whole
         // unpublished set, so a cursor that was writable then can be inside the
-        // frozen image now, and the copy below would store into it: a bus error
-        // where the protection is compiled in, and a silent overwrite of durable
-        // data in ReleaseFast, where it is not.
+        // frozen image now, and the copy below would store into it. That is a
+        // bus error where the protection is compiled in, and a silent overwrite
+        // of durable data in ReleaseFast, where it is not.
         //
         // Re-arming is infallible because `slab_reserve` measured its room from
         // the rounded-up cursor. The pager's append lock holds off the next
-        // publish for the rest of this function, so the answer stays true.
+        // publish for the rest of this function, so that stays true.
         self.pager.lock_append();
         defer self.pager.unlock_append();
         var skipped: u64 = 0;
@@ -814,30 +801,31 @@ pub const Collection = struct {
         self.pager.store(off + bytes.len, &trailer);
         self.slab_tail += len;
         self.slab_used += len;
-        // Here rather than at the call site: a rebuild appends through this same
-        // path, and its copies are live by definition.
+        // Counted here, not at the call site: a rebuild appends through this
+        // same path, and its copies are live by definition.
         self.live_bytes += len;
         return .{ .off = off, .skipped = skipped };
     }
 
-    /// The canonical bytes of the document stored at `off` — a slice into a
-    /// segment, stable until the collection is freed or rebuilt — after its
-    /// trailer has been checked. `DocumentCorrupt` is answered to the client as
-    /// DataCorruptionDetected; the server and the rest of the data stay up.
+    /// The canonical bytes of the document stored at `off`, after its trailer
+    /// has been checked. The slice points into a segment and is stable until
+    /// the collection is freed or rebuilt. `DocumentCorrupt` is answered to the
+    /// client as DataCorruptionDetected; the server and the rest of the data
+    /// stay up.
     pub fn doc_bytes(self: *const Collection, off: u64) error{DocumentCorrupt}![]const u8 {
         return doc_checked_in(self.pager, off);
     }
 
-    /// Unchecked, for paths that cannot fail -- the post-WAL eviction, the
-    /// rebuild's copy -- and for size accounting. Never for a client's answer.
+    /// Unchecked, for paths that cannot fail (the post-WAL eviction, the
+    /// rebuild's copy) and for size accounting. Never for a client's answer.
     pub fn doc_bytes_raw(self: *const Collection, off: u64) []const u8 {
         return doc_bytes_in(self.pager, off);
     }
 
     /// Remove and free the index with this name. Returns whether it existed.
-    /// `orderedRemove` now moves 8-byte pointers rather than whole Index
-    /// structs, so the surviving indexes do not move and pointers to them stay
-    /// valid; only the removed one dies, here.
+    /// `orderedRemove` moves 8-byte pointers, not whole Index structs, so the
+    /// surviving indexes do not move and pointers to them stay valid. Only the
+    /// removed one is freed, here.
     fn remove_index(self: *Collection, gpa: std.mem.Allocator, name: []const u8) bool {
         for (self.indexes.items, 0..) |ix, i| {
             if (std.mem.eql(u8, ix.name, name)) {
@@ -853,7 +841,7 @@ pub const Collection = struct {
 
 pub const Db = struct {
     /// Collections are heap-allocated so their addresses are stable while a
-    /// command holds a collection lock — the map may reallocate under the
+    /// command holds a collection lock. The map may reallocate under the
     /// catalog lock, but the pointers it holds do not move.
     collections: std.StringHashMapUnmanaged(*Collection),
 };
@@ -870,57 +858,55 @@ pub const Engine = struct {
     /// whole duration so a concurrent DDL cannot mutate the maps under
     /// them; DDL takes it exclusive.
     catalog_lock: std.Io.RwLock = .init,
-    /// Whether `catalog_lock` is held *exclusively* right now, so a path that
-    /// mutates the maps can assert it rather than trust its callers.
+    /// Whether `catalog_lock` is held exclusively right now, so a path that
+    /// mutates the maps can assert it instead of trusting its callers.
     ///
-    /// `std.Io.RwLock` cannot be asked what it is holding, and the question is
-    /// worth asking: `drop_collection` frees a `*Collection` other fibers may
-    /// be reading, and it takes no lock of its own because every caller was
-    /// *written* to hold the catalog exclusive. One of them did not
-    /// (`apply_pending_write`, the `$out`/`$merge` epilogue), and nothing said
-    /// so for five milestones -- it took a legacy engine-wide lock that no
-    /// other production path takes, so it excluded nobody. A comment is what
-    /// failed here; this is the same claim in a form that fails loudly.
+    /// `std.Io.RwLock` cannot report what it holds. `drop_collection` frees a
+    /// `*Collection` other fibers may be reading, and it takes no lock of its
+    /// own because every caller was written to hold the catalog exclusive. One
+    /// caller did not (`apply_pending_write`, the `$out`/`$merge` epilogue),
+    /// and this went unnoticed for five milestones: it took a legacy
+    /// engine-wide lock that no other production path takes, so it excluded
+    /// nobody. The comment that stated the rule did not catch it; this assert
+    /// does.
     ///
     /// Written only under the lock it describes, so a stale `true` cannot be
     /// observed: the store to `false` happens before the unlock.
     catalog_exclusive: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// The retryable statement the write in flight belongs to, or null.
     ///
-    /// Ambient rather than a parameter, and the reason is where the two facts
-    /// live: the statement id belongs to the *command* layer, which loops over
-    /// a batch, and `log_append` is four calls deep inside the engine's write
-    /// path. Threading it through `upsert`, `remove`, `replace`,
-    /// `update_in_place` and their callers would put a parameter nothing else
-    /// reads on a dozen signatures.
+    /// Ambient state instead of a parameter, because the statement id belongs
+    /// to the command layer, which loops over a batch, and `log_append` is
+    /// four calls deep inside the engine's write path. Threading it through
+    /// `upsert`, `remove`, `replace`, `update_in_place` and their callers
+    /// would add a parameter nothing else reads to a dozen signatures.
     ///
     /// Safe as ambient state for the same reason `last_write_seq` is: a write
     /// command holds its collection lock exclusively for its whole duration, so
-    /// there is exactly one write in flight per collection and the key is set
+    /// there is one write in flight per collection, and the key is set
     /// immediately before the write it describes. `Command.claim_stmt` is the
-    /// only setter and it clears on the way out, so a write outside a retryable
-    /// statement cannot inherit the last one's key.
+    /// only setter and it clears the key on the way out, so a write outside a
+    /// retryable statement cannot inherit the previous one's key.
     stmt_key: ?storage.StmtKey = null,
-    /// This engine has exactly one fiber and no server in front of it, so the
-    /// maps cannot be read while they are being mutated and the assertions
-    /// above are satisfied without a lock.
+    /// This engine has one fiber and no server in front of it, so the maps
+    /// cannot be read while being mutated and the assertions above hold
+    /// without a lock.
     ///
-    /// Only the unit tests set it, through `open_single_fiber`, and it is a
-    /// declaration rather than an exemption: they build a bare `Engine` and
-    /// insert into it directly, which is a legitimate way to test the storage
-    /// layer and not a path that forgot to lock. The alternative was to weaken
-    /// the assertions until every test satisfied them, which would have meant
-    /// removing the only check that catches the bug they exist for.
+    /// Only the unit tests set it, through `open_single_fiber`. They build a
+    /// bare `Engine` and insert into it directly, which is a valid way to test
+    /// the storage layer, not a path that forgot to lock. The alternative was
+    /// to weaken the assertions until every test passed, which would remove
+    /// the only check for the bug they exist to catch.
     single_fiber: bool = false,
     /// Serializes log appends, seals and the commit sync.
     log_lock: std.Io.Mutex = .init,
     /// Serializes commit decisions; the group-commit leader holds it while
     /// sealing and syncing.
     commit_lock: std.Io.Mutex = .init,
-    /// Sequence number covered by the last completed commit. A seq rather
-    /// than a file position: an append leaves its bytes in the log's open
-    /// block without moving end_pos, so a position comparison would call
-    /// buffered-but-unwritten records durable.
+    /// Sequence number covered by the last completed commit. A seq, not a file
+    /// position: an append leaves its bytes in the log's open block without
+    /// moving end_pos, so a position comparison would treat
+    /// buffered-but-unwritten records as durable.
     committed_seq: u64 = 0,
     /// Writers increment before appending and decrement after; the commit
     /// leader waits for this to reach zero so its seal covers every append
@@ -930,7 +916,7 @@ pub const Engine = struct {
     commit_done: std.Io.Condition = std.Io.Condition.init,
     /// Set when the garbage ratio crosses the compaction threshold; the
     /// write command's epilogue runs compact after releasing its locks.
-    /// Atomic because it is set under a *collection* lock (see `note_compact`)
+    /// Atomic because it is set under a collection lock (see `note_compact`)
     /// but read by the epilogue holding no lock at all.
     compact_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// A drop freed enough pages to be worth handing back now (`free_collection`).
@@ -939,60 +925,57 @@ pub const Engine = struct {
     /// share one tmp path and each ends in a rename onto the log, so two at
     /// once would publish one compaction's half-written file as the database.
     ///
-    /// A loser here *skips*, where a loser on `checkpoint_lock` waits, and the
-    /// difference is what the caller is owed. A compaction is idempotent and
-    /// its garbage keeps, so the winner's pass covers the loser's reason for
-    /// asking. A checkpoint is a postcondition its caller depends on -- most of
-    /// all `compact`, which needs reclamation to have run before it copies --
+    /// A loser here skips, while a loser on `checkpoint_lock` waits, because
+    /// the callers need different things. A compaction is idempotent and its
+    /// garbage waits, so the winner's pass covers the loser's reason for
+    /// running. A checkpoint is a postcondition its caller depends on (above
+    /// all `compact`, which needs reclamation to have run before it copies),
     /// so skipping one would silently break that.
     compacting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Collections rewritten by a rebuild since the process started, and slab
     /// handed back by window reclamation. Reported by `serverStatus`, because
-    /// "the ratio improved" and "the ratio improved because reclamation worked
-    /// rather than because a rebuild ran" are different results and no ratio
-    /// distinguishes them. Both under `counter_lock`.
+    /// the garbage ratio alone cannot tell whether it improved through
+    /// reclamation or through a rebuild. Both under `counter_lock`.
     ///
-    /// On the engine rather than per collection, which is how they are read and
-    /// also the only place they can be honest: a dropped collection's share of
-    /// a life-of-the-process total must not vanish with it.
+    /// On the engine, not per collection, because that is how they are read
+    /// and because a dropped collection's share of a process-lifetime total
+    /// must not vanish with it.
     compactions: u64 = 0,
     reclaimed_bytes: u64 = 0,
     log: storage.Log,
     /// The data file: documents live here, and the B+tree arenas follow.
     ///
     /// Heap-allocated because `open` builds an Engine on the stack and returns
-    /// it by value: every Collection holds a `*Pager`, and those were taken
-    /// during replay, before the move. They all dangled -- which surfaced as a
-    /// corrupt docs hashmap on the *second* engine in a test, not as anything
-    /// resembling its cause.
+    /// it by value, and every Collection holds a `*Pager` taken during replay,
+    /// before the move. Those pointers all dangled. It showed up as a corrupt
+    /// docs hashmap on the second engine in a test, far from its cause.
     pager: *pgr.Pager,
     dbs: std.StringHashMapUnmanaged(Db),
     seq: u64,
     /// Floor for the compaction trigger. The real trigger also scales with
-    /// the live data size — see `note_compact`.
+    /// the live data size; see `note_compact`.
     compact_threshold: u64,
     /// Documents currently resident across every collection, and documents
     /// superseded or deleted since the last compaction. Their ratio is the
-    /// share of the log that is garbage, which is what decides whether a
-    /// rewrite is worth doing — see `note_compact`.
+    /// share of the log that is garbage, which decides whether a rewrite is
+    /// worth doing; see `note_compact`.
     live_docs: u64 = 0,
     dead_docs: u64 = 0,
     /// Hands out `Collection.layout_epoch` values. Monotonic and never reset, so
-    /// no two collection instances -- including a drop followed by a recreate
-    /// under the same name -- ever share one.
+    /// no two collection instances ever share one, including a drop followed by
+    /// a recreate under the same name.
     layout_epoch_seq: u64 = 0,
-    /// Open cursors. Lives on the engine rather than the server because the C
-    /// API seam (PLAN D1) lists cursor iteration, and because the unit tests
-    /// build an Engine with no server at all. Its mutex is a leaf: see
-    /// `cursor.Store`.
+    /// Open cursors. On the engine, not the server, because the C API seam
+    /// (PLAN D1) lists cursor iteration and the unit tests build an Engine with
+    /// no server. Its mutex is a leaf: see `cursor.Store`.
     cursors: cursor.Store,
     /// Retryable-write session state: what a `(lsid, txnNumber, stmtId)` did
     /// last time, so the same key arriving twice writes once.
     ///
-    /// Beside `cursors` and for the same reasons -- the unit tests build an
-    /// Engine with no server at all, and the C API seam owns neither. Its mutex
-    /// is a leaf and is taken before any catalog or collection lock, never
-    /// after: see `session.Table`.
+    /// Beside `cursors` for the same reasons: the unit tests build an Engine
+    /// with no server, and the C API seam owns neither. Its mutex is a leaf and
+    /// is taken before any catalog or collection lock, never after: see
+    /// `session.Table`.
     sessions: session.Table,
     /// Operations in flight, so `currentOp` can name one and `killOp` can ask
     /// it to stop. Beside `cursors` and `sessions` for the same three reasons:
@@ -1001,37 +984,36 @@ pub const Engine = struct {
     ops: op.Registry,
     /// The cluster clock: what `operationTime` and `$clusterTime` report.
     ///
-    /// Advanced by `log_append` and by nothing else, which is measured rather
-    /// than simplified -- a real replica set's clock stands still while it is
-    /// idle. Its mutex is a leaf and is taken inside `log_lock`, never the
-    /// other way round.
+    /// Advanced only by `log_append`; this matches a real replica set, whose
+    /// clock stands still while idle (measured). Its mutex is a leaf and is
+    /// taken inside `log_lock`, never the other way round.
     clock: clock.Clock = .{},
-    /// The change feed. Engine-wide rather than per collection: a client-level
+    /// The change feed. Engine-wide, not per collection: a client-level
     /// `watch()` sees every namespace, and merging N rings in order at read
-    /// time would be strictly more work than filtering one.
+    /// time would be more work than filtering one.
     ///
-    /// Published to by the write functions below rather than by the command
-    /// handlers, which is what makes the TTL sweeper -- and `$out`, and a
-    /// transaction's commit -- publish for free. A path that writes without
-    /// publishing is an event that silently never happened, and those paths are
-    /// not all in the handlers (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §5).
+    /// Published to by the write functions below, not by the command
+    /// handlers, so the TTL sweeper, `$out` and a transaction's commit publish
+    /// without extra code. A path that writes without publishing loses the
+    /// event silently, and those paths are not all in the handlers
+    /// (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §5).
     feed: feed_mod.Feed = undefined,
-    /// The sequence of the most recent write this engine published, which is
-    /// the same counter the change feed stamps events with -- deliberately one
-    /// number rather than two that would have to be proved equal at every
-    /// write. It is what a snapshot will be taken *at*, and what a version in
-    /// the index designed in `docs/M4_5_MVCC_DESIGN_REVIEW.md` is keyed by.
+    /// The sequence of the most recent write this engine published. It is the
+    /// same counter the change feed stamps events with, on purpose: one number
+    /// instead of two that would have to be proved equal at every write. A
+    /// snapshot is taken at it, and versions in the index designed in
+    /// `docs/M4_5_MVCC_DESIGN_REVIEW.md` are keyed by it.
     ///
     /// Zero until the first write, which is the seq a reader gets for "before
     /// anything happened".
     last_write_seq: u64 = 0,
-    /// Slab offsets a live snapshot may still be sent to, for the duration of one
-    /// reclamation pass. Empty otherwise, which is why a window check is a
-    /// comparison against nothing on the ordinary path.
+    /// Slab offsets a live snapshot may still read, for the duration of one
+    /// reclamation pass. Empty otherwise, so on the ordinary path a window
+    /// check compares against nothing.
     pinned_offsets: []const u64 = &.{},
     /// Which version of a document a snapshot should read. Filled by the write
     /// paths below and read by nothing yet: slice 2 of
-    /// `docs/M4_5_MVCC_DESIGN_REVIEW.md`, deliberately additive.
+    /// `docs/M4_5_MVCC_DESIGN_REVIEW.md`, additive on purpose.
     doc_versions: versions_mod.Index = undefined,
     /// Who may connect. Durable through its own log record, like the session
     /// table and for the same reason: a log-only record would be lost at a
@@ -1061,51 +1043,52 @@ pub const Engine = struct {
     /// Version history at and above it is kept, so a `majority` read can be
     /// served as of the commit point (docs/P4_CLUSTER_DESIGN_REVIEW.md §5).
     majority_floor: atomic.Value(u64) = .init(0),
-    /// The same question in bytes, about the *data file* rather than the log.
-    /// Once a checkpoint truncates the log, the log no longer holds the garbage
-    /// -- the doc slab does, and only a rebuild reclaims it. These are what
-    /// `note_compact` gates on; counting documents would let one collection of
-    /// 16 KiB documents and one of 40 B documents look identical.
+    /// The same question in bytes, about the data file instead of the log.
+    /// Once a checkpoint truncates the log, the garbage is in the doc slab. A
+    /// checkpoint hands back the windows with nothing live in them
+    /// (`reclaim_slabs`); a rebuild (`compact`) reclaims the rest, and
+    /// `dead_bytes` drops by what either frees. `note_compact` gates on these;
+    /// counting documents would make a collection of 16 KiB documents and one
+    /// of 40 B documents look identical.
     live_bytes: u64 = 0,
     dead_bytes: u64 = 0,
-    /// Guards the four counters above -- `live_docs`, `dead_docs`,
-    /// `live_bytes`, `dead_bytes` -- and nothing else.
+    /// Guards the four counters above (`live_docs`, `dead_docs`, `live_bytes`,
+    /// `dead_bytes`) and nothing else.
     ///
     /// They are the only engine-wide mutable state a writer touches while
-    /// holding nothing but its own collection's lock, so two writers on
-    /// different collections reach them with no lock in common. The lost update
-    /// that allows is the smaller half of the problem. The larger half is that a
-    /// reader had no way to see them consistently with the per-collection totals
-    /// they are supposed to equal: `checkpoint` reads each collection's counters
-    /// under that collection's lock -- which orders it against that
-    /// collection's writer -- and then read these with no lock at all, so it
-    /// could see a total that predated a write it had just serialized. Its own
-    /// assertion then aborted the server, correctly, about a database that was
-    /// consistent.
+    /// holding only its own collection's lock, so two writers on different
+    /// collections reach them with no lock in common. Lost updates were the
+    /// smaller problem. The larger one: a reader could not see them
+    /// consistently with the per-collection totals they must equal.
+    /// `checkpoint` read each collection's counters under that collection's
+    /// lock (ordering it against that collection's writer), then read these
+    /// with no lock, so it could see a total older than a write it had just
+    /// serialized. Its own assertion then aborted the server over a database
+    /// that was consistent.
     ///
     /// A leaf: nothing else is taken while it is held, and it is never held
     /// across an append, an fsync, or an allocation.
     counter_lock: std.Io.Mutex = .init,
     /// One checkpoint at a time.
     ///
-    /// Two can be in flight without it -- a writer's epilogue claims the
-    /// pending flag while another writer's epilogue is inside `compact`, which
-    /// checkpoints of its own. The publish itself was always safe, because it
-    /// runs under `log_lock`; what is not is the phase in front of it, which is
-    /// new. `reclaim_slabs` frees pages under a collection's lock, and the
-    /// other checkpoint's `write_catalog` may already have serialized that
+    /// Without it two can be in flight: a writer's epilogue claims the pending
+    /// flag while another writer's epilogue is inside `compact`, which runs
+    /// its own checkpoint. The publish itself was always safe, because it runs
+    /// under `log_lock`. The phase before it is new and is not safe:
+    /// `reclaim_slabs` frees pages under a collection's lock, and the other
+    /// checkpoint's `write_catalog` may already have serialized that
     /// collection's runs. It then publishes a catalog claiming pages that are
-    /// on the free list, and two generations later they are handed out and
-    /// written over -- so the crash that falls back to that generation reads a
-    /// document that is no longer there. The `seq` retry cannot see it, because
-    /// neither a reclamation nor a rebuild appends a log record.
+    /// on the free list. Two generations later they are handed out and
+    /// overwritten, so a crash that falls back to that generation reads a
+    /// document that is gone. The `seq` retry cannot see it, because neither a
+    /// reclamation nor a rebuild appends a log record.
     ///
     /// The argument is by construction; no test reproduces the interleaving.
-    /// What would catch it is the ownership assertion in `write_catalog`, which
-    /// is armed in test and Debug builds and is proven to fire.
+    /// The ownership assertion in `write_catalog` would catch it; it is armed
+    /// in test and Debug builds and has been shown to fire.
     ///
     /// Taken before `catalog_lock`, so the order is checkpoint -> catalog ->
-    /// collection, the same descent everything else makes.
+    /// collection, the same order everything else uses.
     checkpoint_lock: std.Io.Mutex = .init,
     /// Serialize wire user-management authorization, snapshot and replacement.
     /// Taken before checkpoint_lock; checkpoint never takes this mutex.
@@ -1118,26 +1101,26 @@ pub const Engine = struct {
     /// reclaiming. Read by the write epilogue and the TTL monitor, both of which
     /// run without holding a collection lock.
     checkpoint_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Log bytes that trigger a checkpoint. Distinct from the compaction
-    /// threshold: compaction is about the *garbage share* of the data, a
-    /// checkpoint is about how much replay an open would otherwise have to do.
+    /// Log bytes that trigger a checkpoint. Separate from the compaction
+    /// threshold: compaction is about the garbage share of the data, a
+    /// checkpoint about how much replay an open would otherwise have to do.
     checkpoint_threshold: u64 = 32 * 1024 * 1024,
     /// Whether replay must maintain index entries as it goes.
     ///
     /// A full replay does not: it puts documents in place and lets
-    /// `build_all_indexes` bulk-pack every index afterwards, which is O(n log n)
-    /// once instead of per record. After a checkpoint that is wrong -- the
-    /// indexes arrive already populated, `rebuild_index` skips a non-empty one by
-    /// design, and the records replayed on top would be invisible to every
-    /// index. The symptom was a document present in the collection and missing
-    /// from `_id_`, which after the hashmap goes away means simply missing.
+    /// `build_all_indexes` bulk-pack every index afterwards, which is
+    /// O(n log n) once instead of per record. After a checkpoint that is wrong:
+    /// the indexes arrive already populated, `rebuild_index` skips a non-empty
+    /// one by design, and the records replayed on top would be invisible to
+    /// every index. The symptom was a document present in the collection and
+    /// missing from `_id_`, which without the hashmap means missing.
     replay_maintains_indexes: bool = false,
     /// Set to the failing index's own stable name when an upsert is
     /// rejected by a unique secondary index (error.DuplicateKeyIndex). The
     /// command reads it while still holding the write lock.
     dup_index: ?[]const u8 = null,
 
-    /// The registry an embedded caller gets without configuring anything; the
+    /// The registry a library caller gets without configuring anything; the
     /// CLI replaces it through `reconfigure_cursors`.
     fn default_cursor_store(gpa: std.mem.Allocator, io: std.Io) !cursor.Store {
         return cursor.Store.init(gpa, io, cursor.default_capacity, cursor.default_idle_timeout_ms);
@@ -1213,7 +1196,7 @@ pub const Engine = struct {
         var log_owned = true;
         errdefer if (log_owned) log.close();
 
-        // The data file sits beside the log and is *kept*: a valid watermark in
+        // The data file sits beside the log and is kept: a valid watermark in
         // it means most of the log never has to be replayed.
         const data_path = try std.fmt.allocPrint(gpa, "{s}.data", .{log.path});
         defer gpa.free(data_path);
@@ -1231,13 +1214,13 @@ pub const Engine = struct {
         var operations = try op.Registry.init(gpa, io, op.default_capacity);
         errdefer if (initializing) operations.deinit();
 
-        // **Everything below builds the maps holding no lock, and that is
-        // correct rather than sloppy**: `engine` is a local and nothing else can
-        // reach it until this function returns it. Reading the catalog out of
-        // the data file creates collections, and so does replay. Declaring "no
-        // one to exclude" to the catalog assertions is better than exempting
-        // the two paths from them -- it is the same claim `single_fiber` makes,
-        // and it is true for exactly as long as this call.
+        // Everything below builds the maps without holding a lock. That is
+        // correct: `engine` is a local and nothing else can reach it until
+        // this function returns it. Reading the catalog out of the data file
+        // creates collections, and so does replay. Telling the catalog
+        // assertions there is no one to exclude is better than exempting the
+        // two paths from them. It is the same claim `single_fiber` makes, and
+        // it holds for exactly as long as this call.
         var engine = Engine{
             .catalog_exclusive = std.atomic.Value(bool).init(true),
             .gpa = gpa,
@@ -1260,10 +1243,11 @@ pub const Engine = struct {
                     session.default_budget_bytes,
             ),
             // The generation is drawn once per open and stamped into every
-            // resume token, so a token from a previous run is recognisably not
-            // resumable rather than accidentally valid: the feed's seq space
-            // restarts at 1 here, and without a generation a stale token would
-            // name a real position in a feed that never held its event.
+            // resume token, so a token from a previous run is recognised as
+            // not resumable instead of being accidentally valid. The feed's
+            // seq space restarts at 1 here, and without a generation a stale
+            // token would name a real position in a feed that never held its
+            // event.
             .doc_versions = versions_mod.Index.init(gpa),
             .users = auth_mod.Table.init(gpa),
             .decoy_key = blk: {
@@ -1298,13 +1282,13 @@ pub const Engine = struct {
         var replay_from: u64 = 0;
         if (engine.pager.loaded.generation != 0) {
             if (engine.log.snapshot_builder) return error.SnapshotTargetNotEmpty;
-            // **Refused, not replayed around.** Every checkpoint truncates the
-            // log, so the log holds only what came after this image: replaying
-            // it "in full" opened a database holding the last few writes, and
-            // the next two checkpoints overwrote the image that held the rest.
-            // Refusing leaves the file intact for a repair or a restore, which
-            // is the only way back from damage this deep (ground rule 4 covers
-            // damage the database can recover from itself).
+            // Refused, not replayed around. Every checkpoint truncates the log,
+            // so the log holds only what came after this image. Replaying it
+            // "in full" opened a database holding the last few writes, and the
+            // next two checkpoints overwrote the image that held the rest.
+            // Refusing leaves the file intact for a repair or a restore, the
+            // only way back from damage this deep (ground rule 4 covers damage
+            // the database can recover from itself).
             engine.read_catalog() catch |err| {
                 std.log.warn(
                     "the data file's checkpoint catalog is unreadable ({s}); the log " ++
@@ -1322,14 +1306,14 @@ pub const Engine = struct {
                 engine.seq = replay_from;
                 engine.committed_seq = replay_from;
                 engine.live_docs = engine.pager.loaded.live_docs;
-                // `dead_bytes` is *not* restored from the watermark. It is
-                // derived, not stored: `read_catalog` has already summed
+                // `dead_bytes` is not restored from the watermark. It is
+                // derived: `read_catalog` has already summed
                 // `slab_used - live_bytes` over the collections the catalog
-                // still lists. The watermark's copy is a hint for anything
-                // inspecting the header without parsing the catalog, and it
-                // would be wrong here in one specific way -- a collection
-                // dropped after the last checkpoint takes its garbage with it,
-                // and the hint would keep charging the engine for it.
+                // still lists. The watermark's copy is a hint for tools that
+                // read the header without parsing the catalog, and here it
+                // would be wrong: a collection dropped after the last
+                // checkpoint takes its garbage with it, and the hint would
+                // keep charging the engine for it.
             }
         }
 
@@ -1355,34 +1339,33 @@ pub const Engine = struct {
         // them already populated, and the guard in rebuild_index skips them.
         if (recovery == null) try engine.build_all_indexes();
         engine.assert_indexes_cover_every_document();
-        // Everything replayed is durable by definition -- it was read back off
-        // the log -- so the commit watermark starts level with the sequence.
+        // Everything replayed is durable, since it was read back from the log,
+        // so the commit watermark starts level with the sequence.
         if (!engine.log.snapshot_builder) engine.committed_seq = engine.seq;
         engine.restoring = engine.log.snapshot_builder;
         engine.catalog_exclusive.store(false, .release);
-        // **The clock starts at the wall clock, not at zero.**
+        // The clock starts at the wall clock, not at zero.
         //
         // `add_cluster_time` sends nothing while the clock reads zero, so a
-        // server that has never been written to reported no `$clusterTime` and
-        // no `operationTime` at all -- and a driver with no `operationTime` for
-        // a session cannot attach `afterClusterTime` to its next transaction.
-        // That is one upstream transaction case (`abort`), and it was the last
-        // one separating this server's score from the reference's.
+        // server that had never been written to reported no `$clusterTime` and
+        // no `operationTime`. A driver with no `operationTime` for a session
+        // cannot attach `afterClusterTime` to its next transaction. That was
+        // one upstream transaction case (`abort`), the last difference between
+        // this server's score and the reference's.
         //
-        // **Monotonic across the restore, not in spite of it.** The checkpoint's
-        // catalog section carries the clock, so by this line it may already hold
-        // a time *ahead* of the wall clock -- a client is allowed to gossip one
-        // up to a year out. `tick` is what makes seeding safe: a wall second
-        // that is earlier than the stored one takes the next ordinal instead of
-        // the earlier second, so this can only ever move the clock forward.
+        // The clock stays monotonic across the restore. The checkpoint's
+        // catalog section carries the clock, so it may already hold a time
+        // ahead of the wall clock (a client may gossip one up to a year out).
+        // `tick` makes seeding safe: a wall second earlier than the stored one
+        // takes the next ordinal instead, so this only moves the clock forward.
         if (recovery == null) _ = engine.clock.tick(engine.io, wall_secs(engine.io));
         return engine;
     }
 
     /// `open`, plus the declaration that this engine has one fiber and no
     /// server in front of it. See `single_fiber`: only a unit test can say that
-    /// truthfully, and saying it is what keeps the catalog assertions on for
-    /// every path that is not a unit test.
+    /// truthfully, and restricting it to tests keeps the catalog assertions on
+    /// for every other path.
     pub fn open_single_fiber(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Engine {
         var engine = try open(gpa, io, path);
         engine.single_fiber = true;
@@ -1398,12 +1381,11 @@ pub const Engine = struct {
     /// Set the change-stream window: how many events the feed keeps and how many
     /// bytes they may occupy. Zero on either means the default.
     ///
-    /// Only legal before the first event is published, and asserted rather than
-    /// commented for the same reason `reconfigure_cursors` asserts: the entries
-    /// list is used as a ring and `head` is an index modulo the capacity, so
-    /// changing it under a non-empty ring would not lose history, it would
-    /// misread it -- a reader would be handed another event's bytes, which is
-    /// the worst answer a change stream can give.
+    /// Only legal before the first event is published, and asserted for the
+    /// same reason `reconfigure_cursors` asserts: the entries list is used as a
+    /// ring and `head` is an index modulo the capacity. Changing it under a
+    /// non-empty ring would misread history, not lose it: a reader would get
+    /// another event's bytes.
     pub fn reconfigure_feed(self: *Engine, events: usize, bytes: usize) void {
         assert_msg(self.feed.entries.items.len == 0, "resized the change-stream window with events in it");
         if (events != 0) self.feed.capacity = events;
@@ -1412,8 +1394,8 @@ pub const Engine = struct {
 
     /// Replace the cursor registry with one of a different shape. Only legal
     /// before the server starts accepting connections, because it drops every
-    /// cursor -- asserted rather than left to the comment, since the method is
-    /// public and a later caller would otherwise get silent data loss.
+    /// cursor. Asserted because the method is public and a later caller would
+    /// otherwise get silent data loss.
     pub fn reconfigure_cursors(self: *Engine, capacity: u32, idle_timeout_ms: i64) !void {
         assert_msg(self.cursors.live == 0, "reconfigured the cursor registry with cursors open");
         const fresh = try cursor.Store.init(self.gpa, self.io, capacity, idle_timeout_ms);
@@ -1429,9 +1411,8 @@ pub const Engine = struct {
         }
         self.dbs.deinit(self.gpa);
         // Before the pager: a cursor's arena is its own, but freeing cursors
-        // first keeps the teardown order the same as the construction order
-        // reversed, which is the only order that stays obviously correct as
-        // cursors grow to hold more.
+        // first keeps teardown in reverse construction order, which stays
+        // clearly correct as cursors come to hold more.
         self.cursors.deinit();
         self.ops.deinit();
         self.sessions.deinit();
@@ -1443,11 +1424,11 @@ pub const Engine = struct {
         self.log.close();
     }
 
-    /// Slab a reservation wrote off, on the engine's books. Its own acquisition
-    /// rather than the reservation's caller adding to the field: skips cluster
-    /// at a checkpoint -- `publish` freezes every collection's append cursor at
-    /// once, so the next write to each of them skips -- which is precisely when
-    /// several writers reach this counter at the same moment.
+    /// Slab a reservation wrote off, on the engine's books. Takes the lock
+    /// itself instead of having the reservation's caller add to the field:
+    /// skips cluster at a checkpoint (`publish` freezes every collection's
+    /// append cursor at once, so the next write to each of them skips), which
+    /// is when several writers reach this counter at the same moment.
     fn count_slab_skip(self: *Engine, bytes: u64) void {
         if (bytes == 0) return;
         self.counter_lock.lockUncancelable(self.io);
@@ -1456,9 +1437,9 @@ pub const Engine = struct {
     }
 
     /// A snapshot of the four counters, taken together. Both readers reason
-    /// about a *relation* -- the compaction trigger about the ratio of two of
-    /// them, the checkpoint about how they compare to the sum over collections
-    /// -- so reading them one at a time would be comparing two moments.
+    /// about a relation (the compaction trigger about the ratio of two of them,
+    /// the checkpoint about how they compare to the sum over collections), so
+    /// reading them one at a time would compare two moments.
     const Counters = struct {
         live_docs: u64,
         dead_docs: u64,
@@ -1482,32 +1463,32 @@ pub const Engine = struct {
     }
 
     /// Free every document in a collection along with its owned _id keys
-    /// and secondary indexes (whose entries alias the documents — freed
-    /// first).
+    /// and secondary indexes (whose entries alias the documents, so they are
+    /// freed first).
     fn free_collection(self: *Engine, coll: *Collection) void {
         self.counter_lock.lockUncancelable(self.io);
         // Dropping a collection turns all of its records into garbage. The
         // engine's live count includes every collection's documents, so it can
-        // never be smaller than this one's -- and a u64 underflow here would
-        // read as an astronomically large live count, permanently suppressing
-        // compaction rather than crashing.
+        // never be smaller than this one's. A u64 underflow here would read as
+        // a huge live count and suppress compaction permanently instead of
+        // crashing.
         assert_msg(self.live_docs >= coll.doc_count, "dropping a collection would underflow the engine's live count");
         self.live_docs -= coll.doc_count;
         self.dead_docs += coll.doc_count;
         assert_msg(self.live_bytes >= coll.live_bytes, "dropping a collection would underflow the engine's live bytes");
         self.live_bytes -= coll.live_bytes;
-        // A drop *reclaims*, it does not deaden. The loop below hands every page
-        // this collection owned back to the pager, so its live bytes are not
-        // garbage waiting for a rebuild -- they are already gone. Adding them to
-        // `dead_bytes` armed a compaction for space that had just been returned,
-        // and a rebuild costs a full copy of every *other* collection.
+        // A drop reclaims; it does not add garbage. The loop below hands every
+        // page this collection owned back to the pager, so its live bytes are
+        // not garbage waiting for a rebuild: they are already gone. Adding them
+        // to `dead_bytes` triggered a compaction for space that had just been
+        // returned, and a rebuild copies every other collection.
         //
-        // Its garbage goes the other way, for the same reason: the bytes this
+        // Its garbage is subtracted for the same reason: the bytes this
         // collection had already lost to eviction were counted in `dead_bytes`
         // when they died, and those pages are being freed too. That keeps
         // `dead_bytes` exactly the sum of `slab_used - live_bytes` over the
-        // collections that still exist, which is what `read_catalog` recomputes
-        // on open and what `write_catalog` asserts.
+        // collections that still exist, which `read_catalog` recomputes on open
+        // and `write_catalog` asserts.
         assert_msg(
             coll.slab_used >= coll.live_bytes,
             "a collection cannot hold more live bytes than it ever appended",
@@ -1532,7 +1513,7 @@ pub const Engine = struct {
             self.pager.free_pages(r.first, r.pages) catch {};
             freed_pages += r.pages;
         }
-        // Enough to be worth two checkpoints now rather than whenever the log
+        // Enough to be worth two checkpoints now instead of whenever the log
         // next asks for one: the pages only return to the file system once both
         // images that could still reference them are gone (`Pager.punch_free`).
         if (freed_pages << pgr.page_shift >= reclaim_bytes_min) self.reclaim_pending.store(true, .release);
@@ -1551,22 +1532,6 @@ pub const Engine = struct {
         db.collections.deinit(self.gpa);
     }
 
-    /// Drop the document stored under `id_key`, freeing it and its key.
-    /// No-op when the id is absent. This is the single chokepoint where a
-    /// document dies, so index entries are removed here, keyed by the slab
-    /// offset the map hands back. It used to matter that the map key was still
-    /// alive at this point, because entries aliased it; entries carry an
-    /// offset now, so that constraint is gone.
-    ///
-    /// The document itself is handed to the index: entries are located by
-    /// regenerating them from it, which is far cheaper than scanning.
-    /// `id_enc` is `bson.encode_key` of the document's `_id` -- the canonical
-    /// encoding, which is what the `_id_` index is keyed on.
-    /// Copy a new document's bytes into the collection's slab and count them as
-    /// live at both levels. `Collection.slab_append` maintains the collection's
-    /// own total (a rebuild appends through it too, and its copies are live by
-    /// definition); the engine's total only moves when a document actually
-    /// becomes live, which a rebuild's copies do not.
     /// Drop the unclaimed part of every promise a write to this collection took:
     /// the slab's and one per index. Called after the write is published, under
     /// the same collection lock the reservations were taken under.
@@ -1576,10 +1541,13 @@ pub const Engine = struct {
         for (coll.indexes.items) |ix| self.pager.release_reservation(&ix.hold);
     }
 
-    /// A document becoming live: its bytes into the slab, and every engine
-    /// counter that describes. The document count moved here from the two call
-    /// sites so that one document costs one acquisition of `counter_lock` and
-    /// leaves the totals agreeing at every moment a reader could look.
+    /// A document becoming live: its bytes go into the slab, and every engine
+    /// counter that describes it moves. `Collection.slab_append` maintains the
+    /// collection's own total (a rebuild appends through it too, and its copies
+    /// are live by definition); the engine's total only moves when a document
+    /// becomes live, which a rebuild's copies do not. The document count moved
+    /// here from the two call sites, so one document costs one acquisition of
+    /// `counter_lock` and the totals agree at every moment a reader could look.
     fn publish_doc_bytes(self: *Engine, coll: *Collection, bytes: []const u8) u64 {
         const appended = coll.slab_append(bytes, doc_trailer(bytes));
         self.counter_lock.lockUncancelable(self.io);
@@ -1593,6 +1561,16 @@ pub const Engine = struct {
         return appended.off;
     }
 
+    /// Drop the document stored under `id_enc`. No-op when the id is absent.
+    /// This is the single place a document dies, so its index entries are
+    /// removed here, keyed by the slab offset the `_id_` index returns. Entries
+    /// used to alias the map key, so it had to be alive at this point; entries
+    /// carry an offset now, so that constraint is gone.
+    ///
+    /// The document itself is handed to the index: entries are located by
+    /// regenerating them from it, which is far cheaper than scanning.
+    /// `id_enc` is `bson.encode_key` of the document's `_id`, the canonical
+    /// encoding the `_id_` index is keyed on.
     fn evict_doc(self: *Engine, coll: *Collection, id_enc: []const u8) void {
         const off = coll.id_index.lookup_exact(id_enc) orelse return;
         // Resolve the bytes before any mutation; the slab is untouched by
@@ -1622,9 +1600,9 @@ pub const Engine = struct {
         assert_msg(coll.live_bytes >= old_len, "evicting a document would underflow the collection's live bytes");
         coll.live_bytes -= old_len;
         // Last, and after every index entry naming these bytes is gone. That
-        // ordering is what makes window reclamation safe to do by counting
-        // alone: a window only reaches `map_align` dead once every document
-        // touching it has been through here, so nothing reachable is inside it.
+        // order makes window reclamation safe by counting alone: a window only
+        // reaches `map_align` dead once every document touching it has been
+        // through here, so nothing reachable is inside it.
         coll.mark_dead(off, old_len);
     }
 
@@ -1725,13 +1703,13 @@ pub const Engine = struct {
         }
     }
 
-    /// With the catalog lock held, resolve the target collection and take
-    /// its lock. When the collection is missing and `create` is set, the
-    /// catalog lock is upgraded to exclusive and stays exclusive until the
-    /// caller releases the collection lock. Restoring shared while holding the
+    /// With the catalog lock held, resolve the target collection and take its
+    /// lock. When the collection is missing and `create` is set, the catalog
+    /// lock is upgraded to exclusive and stays exclusive until the caller
+    /// releases the collection lock: going back to shared while holding the
     /// collection would invert the catalog -> collection order against another
-    /// creator or DDL command. `catalog_write` tracks which lock the caller owns,
-    /// including on an error return.
+    /// creator or DDL command. `catalog_write` tracks which lock the caller
+    /// owns, including on an error return.
     /// Returns null when the collection does not exist (and create is off).
     pub fn lock_collection(
         self: *Engine,
@@ -1762,25 +1740,24 @@ pub const Engine = struct {
     }
 
     /// How many collections one operation may hold at once. A transaction
-    /// spanning more namespaces than this is refused rather than deadlocked --
-    /// the bound is what keeps the set on the stack and the ordering check
-    /// linear.
+    /// spanning more namespaces than this is refused instead of deadlocking.
+    /// The bound keeps the set on the stack and the ordering check linear.
     pub const max_locked_collections = 8;
 
     /// Several collection locks, taken in one order by everyone.
     ///
-    /// `Collection.lock`'s header has always said "never more than one
-    /// collection lock at a time", and nothing enforced it -- there was never
-    /// a second lock to order against, so every path was simply *written* to
-    /// hold the rule (see `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §1). A
-    /// transaction spanning two collections is the first thing that needs two
-    /// at once, and two callers taking `(a, b)` and `(b, a)` deadlock.
+    /// `Collection.lock`'s header says "never more than one collection lock at
+    /// a time", and nothing enforced it: there was never a second lock to
+    /// order against, so every path followed the rule by construction (see
+    /// `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §1). A transaction spanning two
+    /// collections is the first thing that needs two at once, and two callers
+    /// taking `(a, b)` and `(b, a)` deadlock.
     ///
-    /// The order is `(db, coll)` lexical, and it is not a convention here: the
-    /// set sorts itself and `acquire` asserts the result is strictly
-    /// increasing, so an unordered acquisition cannot be written. `dbs` is a
-    /// hash map whose iteration order is not stable, which is why "take them in
-    /// map order" would not have been an order at all.
+    /// The order is `(db, coll)` lexical, and it is enforced: the set sorts
+    /// itself and `acquire` asserts the result is strictly increasing, so an
+    /// unordered acquisition cannot be written. `dbs` is a hash map with
+    /// unstable iteration order, so "take them in map order" would not be an
+    /// order.
     pub const LockSet = struct {
         engine: *Engine,
         names: [max_locked_collections]Name = undefined,
@@ -1810,13 +1787,13 @@ pub const Engine = struct {
         }
 
         /// Take every named collection's lock, lowest name first. Collections
-        /// that do not exist are skipped rather than created: a transaction
-        /// that only read a missing namespace has nothing to lock, and one
-        /// that writes to it creates it under the catalog lock first.
+        /// that do not exist are skipped, not created: a transaction that only
+        /// read a missing namespace has nothing to lock, and one that writes to
+        /// it creates it under the catalog lock first.
         ///
         /// The caller must hold the catalog lock, as `lock_collection`'s
-        /// callers do -- that is what stops a drop freeing a collection
-        /// between the sort and the acquisition.
+        /// callers do. That stops a drop from freeing a collection between the
+        /// sort and the acquisition.
         pub fn acquire(self: *LockSet) !void {
             assert_msg(self.n_held == 0, "lock set acquired twice");
             std.mem.sort(Name, self.names[0..self.n], {}, less_name);
@@ -1837,8 +1814,8 @@ pub const Engine = struct {
             }
         }
 
-        /// Release in reverse, which is not required for correctness with
-        /// these locks but keeps the trace symmetric with the acquisition.
+        /// Release in reverse. Not required for correctness with these locks,
+        /// but it keeps the trace symmetric with the acquisition.
         pub fn release(self: *LockSet) void {
             while (self.n_held > 0) {
                 self.n_held -= 1;
@@ -1869,7 +1846,7 @@ pub const Engine = struct {
 
     /// Ensure this command's appends are durable. The commit leader waits
     /// for writers mid-append to finish, then seals and syncs once, covering
-    /// every append in flight — followers that arrived during the leader's
+    /// every append in flight. Followers that arrived during the leader's
     /// commit find their records already covered and return without a sync
     /// of their own. Every acknowledged write is fsynced before its reply,
     /// so the crash guarantees are unchanged.
@@ -1888,17 +1865,17 @@ pub const Engine = struct {
         // A commit is in flight; wait for it, then check whether the
         // leader's seal covered this writer's append.
         //
-        // The error propagates rather than being swallowed: this function
-        // returning success is what tells the caller its write is on disk, so
-        // reporting success after a failed wait acknowledges a write that was
-        // never synced. A canceled connection has no reason to wait out
-        // another writer's commit, so cancelable is right here.
+        // The error propagates: success from this function tells the caller
+        // its write is on disk, so success after a failed wait would
+        // acknowledge a write that was never synced. A canceled connection has
+        // no reason to wait out another writer's commit, so cancelable is
+        // right here.
         //
-        // And it stops as soon as this writer is covered, not when no commit is
-        // in flight: by the time a woken follower re-takes the lock the next
-        // leader may already have started, and waiting for *it* to finish held
-        // writers whose records were durable through one more fsync after
-        // another -- measured as a 40 ms wait behind 8 ms fsyncs at 32 clients.
+        // The loop stops as soon as this writer is covered, not when no commit
+        // is in flight. By the time a woken follower re-takes the lock the next
+        // leader may already have started, and waiting for it held writers
+        // whose records were durable through one extra fsync after another:
+        // measured as a 40 ms wait behind 8 ms fsyncs at 32 clients.
         while (self.committing and self.committed_seq < want) {
             try self.commit_done.wait(self.io, &self.commit_lock);
         }
@@ -1921,28 +1898,28 @@ pub const Engine = struct {
         //
         // Uncancelable: `committing` is set, so every other writer is now
         // parked behind this leader. Abandoning the commit here would strand
-        // them for a full extra round trip, and the drain is bounded anyway --
-        // an in-flight append only holds log_lock long enough to buffer its
-        // record. Finishing is strictly better than bailing out.
+        // them for an extra round trip, and the drain is bounded anyway: an
+        // in-flight append only holds log_lock long enough to buffer its
+        // record.
         while (self.pending_appends.load(.acquire) > 0) {
             self.commit_done.waitUncancelable(self.io, &self.commit_lock);
         }
-        // The drain is what makes the seal below cover every append in flight.
-        // Not asserted as pending_appends == 0 here: a new append can start
-        // at any moment (it increments without commit_lock), so a fresh
-        // writer can be in flight between the drain's last check and this
-        // point. The seal still covers every append that wrote bytes before
-        // the sync — appends serialize with it on log_lock — and any append
-        // that starts after it is sealed by its own commit.
+        // The drain makes the seal below cover every append in flight. Not
+        // asserted as pending_appends == 0 here: a new append can start at any
+        // moment (it increments without commit_lock), so a fresh writer can be
+        // in flight between the drain's last check and this point. The seal
+        // still covers every append that wrote bytes before the sync (appends
+        // serialize with it on log_lock), and any append that starts after it
+        // is sealed by its own commit.
         //
-        // Sealed under the log lock, synced outside it *and* outside
-        // `commit_lock`: an fsync is the longest wait on the write path. With
-        // the log lock held no other writer could even append, and with
-        // `commit_lock` held every append still stalled in its wakeup below --
-        // a write appends twice, its document and its session record, so each
+        // Sealed under the log lock, synced outside it and outside
+        // `commit_lock`, because an fsync is the longest wait on the write
+        // path. With the log lock held no other writer could append, and with
+        // `commit_lock` held every append still stalled in its wakeup below. A
+        // write appends twice (its document and its session record), so each
         // writer waited out two fsyncs and the group never formed: measured at
-        // one fsync per document from 8 clients. `committing` is what keeps a
-        // second leader out meanwhile; followers wait on the condition.
+        // one fsync per document from 8 clients. `committing` keeps a second
+        // leader out meanwhile; followers wait on the condition.
         self.commit_lock.unlock(self.io);
         const synced = self.seal_and_sync();
         self.commit_lock.lockUncancelable(self.io);
@@ -1962,7 +1939,7 @@ pub const Engine = struct {
         done = true;
         self.committing = false;
         // Broadcast: every follower waiting on `committing` must wake to see
-        // it cleared — a single signal would wake only one and strand the
+        // it cleared. A single signal would wake only one and strand the
         // rest.
         self.commit_done.broadcast(self.io);
     }
@@ -2027,17 +2004,17 @@ pub const Engine = struct {
             // signal must be delivered while holding commit_lock: a leader
             // between its pending_appends check and its wait() still holds
             // the lock, so a signal here can never land in that window and
-            // be lost (which froze every writer once a few connections
+            // be lost (losing it froze every writer once a few connections
             // committed concurrently). The leader's wait() releases the
             // lock, so this lock only blocks until it starts waiting.
-            // Broadcast rather than signal: if a follower waiting on
-            // `committing` snatches the single wakeup, the leader would
-            // sleep forever even with pending_appends back at zero.
+            // Broadcast, not signal: if a follower waiting on `committing`
+            // takes the single wakeup, the leader would sleep forever even
+            // with pending_appends back at zero.
             //
             // lockUncancelable, not lock: this is a cleanup path, and the
-            // cancelable variant can fail. Swallowing that failure and
+            // cancelable variant can fail. Ignoring that failure and
             // unlocking anyway would release a mutex we never took, which
-            // Mutex.unlock treats as `unreachable` -- a panic in ReleaseSafe
+            // Mutex.unlock treats as `unreachable`: a panic in ReleaseSafe
             // and silent memory corruption in the default ReleaseFast build.
             self.commit_lock.lockUncancelable(self.io);
             self.commit_done.broadcast(self.io);
@@ -2046,19 +2023,19 @@ pub const Engine = struct {
         try self.log_lock.lock(self.io);
         defer self.log_lock.unlock(self.io);
         // Before the seq moves and before anything is appended, so a write the
-        // volume has no room for is refused whole: nothing is in the buffer, nothing
-        // is published, and no seq number is spent on it. See `Log.reserve_room`.
+        // volume has no room for is refused whole: nothing is in the buffer,
+        // nothing is published, and no seq number is spent on it. See
+        // `Log.reserve_room`.
         try self.log.reserve_room(storage.Log.record_room_max(db, coll, doc));
         self.seq += 1;
         // Seqs start at 1 and only ever increase; 0 means "nothing appended",
         // which is what committed_seq is compared against.
         assert_msg(self.seq > 0, "log_append produced a zero seq");
-        // Here, and only here: this is the one place a mutation is serialized,
-        // so it is the one place the cluster clock can advance without two
-        // writers being able to disagree about the order they did it in. A
-        // session record is a mutation like any other -- a client that gossips
-        // the time it got back for a retryable write must not see it go
-        // backwards on the retry.
+        // Only here: this is the one place a mutation is serialized, so it is
+        // the one place the cluster clock can advance without two writers
+        // disagreeing about their order. A session record is a mutation like
+        // any other: a client that gossips the time it got back for a
+        // retryable write must not see it go backwards on the retry.
         _ = self.clock.tick(self.io, wall_secs(self.io));
         switch (kind) {
             .upsert => try self.log.append_upsert(db, coll, doc, self.seq, self.stmt_key),
@@ -2191,13 +2168,12 @@ pub const Engine = struct {
     /// Append what a retryable write just recorded, so a reopen still knows it.
     ///
     /// Called with the command's writes already appended and its commit not yet
-    /// taken, so the record reaches disk in the same fsync they do -- see
-    /// `storage.Log.append_session` for why it goes after them rather than
-    /// before.
+    /// taken, so the record reaches disk in the same fsync they do. See
+    /// `storage.Log.append_session` for why it goes after them and not before.
     ///
-    /// Short keys: this rides beside every retryable write, and `lsid` alone
-    /// would be four bytes of name per record for no reader's benefit -- nothing
-    /// but `restore_session` ever parses it.
+    /// Short keys: this goes with every retryable write, and `lsid` alone would
+    /// add four bytes of name per record for no reader's benefit; only
+    /// `restore_session` parses it.
     pub fn log_session(
         self: *Engine,
         id: session.Id,
@@ -2218,8 +2194,8 @@ pub const Engine = struct {
             try f.append(a, .{ .key = "n", .value = .{ .int32 = @intCast(st.outcome.n) } });
             try f.append(a, .{ .key = "m", .value = .{ .int32 = @intCast(st.outcome.n_modified) } });
             // Binary, not a sub-document: these bytes are already a canonical
-            // document and re-parsing them to nest and re-serialize would be
-            // work whose only possible effect is to change them.
+            // document, and re-parsing them to nest and re-serialize could only
+            // change them.
             if (st.outcome.doc.len > 0) try f.append(a, .{
                 .key = "d",
                 .value = .{ .binary = .{ .subtype = 0, .data = st.outcome.doc } },
@@ -2237,8 +2213,8 @@ pub const Engine = struct {
         try self.log_append(.session, "", "", out.items);
     }
 
-    /// The inverse, during replay. Restores rather than checks out: an open is
-    /// replaying history, and history does not get to be refused.
+    /// The inverse, during replay. Restores instead of checking out: an open is
+    /// replaying history, and history cannot be refused.
     fn restore_session(self: *Engine, doc: *const bson.Document) !void {
         const id_bin = switch (doc.get("l") orelse return error.CorruptSessionRecord) {
             .binary => |b| b.data,
@@ -2319,19 +2295,19 @@ pub const Engine = struct {
     // that serializes the two biggest costs of the write: the fsync, and the
     // copy of every document into pages the file has never had. Here the batch
     // is checked and logged first, the commit is started, and the documents are
-    // published while it runs -- the same work as `upsert`, in two passes:
+    // published while it runs. It is the same work as `upsert`, in two passes:
     //
     //   stage_insert   per document: everything fallible that needs no log
-    //                  record -- the checks `upsert` makes before its append.
+    //                  record (the checks `upsert` makes before its append).
     //   reserve_batch  the index reservations for the whole batch at once.
     //   log_staged     per document: slab room, placement, the log append.
     //   publish_staged every logged document: copy, index, feed, versions.
     //
-    // Two facts make publishing late safe. The command holds its collection
+    // Two facts make late publishing safe. The command holds its collection
     // lock exclusively from the first stage to the last publish, and a
     // checkpoint's catalog walk takes every collection's lock, so no image can
     // describe this collection between the passes. A publish can still land in
-    // between and freeze pages the batch was placed on -- but the batch starts
+    // between and freeze pages the batch was placed on, but the batch starts
     // on a page of its own (`log_staged`), so a frozen page holds nothing the
     // image references and the copy cannot tear durable bytes.
 
@@ -2604,14 +2580,15 @@ pub const Engine = struct {
         self.note_checkpoint();
     }
 
-    /// Whether a write changed anything. A replace whose result is byte-identical
-    /// to what is stored is not an error and not a write: MongoDB reports it as
-    /// matched but not modified, and writes no oplog entry for it.
+    /// Whether a write changed anything. A replace whose result is
+    /// byte-identical to what is stored is not an error and not a write:
+    /// MongoDB reports it as matched but not modified and writes no oplog
+    /// entry for it.
     pub const Written = enum { modified, unchanged };
 
     /// Insert or replace a document by _id (upsert without existence check).
     /// Returns `.unchanged` when the stored document already had these exact
-    /// bytes -- see `Written`.
+    /// bytes; see `Written`.
     pub fn replace(
         self: *Engine,
         db_name: []const u8,
@@ -2624,12 +2601,11 @@ pub const Engine = struct {
 
     /// The same write, told to a watcher as an `update`.
     ///
-    /// The engine cannot tell the two apart -- a document with these bytes
-    /// replaces the one that was there either way -- but a change stream must,
+    /// The engine cannot tell the two apart (a document with these bytes
+    /// replaces the one that was there either way), but a change stream must,
     /// because `update` and `replace` are different `operationType`s and a
-    /// client acts on them differently. So the verb comes from the caller, which
-    /// is the only place that knows whether operators or a whole document did
-    /// it.
+    /// client acts on them differently. So the verb comes from the caller, the
+    /// only place that knows whether operators or a whole document did it.
     pub fn update_in_place(
         self: *Engine,
         db_name: []const u8,
@@ -2656,19 +2632,20 @@ pub const Engine = struct {
         coll_name: []const u8,
         doc: *const bson.Document,
         oid_gen: *bson.ObjectIdGen,
-        /// The verb a *watcher* is told, which is finer than the write needs:
+        /// The verb a watcher is told, which is finer than the write needs:
         /// `.replace` and `.update` are one operation here and two
-        /// `operationType`s on a change stream. Everything below therefore asks
-        /// `!= .insert` rather than `== .replace` -- an update overwrites an
-        /// existing document exactly as a replacement does, and reading the
-        /// comparison the other way silently turned every operator update into
-        /// an insert that failed on a duplicate `_id`.
+        /// `operationType`s on a change stream. Everything below therefore
+        /// tests `!= .insert`, not `== .replace`: an update overwrites an
+        /// existing document exactly as a replacement does, and testing it the
+        /// other way silently turned every operator update into an insert that
+        /// failed on a duplicate `_id`.
         mode: feed_mod.Verb,
     ) !Written {
         try self.require_mutation_mode();
-        // A request's own bytes when they are already the stored form: `_id`
-        // first and nothing `write_doc` would renumber. Re-encoding a document
-        // that arrived encoded was a fifth of a bulk insert's engine time.
+        // Use the request's own bytes when they are already the stored form:
+        // `_id` first and nothing `write_doc` would renumber. Re-encoding a
+        // document that arrived encoded was a fifth of a bulk insert's engine
+        // time.
         const borrowed = doc.raw.len > 0 and doc.pairs.len > 0 and
             std.mem.eql(u8, doc.pairs[0].key, "_id");
         const doc_bytes = if (borrowed) doc.raw else try self.serialize_with_id(doc, oid_gen);
@@ -2682,8 +2659,8 @@ pub const Engine = struct {
         var id_arena = std.heap.ArenaAllocator.init(self.gpa);
         defer id_arena.deinit();
         const id_value = (try bson.get_at(id_arena.allocator(), doc_bytes, "_id")) orelse unreachable;
-        // The canonical encoding, because that is what `_id_` is keyed on. It
-        // used to be serialize_value, for a hashmap that no longer exists.
+        // The canonical encoding, because `_id_` is keyed on it. It used to be
+        // serialize_value, for a hashmap that no longer exists.
         var id_enc_list: std.ArrayListUnmanaged(u8) = .empty;
         defer id_enc_list.deinit(self.gpa);
         try bson.encode_key(id_value, self.gpa, &id_enc_list);
@@ -2699,9 +2676,9 @@ pub const Engine = struct {
         }
         {
             // The implicit _id_ index, through the same protocol: reserved
-            // before the log append, inserted infallibly after it. Built
-            // *first* so it is checked first below -- MongoDB reports _id_
-            // when a write violates both it and a unique secondary.
+            // before the log append, inserted infallibly after it. Built first
+            // so it is checked first below: MongoDB reports _id_ when a write
+            // violates both it and a unique secondary.
             var built = try coll.id_index.build_entries(self.gpa, doc_bytes);
             built_list.append(self.gpa, .{ .built = built, .ix = &coll.id_index }) catch |err| {
                 built.deinit(self.gpa);
@@ -2716,25 +2693,23 @@ pub const Engine = struct {
             };
         }
 
-        // A replace that would store the same bytes is not a write at all. It
-        // has to be decided here -- after the document is serialized, so the
-        // comparison is against what would actually be stored, and before the
-        // log append, so a no-op costs no log record, no fsync, no slab bytes
-        // and no garbage. `nModified` is the visible half of this: MongoDB
-        // counts a document as modified only if the update altered it, so
-        // `$set: {x: 11}` on a document already holding `x: 11` is matched and
-        // not modified.
+        // A replace that would store the same bytes is not a write. It is
+        // decided here: after the document is serialized, so the comparison is
+        // against what would be stored, and before the log append, so a no-op
+        // costs no log record, fsync, slab bytes or garbage. `nModified` is the
+        // visible effect: MongoDB counts a document as modified only if the
+        // update altered it, so `$set: {x: 11}` on a document already holding
+        // `x: 11` is matched and not modified.
         // Kept for the change event below: after the write the old bytes are
-        // garbage in the slab, and a watcher's `updateDescription` is the one
-        // thing that cannot be recomputed from anything that survives.
+        // garbage in the slab, and a watcher's `updateDescription` cannot be
+        // recomputed from anything that survives.
         var old_copy: ?[]u8 = null;
         defer if (old_copy) |b| self.gpa.free(b);
-        // The offset this document had *before* this write, which is the whole
-        // of what a snapshot needs: the bytes are still in the slab until a
-        // rebuild or a window takes them, so naming the offset names the
-        // version. `null` for an insert, which is how a reader older than the
-        // insert is told "not there" rather than shown a document from its
-        // future.
+        // The offset this document had before this write, which is all a
+        // snapshot needs: the bytes stay in the slab until a rebuild or a
+        // window takes them, so the offset identifies the version. `null` for
+        // an insert, which tells a reader older than the insert "not there"
+        // instead of showing it a document from its future.
         const prev_off: ?u64 = if (mode == .insert) null else coll.id_index.lookup_exact(id_enc);
         if (mode != .insert) {
             if (coll.id_index.lookup_exact(id_enc)) |old_off| {
@@ -2747,35 +2722,35 @@ pub const Engine = struct {
 
         // 2. Unique-index checks, _id_ included; a rejected write never
         //    reaches the log. `_id` uniqueness used to be a `docs.contains`
-        //    probe here, which the docs map will not be around to answer
-        //    (PLAN amendment A3) -- and the tree answers it better, since it
-        //    is keyed on the canonical encode_key rather than serialize_value
-        //    (A4). Exclude-self is null for an insert: the document has no
-        //    entries yet, and passing its offset would hide precisely the
-        //    same-_id collision this must catch. For a replace it is the
-        //    document's *current* slab offset, since that is what its existing
-        //    entries carry -- the new offset does not exist yet.
+        //    probe here, which the docs map can no longer answer (PLAN
+        //    amendment A3). The tree answers it better, since it is keyed on
+        //    the canonical encode_key instead of serialize_value (A4).
+        //    Exclude-self is null for an insert: the document has no entries
+        //    yet, and passing its offset would hide the same-_id collision
+        //    this must catch. For a replace it is the document's current slab
+        //    offset, since its existing entries carry that; the new offset
+        //    does not exist yet.
         const exclude: ?u64 = if (mode != .insert) coll.id_index.lookup_exact(id_enc) else null;
         for (built_list.items) |*b| {
             if (!b.ix.unique) continue;
             b.ix.check_unique(b.built.entries.items, exclude) catch {
-                // The implicit index keeps its own error identity, so
-                // commands.zig renders E11000 with index "_id_" exactly as
-                // before and needs no change; `dup_index` stays null, which is
-                // what that rendering treats as "the _id_ index".
+                // The implicit index keeps its own error, so commands.zig
+                // renders E11000 with index "_id_" as before and needs no
+                // change; `dup_index` stays null, which that rendering treats
+                // as "the _id_ index".
                 if (b.ix == &coll.id_index) return error.DuplicateKey;
                 coll.dup_index = b.ix.name;
                 return error.DuplicateKeyIndex;
             };
         }
 
-        // 4. Reserve everything the publish step needs -- tree capacity and
-        //    slab room -- as the last fallible work, so nothing after the log
-        //    append can fail. The slab reservation used to be absent because
-        //    appending to an in-memory ArrayList was the only failure mode; a
-        //    file-backed slab can also fail on growth, and failing *after* the
-        //    record is durable would report an error for a write the next open
-        //    would produce anyway.
+        // 4. Reserve everything the publish step needs (tree capacity and
+        //    slab room) as the last fallible work, so nothing after the log
+        //    append can fail. There used to be no slab reservation, because
+        //    appending to an in-memory ArrayList was the only failure mode. A
+        //    file-backed slab can also fail on growth, and failing after the
+        //    record is durable would report an error for a write the next
+        //    open would produce anyway.
         for (built_list.items) |*b| {
             try b.ix.reserve_for(self.gpa, b.built.entries.items);
         }
@@ -2803,26 +2778,27 @@ pub const Engine = struct {
             if (b.built.multikey) b.ix.multikey = true;
             b.ix.insert_entries(&b.built, off);
         }
-        // The write is published; anything the reservations above did not claim
-        // is dead. Leaving it promised would grow the file on every write. Every
-        // consumer this upsert reserved through, and only those: another
+        // The write is published; anything the reservations above did not
+        // claim is dead, and leaving it promised would grow the file on every
+        // write. Release only the reservations this upsert made: another
         // collection may be mid-write on another thread.
         self.release_write_reservations(coll);
         self.note_compact();
         self.note_checkpoint();
         if (self.replaying_outcome and self.restoring) return .modified;
-        // Published *after* the write is visible and while the collection lock
-        // is still held, so an event can never describe a write a concurrent
-        // reader cannot yet see, and two writers cannot interleave their events
+        // Published after the write is visible and while the collection lock
+        // is still held, so an event never describes a write a concurrent
+        // reader cannot see yet, and two writers cannot publish their events
         // out of order.
-        // **What an update changed**, computed here because this is the only
+        //
+        // What an update changed is computed here because this is the only
         // place that still holds both documents: the log has the new one and
         // the old bytes are about to be evicted. `updatedFields` carries every
         // path whose value differs, `removedFields` every path that is gone;
         // both are dotted, which is how mongod names a nested change.
         //
         // Only for `.update`: a replacement's event carries the whole document
-        // instead, and computing a diff for it would be work nobody reads.
+        // instead, and nobody would read a diff for it.
         var desc: std.ArrayListUnmanaged(u8) = .empty;
         defer desc.deinit(self.gpa);
         if (mode == .update) {
@@ -2830,17 +2806,16 @@ pub const Engine = struct {
                 self.build_update_description(old_bytes, doc_bytes, &desc) catch desc.clearRetainingCapacity();
             }
         }
-        // `{_id: <value>}`, which is every event's `documentKey`. Built here
-        // rather than in the feed because this frame is the only place that
-        // still has the parsed value.
+        // `{_id: <value>}`, every event's `documentKey`. Built here instead of
+        // in the feed because only this frame still has the parsed value.
         var key_doc: std.ArrayListUnmanaged(u8) = .empty;
         defer key_doc.deinit(self.gpa);
         bson.write_doc(&[_]bson.Pair{.{ .key = "_id", .value = id_value }}, self.gpa, &key_doc) catch {};
-        // Kept, not discarded: this is the write's identity for the version
-        // index the MVCC review designs, and the engine is where a reader will
-        // ask for it. Recorded now so that slice 2 has nothing to thread.
+        // Kept: this is the write's identity for the version index the MVCC
+        // review designs, and the engine is where a reader will ask for it.
+        // Recorded now so that slice 2 has nothing to thread through.
         self.last_write_seq = self.feed.publish(self.io, .{
-            // The verb is the *command's*, not the engine's: an update whose
+            // The verb is the command's, not the engine's: an update whose
             // operators produced these bytes and a replacement that produced
             // the same bytes are one write here and two different events to a
             // watcher, and only the caller knows which happened.
@@ -2872,8 +2847,8 @@ pub const Engine = struct {
     }
 
     /// Remove by an already-encoded `_id`. Public because a transaction buffers
-    /// the encoded key rather than the value: the document the key came from
-    /// belongs to a message that is long gone by the time the commit applies it.
+    /// the encoded key, not the value: the document the key came from belongs
+    /// to a message that is long gone by the time the commit applies it.
     pub fn remove_by_id_key(
         self: *Engine,
         db_name: []const u8,
@@ -2892,8 +2867,8 @@ pub const Engine = struct {
 
         // Log (and sync) the delete before removing it from memory, so the
         // log always describes at least as much as the in-memory state.
-        // Replay only reads _id out of a delete record, so log just that
-        // rather than a copy of the whole document.
+        // Replay only reads _id out of a delete record, so only that is
+        // logged, not a copy of the whole document.
         const id_bytes = try coll.doc_bytes(off);
         var id_arena = std.heap.ArenaAllocator.init(self.gpa);
         defer id_arena.deinit();
@@ -2910,10 +2885,10 @@ pub const Engine = struct {
             });
         } else try self.log_append(.delete, db_name, coll_name, id_doc.items);
 
-        // The delete's event, published before the eviction only in the sense
-        // that the document's bytes are still readable here: `id_doc` is
-        // exactly the `{_id: ...}` the log record carries, which is also the
-        // event's `documentKey`.
+        // The delete's event, published before the eviction only in that the
+        // document's bytes are still readable here. `id_doc` is the
+        // `{_id: ...}` the log record carries, which is also the event's
+        // `documentKey`.
         const removed_off = off;
         if (self.replaying_outcome and self.restoring) {
             self.evict_doc(coll, id_enc);
@@ -2932,12 +2907,12 @@ pub const Engine = struct {
         // Deletes grow the log too. Without this a delete-heavy workload
         // never compacts, because only upsert and ttl_sweep used to check.
         self.note_compact();
-        // And the same omission a second time, found by the churn harness: a
-        // checkpoint is what reclaims empty slab windows, and only `upsert`
-        // armed one. So deleting half a collection reclaimed nothing until the
-        // *rebuild* trigger fired, and the rebuild then reset the window map it
-        // would have used -- six rounds of delete-and-refill, six rebuilds, 1 MB
-        // reclaimed. Armed where the garbage is made, it is 256 MB.
+        // The same omission again, found by the churn harness: a checkpoint
+        // reclaims empty slab windows, and only `upsert` triggered one. So
+        // deleting half a collection reclaimed nothing until the rebuild
+        // trigger fired, and the rebuild then reset the window map it would
+        // have used: six rounds of delete-and-refill, six rebuilds, 1 MB
+        // reclaimed. Triggered where the garbage is made, it is 256 MB.
         self.note_checkpoint();
         return true;
     }
@@ -2959,9 +2934,9 @@ pub const Engine = struct {
         return coll.doc_bytes_raw(off);
     }
 
-    /// Create a user, durably. The credential is derived by the caller so that
-    /// this function never sees a password -- the record it writes and the table
-    /// it fills hold the same thing, and neither holds anything that verifies a
+    /// Create a user, durably. The caller derives the credential, so this
+    /// function never sees a password. The record it writes and the table it
+    /// fills hold the same thing, and neither holds anything that verifies a
     /// password directly.
     pub fn create_user(
         self: *Engine,
@@ -3020,8 +2995,8 @@ pub const Engine = struct {
         assert_msg(replaced, "a user vanished while checkpoint_lock excluded user mutation");
     }
 
-    /// Drop a user. Logged as a record with an empty document, which is how the
-    /// drops already spell "this is gone" -- replay reads the absence of keys.
+    /// Drop a user. Logged as a record with an empty document, which is how
+    /// drops already say "this is gone": replay reads the absence of keys.
     pub fn drop_user(self: *Engine, db_name: []const u8, name: []const u8) !bool {
         try self.require_mutation_mode();
         try self.checkpoint_lock.lock(self.io);
@@ -3033,18 +3008,17 @@ pub const Engine = struct {
 
     pub const RenameError = error{ SourceMissing, TargetExists };
 
-    /// Move a collection to another name, and possibly to another database --
-    /// mongod allows both through one command and so does this.
+    /// Move a collection to another name, and possibly to another database.
+    /// mongod allows both through one command, and so does this.
     ///
-    /// The move is a catalog operation and nothing else: the documents stay
-    /// where they are in the slab, the indexes stay attached to the same
-    /// `*Collection`, and no offset changes. That is what makes it cheap here and
-    /// what makes it *safe* -- a rename that rewrote documents would have to
-    /// renumber every index leaf (PLAN amendment A3).
+    /// The move is only a catalog operation: the documents stay where they are
+    /// in the slab, the indexes stay attached to the same `*Collection`, and no
+    /// offset changes. That makes it cheap and safe: a rename that rewrote
+    /// documents would have to renumber every index leaf (PLAN amendment A3).
     ///
-    /// Logged before the catalog moves, like every drop: a rename the client was
-    /// told about has to survive the next open, and replay must make the same
-    /// decision about an existing target rather than re-decide it.
+    /// Logged before the catalog moves, like every drop: a rename the client
+    /// was told about has to survive the next open, and replay must make the
+    /// same decision about an existing target instead of deciding again.
     pub fn rename_collection(
         self: *Engine,
         from_db: []const u8,
@@ -3071,20 +3045,19 @@ pub const Engine = struct {
 
         try self.rename_in_catalog(from_db, from_coll, to_db, to_coll);
 
-        // Cursors hold namespace *names*, so one open on the old name can never
-        // answer again; killing them is what turns that into an error the client
-        // sees rather than an empty batch. The version index is keyed by name
-        // too, and a snapshot of a namespace that no longer exists is not a
-        // snapshot of anything.
+        // Cursors hold namespace names, so one open on the old name can never
+        // answer again. Killing them gives the client an error instead of an
+        // empty batch. The version index is keyed by name too, and a snapshot
+        // of a namespace that no longer exists is meaningless.
         _ = self.cursors.kill_namespace(self.io, from_db, from_coll);
         self.doc_versions.forget_namespace(self.io, from_db, from_coll);
         if (self.replaying_outcome and self.restoring) return;
 
         const ct = self.clock.read(self.io);
         const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        // **Two events, and the second closes every stream on the old name** --
-        // the same pair a drop publishes, because to a watcher of the old
-        // namespace a rename is a disappearance. `to` is what tells it where the
+        // Two events, and the second closes every stream on the old name. This
+        // is the same pair a drop publishes, because to a watcher of the old
+        // namespace a rename is a disappearance. `to` tells it where the
         // documents went.
         self.last_write_seq = self.feed.publish(self.io, .{
             .verb = .rename,
@@ -3113,8 +3086,7 @@ pub const Engine = struct {
         to_db: []const u8,
         to_coll: []const u8,
     ) !void {
-        // The target goes first: `drop_target` was decided by the caller, and by
-        // here the decision is made.
+        // The target goes first: the caller already decided `drop_target`.
         if (self.dbs.getPtr(to_db)) |dst| {
             if (dst.collections.fetchRemove(to_coll)) |old| {
                 self.free_collection(old.value);
@@ -3124,8 +3096,8 @@ pub const Engine = struct {
         const src = self.dbs.getPtr(from_db) orelse return error.SourceMissing;
         const moved = src.collections.fetchRemove(from_coll) orelse return error.SourceMissing;
         errdefer {
-            // Put it back rather than lose it: a failure between the two halves
-            // would otherwise drop a collection the log says was renamed.
+            // Put it back instead of losing it: a failure between the two
+            // halves would otherwise drop a collection the log says was renamed.
             src.collections.put(self.gpa, moved.key, moved.value) catch {};
         }
         const dst_db = self.dbs.getPtr(to_db) orelse blk: {
@@ -3146,35 +3118,34 @@ pub const Engine = struct {
 
     pub fn drop_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) !bool {
         try self.require_mutation_mode();
-        // This frees a `*Collection` that any other fiber may be holding a
-        // pointer to, and it takes no lock of its own -- the catalog lock held
-        // exclusively is what makes that safe, and it is the caller's to hold.
-        // Asserted rather than commented: the comment was there and one caller
-        // still did not hold it. `drop_collection_replay` is the twin for the
-        // one caller that legitimately holds nothing, because replay runs
-        // before the engine is reachable.
+        // This frees a `*Collection` that another fiber may hold a pointer to,
+        // and it takes no lock of its own: the caller must hold the catalog
+        // lock exclusively, which makes it safe. Asserted because the comment
+        // saying so was there and one caller still did not hold it.
+        // `drop_collection_replay` is the variant for the one caller that
+        // legitimately holds nothing, because replay runs before the engine is
+        // reachable.
         assert_msg(self.catalog_guarded(), "dropped a collection without the catalog lock");
         const db = self.dbs.getPtr(db_name) orelse return false;
         if (!db.collections.contains(coll_name)) return false;
-        // Logged *before* the namespace goes, so a drop the client was told
-        // about survives the next open. Nothing was logged at all before this,
-        // and the consequence was as bad as it sounds: replay rebuilt the
-        // collection from the records still in the log and handed back every
-        // document, indexes included. `dropDatabase` did the same.
+        // Logged before the namespace goes, so a drop the client was told
+        // about survives the next open. Before this, nothing was logged: replay
+        // rebuilt the collection from the records still in the log and
+        // returned every document, indexes included. `dropDatabase` did the
+        // same.
         try self.log_append(.drop_collection, db_name, coll_name, &empty_doc);
         const removed = db.collections.fetchRemove(coll_name) orelse return false;
         self.free_collection(removed.value);
         self.gpa.free(removed.key);
         if (self.replaying_outcome and self.restoring) return true;
-        // **Two events, and the second one closes every stream on this
-        // namespace.** `drop` carries an `ns` and no `documentKey`;
-        // `invalidate` carries neither. Measured -- nothing about the two
+        // Two events, and the second one closes every stream on this
+        // namespace. `drop` carries an `ns` and no `documentKey`; `invalidate`
+        // carries neither. Measured against mongod; nothing about the two
         // suggests the asymmetry.
         //
-        // The invalidate is an entry in the feed rather than a flag on a
-        // cursor, which is what makes it reach a reader that is parked in
-        // `getMore` right now: waking it is the same mechanism as delivering a
-        // document to it.
+        // The invalidate is an entry in the feed, not a flag on a cursor, so it
+        // reaches a reader parked in `getMore` right now: waking it is the same
+        // mechanism as delivering a document to it.
         const ct = self.clock.read(self.io);
         const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         self.last_write_seq = self.feed.publish(self.io, .{
@@ -3192,17 +3163,17 @@ pub const Engine = struct {
             .cluster_time = ct,
             .wall_ms = wall,
         });
-        // A cursor on this namespace is already safe -- it holds names, so its
-        // next getMore finds nothing to lock -- but reaping here frees the slots
+        // A cursor on this namespace is already safe (it holds names, so its
+        // next getMore finds nothing to lock), but reaping here frees the slots
         // now instead of at the idle timeout, and keeps the open-cursor metric
-        // describing cursors that can still return something.
+        // counting only cursors that can still return something.
         _ = self.cursors.kill_namespace(self.io, db_name, coll_name);
         return true;
     }
 
-    /// The two halves of a drop that replay needs and the command path does
-    /// not: no log record (the record being replayed *is* the drop) and no
-    /// cursor reaping (a replay has no cursors to reap).
+    /// The parts of a drop that differ for replay: no log record (the record
+    /// being replayed is the drop) and no cursor reaping (a replay has no
+    /// cursors to reap).
     fn drop_collection_replay(self: *Engine, db_name: []const u8, coll_name: []const u8) bool {
         const db = self.dbs.getPtr(db_name) orelse return false;
         const removed = db.collections.fetchRemove(coll_name) orelse return false;
@@ -3233,7 +3204,7 @@ pub const Engine = struct {
     /// ({key, name, unique?, sparse?}). The create record is written only
     /// after the index builds over the existing documents and passes
     /// uniqueness, so a rejected create persists nothing. Returns the new
-    /// index (or the existing one when the spec matches — idempotent).
+    /// index (or the existing one when the spec matches; idempotent).
     pub fn create_index(
         self: *Engine,
         db_name: []const u8,
@@ -3244,7 +3215,7 @@ pub const Engine = struct {
         const coll = try self.get_or_create_collection(db_name, coll_name);
         const parsed = try index.parse_spec(self.gpa, self.pager, spec_doc);
         // Boxed before anything is built into it, so publishing is a pointer
-        // append rather than a struct copy. An Index will own a mapping once
+        // append instead of a struct copy. An Index will own a mapping once
         // the arena is file-backed, and copying one then would duplicate that
         // ownership.
         const ix = self.gpa.create(index.Index) catch |err| {
@@ -3263,10 +3234,10 @@ pub const Engine = struct {
 
         if (coll.find_index(ix.name)) |existing| {
             if (index.Index.spec_equal(existing, ix)) return existing;
-            // mongod splits the two, measured: a differing option under the
-            // same name is IndexOptionsConflict (85), and a differing
-            // *filter* is IndexKeySpecsConflict (86) -- the filter is part of
-            // which documents the index is over, not of how it behaves.
+            // mongod splits the two (measured): a differing option under the
+            // same name is IndexOptionsConflict (85), and a differing filter is
+            // IndexKeySpecsConflict (86), because the filter defines which
+            // documents the index covers, not how it behaves.
             const filter_differs = (existing.partial == null) != (ix.partial == null) or
                 (existing.partial != null and bson.compare(
                     .{ .doc = existing.partial.?.pairs },
@@ -3277,10 +3248,10 @@ pub const Engine = struct {
 
         // Build entries over the existing documents (the index is not
         // exposed until the end, so mutating it is safe). Entries are
-        // appended unsorted and ordered once at the end — inserting each
-        // document into a sorted array memmoves the tail every time, which
-        // is what made this quadratic. On any failure the deferred
-        // ix.deinit frees every appended key. Nothing is persisted.
+        // appended unsorted and ordered once at the end. Inserting each
+        // document into a sorted array moved the tail every time, which made
+        // this quadratic. On any failure the deferred ix.deinit frees every
+        // appended key. Nothing is persisted.
         var doc_it = coll.id_index.iter();
         while (doc_it.next()) |entry| {
             try ix.append_doc_entries(self.gpa, try coll.doc_bytes(entry.off), entry.off);
@@ -3368,11 +3339,11 @@ pub const Engine = struct {
     ) !usize {
         try coll.lock.lock(self.io);
         defer coll.lock.unlock(self.io);
-        // Offsets, collected before any removal. They are values, so unlike
-        // the id slices this used to dupe -- which aliased a docs-map key that
-        // `remove` would free out from under the rest of the batch -- there is
-        // nothing to own here. Collect-then-remove still matters, because the
-        // iterator below aliases tree pages that removal reshapes.
+        // Offsets, collected before any removal. They are values, so there is
+        // nothing to own. (This used to dupe id slices that aliased a docs-map
+        // key `remove` would free under the rest of the batch.) Collecting
+        // before removing still matters, because the iterator below aliases
+        // tree pages that removal reshapes.
         var offs: std.ArrayListUnmanaged(u64) = .empty;
         defer offs.deinit(self.gpa);
 
@@ -3466,11 +3437,11 @@ pub const Engine = struct {
             self.capture == null and
             self.get_collection(db_name, coll_name) == null) return error.UnjournaledMutation;
         const db = self.dbs.getPtr(db_name) orelse {
-            // Creating, so the same rule `drop_collection` states: the maps may
-            // only be mutated by a fiber holding the catalog exclusively. A
-            // *lookup* that finds what it wanted is fine under the shared lock
-            // every command already holds, which is why the assertion is on the
-            // two creating branches and not at the top of the function.
+            // Creating, so the rule `drop_collection` states applies: the maps
+            // may only be mutated by a fiber holding the catalog exclusively. A
+            // lookup that finds what it wanted is fine under the shared lock
+            // every command already holds, so the assertion is on the two
+            // creating branches and not at the top of the function.
             assert_msg(self.catalog_guarded(), "created a database without the catalog lock");
             const db_key = try self.gpa.dupe(u8, db_name);
             errdefer self.gpa.free(db_key);
@@ -3570,30 +3541,28 @@ pub const Engine = struct {
         coll.uuid = uuid;
     }
 
-    /// Deep-copy a document into engine-owned storage, prepending a
-    /// generated ObjectId `_id` when absent.
     /// The canonical bytes of `doc`, with an ObjectId `_id` generated when
     /// absent. The result is owned by the caller.
     /// Public because a transaction buffers documents before any of them
     /// reaches `upsert`, and "how a document gets its `_id`" must have one
-    /// definition -- the M3 corpus found the cost of a second one, where an
-    /// upsert minted an id the caller's tree never saw.
+    /// definition. The M3 corpus found a bug from a second one: an upsert
+    /// minted an id the caller's tree never saw.
     pub fn serialize_with_id(
         self: *Engine,
         doc: *const bson.Document,
         oid_gen: *bson.ObjectIdGen,
     ) ![]u8 {
-        // `_id` first, always -- generated here, or moved if the client put it
+        // `_id` first, always: generated here, or moved if the client put it
         // later. MongoDB stores it first whatever order it arrives in, and the
-        // Node driver arrives in the other order: it fills a missing `_id` by
-        // assigning the property, which in JavaScript appends it, so an
-        // `insertOne({name, age})` reaches us as `{name, age, _id}`.
+        // Node driver sends it last: it fills a missing `_id` by assigning the
+        // property, which in JavaScript appends it, so `insertOne({name, age})`
+        // arrives as `{name, age, _id}`.
         //
-        // Two things depend on this beyond field order in results. A replacement
-        // keeps `_id` at the front, so storing it elsewhere made replacing a
-        // document with itself a byte-level change and therefore a write. And
-        // the position is part of the stored bytes, so it has to be settled once,
-        // here, rather than by every reader.
+        // Two things depend on this besides field order in results. A
+        // replacement keeps `_id` at the front, so storing it elsewhere made
+        // replacing a document with itself a byte-level change and therefore a
+        // write. And the position is part of the stored bytes, so it is settled
+        // once, here, instead of by every reader.
         if (doc.pairs.len > 0 and std.mem.eql(u8, doc.pairs[0].key, "_id")) {
             return serialize_doc(self.gpa, doc);
         }
@@ -3618,26 +3587,6 @@ pub const Engine = struct {
         return out.toOwnedSlice(self.gpa);
     }
 
-    /// Keep the log file at roughly 1.5x the live data, rather than
-    /// compacting every fixed number of appended bytes.
-    ///
-    /// A fixed byte trigger makes total rewrite traffic quadratic: a 1 GB
-    /// dataset with a 16 MiB threshold compacts ~64 times, rewriting 1 GB
-    /// each time. Triggering on file size relative to the live size makes
-    /// successive compactions geometric, so the total bytes rewritten over
-    /// the life of the log is O(n) rather than O(n²) — and it bounds the
-    /// disk footprint directly, which is what the threshold is really for.
-    ///
-    /// The other half of the problem is the opposite workload: a pure bulk
-    /// insert has no garbage at all, so every compaction rewrites a
-    /// perfectly compact file for nothing. `compact` reports how much it
-    /// reclaimed; when that is little, we back the baseline off
-    /// multiplicatively so a garbage-free log is left alone.
-    /// Called at the end of a write command's in-lock section: when the
-    /// garbage share crosses the threshold, record that a compaction is
-    /// wanted. It runs in the command epilogue, after the collection lock is
-    /// released — never inline, since compact takes the collection locks
-    /// itself and would deadlock against the caller's.
     /// Arm a checkpoint from the retained sealed bytes, including bytes replayed
     /// on open. The since-open counter alone would miss an old oversized WAL.
     pub fn note_checkpoint(self: *Engine) void {
@@ -3651,20 +3600,41 @@ pub const Engine = struct {
         return self.checkpoint_pending.swap(false, .acq_rel);
     }
 
+    /// Keep the log file at roughly 1.5x the live data, instead of compacting
+    /// every fixed number of appended bytes.
+    ///
+    /// A fixed byte trigger makes total rewrite traffic quadratic: a 1 GB
+    /// dataset with a 16 MiB threshold compacts ~64 times, rewriting 1 GB
+    /// each time. Triggering on file size relative to the live size makes
+    /// successive compactions geometric, so the total bytes rewritten over
+    /// the life of the log is O(n), not O(n²). It also bounds the disk
+    /// footprint directly, which is the threshold's real purpose.
+    ///
+    /// The opposite workload is the other half of the problem: a pure bulk
+    /// insert has no garbage, so every compaction rewrites a compact file for
+    /// nothing. `compact` reports how much it reclaimed; when that is little,
+    /// the baseline backs off multiplicatively so a garbage-free log is left
+    /// alone.
+    ///
+    /// Called at the end of a write command's in-lock section: when the
+    /// garbage share crosses the threshold, record that a compaction is
+    /// wanted. It runs in the command epilogue, after the collection lock is
+    /// released, never inline: compact takes the collection locks itself and
+    /// would deadlock against the caller's.
     fn note_compact(self: *Engine) void {
-        // Garbage is measured in the *data file*, not the log. This used to read
-        // `log.data_bytes`, which was the right question while the log was the
-        // only copy of the data -- but a checkpoint now truncates the log and
-        // `truncate_to_header` resets that counter, so the first gate stopped
-        // being reachable and compaction silently never fired again. The churn
-        // gate caught it: 50% churn over three rounds left the data file at 4.1x
-        // the live data, with a trigger that had been dead since the log started
-        // being reclaimed.
+        // Garbage is measured in the data file, not the log. This used to read
+        // `log.data_bytes`, which was right while the log was the only copy of
+        // the data. Now a checkpoint truncates the log and
+        // `truncate_to_header` resets that counter, so the first gate became
+        // unreachable and compaction silently never fired again. The churn
+        // gate caught it: 50% churn over three rounds left the data file at
+        // 4.1x the live data, with a trigger that had been dead since the log
+        // started being reclaimed.
         //
         // One snapshot, because the second gate is a ratio: reading the two
-        // totals separately compares a live figure from one moment against a
-        // dead figure from another, and under concurrent writers that is how a
-        // rebuild fires on a database that does not want one.
+        // totals separately compares a live figure from one moment with a
+        // dead figure from another, and under concurrent writers that makes a
+        // rebuild fire on a database that does not need one.
         const c = self.counters();
         // Absolute volume first: a rewrite costs a full copy of the live data,
         // so it is not worth doing for a few kilobytes however bad the ratio.
@@ -3676,8 +3646,8 @@ pub const Engine = struct {
     }
 
     /// Whether a compaction is wanted; clears the flag atomically so only one
-    /// of several concurrent writers takes the request. `compact` excludes
-    /// itself besides, so a caller that wins here still yields to a rewrite
+    /// of several concurrent writers takes the request. `compact` also
+    /// excludes itself, so a caller that wins here still yields to a rewrite
     /// already in progress.
     pub fn take_compact(self: *Engine) bool {
         return self.compact_pending.swap(false, .acq_rel);
@@ -3703,60 +3673,54 @@ pub const Engine = struct {
         self.compact_pending.store(true, .release);
     }
 
-    /// Rewrite the log with only live documents, atomically swapping the
-    /// file. Runs outside every collection lock (called from a write
-    /// command's epilogue). The snapshot takes the collection locks one at
-    /// a time without the log lock — so a concurrent writer can always
-    /// finish its append — then takes the log lock and retries until no
-    /// writer appended during the snapshot (detected via the record seq),
-    /// which makes the snapshot consistent with what the log contains.
-    ///
-    /// Only one compaction runs at a time; a second caller returns immediately.
-    /// One document's new home during a rebuild: its docs-map key and the offset
-    /// it was copied to. Named rather than anonymous so the rebuild and the
-    /// repack agree on the type.
+    /// One document's new home during a rebuild: the offset it was copied to.
+    /// Named so the rebuild and the repack agree on the type.
     const Moved = struct { off: u64 };
 
     /// Reclaim what a checkpoint cannot: dead document bytes and abandoned
-    /// pages.
+    /// pages. Only one compaction runs at a time; a second caller returns
+    /// immediately. Runs outside every collection lock (called from a write
+    /// command's epilogue).
     ///
     /// A checkpoint publishes the structures where they already are. It cannot
-    /// move a document, because every index leaf holds that document's physical
-    /// offset -- so reclaiming a replaced document's bytes means rewriting the
-    /// documents *and* every index that points at them, together, which is what
-    /// this does.
+    /// move a document, because every index leaf holds that document's
+    /// physical offset. Reclaiming a replaced document's bytes means rewriting
+    /// the documents and every index that points at them, together, which is
+    /// what this does.
     ///
-    /// It used to rewrite the *log* instead: re-emit every live document into a
-    /// fresh log and rename it over the old one. That is now the wrong shape
-    /// twice over. The log is no longer where the data lives, and a re-emitted
+    /// It used to rewrite the log instead: re-emit every live document into a
+    /// fresh log and rename it over the old one. The snapshot took the
+    /// collection locks one at a time without the log lock, then took the log
+    /// lock and retried until no writer had appended during the snapshot
+    /// (detected via the record seq). That design is now wrong for two
+    /// reasons. The log is no longer where the data lives, and a re-emitted
     /// record carries a sequence that a later watermark can cover, which would
-    /// make the next open skip it (PLAN section 4). The log is simply truncated
-    /// by the checkpoint at the end.
+    /// make the next open skip it (PLAN section 4). The log is now truncated by
+    /// the checkpoint at the end.
     pub fn compact(self: *Engine) !void {
         if (self.log.redo_enabled) return error.ReplicationCompactionUnsupported;
         // Claim it, or leave it to the one already running. A caller that loses
         // this race has nothing to do: the winner's rebuild covers its garbage.
         if (self.compacting.swap(true, .acq_rel)) return;
         defer self.compacting.store(false, .release);
-        // A rebuild moves every document and frees the pages they left, and an
-        // open snapshot may still be sent to one of those by the version index.
+        // A rebuild moves every document and frees the pages they left, and the
+        // version index may still send an open snapshot to one of those.
         // `reclaim_slabs` pins such pages; a rebuild cannot, so it waits. No
-        // re-arm: the next write that finds the garbage over the threshold arms
-        // it again, and nothing here has cost a checkpoint.
+        // re-arm: the next write that finds the garbage over the threshold
+        // arms it again, and nothing here has cost a checkpoint.
         if (self.snapshot_floor() != null) return;
 
         // Reclamation first, because it is the cheap half of the same job: a
         // checkpoint hands back whole windows for the cost of one publish,
         // where a rebuild copies every live byte in the database. Whatever it
-        // takes, the per-collection gate below no longer sees, so a collection
-        // whose garbage was all in empty windows is not rewritten at all.
+        // takes is no longer seen by the per-collection gate below, so a
+        // collection whose garbage was all in empty windows is not rewritten.
         //
-        // Belt and braces rather than the mechanism: `remove` and the TTL sweep
-        // arm a checkpoint of their own, so reclamation runs on the cadence of
-        // garbage production rather than waiting for the rebuild trigger. What
-        // this guarantees is only the local ordering -- that whatever the
-        // collections are about to be judged on has already had the cheap half
-        // applied to it.
+        // This is a safeguard, not the main mechanism: `remove` and the TTL
+        // sweep arm a checkpoint of their own, so reclamation runs as garbage
+        // is produced instead of waiting for the rebuild trigger. This only
+        // guarantees the local order: the collections are judged after the
+        // cheap half has been applied.
         try self.checkpoint();
 
         try self.catalog_lock.lockShared(self.io);
@@ -3771,13 +3735,13 @@ pub const Engine = struct {
                 };
             }
         }
-        // Before releasing the catalog, and whether the walk finished or gave up
+        // Before releasing the catalog, whether the walk finished or gave up
         // part way: a rebuild resets a collection's totals, so an incremental
         // `dead_bytes` now describes collections that no longer exist in that
-        // shape. It used to be zeroed here, which was true only if a repack
-        // leaves nothing behind -- it does not. A checkpoint landing mid-rebuild
-        // forces the copy's own append cursor up to a system page, and those
-        // skipped bytes are as dead as the ones being reclaimed.
+        // shape. It used to be zeroed here, which is only right if a repack
+        // leaves nothing behind, and it does not: a checkpoint landing
+        // mid-rebuild forces the copy's own append cursor up to a system page,
+        // and those skipped bytes are as dead as the ones being reclaimed.
         const dead_after = self.sum_dead_bytes();
         self.catalog_lock.unlockShared(self.io);
         self.counter_lock.lockUncancelable(self.io);
@@ -3786,21 +3750,21 @@ pub const Engine = struct {
         self.counter_lock.unlock(self.io);
         if (rebuild_err) |err| return err;
 
-        // Publish the rebuilt layout, which is also what reclaims the log. Until
-        // this lands the old pages are still referenced by the previous
-        // watermark, so a crash mid-rebuild simply loses the rebuild.
+        // Publish the rebuilt layout, which also reclaims the log. Until this
+        // lands the old pages are still referenced by the previous watermark,
+        // so a crash mid-rebuild only loses the rebuild.
         try self.checkpoint();
-        // And again, to walk the pages the rebuild just abandoned the rest of the
+        // And again, to move the pages the rebuild abandoned the rest of the
         // way down the free list: one publish moves them from `pending` to
         // `hold`, a second from `hold` to `ready`. Without this the space a
         // rebuild reclaims is not reusable until two unrelated checkpoints have
-        // happened, so the next rebuild grows the file instead of reusing it --
-        // measured as ~1.2x of extra steady-state size under sustained churn.
+        // happened, so the next rebuild grows the file instead of reusing it:
+        // measured as ~1.2x extra steady-state size under sustained churn.
         //
-        // Safe for the same reason the delay exists: what the second publish
-        // releases is the pages the *pre-rebuild* image referenced, and that
-        // image is no longer the fallback -- the first publish made the rebuilt
-        // one current and the one before it the fallback. Both remain intact.
+        // Safe for the same reason the delay exists: the second publish
+        // releases the pages the pre-rebuild image referenced, and that image
+        // is no longer the fallback. The first publish made the rebuilt image
+        // current and the one before it the fallback. Both remain intact.
         try self.checkpoint();
     }
 
@@ -3808,17 +3772,17 @@ pub const Engine = struct {
     /// its lock.
     ///
     /// A rebuild copies a collection's live bytes to reclaim its dead ones, so
-    /// the one thing it must not do is copy a collection that has none. It used
-    /// to: `compact` walked every collection unconditionally, so garbage in one
-    /// paid for a full copy of the other thirty-nine.
+    /// it must not copy a collection that has none. It used to: `compact`
+    /// walked every collection unconditionally, so garbage in one paid for a
+    /// full copy of the other thirty-nine.
     ///
-    /// The share is the same one `note_compact` applies to the engine's totals,
-    /// and that is what keeps the two from disagreeing. If no collection passes
-    /// this test then `dead_i < live_i / 4` for every one of them, so
-    /// `sum(dead) < sum(live) / 4` and the engine's trigger could not have fired
-    /// either. So a compaction that runs always rebuilds at least one
-    /// collection, and cannot spin re-arming itself over garbage no rebuild will
-    /// take. An absolute floor per collection would break exactly that: forty
+    /// The share is the same one `note_compact` applies to the engine's
+    /// totals, which keeps the two from disagreeing. If no collection passes
+    /// this test then `dead_i < live_i / 4` for every one, so
+    /// `sum(dead) < sum(live) / 4` and the engine's trigger could not have
+    /// fired either. So a compaction that runs always rebuilds at least one
+    /// collection, and cannot loop re-arming itself over garbage no rebuild
+    /// will take. An absolute floor per collection would break that: forty
     /// collections each under the floor can sum to well over it.
     fn wants_rebuild(coll: *const Collection) bool {
         assert_msg(
@@ -3830,10 +3794,10 @@ pub const Engine = struct {
 
     /// dead / (live + dead) at or above ~20%. The one share both the engine's
     /// trigger and the per-collection gate apply, written once so the argument
-    /// above -- that a compaction which runs always rebuilds something -- is
-    /// enforced by construction rather than by two literals agreeing.
+    /// above (a compaction that runs always rebuilds something) holds by
+    /// construction instead of by two literals agreeing.
     ///
-    /// Bytes rather than document counts, because a rewrite copies bytes: 100k
+    /// Bytes, not document counts, because a rewrite copies bytes: 100k
     /// evicted 40 B documents are not worth the same rebuild as 100k evicted
     /// 16 KiB ones.
     fn worth_rewriting(dead: u64, live: u64) bool {
@@ -3845,8 +3809,8 @@ pub const Engine = struct {
     ///
     /// Documents and indexes have to move together: an index leaf holds a
     /// physical offset, so a document that moves without its indexes being
-    /// rebuilt is a stale entry pointing at whatever now occupies those bytes.
-    ///
+    /// rebuilt leaves a stale entry pointing at whatever now occupies those
+    /// bytes.
     fn rebuild_collection(self: *Engine, coll: *Collection) !void {
         try coll.lock.lock(self.io);
         defer coll.lock.unlock(self.io);
@@ -3859,24 +3823,24 @@ pub const Engine = struct {
         defer moved.deinit(self.gpa);
         try moved.ensureTotalCapacity(self.gpa, @intCast(coll.doc_count));
 
-        // **No way back from here.** The runs and counters are reset and the
-        // indexes are rebuilt in place, so a failure part way -- a full disk in
-        // `slab_reserve`, say -- left an `_id_` index naming offsets no run owned,
-        // and the next delete of one tripped an always-on assert, on every open
-        // after the next checkpoint published it. `compact` checkpointed just
-        // before this, so the image on disk and the log hold every committed
-        // write: stopping here loses nothing, and the restart rebuilds memory
-        // from them.
+        // No way back from here. The runs and counters are reset and the
+        // indexes are rebuilt in place, so a failure part way (a full disk in
+        // `slab_reserve`, say) left an `_id_` index naming offsets no run
+        // owned. The next delete of one tripped an always-on assert, on every
+        // open after the next checkpoint published it. `compact` checkpointed
+        // just before this, so the image on disk and the log hold every
+        // committed write: stopping here loses nothing, and the restart
+        // rebuilds memory from them.
         self.rebuild_moved(coll, old_extents, &moved) catch |err| std.debug.panic(
             "compaction failed after it began moving documents ({s}); the last " ++
                 "checkpoint and the log are intact -- restart to recover",
             .{@errorName(err)},
         );
 
-        // Every document has moved, so every offset an open cursor is holding
-        // now names different bytes. Bumped last, after the rebuild can no
-        // longer fail: a cursor invalidated by a rebuild that then errored out
-        // would have been invalidated for nothing.
+        // Every document has moved, so every offset an open cursor holds now
+        // names different bytes. Bumped last, after the rebuild can no longer
+        // fail: otherwise a rebuild that errored out would have invalidated
+        // cursors for nothing.
         self.layout_epoch_seq += 1;
         coll.layout_epoch = self.layout_epoch_seq;
         self.counter_lock.lockUncancelable(self.io);
@@ -3899,19 +3863,19 @@ pub const Engine = struct {
         coll.slab_end = 0;
         coll.slab_used = 0;
         coll.live_bytes = 0;
-        // The rebuild is the one place the located and unlocated halves are
-        // both reset: every byte it copies is live, so a fresh slab has no
+        // The rebuild is the one place both the located and unlocated garbage
+        // are reset: every byte it copies is live, so a fresh slab has no
         // garbage to place. Anything the copy skips is marked as it happens.
         coll.dead_unlocated = 0;
 
-        // The `_id_` tree is the enumeration, and it is in key order -- so the
+        // The `_id_` tree is the enumeration, and it is in key order, so the
         // new slab ends up ordered and a later scan reads it sequentially.
         var it = coll.id_index.iter();
         while (it.next()) |entry| {
             const bytes = doc_bytes_in(self.pager, entry.off);
-            // The skips are dropped rather than charged: this collection's
-            // totals were reset above and `compact` recomputes the engine's from
-            // what the rebuild leaves behind.
+            // The skips are dropped, not charged: this collection's totals
+            // were reset above, and `compact` recomputes the engine's from what
+            // the rebuild leaves behind.
             _ = try coll.slab_reserve(self.gpa, record_len(bytes.len));
             const appended = coll.slab_append(bytes, stored_trailer(self.pager, entry.off, bytes.len));
             self.pager.release_reservation(&coll.hold);
@@ -3928,12 +3892,11 @@ pub const Engine = struct {
     /// What the slab is doing, for `serverStatus`. Collections under the same
     /// catalog-then-collection order everything else uses.
     ///
-    /// It exists because the milestone's own gate cannot be read without it. A
-    /// steady-state size ratio can look healthy while reclamation does nothing
-    /// -- the file grows, a rebuild periodically halves it, and the average
-    /// comes out fine. `reclaimed_bytes` climbing while `alloc_tail` stays put
-    /// is the shape that says the free list is load-bearing; either one alone
-    /// says very little.
+    /// The milestone's own gate cannot be read without it. A steady-state
+    /// size ratio can look healthy while reclamation does nothing: the file
+    /// grows, a rebuild periodically halves it, and the average comes out
+    /// fine. `reclaimed_bytes` climbing while `alloc_tail` stays put shows the
+    /// free list is doing the work; either one alone says little.
     pub const SlabStats = struct {
         live_bytes: u64 = 0,
         dead_bytes: u64 = 0,
@@ -3950,12 +3913,11 @@ pub const Engine = struct {
 
     /// What `collStats` reports about one collection. Bytes throughout.
     ///
-    /// Every figure here is a counter the engine already maintains, which is
-    /// why this is a read and not a scan: `doc_count` exists because the
-    /// compaction trigger needs it, `live_bytes` and `slab_used` because the
-    /// reclamation accounting is asserted against them. A `collStats` that had
-    /// to walk a collection would be a different kind of command -- one an
-    /// operator learns not to run.
+    /// Every figure here is a counter the engine already maintains, so this is
+    /// a read, not a scan: `doc_count` exists because the compaction trigger
+    /// needs it, `live_bytes` and `slab_used` because the reclamation
+    /// accounting is asserted against them. A `collStats` that walked a
+    /// collection would be expensive enough that operators would avoid it.
     pub const CollStats = struct {
         doc_count: u64 = 0,
         /// Live document bytes: mongod's `size`, and `dataSize` when summed.
@@ -3965,7 +3927,7 @@ pub const Engine = struct {
         /// rebuild would reclaim.
         storage_size: u64 = 0,
         /// That garbage. mongod calls it `freeStorageSize` and means the same
-        /// thing: bytes the file holds that hold nothing.
+        /// thing: bytes in the file that hold no data.
         free_storage: u64 = 0,
         /// Including `_id_`, which is how mongod counts `nindexes`.
         index_count: u32 = 0,
@@ -3998,9 +3960,9 @@ pub const Engine = struct {
         index_bytes: u64 = 0,
     };
 
-    /// Takes the catalog lock shared and each collection's in turn -- one at a
-    /// time, never two at once, which is the discipline `Collection.lock`
-    /// documents and the reason this needs no lock order.
+    /// Takes the catalog lock shared and each collection's in turn, one at a
+    /// time, never two at once. That is the discipline `Collection.lock`
+    /// documents, and the reason this needs no lock order.
     ///
     /// A database that does not exist is not an error here: it reports zeros,
     /// which is what mongod answers, and `collections: 0` is how a caller tells
@@ -4015,11 +3977,11 @@ pub const Engine = struct {
     /// two versions of one document.
     ///
     /// Paths are dotted into subdocuments, which is what mongod reports and
-    /// what a client parses: setting `a.b` reports `{"a.b": 2}` and not
-    /// `{a: {b: 2, c: 1}}`. The coarser answer this used to give was never
-    /// wrong -- a client re-reading the field saw the same value -- but it made
-    /// a watcher that diffs `updatedFields` believe every sibling of the
-    /// changed field had changed too.
+    /// what a client parses: setting `a.b` reports `{"a.b": 2}`, not
+    /// `{a: {b: 2, c: 1}}`. The coarser answer this used to give was not wrong
+    /// (a client re-reading the field saw the same value), but it made a
+    /// watcher that diffs `updatedFields` think every sibling of the changed
+    /// field had changed too.
     pub fn build_update_description(
         self: *Engine,
         old_bytes: []const u8,
@@ -4040,25 +4002,24 @@ pub const Engine = struct {
         const pairs = try a.alloc(bson.Pair, 3);
         pairs[0] = .{ .key = "updatedFields", .value = .{ .doc = updated.items } };
         pairs[1] = .{ .key = "removedFields", .value = .{ .array = removed.items } };
-        // Always present and always empty: this engine never truncates an array
-        // in place, so there is nothing to report and mongod sends the field
-        // regardless.
+        // Always present and always empty: this engine never truncates an
+        // array in place, so there is nothing to report, and mongod sends the
+        // field regardless.
         pairs[2] = .{ .key = "truncatedArrays", .value = .{ .array = &.{} } };
         try bson.write_doc(pairs, self.gpa, out);
     }
 
     /// One level of the diff, dotted into subdocuments.
     ///
-    /// Two rules decide the shape, and both are mongod's. A field present in
-    /// both versions and a *document* in both is descended into, so only the
-    /// leaves that changed are reported. Anything else that differs is reported
-    /// whole at its own path -- including an array, and including a field whose
-    /// type changed, because "this array is now that array" is the honest
-    /// summary of a change this engine does not track element by element.
+    /// Two rules decide the shape, both mongod's. A field present in both
+    /// versions and a document in both is descended into, so only the leaves
+    /// that changed are reported. Anything else that differs is reported whole
+    /// at its own path, including an array and a field whose type changed,
+    /// because this engine does not track arrays element by element.
     ///
-    /// `depth` is bounded for the reason every walk over client input in this
-    /// repository is: a document nested past it reports the subtree whole,
-    /// which is the coarser answer rather than a wrong one.
+    /// `depth` is bounded, as is every walk over client input in this
+    /// repository: a document nested past it reports the subtree whole, which
+    /// is coarser but not wrong.
     fn diff_pairs(
         a: std.mem.Allocator,
         old_pairs: []const bson.Pair,
@@ -4089,8 +4050,8 @@ pub const Engine = struct {
         for (old_pairs) |p| {
             const still = bson.get_pair(new_pairs, p.key);
             // A field that survived is not removed, and one that survived as a
-            // document has already had its own removals reported by the descent
-            // above.
+            // document has already had its own removals reported by the
+            // descent above.
             if (still != null) continue;
             const path = if (prefix.len == 0)
                 p.key
@@ -4100,10 +4061,10 @@ pub const Engine = struct {
         }
     }
 
-    /// The same, for a caller that already holds the catalog lock -- which is
+    /// The same, for a caller that already holds the catalog lock, which is
     /// every command that declares one. Taking it twice from one fiber is not
-    /// safe to assume of an RwLock with a writer queued behind it, so the split
-    /// is the lock discipline rather than a convenience.
+    /// safe with an RwLock that may have a writer queued, so the split is part
+    /// of the lock discipline, not a convenience.
     pub fn database_stats_locked(self: *Engine, db_name: []const u8) DbStats {
         var out: DbStats = .{};
         const database = self.dbs.get(db_name) orelse return out;
@@ -4140,9 +4101,8 @@ pub const Engine = struct {
             }
         }
         self.catalog_lock.unlockShared(self.io);
-        // From the collections rather than the engine's running total, so this
-        // is the same figure `write_catalog` asserts against rather than a
-        // second opinion about it.
+        // Summed from the collections, not the engine's running total, so this
+        // is the same figure `write_catalog` asserts against.
         assert_msg(out.slab_bytes >= out.live_bytes, "the slab cannot hold more live bytes than it has");
         out.dead_bytes = out.slab_bytes - out.live_bytes;
         out.free_ready_bytes = @as(u64, self.pager.free_ready_pages()) << pgr.page_shift;
@@ -4154,14 +4114,14 @@ pub const Engine = struct {
     }
 
     /// The engine's dead-byte total, recomputed from the collections that
-    /// exist. Everywhere else the counter is incremental; a rebuild is the one
-    /// place that has to reset it, and the answer after a rebuild is not zero --
-    /// the copying skips slab of its own whenever a checkpoint lands mid-walk.
+    /// exist. Everywhere else the counter is incremental. A rebuild is the one
+    /// place that has to reset it, and the value after a rebuild is not zero:
+    /// the copy skips slab of its own whenever a checkpoint lands mid-walk.
     ///
-    /// Each collection is read under its own lock, catalog then collection: the
-    /// order `compact` and `write_catalog` both use. Uncancelable, because the
-    /// caller has already rewritten the collections and the counter describing
-    /// them cannot be left behind.
+    /// Each collection is read under its own lock, catalog then collection,
+    /// the order `compact` and `write_catalog` both use. Uncancelable, because
+    /// the caller has already rewritten the collections and the counter
+    /// describing them must be updated too.
     fn sum_dead_bytes(self: *Engine) u64 {
         var sum: u64 = 0;
         var db_it = self.dbs.iterator();
@@ -4192,10 +4152,10 @@ pub const Engine = struct {
         for (moved) |m| {
             ix.append_doc_entries(self.gpa, doc_bytes_in(self.pager, m.off), m.off) catch |err| switch (err) {
                 // Neither is reachable: an insert and a createIndex both
-                // refuse the document that would produce it. Skipped rather
-                // than propagated for the reason `rebuild_index` states --
-                // a maintenance task must not be able to take the database
-                // down over one document it cannot index.
+                // refuse the document that would produce it. Skipped instead
+                // of propagated for the reason `rebuild_index` gives: a
+                // maintenance task must not be able to take the database down
+                // over one document it cannot index.
                 error.ParallelArrays, error.HashedArray => continue,
                 else => return err,
             };
@@ -4206,32 +4166,22 @@ pub const Engine = struct {
         self.pager.release_reservation(&ix.hold);
     }
 
-    /// Re-emit one collection's index specs and documents into the compacted
-    /// log, under the collection's write lock (released on every return
-    /// path, including errors).
-    /// Rebuild every empty index from the live documents. Runs after replay
-    /// completes, so it is order-independent: a create record, the documents
-    /// it indexes, and any drop record all replay first. A duplicate under a
-    /// unique index logs a loud warning and keeps the index (still correct
-    /// as a candidate generator; future writes are still enforced) — the
-    /// database always opens, leaving dropIndexes as an in-band recovery
-    /// path.
-    /// Every document is reachable through every index that is supposed to cover
-    /// it, checked once at the end of an open.
+    /// Every document is reachable through every index that is supposed to
+    /// cover it, checked once at the end of an open.
     ///
-    /// An index that is merely *incomplete* is the worst failure this engine can
-    /// have, because nothing reports it: the index only generates candidates and
-    /// the full filter is re-applied to those, so a missing entry is a missing
-    /// query result and every other check still passes. That is exactly how the
-    /// replay-time `createIndex` bug survived -- `countDocuments` was right,
-    /// `find({})` was right, and only `find({k: v})` was quietly short.
+    /// An incomplete index is the worst failure this engine can have, because
+    /// nothing reports it: the index only generates candidates and the full
+    /// filter is re-applied to those, so a missing entry is a missing query
+    /// result and every other check still passes. That is how the replay-time
+    /// `createIndex` bug survived: `countDocuments` was right, `find({})` was
+    /// right, and only `find({k: v})` was short.
     ///
     /// `_id_` is exact: one entry per document, always. A secondary index is
-    /// checked only when its shape makes the count exact -- `sparse` omits
-    /// documents missing the key, and `multikey` contributes several entries for
-    /// one document -- so those are compared as a lower bound instead of an
-    /// equality. Debug and ReleaseSafe only; an open is not a hot path, but a
-    /// full index walk per collection is not free either.
+    /// checked for an exact count only when its shape allows one: `sparse`
+    /// omits documents missing the key, and `multikey` contributes several
+    /// entries for one document, so other indexes are compared as a lower
+    /// bound instead of an equality. Debug and ReleaseSafe only; an open is not
+    /// a hot path, but a full index walk per collection is not free either.
     fn assert_indexes_cover_every_document(self: *Engine) void {
         if (builtin.mode == .fast or builtin.mode == .small) return;
         var db_it = self.dbs.iterator();
@@ -4248,9 +4198,9 @@ pub const Engine = struct {
                     "every _id_ entry must be findable by descent, not only by iteration",
                 );
                 for (coll.indexes.items) |ix| {
-                    // Reachability applies to every index whatever its shape: an
-                    // entry in the leaf chain that a descent cannot find is a
-                    // query result that silently goes missing.
+                    // Reachability applies to every index whatever its shape:
+                    // an entry in the leaf chain that a descent cannot find is
+                    // a query result that silently goes missing.
                     if (ix.unreachable_key_count() != 0) {
                         ix.dbg_root();
                         @panic("unreachable index entries");
@@ -4272,6 +4222,13 @@ pub const Engine = struct {
         }
     }
 
+    /// Rebuild every empty index from the live documents. Runs after replay
+    /// completes, so it is order-independent: a create record, the documents
+    /// it indexes, and any drop record all replay first. A duplicate under a
+    /// unique index logs a loud warning and keeps the index (still correct
+    /// as a candidate generator; future writes are still enforced). The
+    /// database always opens, leaving dropIndexes as an in-band recovery
+    /// path.
     fn build_all_indexes(self: *Engine) !void {
         var db_it = self.dbs.iterator();
         while (db_it.next()) |db_entry| {
@@ -4289,13 +4246,13 @@ pub const Engine = struct {
     /// is order-independent; indexes already holding entries (maintained
     /// live) are skipped defensively. A duplicate under a unique index logs
     /// a loud warning and keeps the index (still correct as a candidate
-    /// generator; future writes are still enforced) — the database always
+    /// generator; future writes are still enforced). The database always
     /// opens, leaving dropIndexes as an in-band recovery path.
     fn rebuild_index(self: *Engine, coll: *Collection, ix: *index.Index) !void {
         if (ix.count() > 0) return; // defensive
-        // The `_id_` tree is the enumeration of live documents now. It is also
-        // ordered, so this reads the slab sequentially where the hashmap read it
-        // in hash order.
+        // The `_id_` tree is the enumeration of live documents. It is also
+        // ordered, so this reads the slab sequentially where the old hashmap
+        // read it in hash order.
         var doc_it = coll.id_index.iter();
         while (doc_it.next()) |entry| {
             ix.append_doc_entries(self.gpa, coll.doc_bytes_raw(entry.off), entry.off) catch |err| switch (err) {
@@ -4330,9 +4287,9 @@ pub const Engine = struct {
     /// The catalog: everything about where the engine's structures live that is
     /// not recoverable by looking at the pages themselves.
     ///
-    /// Written wholesale into freshly allocated pages at every checkpoint, never
-    /// mutated in place, so the previous copy stays intact and referenced by the
-    /// previous watermark until the new one switches over. That is what makes it
+    /// Written whole into freshly allocated pages at every checkpoint, never
+    /// mutated in place, so the previous copy stays intact and referenced by
+    /// the previous watermark until the new one switches over. That makes it
     /// untearable, and it is why there is no incremental catalog update path.
     ///
     /// Format (little-endian throughout):
@@ -4423,16 +4380,15 @@ pub const Engine = struct {
 
     /// Serialize the catalog and return the byte totals it observed.
     ///
-    /// The engine's own totals are by definition the sums over collections, and
+    /// The engine's totals are by definition the sums over collections, and
     /// `read_catalog` rebuilds them that way, so a divergence means some path
-    /// published or evicted bytes at one level and not the other -- with a
-    /// compaction trigger that fires never or always as the visible symptom.
-    /// The check is worth making and this is where every collection is walked
-    /// anyway, but it cannot be made *here*: the sums are accumulated across
-    /// collections over time while the engine's totals move under them, so a
-    /// writer landing mid-walk would trip it on a database that is perfectly
-    /// consistent. The caller asserts them after the `seq` check has established
-    /// that no writer landed at all.
+    /// published or evicted bytes at one level and not the other. The visible
+    /// symptom would be a compaction trigger that fires never or always. This
+    /// is where every collection is walked, but the check cannot be made here:
+    /// the sums are accumulated over time while the engine's totals move, so
+    /// a writer landing mid-walk would trip it on a consistent database. The
+    /// caller asserts them after the `seq` check has established that no
+    /// writer landed.
     fn write_catalog(self: *Engine, out: *std.ArrayListUnmanaged(u8)) !CatalogSums {
         const gpa = self.gpa;
         var live_sum: u64 = 0;
@@ -4449,10 +4405,10 @@ pub const Engine = struct {
             var coll_it = colls.iterator();
             while (coll_it.next()) |ce| {
                 const coll = ce.value_ptr.*;
-                // Everything below this line is written by a collection's own
-                // writer under its own lock, and `slab_runs` is an ArrayList
-                // that `slab_reserve` appends to -- so reading it under only the
-                // shared catalog lock could walk a slice a concurrent append had
+                // Everything below is written by a collection's own writer
+                // under its own lock, and `slab_runs` is an ArrayList that
+                // `slab_reserve` appends to. Reading it under only the shared
+                // catalog lock could walk a slice a concurrent append had
                 // already reallocated. Lock order is catalog then collection,
                 // the same order `compact` uses.
                 try coll.lock.lockShared(self.io);
@@ -4473,21 +4429,20 @@ pub const Engine = struct {
                 );
                 dead_sum += coll.slab_used - coll.live_bytes;
                 // Runs, not extents, but the same two u32s: only the window map
-                // is new and it is deliberately not persisted (see
-                // `dead_unlocated`), so `catalog_version` stays 1 and there is
-                // no second read path to keep working.
+                // is new and it is not persisted (see `dead_unlocated`), so
+                // `catalog_version` stays 1 and there is no second read path to
+                // maintain.
                 try put_u32(gpa, out, @intCast(coll.slab_runs.items.len));
                 for (coll.slab_runs.items) |r| {
                     // A catalog that claims a page already on the free list is
-                    // the one failure this whole design can produce silently:
-                    // the page is handed out two generations later, written
-                    // over, and the crash that falls back to this generation
-                    // reads a document that is no longer there. Nothing else
-                    // notices. Checked where every run is walked anyway, in the
-                    // builds that can afford three list scans.
-                    // Off in ReleaseFast only, the same line `protect_stable`
-                    // draws: the check is O(runs x free list) and the builds
-                    // that do the checking are the ones that pay for it.
+                    // the one failure this design can produce silently: the
+                    // page is handed out two generations later and overwritten,
+                    // and a crash that falls back to this generation reads a
+                    // document that is gone. Nothing else notices. Checked here
+                    // because every run is walked anyway.
+                    // Off only in ReleaseFast, the same line `protect_stable`
+                    // draws: the check is O(runs x free list), and the checking
+                    // builds are the ones that pay for it.
                     if (builtin.mode != .fast) assert_msg(
                         !self.pager.owns_freed(r.first, r.pages),
                         "the catalog claims a slab run that is already on the free list",
@@ -4500,18 +4455,18 @@ pub const Engine = struct {
                 for (coll.indexes.items) |ix| try write_index_catalog(gpa, out, ix);
             }
         }
-        // Before the hash, which covers everything above it -- appending after
-        // it puts the section outside the checksummed body, and `read_catalog`
-        // then reads this section's last eight bytes as the hash and refuses
-        // the whole catalog. Which is exactly what happened, and what the
-        // crash test caught once it was made to assert a checkpoint had run.
+        // Before the hash, which covers everything above it. Appending after
+        // the hash put the section outside the checksummed body, and
+        // `read_catalog` then read this section's last eight bytes as the hash
+        // and refused the whole catalog. The crash test caught that once it
+        // asserted that a checkpoint had run.
         try self.write_session_catalog(out);
-        // A second trailing section, after the first and by the same argument:
+        // A second trailing section, after the first for the same reason:
         // eight bytes, absent in a file written before it existed, and a
-        // reader that stops early simply starts the clock at zero. It is here
-        // so a restart cannot move the clock *backwards* -- a client holding a
-        // timestamp from before it would otherwise have its `afterClusterTime`
-        // refused for a write that did happen.
+        // reader that stops early starts the clock at zero. It keeps a restart
+        // from moving the clock backwards, which would make a client holding
+        // an earlier timestamp have its `afterClusterTime` refused for a write
+        // that did happen.
         try put_u64(gpa, out, self.clock.read(self.io));
         try self.write_user_catalog(out);
         try put_u64(gpa, out, xxh3.hash(0, out.items));
@@ -4528,19 +4483,19 @@ pub const Engine = struct {
         for (ix.keys) |k| {
             try put_bytes(gpa, out, k.path);
             // The per-component byte that used to be a bare `descending`
-            // flag. It has only ever held 0 or 1, so a third value costs no
-            // format change: an older file reads back exactly as it did, and
-            // `catalog_version` stays 1. That is also why hashed is *not* a
-            // sixth bit in the flags byte below -- hashed belongs to a
+            // flag. It has only ever held 0 or 1, so a third value needs no
+            // format change: an older file reads back as it did, and
+            // `catalog_version` stays 1. That is also why hashed is not a
+            // sixth bit in the flags byte below: hashed belongs to a
             // component, and a compound index may hold one beside range ones.
             const stored = k.stored_kind();
             try out.append(gpa, @backingInt(stored));
-            // A fourth value, and the format stays version 1 by the same
-            // argument the third used: no file written before this could hold
-            // it, and one written after only does when a client asked for a
-            // direction that is not +/-1. The eight bytes are the number
-            // itself -- the sign is the direction, and the value exists so
-            // `listIndexes` can hand back what was written.
+            // A fourth value, and the format stays version 1 for the same
+            // reason: no file written before this could hold it, and one
+            // written after only does when a client asked for a direction that
+            // is not +/-1. The eight bytes are the number itself: the sign is
+            // the direction, and the value lets `listIndexes` return what was
+            // written.
             if (stored == .unusual) try put_u64(gpa, out, @bitCast(k.direction));
         }
         var flags: u8 = 0;
@@ -4549,8 +4504,8 @@ pub const Engine = struct {
         if (ix.multikey) flags |= 4;
         if (ix.ttl != null) flags |= 8;
         // A fifth bit, and the format stays version 1: a file written before
-        // partial indexes existed never sets it, so it reads back exactly as
-        // it did. Same argument the free list used for its own change.
+        // partial indexes existed never sets it, so it reads back as it did.
+        // The free list used the same argument for its own change.
         if (ix.partial != null) flags |= 16;
         try out.append(gpa, flags);
         try put_u64(gpa, out, @bitCast(ix.ttl orelse 0));
@@ -4611,28 +4566,28 @@ pub const Engine = struct {
                 coll.slab_end = try r.read_u64();
                 coll.slab_used = try r.read_u64();
                 coll.live_bytes = try r.read_u64();
-                // Both engine totals are sums over collections rather than
-                // separately stored fields, so neither can disagree with the
-                // catalog. `slab_used - live_bytes` is this collection's slab
-                // garbage by definition -- bytes it appended and no longer
-                // reaches -- which is exactly what the rebuild trigger counts.
+                // Both engine totals are sums over collections, not separately
+                // stored fields, so neither can disagree with the catalog.
+                // `slab_used - live_bytes` is this collection's slab garbage by
+                // definition (bytes it appended and no longer reaches), which
+                // is what the rebuild trigger counts.
                 if (coll.slab_used < coll.live_bytes) return error.CorruptCatalog;
                 self.live_bytes += coll.live_bytes;
                 self.dead_bytes += coll.slab_used - coll.live_bytes;
-                // An open knows *that* the collection has garbage but not
-                // *where*: the window map is rebuilt empty, and the whole
-                // amount starts out unlocated. The consequence runs one way --
-                // a forgotten dead byte is a window that is not handed back,
-                // never a live window that is.
+                // An open knows that the collection has garbage but not where:
+                // the window map is rebuilt empty, and the whole amount starts
+                // out unlocated. The error goes one way only: a forgotten dead
+                // byte is a window that is not handed back, never a live window
+                // that is.
                 coll.dead_unlocated = coll.slab_used - coll.live_bytes;
                 const nex = try r.read_u32();
                 var e: u32 = 0;
                 while (e < nex) : (e += 1) {
                     const first = try r.read_u32();
                     const pages = try r.read_u32();
-                    // Sorted insert rather than append: a catalog written
-                    // before runs were address-ordered holds them in
-                    // allocation order, and `run_of` is a binary search.
+                    // Sorted insert, not append: a catalog written before runs
+                    // were address-ordered holds them in allocation order, and
+                    // `run_of` is a binary search.
                     try coll.insert_run(self.gpa, first, pages);
                 }
                 const nix = try r.read_u32();
@@ -4651,17 +4606,17 @@ pub const Engine = struct {
                     };
                     try coll.indexes.append(self.gpa, boxed);
                 }
-                // Nothing else to rebuild. The `_id_` tree *is* the lookup, and
-                // it is already in the file -- which is the whole reason an open
-                // no longer touches a single document page. The version of this
-                // that kept a hashmap had to read every document here to recover
-                // its `_id`, and that alone faulted the entire database in.
+                // Nothing else to rebuild. The `_id_` tree is the lookup and it
+                // is already in the file, which is why an open no longer
+                // touches a single document page. The version that kept a
+                // hashmap had to read every document here to recover its
+                // `_id`, and that alone faulted the entire database in.
                 coll.doc_count = coll.id_index.count();
             }
         }
         try self.read_session_catalog(&r);
-        // Order matters and is the only thing holding these two sections
-        // together: sessions were written first, so they are read first.
+        // Only the order connects these two sections: sessions were written
+        // first, so they are read first.
         if (!r.eof()) self.clock.restore(try r.read_u64());
         try self.read_user_catalog(&r);
     }
@@ -4726,12 +4681,12 @@ pub const Engine = struct {
 
     /// The session table, restored from the end of the catalog.
     ///
-    /// A *trailing* section, and read only if there is anything left, so
-    /// `catalog_version` stays 1: a file written before this existed simply
-    /// ends where the collections end and opens with an empty table. The same
-    /// argument the free list and partial indexes both used for their own
-    /// additions -- and here it matters more than tidiness, because bumping the
-    /// version would make every existing database fall back to a full replay.
+    /// A trailing section, read only if there is anything left, so
+    /// `catalog_version` stays 1: a file written before this existed ends
+    /// where the collections end and opens with an empty table. The free list
+    /// and partial indexes used the same argument for their additions. Here it
+    /// matters more, because bumping the version would make every existing
+    /// database fall back to a full replay.
     fn read_session_catalog(self: *Engine, r: *Reader) !void {
         if (r.eof()) return;
         const nsessions = try r.read_u32();
@@ -4776,10 +4731,10 @@ pub const Engine = struct {
             }
             self.sessions.restore(self.io, id, txn, last_use_ms, stmts) catch |err| {
                 if (self.log.redo_enabled) return err;
-                // Same one-way consequence as everywhere else in this feature:
-                // a session that could not be restored means a retry of it runs
-                // again, which is the thirty-minute cliff arriving early. Never
-                // a reason to refuse to open.
+                // The same one-way consequence as elsewhere in this feature: a
+                // session that could not be restored means a retry of it runs
+                // again, as if the thirty-minute expiry had come early. Never a
+                // reason to refuse to open.
                 std.log.warn(
                     "a session could not be restored from the " ++
                         "catalog ({s}); a retry of it will run a second time",
@@ -4805,13 +4760,13 @@ pub const Engine = struct {
     /// Write the session table out, last, so the section can be absent in a
     /// file this version did not write. See `read_session_catalog`.
     ///
-    /// This is what makes a retryable write survive a checkpoint: the log is
-    /// truncated by one, so a table living only in the log would forget a
-    /// session at a checkpoint boundary rather than at thirty minutes -- a
-    /// correctness cliff wearing a performance parameter's clothes, which is
-    /// the reason the design review picked a catalog section over the log-only
-    /// shape mongod uses. mongod can point into its oplog because its oplog is
-    /// a capped collection; ours is truncated.
+    /// This is what makes a retryable write survive a checkpoint. A checkpoint
+    /// truncates the log, so a table living only in the log would forget a
+    /// session at a checkpoint boundary instead of at thirty minutes: a
+    /// correctness failure disguised as a tuning parameter. That is why the
+    /// design review chose a catalog section over the log-only design mongod
+    /// uses. mongod can point into its oplog because its oplog is a capped
+    /// collection; ours is truncated.
     fn write_session_catalog(self: *Engine, out: *std.ArrayListUnmanaged(u8)) !void {
         const gpa = self.gpa;
         // Under the table's own mutex for the whole walk: it is a leaf, and a
@@ -4874,7 +4829,7 @@ pub const Engine = struct {
                 else => 1,
             };
             // A stored direction of zero or NaN never left `key_component`, so
-            // a file holding one is damaged rather than old.
+            // a file holding one is damaged, not old.
             if (stored == .unusual and (direction == 0 or std.math.isNan(direction))) {
                 return error.CorruptCatalog;
             }
@@ -4887,16 +4842,16 @@ pub const Engine = struct {
                 .direction = direction,
             };
         }
-        // The two rules `parse_spec` enforces, restated against the file:
-        // `Index.init` asserts both, and this reader swaps its keys in behind
-        // init's back, so a file claiming otherwise has to be rejected here or
-        // it would trip an assertion in a build that has them on.
+        // The two rules `parse_spec` enforces, checked again against the file.
+        // `Index.init` asserts both, and this reader swaps its keys in after
+        // init, so a file that breaks them has to be rejected here or it would
+        // trip an assertion in a build that has them on.
         if (hashed > 1) return error.CorruptCatalog;
         const flags = try r.read_byte();
         if (hashed > 0 and flags & 1 != 0) return error.CorruptCatalog;
         const ttl_raw: i64 = @bitCast(try r.read_u64());
-        // Read in the same order it was written, and *before* the identity
-        // swap below: a corrupt filter has to fail with the index untouched.
+        // Read in the order it was written, and before the identity swap
+        // below: a corrupt filter has to fail with the index untouched.
         var partial_doc: ?bson.Document = null;
         errdefer if (partial_doc) |*d| d.deinit();
         var partial_pairs: ?[]const bson.Pair = null;
@@ -4944,7 +4899,7 @@ pub const Engine = struct {
 
     /// Add a replayed document's entries to every index that is already
     /// populated. Best effort and infallible: replay must not refuse to start,
-    /// and an index that cannot key this document is reported and left alone --
+    /// and an index that cannot key this document is reported and left alone,
     /// the same tolerance `rebuild_index` has always had.
     fn index_doc_on_replay(self: *Engine, coll: *Collection, doc_bytes: []const u8, off: u64) void {
         self.index_one(&coll.id_index, doc_bytes, off);
@@ -4972,61 +4927,57 @@ pub const Engine = struct {
         }
     }
 
-    /// Discard everything a failed catalog load put in place, so the caller can
-    /// replay the log into a clean engine.
-    /// Hand back every slab window with nothing live left in it, across every
-    /// collection. The first phase of a checkpoint.
-    ///
-    /// Inside the checkpoint rather than a hook after it, and that placement is
-    /// the whole safety argument. Reclamation changes two things: it splits
-    /// `slab_runs`, which the catalog describes, and it calls
-    /// `pager.free_pages`, which the free list describes. The checkpoint's
-    /// single `publish` makes both durable together, so a crash before it
-    /// leaves the old catalog and the old free list -- no reclamation happened
-    /// -- and a crash after leaves both describing the new ownership. There is
-    /// no order in between to get wrong, and no new record type or replay path.
-    ///
-    /// Batched with the checkpoint for a second reason: the write path pays
-    /// only for a counter update, and the cadence of actually returning pages
-    /// is the checkpoint threshold rather than per-delete.
-    ///
-    /// Catalog shared, then each collection exclusive, one at a time -- the
-    /// order `compact` and `write_catalog` both use.
     /// Whether any snapshot is open, i.e. whether a superseded document version
-    /// may still be read. **This is the reclamation horizon**, in its
-    /// conservative form: while a transaction is open, no slab window is given
-    /// back at all.
+    /// may still be read. This is the reclamation horizon in its conservative
+    /// form: while a transaction is open, no slab window is given back at all.
     ///
     /// A precise horizon would free the windows below the oldest open snapshot
-    /// and keep the rest; this frees none, which is correct and coarse. The
-    /// review (`docs/M4_5_MVCC_DESIGN_REVIEW.md` §7) prices the difference: what
-    /// this costs is that a long-open transaction stops reclamation entirely
-    /// rather than partly, and what it buys is that a version index full of
-    /// offsets can never point into a window that has been handed back -- which
-    /// would not be a wrong answer but a read of whatever was written there
-    /// next, and it would parse.
+    /// and keep the rest; this frees none, which is correct but coarse. The
+    /// review (`docs/M4_5_MVCC_DESIGN_REVIEW.md` §7) weighs the difference. The
+    /// cost is that a long-open transaction stops reclamation entirely instead
+    /// of partly. The benefit is that a version index full of offsets can never
+    /// point into a window that has been handed back. Such a read would not
+    /// fail; it would return whatever was written there next, and it would
+    /// parse.
     fn snapshot_open(self: *Engine) bool {
         return self.sessions.any_open_transaction(self.io);
     }
 
-    /// The oldest snapshot a reader may still hold -- an open transaction's or
-    /// the majority read floor -- or null when nothing older than now is held.
+    /// The oldest snapshot a reader may still hold (an open transaction's or
+    /// the majority read floor), or null when nothing older than now is held.
     fn snapshot_floor(self: *Engine) ?u64 {
         const floor = self.majority_floor.load(.acquire);
         const oldest = self.sessions.oldest_snapshot(self.io);
         return if (floor == 0) oldest else if (oldest) |o| @min(o, floor) else floor;
     }
 
+    /// Hand back every slab window with nothing live left in it, across every
+    /// collection. The first phase of a checkpoint.
+    ///
+    /// It runs inside the checkpoint, not as a hook after it, and that
+    /// placement is the safety argument. Reclamation changes two things: it
+    /// splits `slab_runs`, which the catalog describes, and it calls
+    /// `pager.free_pages`, which the free list describes. The checkpoint's
+    /// single `publish` makes both durable together. A crash before it leaves
+    /// the old catalog and the old free list (no reclamation happened), and a
+    /// crash after leaves both describing the new ownership. There is no
+    /// intermediate order to get wrong, and no new record type or replay path.
+    ///
+    /// Batched with the checkpoint for a second reason: the write path pays
+    /// only for a counter update, and pages are returned at the checkpoint
+    /// threshold instead of per delete.
+    ///
+    /// Catalog shared, then each collection exclusive, one at a time: the
+    /// order `compact` and `write_catalog` both use.
     fn reclaim_slabs(self: *Engine) void {
-        // **The horizon, precisely.** It used to be "any open transaction stops
-        // reclamation entirely", which was correct and coarse: a long-open
-        // transaction meant a server that never gave back a byte. What actually
-        // has to hold still is narrower -- the *offsets* a live snapshot could
-        // still be sent to -- so those are pinned and everything else is freed.
+        // The precise horizon. It used to be "any open transaction stops
+        // reclamation entirely", which was correct but coarse: a long-open
+        // transaction meant a server that never gave back a byte. What has to
+        // stay put is narrower, the offsets a live snapshot could still read,
+        // so those are pinned and everything else is freed.
         //
-        // With no snapshot open there is nothing to pin and nothing to keep, so
-        // the index is trimmed to empty on the way: history nobody can ask for is
-        // history worth forgetting.
+        // With no snapshot open there is nothing to pin, so the version index
+        // is trimmed to empty: nobody can ask for that history.
         var pinned: std.ArrayListUnmanaged(u64) = .empty;
         defer pinned.deinit(self.gpa);
         if (self.snapshot_floor()) |horizon| {
@@ -5053,8 +5004,8 @@ pub const Engine = struct {
     fn reclaim_collection(self: *Engine, coll: *Collection) void {
         coll.lock.lockUncancelable(self.io);
         defer coll.lock.unlock(self.io);
-        // The common case, and the reason this is affordable at every
-        // checkpoint: a collection with no full window is not scanned at all.
+        // The common case, and why this is affordable at every checkpoint: a
+        // collection with no full window is not scanned at all.
         if (coll.full_windows == 0) return;
         // Out of memory here means the garbage stays where it is. Nothing is
         // lost and the next checkpoint tries again.
@@ -5065,16 +5016,15 @@ pub const Engine = struct {
         self.dead_bytes -= freed;
         self.reclaimed_bytes += freed;
         self.counter_lock.unlock(self.io);
-        // A cursor holding slab offsets is now holding some that name pages
-        // this collection no longer owns -- and reading them would succeed,
-        // since the pages are only on the free list, so the answer would be
-        // plausible garbage rather than an error. `cursor_still_valid` compares
-        // this epoch and kills such a cursor with QueryPlanKilled, which is
-        // what a rebuild already does to it.
+        // A cursor holding slab offsets now holds some that name pages this
+        // collection no longer owns. Reading them would succeed, since the
+        // pages are only on the free list, so the answer would be plausible
+        // garbage instead of an error. `cursor_still_valid` compares this
+        // epoch and kills such a cursor with QueryPlanKilled, as a rebuild
+        // already does.
         //
-        // Only when something was actually given back: a collection that
-        // reclaimed nothing must not have its cursors killed on the cadence of
-        // the checkpoint.
+        // Only when something was given back: a collection that reclaimed
+        // nothing must not have its cursors killed at every checkpoint.
         self.layout_epoch_seq += 1;
         coll.layout_epoch = self.layout_epoch_seq;
     }
@@ -5095,9 +5045,10 @@ pub const Engine = struct {
     ///
     /// The watermark equals the sequence the log has already made durable, never
     /// more: `commit` first, then snapshot, and the snapshot is validated against
-    /// an unchanged `seq` under the log lock -- the same bounded-retry shape
-    /// compaction has always used. That is the crash-recovery invariant (PLAN
-    /// D6) reduced to an ordering.
+    /// an unchanged `seq` under the log lock. A snapshot a writer raced is taken
+    /// again, up to `attempt_max` times; after that the checkpoint logs a
+    /// warning and publishes nothing. That is the crash-recovery invariant
+    /// (PLAN D6) expressed as an ordering.
     pub fn checkpoint(self: *Engine) !void {
         if (self.log.snapshot_builder) return error.SnapshotBuilderOnly;
         // A cluster member's memory may hold a leader's captured effects or a
@@ -5136,27 +5087,27 @@ pub const Engine = struct {
             try self.log_lock.lock(self.io);
             if (self.seq != snapshot_seq) {
                 // A writer landed mid-snapshot; the catalog describes a state
-                // that no longer matches the log. Retry rather than publish it.
+                // that no longer matches the log. Retry instead of publishing.
                 self.log_lock.unlock(self.io);
                 continue;
             }
             if (snapshot_seq > self.committed_seq) {
                 // A writer appended before the snapshot and its commit has not
-                // landed yet -- it is between `insert` and `commit`, or inside
+                // landed yet: it is between `insert` and `commit`, or inside
                 // one, waiting on the leader's fsync. The seq check above does
-                // not catch this: nothing appended *during* the walk, the
+                // not catch this, because nothing appended during the walk; the
                 // append was already there when it started.
                 //
                 // Publishing here would claim durability for a record that is
-                // still in the log's buffer, and the truncation that follows a
-                // checkpoint would then throw it away. That is the one thing
-                // the whole watermark ordering exists to prevent (PLAN D6), and
-                // it used to be an assertion -- so the failure mode was a
-                // server abort under exactly the load that makes checkpoints
-                // frequent. Reproduced in seconds by four writers against a
-                // checkpoint loop, and the window is as wide as an fsync.
+                // still in the log's buffer, and the truncation after a
+                // checkpoint would then discard it. The watermark ordering
+                // exists to prevent exactly that (PLAN D6). This used to be an
+                // assertion, so the failure was a server abort under the load
+                // that makes checkpoints frequent. Reproduced in seconds by four
+                // writers against a checkpoint loop; the window is as wide as
+                // an fsync.
                 //
-                // Seal it and take the snapshot again rather than spinning:
+                // Seal it and take the snapshot again instead of spinning:
                 // `commit` covers every append made so far, so one more round
                 // is enough. Outside `log_lock`, which `commit` takes itself.
                 self.log_lock.unlock(self.io);
@@ -5167,28 +5118,28 @@ pub const Engine = struct {
             // its own: a writer bumps it when it appends the log record and
             // updates the byte counters afterwards, so it can be past the seq
             // the snapshot captured and still be about to move `live_bytes`
-            // under a collection the walk has already been through. Requiring
-            // the engine total to be unmoved across the whole walk closes that,
-            // at the cost of skipping the check under sustained writes -- which
-            // is the right trade, because what it guards against is a code path
-            // that updates one level and not the other, and that is
+            // under a collection the walk has already passed. Requiring the
+            // engine total to be unchanged across the whole walk closes that,
+            // at the cost of skipping the check under sustained writes. That is
+            // an acceptable trade: the check guards against a code path that
+            // updates one level and not the other, and such a path is
             // deterministic wherever it exists.
             //
-            // Both reads go through `counters`, which is the only way the
-            // comparison means anything: the sums were gathered under each
-            // collection's lock, which orders them against that collection's
-            // writer, and an unsynchronized read of the engine's own totals is
-            // ordered against nothing at all -- so it could return a figure from
-            // before a write the walk had already serialized, and the assertion
-            // would abort a server whose accounting was correct.
+            // Both reads go through `counters`, or the comparison means
+            // nothing: the sums were gathered under each collection's lock,
+            // which orders them against that collection's writer, and an
+            // unsynchronized read of the engine's totals is ordered against
+            // nothing. It could return a figure from before a write the walk
+            // had already serialized, and the assertion would abort a server
+            // whose accounting was correct.
             const after = self.counters();
             if (after.live_bytes == before.live_bytes) assert_msg(
                 sums.live == before.live_bytes,
                 "the engine's live-byte total must equal the sum over collections",
             );
             // The same argument, for the total the rebuild trigger reads. This
-            // is what makes a drop's accounting checkable: charge the engine for
-            // a dropped collection's bytes and the two sides part company here.
+            // makes a drop's accounting checkable: if the engine is charged for
+            // a dropped collection's bytes, the two sides diverge here.
             if (after.dead_bytes == before.dead_bytes) assert_msg(
                 sums.dead == before.dead_bytes,
                 "the engine's dead-byte total must equal the sum over collections",
@@ -5223,9 +5174,9 @@ pub const Engine = struct {
             // if a crash lands between them.
             self.log.truncate_to_header() catch |err| {
                 // A failed truncation wastes space and costs replay time on the
-                // next open; it does not lose anything, because the records are
-                // still there and still above no watermark. Not worth failing
-                // the checkpoint that already succeeded.
+                // next open, but loses nothing: the records are still there and
+                // above no watermark. Not worth failing a checkpoint that
+                // already succeeded.
                 std.log.warn("log truncation failed: {s}", .{@errorName(err)});
             };
             self.committed_seq = snapshot_seq;
@@ -5235,12 +5186,11 @@ pub const Engine = struct {
         std.log.warn("checkpoint gave up after {d} attempts under sustained writes", .{attempt_max});
     }
 
-    /// Register an (empty) index from a persisted spec document. A repeated
-    /// create record for the same name is an idempotent no-op.
-    /// Register an index from a logged spec. Returns the new index, or null when
-    /// one of that name was already present (a re-registration is a no-op, not an
-    /// error). The caller needs the pointer because an index registered during
-    /// replay may have to be built over documents that replay will never see.
+    /// Register an (empty) index from a logged spec document. Returns the new
+    /// index, or null when one of that name was already present (a repeated
+    /// create record is an idempotent no-op, not an error). The caller needs
+    /// the pointer because an index registered during replay may have to be
+    /// built over documents that replay will never see.
     fn register_index_from_spec(
         self: *Engine,
         coll: *Collection,
@@ -5309,17 +5259,17 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         return;
     }
 
-    // **The statement key, before anything else this record does.** It says a
-    // retryable statement ran, and it is on the write record itself precisely so
-    // that it cannot be separated from the write by a torn commit: the session
-    // record describing the same statement is appended after the writes and can
-    // be in a block that never reached disk. What is noted here is only that the
-    // statement happened -- the record, when it survived, arrives later in the
-    // replay and replaces this with what the statement answered.
+    // The statement key, before anything else this record does. It says a
+    // retryable statement ran. It is on the write record itself so that a torn
+    // commit cannot separate it from the write: the session record describing
+    // the same statement is appended after the writes and can be in a block
+    // that never reached disk. Only the fact that the statement ran is noted
+    // here; the session record, if it survived, arrives later in the replay
+    // and replaces this with what the statement answered.
     //
     // Never a reason to refuse the open: a key that cannot be noted means a
-    // retry of that statement runs a second time, which is exactly the state
-    // this whole mechanism improves on and not a worse one.
+    // retry of that statement runs a second time, which is the behaviour
+    // without this mechanism, not a worse one.
     if (record.stmt_key) |key| {
         self.sessions.note_ran_replay(self.io, key.lsid, key.txn, key.stmt_id) catch |err| {
             std.log.warn(
@@ -5330,14 +5280,14 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         };
     }
 
-    // A session record names no collection -- a session spans them -- so it is
-    // answered before the namespace is resolved, or replay would create a
-    // collection named "" for every retryable write ever made.
+    // A session record names no collection (a session spans them), so it is
+    // handled before the namespace is resolved. Otherwise replay would create
+    // a collection named "" for every retryable write ever made.
     if (record.type == storage.record_type_session) {
         self.restore_session(doc) catch |err| {
             // The database must always open. A session that could not be
-            // restored means a retry of it re-executes, which is the same cliff
-            // the thirty-minute reap has -- worth a line, not a refusal.
+            // restored means a retry of it re-executes, as it would after the
+            // thirty-minute reap. Worth a log line, not a refusal.
             std.log.warn(
                 "a retryable-write session record could not be " ++
                     "restored ({s}); a retry of it will run a second time",
@@ -5350,7 +5300,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     const coll_optional = try replay_collection(self, record);
     if (coll_optional == null and self.log.identity == null) return;
 
-    // Index records carry no _id — handle them before the lookup. Replay
+    // Index records carry no _id; handle them before the lookup. Replay
     // registers indexes empty; Engine.open builds them from the live docs
     // after replay completes.
     switch (record.type) {
@@ -5362,25 +5312,26 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
                 });
                 return;
             };
-            // A checkpointed open replays only what the watermark does not cover,
-            // so the documents already in the image never reach this index. Build
-            // it over them now, which is what the live `create_index` command
+            // A checkpointed open replays only what the watermark does not
+            // cover, so the documents already in the image never reach this
+            // index. Build it over them now, as the live `create_index` command
             // does with pre-existing documents.
             //
-            // Leaving it to `build_all_indexes` does not work and fails silently:
-            // the next upsert in the log puts one entry in, and a non-empty index
-            // is skipped by the `count() > 0` guard there -- so the index ends up
-            // holding the documents logged after its creation and none of the
-            // ones logged before, which is an index that under-approximates.
+            // Leaving it to `build_all_indexes` fails silently: the next upsert
+            // in the log puts one entry in, and the `count() > 0` guard there
+            // skips a non-empty index. The index would then hold the documents
+            // logged after its creation and none logged before: an index that
+            // under-approximates.
             //
-            // Only for a maintaining replay. A full replay leaves every secondary
-            // index empty on purpose and `build_all_indexes` fills them in one
-            // pass at the end, which is cheaper than one pass per index here.
+            // Only for a maintaining replay. A full replay leaves every
+            // secondary index empty on purpose, and `build_all_indexes` fills
+            // them in one pass at the end, which is cheaper than one pass per
+            // index here.
             if (self.replay_maintains_indexes) {
                 if (registered) |ix| self.rebuild_index(coll, ix) catch |err| {
                     // The database must always open (ground rule 4). A failure
-                    // here leaves the index short, so say so rather than leaving
-                    // a query to be quietly wrong about it.
+                    // here leaves the index short, so log it instead of letting
+                    // a query be silently wrong.
                     std.log.warn(
                         "index '{s}' could not be built over existing " ++
                             "documents during replay: {s}; drop and re-create it",
@@ -5390,17 +5341,17 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             }
             return;
         },
-        // A drop, replayed: the namespace goes, and it goes *after* whatever
-        // records preceded it in the log, which is what makes the order the
-        // answer -- a collection created again after a drop keeps the records
-        // written after the drop and loses the ones before it.
+        // A drop, replayed: the namespace goes, after whatever records came
+        // before it in the log. The log order decides: a collection created
+        // again after a drop keeps the records written after the drop and
+        // loses the ones before it.
         storage.record_type_drop_collection => {
             _ = self.drop_collection_replay(record.db, record.coll);
             return;
         },
         storage.record_type_user => {
-            // An empty document is a drop, which is the same convention the
-            // collection drops use.
+            // An empty document is a drop, the same convention the collection
+            // drops use.
             if (bson.get_pair(doc.pairs, "storedKey") == null) {
                 _ = self.users.remove(self.io, record.db, record.coll);
                 return;
@@ -5460,9 +5411,8 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
                 else => return,
             };
             // The decision about an existing target was made when the command
-            // ran and is in the record; replay performs it rather than deciding
-            // again, which is the difference between replaying a rename and
-            // re-running one.
+            // ran and is in the record. Replay performs it instead of deciding
+            // again: it replays the rename, it does not re-run it.
             self.rename_in_catalog(record.db, record.coll, to_db, to_coll) catch {};
             return;
         },
@@ -5494,20 +5444,20 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     bson.encode_key(id_value, self.gpa, &id_enc_list) catch return;
     const id_enc = id_enc_list.items;
 
-    // Engine.seq used to restart at 0 on every open, which was harmless while
-    // the log was always replayed in full and fatal the moment a watermark
-    // exists: the first append after an open would reuse a sequence at or below
-    // it, and the *next* open would discard that record as already-checkpointed.
+    // Engine.seq used to restart at 0 on every open. That was harmless while
+    // the log was always replayed in full and fatal once a watermark exists:
+    // the first append after an open would reuse a sequence at or below it, and
+    // the next open would discard that record as already checkpointed.
     self.seq = @max(self.seq, record.seq);
 
     switch (record.type) {
         storage.record_type_upsert => {
-            // A record that supersedes one already present. Worth reporting when
-            // the two `_id`s are not byte-identical, because that means the
-            // database predates `_id_` being canonical and held two documents
-            // whose ids compare equal -- int32 1 and int64 1, say. One of them is
-            // being dropped here, which is MongoDB's semantics but is also silent
-            // data loss for an existing file (PLAN amendment A4).
+            // A record that supersedes one already present. Reported when the
+            // two `_id`s are not byte-identical, because then the database
+            // predates `_id_` being canonical and held two documents whose ids
+            // compare equal (int32 1 and int64 1, say). One of them is dropped
+            // here, which is MongoDB's semantics but also silent data loss for
+            // an existing file (PLAN amendment A4).
             if (coll.id_index.lookup_exact(id_enc)) |old_off| {
                 warn_on_equal_id_collision(self.gpa, coll, old_off, doc, record);
             }
@@ -5517,26 +5467,24 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
             self.count_slab_skip(try coll.slab_reserve(self.gpa, record_len(doc_bytes.len)));
             const off = self.publish_doc_bytes(coll, doc_bytes);
             coll.doc_count += 1;
-            // The `_id_` entry is added *now*, not after replay: it is the only
+            // The `_id_` entry is added now, not after replay: it is the only
             // way the next record can find this document to supersede it. The
-            // secondaries can still wait for the bulk build, unless this open
-            // came from a checkpoint that already populated them.
+            // secondaries can wait for the bulk build, unless this open came
+            // from a checkpoint that already populated them.
             if (self.replay_maintains_indexes) {
                 self.index_doc_on_replay(coll, doc_bytes, off);
             } else {
                 self.index_one(&coll.id_index, doc_bytes, off);
             }
             self.release_write_reservations(coll);
-            // The _id_ entry is added after replay, in build_all_indexes,
-            // together with the secondary indexes.
-            //
-            // Which is why making _id_ unique cannot lose a document here:
-            // eviction above goes through the docs map, keyed on
-            // serialize_value, so a database holding both {_id: int32 1} and
-            // {_id: int64 1} keeps both. The bulk build then finds duplicate
-            // canonical keys, tolerates them and warns (rule: the database
-            // must always open). The commit that drops the docs map is where
-            // that stops being true -- see PLAN amendment A4.
+            // History: the _id_ entry used to be added after replay, in
+            // build_all_indexes, together with the secondary indexes. Making
+            // _id_ unique could not lose a document then: eviction went
+            // through the docs map, keyed on serialize_value, so a database
+            // holding both {_id: int32 1} and {_id: int64 1} kept both. The
+            // bulk build found duplicate canonical keys, tolerated them and
+            // warned (the database must always open). The commit that dropped
+            // the docs map ended that; see PLAN amendment A4.
         },
         storage.record_type_delete => self.evict_doc(coll, id_enc),
         else => {},
@@ -5607,17 +5555,18 @@ fn make_doc(gpa: std.mem.Allocator, id: i32, name: []const u8) !bson.Document {
 }
 
 test "a write refused for want of pages can be retried" {
-    // The full-disk crash had a second half. The first write the volume could not
-    // hold was refused cleanly; the *second* killed the server, because
-    // `slab_reserve` had already charged the abandoned tail of the extent to the
-    // collection when the reservation failed, and the retry charged it again --
-    // which `mark_dead` refuses by assertion. A client retrying into a full disk
-    // is the ordinary case, so a refusal has to leave the accounting where it was.
+    // The full-disk crash had a second part. The first write the volume could
+    // not hold was refused cleanly; the second killed the server, because
+    // `slab_reserve` had already charged the abandoned tail of the extent to
+    // the collection when the reservation failed, and the retry charged it
+    // again, which `mark_dead` refuses by assertion. A client retrying into a
+    // full disk is the ordinary case, so a refusal must leave the accounting
+    // unchanged.
     //
-    // The refusal is provoked without a full volume: the address space is cut to
-    // what is already mapped, so the first reservation past it is
-    // `DatabaseTooLarge`, which takes the same path out of `reserve_pages` that
-    // `NoSpaceLeft` does.
+    // The refusal is provoked without a full volume: the address space is cut
+    // to what is already mapped, so the first reservation past it is
+    // `DatabaseTooLarge`, which takes the same path out of `reserve_pages` as
+    // `NoSpaceLeft`.
     //
     // Mutation check: charge `note_skip` before the reservation again, as the
     // line `const abandoned = ...` used to, and the retry below panics.
@@ -5671,8 +5620,8 @@ test "a write refused for want of pages can be retried" {
 
 test "a rebuild waits while a snapshot can still read old versions" {
     // A rebuild frees the pages documents moved off, and the version index may
-    // still send an open transaction to one of them -- a read of whatever the
-    // pager handed that page to next.
+    // still send an open transaction to one of them, which would read whatever
+    // the pager handed that page to next.
     //
     // Mutation check: drop the `snapshot_floor` return in `compact` and the
     // version below moves out from under the snapshot.
@@ -5723,15 +5672,15 @@ test "a rebuild waits while a snapshot can still read old versions" {
 }
 
 test "reclamation keeps what a snapshot reads and frees the rest" {
-    // The precise horizon. It used to be "any open transaction stops reclamation
-    // entirely", which was correct and coarse -- a long-open transaction meant a
-    // server that never gave back a byte. What has to hold still is narrower: the
-    // offsets a live snapshot could still be sent to.
+    // The precise horizon. It used to be "any open transaction stops
+    // reclamation entirely", which was correct but coarse: a long-open
+    // transaction meant a server that never gave back a byte. What has to stay
+    // put is narrower: the offsets a live snapshot could still read.
     //
     // Mutation check: drop the pinned-window check in `reclaim_run` and the
-    // snapshot's read fails, because the version it needed was handed back to the
-    // pager -- and it fails by reading whatever was written there next, which is
-    // why this is asserted on the *document* rather than on a byte count.
+    // snapshot's read fails, because the version it needed was handed back to
+    // the pager. It fails by reading whatever was written there next, which is
+    // why this asserts on the document and not on a byte count.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -5767,9 +5716,9 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
     defer id_enc.deinit(std.testing.allocator);
     try bson.encode_key(.{ .int32 = 1 }, std.testing.allocator, &id_enc);
 
-    // Two hundred rewrites is past the per-document chain cap, so this snapshot
-    // is already `too_old` on its own -- which is the bound doing its job, and
-    // the reason the pinned half below uses one rewrite instead of two hundred.
+    // Two hundred rewrites is past the per-document chain cap, so this
+    // snapshot is already `too_old` on its own. That is the bound working, and
+    // the reason the pinned part below uses one rewrite instead of two hundred.
     try std.testing.expectEqual(
         versions_mod.Resolved.too_old,
         engine.doc_versions.as_of(io, "d", "c", id_enc.items, snapshot),
@@ -5784,7 +5733,7 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
     );
 
     // Now with a snapshot open: what it needs stays readable across a
-    // checkpoint, which is the claim.
+    // checkpoint. This is what the test checks.
     const v2 = bson.Document{ .arena = undefined, .pairs = &.{
         .{ .key = "_id", .value = .{ .int32 = 2 } },
         .{ .key = "v", .value = .{ .int32 = 1 } },
@@ -5795,11 +5744,11 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
     s.txn_state = .open;
     s.txn_snapshot = live;
     engine.sessions.checkin(io, s, now_ms_for_test(io));
-    // Big enough, and often enough, that whole windows of garbage accumulate --
-    // a window is `pgr.map_align` bytes and reclamation only frees full ones, so
-    // a handful of small rewrites would leave nothing for the pinning to protect
-    // and the test would pass whether or not the pin worked. Fewer rewrites than
-    // the per-document chain cap, so the snapshot's version is still named.
+    // Big enough, and often enough, that whole windows of garbage accumulate.
+    // A window is `pgr.map_align` bytes and reclamation only frees full ones,
+    // so a few small rewrites would leave nothing for the pinning to protect
+    // and the test would pass whether or not the pin worked. Fewer rewrites
+    // than the per-document chain cap, so the snapshot's version is still named.
     const pad = try std.testing.allocator.alloc(u8, pgr.map_align);
     defer std.testing.allocator.free(pad);
     @memset(pad, 'x');
@@ -5821,10 +5770,10 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
 
     try engine.checkpoint();
 
-    // **Then write enough to make the pager hand the freed pages back out.** A
+    // Then write enough to make the pager hand the freed pages back out. A
     // window that was freed but not yet reused still holds its old bytes, so a
-    // test that read the snapshot straight after the checkpoint would pass
-    // whether or not the pin worked -- which it did, until this loop was added.
+    // test that read the snapshot right after the checkpoint would pass whether
+    // or not the pin worked. It did, until this loop was added.
     var f: i32 = 1000;
     while (f < 1100) : (f += 1) {
         const fill = bson.Document{ .arena = undefined, .pairs = &.{
@@ -5834,8 +5783,8 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
         try engine.insert("d", "c", &fill, &gen);
     }
 
-    // The snapshot still resolves, and the bytes it points at still parse to the
-    // document it was promised.
+    // The snapshot still resolves, and the bytes it points at still parse to
+    // the expected document.
     const pinned_after = engine.doc_versions.as_of(io, "d", "c", id2.items, live);
     try std.testing.expect(pinned_after == .older);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5849,8 +5798,8 @@ pub fn awake_ms(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
-/// A long hold of a member's write gate is what its clients see as a write
-/// pause; said with the part of it spent making the data file durable.
+/// A long hold of a member's write gate is a write pause for its clients.
+/// Logged with the part of it spent making the data file durable.
 pub fn log_gate_hold(io: std.Io, what: []const u8, from_ms: i64, sync_ms: i64) void {
     const held_ms = awake_ms(io) - from_ms;
     if (held_ms < 500) return;
@@ -5862,15 +5811,15 @@ fn now_ms_for_test(io: std.Io) i64 {
 }
 
 test "a torn commit leaves the statement known, because the key is on the write" {
-    // PLAN §6's torn-commit row. The session record is appended *after* the
+    // PLAN §6's torn-commit row. The session record is appended after the
     // writes it describes, so a command whose records span more than one block
-    // can lose the record and keep the writes -- and a retry then re-executes a
-    // write the client was never told about. The key on the write record is what
-    // makes the two inseparable.
+    // can lose the record and keep the writes. A retry then re-executes a write
+    // the client was never told about. The key on the write record makes the
+    // two inseparable.
     //
-    // Staged at the log rather than by crashing a server: the tear is "the
-    // session record never reached disk", and truncating the log after the write
-    // and before the record *is* that state, exactly and every time.
+    // Staged at the log instead of by crashing a server: the tear is "the
+    // session record never reached disk", and truncating the log after the
+    // write and before the record produces that state exactly, every time.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -5923,24 +5872,24 @@ test "a torn commit leaves the statement known, because the key is on the write"
     {
         var engine = try Engine.open_single_fiber(gpa, io, path);
         defer engine.deinit();
-        // The write survived, which is the half that makes a re-execution a
-        // duplicate rather than a repair.
+        // The write survived, which is what makes a re-execution a duplicate
+        // instead of a repair.
         const coll = engine.get_collection("t", "c") orelse return error.TestExpectedCollection;
         try std.testing.expectEqual(@as(u64, 1), coll.doc_count);
         const s = try engine.sessions.checkout(io, lsid, 1, 0);
         defer engine.sessions.checkin(io, s, 0);
-        // And the statement is known to have run. Without the key on the write
-        // record there is nothing here at all, and the retry runs again.
+        // And the statement is known to have run. Without the key on the
+        // write record there is nothing here, and the retry runs again.
         const seen = s.recorded(0) orelse return error.TestExpectedRecord;
         try std.testing.expect(seen.incomplete);
     }
 }
 
 test "a user survives a reopen, and a drop survives it too" {
-    // The reason users are a log record rather than documents: a credential that
+    // Why users are a log record and not documents: a credential that
     // vanishes on a restart locks everyone out, and one that comes back after
     // being dropped lets someone in. Both directions are asserted, because the
-    // drop is the one a "just replay the creates" implementation gets wrong.
+    // drop is the one a "replay only the creates" implementation gets wrong.
     //
     // Mutation check: skip the `log_append` in `create_user` and the reopen finds
     // no user; skip it in `drop_user` and the dropped user comes back.
@@ -5971,8 +5920,8 @@ test "a user survives a reopen, and a drop survives it too" {
         var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
         defer engine.deinit();
         const back = engine.users.credential(io, "admin", "alice") orelse return error.TestUnexpectedResult;
-        // The stored key came back byte for byte, which is what a proof will be
-        // checked against.
+        // The stored key came back byte for byte; a proof is checked against
+        // it.
         try std.testing.expectEqualSlices(u8, cred.stored(), back.stored());
         try std.testing.expectEqual(cred.iterations, back.iterations);
         try std.testing.expectEqualSlices(u8, cred.salt_bytes(), back.salt_bytes());
@@ -6107,15 +6056,16 @@ test "users survive checkpoints compaction and WAL replay after checkpoint" {
 }
 
 test "a rename moves the catalog, survives a reopen, and tells the watchers" {
-    // Three claims in one, because they fail independently: the documents and
-    // indexes follow the name, the log carries the rename so the next open agrees
-    // -- the mistake drops made once, where replay rebuilt the collection from
-    // the records still in the log -- and a watcher of the old namespace is told
-    // `rename` and then `invalidate`.
+    // Three claims in one test, each asserted because they fail independently:
+    // - the documents and indexes follow the name;
+    // - the log carries the rename, so the next open agrees (drops once got
+    //   this wrong: replay rebuilt the collection from the records still in
+    //   the log);
+    // - a watcher of the old namespace is told `rename` and then `invalidate`.
     //
     // Mutation check: skip the `log_append` and the reopen assertion fails with
-    // the collection back under its old name; drop the invalidate publish and the
-    // event count falls to one.
+    // the collection back under its old name; drop the invalidate publish and
+    // the event count falls to one.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -6146,7 +6096,7 @@ test "a rename moves the catalog, survives a reopen, and tells the watchers" {
         try engine.rename_collection("d", "from", "d", "to", false);
 
         // The documents and the index went with the name, and the old name is
-        // gone rather than emptied.
+        // gone, not emptied.
         try std.testing.expect(engine.get_collection("d", "from") == null);
         const moved = engine.get_collection("d", "to").?;
         try std.testing.expectEqual(@as(u64, 1), moved.doc_count);
@@ -6168,8 +6118,8 @@ test "a rename moves the catalog, survives a reopen, and tells the watchers" {
         try std.testing.expect(moved.layout_epoch > 0);
     }
 
-    // And the next open agrees, which is the half a missing log record would
-    // have taken away.
+    // And the next open agrees, which is what a missing log record would
+    // break.
     {
         var engine = try Engine.open_single_fiber(std.testing.allocator, io, path);
         defer engine.deinit();
@@ -6181,17 +6131,16 @@ test "a rename moves the catalog, survives a reopen, and tells the watchers" {
 }
 
 test "a snapshot taken before a write still reads the document it saw" {
-    // Slices 2 and 3 end to end, through the engine rather than the index's own
-    // unit: a write records what the document's offset *was*, and asking as of a
-    // sequence before that write hands back bytes that still parse to the older
-    // document. That the old bytes are still there is not luck -- a replace
-    // writes the new document at a new offset and nothing reclaims the old one
-    // until a rebuild or a window does.
+    // Slices 2 and 3 end to end, through the engine instead of the index's own
+    // unit test: a write records what the document's offset was, and asking as
+    // of a sequence before that write returns bytes that still parse to the
+    // older document. The old bytes are still there by design: a replace
+    // writes the new document at a new offset, and nothing reclaims the old
+    // one until a rebuild or a window does.
     //
-    // Mutation check: pass `null` for `prev_off` on a replace and the
-    // `.older` assertion fails; drop the `note` call and it comes back
-    // `.current`, which is the answer that would silently show a reader its own
-    // future.
+    // Mutation check: pass `null` for `prev_off` on a replace and the `.older`
+    // assertion fails; drop the `note` call and it returns `.current`, which
+    // would silently show a reader its own future.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -6247,16 +6196,15 @@ test "a snapshot taken before a write still reads the document it saw" {
 }
 
 test "the write sequence is the engine's, and it is the feed's own" {
-    // Slice 1 of the MVCC review: one counter, not two. A snapshot will be
-    // taken at a write sequence and a version will be keyed by it, so the
-    // number a reader asks about has to be the number the feed stamped -- and
-    // the way to make that true is to have one number rather than to prove two
-    // equal at every write.
+    // Slice 1 of the MVCC review: one counter, not two. A snapshot is taken at
+    // a write sequence and a version is keyed by it, so the number a reader
+    // asks about must be the number the feed stamped. Having one number is
+    // simpler than proving two equal at every write.
     //
     // Mutation check: return a constant from `Feed.publish` and the last
     // assertion fails; keep the engine's own counter instead and the middle one
-    // does, because the feed's event and the engine's idea of "now" drift apart
-    // on the first write.
+    // does, because the feed's event and the engine's idea of "now" diverge on
+    // the first write.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -6279,9 +6227,9 @@ test "the write sequence is the engine's, and it is the feed's own" {
     try std.testing.expect(try engine.remove_by_id("d", "c", .{ .int32 = 1 }));
     try std.testing.expectEqual(@as(u64, 2), engine.last_write_seq);
 
-    // And it is the same number the event carries, which is the point: a
-    // resume token built from the feed's seq and a snapshot taken at the
-    // engine's name the same instant.
+    // And it is the same number the event carries: a resume token built from
+    // the feed's seq and a snapshot taken at the engine's refer to the same
+    // instant.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const batch = try engine.feed.read(io, arena.allocator(), 1, .{}, 10);
@@ -6291,8 +6239,8 @@ test "the write sequence is the engine's, and it is the feed's own" {
 
 test "updateDescription dots into subdocuments and reports only the leaves that moved" {
     // The shape a watcher parses. `$set: {"a.b": 5}` on `{a: {b: 1, c: 2}}` is
-    // `{"a.b": 5}` on mongod; this used to report `{a: {b: 5, c: 2}}`, which is
-    // not a wrong *value* but tells a client that `a.c` changed too.
+    // `{"a.b": 5}` on mongod. This used to report `{a: {b: 5, c: 2}}`, which
+    // has no wrong value but tells a client that `a.c` changed too.
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -6334,8 +6282,8 @@ test "updateDescription dots into subdocuments and reports only the leaves that 
         },
         .{
             // An array is reported whole: this engine does not track which
-            // element moved, and "this array is now that array" is the honest
-            // summary rather than a guess.
+            // element changed, so it reports the whole array instead of
+            // guessing.
             .what = "an array is reported whole",
             .old = &.{.{ .key = "t", .value = .{ .array = &.{.{ .int32 = 1 }} } }},
             .new = &.{.{ .key = "t", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } }},
@@ -6401,16 +6349,15 @@ test "updateDescription dots into subdocuments and reports only the leaves that 
 }
 
 test "a write publishes a change, and the verb is the write's own" {
-    // The feed is fed here rather than in the command handlers, which is what
-    // makes the TTL sweeper and `$out` publish for free. This asserts the
-    // engine end of that: an insert, a replace and a delete each produce one
-    // event, with the verb the *engine* performed and the `_id` of the document
-    // it performed it on.
+    // The feed is fed here, not in the command handlers, so the TTL sweeper
+    // and `$out` publish without extra code. This checks the engine side: an
+    // insert, a replace and a delete each produce one event, with the verb the
+    // engine performed and the `_id` of the document it performed it on.
     //
     // Mutation check: drop the publish call in `upsert` and the first
-    // assertion fails on a count of zero -- which is the failure that would
-    // otherwise be invisible, since nothing about a write breaks when nobody is
-    // told about it.
+    // assertion fails on a count of zero. That failure would otherwise be
+    // invisible, since nothing about a write breaks when nobody is told about
+    // it.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -6448,8 +6395,8 @@ test "a write publishes a change, and the verb is the write's own" {
         try std.testing.expectEqualStrings("c", bson.get_pair(ns, "coll").?.string);
         const key = bson.get_pair(ev.pairs, "documentKey").?.doc;
         try std.testing.expectEqual(@as(i32, 1), bson.get_pair(key, "_id").?.int32);
-        // A resume token on every event: an event a client cannot resume past
-        // is one mongod kills the stream rather than emit.
+        // A resume token on every event: mongod kills the stream instead of
+        // emitting an event a client cannot resume past.
         const id = bson.get_pair(ev.pairs, "_id").?.doc;
         try std.testing.expect(bson.get_pair(id, "_data").?.string.len == 26);
     }
@@ -6475,12 +6422,11 @@ test "the cluster clock advances on writes and survives a restart" {
     {
         var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
-        // A fresh database reports the wall clock rather than zero. It used to
-        // read 0, and `add_cluster_time` sends nothing at 0 -- so a server that
-        // had never been written to told a driver no `operationTime`, and a
-        // driver with none cannot attach `afterClusterTime` to a transaction.
-        // That cost the upstream `abort` case, which is the reason this line
-        // changed.
+        // A fresh database reports the wall clock, not zero. It used to read
+        // 0, and `add_cluster_time` sends nothing at 0, so a server that had
+        // never been written to gave a driver no `operationTime`, and a driver
+        // with none cannot attach `afterClusterTime` to a transaction. That
+        // failed the upstream `abort` case, which is why this changed.
         const fresh = engine.clock.read(io);
         try testing.expect(fresh > 0);
         try testing.expect(clock.secs_of(fresh) > 1_700_000_000);
@@ -6500,9 +6446,9 @@ test "the cluster clock advances on writes and survives a restart" {
         engine.unlock();
         try testing.expect(engine.clock.read(io) > after_one);
 
-        // Reading does not move it -- measured on mongod, which stands still
-        // while it is idle. Mutation: tick in `commit` as well as in
-        // `log_append`, and this goes red.
+        // Reading does not move it; measured on mongod, which stands still
+        // while idle. Mutation: tick in `commit` as well as in `log_append`,
+        // and this goes red.
         const quiet = engine.clock.read(io);
         try engine.lock_read();
         const seen = engine.get_collection("app", "users").?.doc_count;
@@ -6516,8 +6462,8 @@ test "the cluster clock advances on writes and survives a restart" {
 
     var reopened = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer reopened.deinit();
-    // The point: a client holding `carried` must not be told it is in the
-    // future. Mutation: drop the catalog section and this reads 0.
+    // A client holding `carried` must not be told it is in the future.
+    // Mutation: drop the catalog section and this reads 0.
     try testing.expect(reopened.clock.read(io) >= carried);
     var d3 = try make_doc(gpa, 3, "carol");
     defer d3.deinit();
@@ -6636,7 +6582,7 @@ test "live/dead doc accounting drives compaction" {
     try testing.expectEqual(@as(u64, 2), engine.dead_docs);
 
     // Dropping the collection accounts for everything it still held, and
-    // must leave live_docs at zero rather than wrapping.
+    // must leave live_docs at zero instead of wrapping.
     try engine.lock_catalog(true);
     try testing.expect(try engine.drop_collection("app", "users"));
     engine.unlock_catalog(true);
@@ -6694,15 +6640,16 @@ test "compaction reclaims garbage but leaves a garbage-free log alone" {
 }
 
 test "a secondary index stays reachable across checkpoints, churn and a rebuild" {
-    // The one path the index unit tests cannot reach: copy-on-write. `test_pager`
-    // never publishes a watermark, so `stable_pages` is 0 there and every page is
-    // writable in place -- no node page is ever relocated. Through the engine a
-    // checkpoint makes the whole image stable, so the next tree mutation copies
-    // each node it touches to a fresh page and rewrites the id->page slot.
+    // The one path the index unit tests cannot reach: copy-on-write.
+    // `test_pager` never publishes a watermark, so `stable_pages` is 0 there
+    // and every page is writable in place; no node page is ever relocated.
+    // Through the engine a checkpoint makes the whole image stable, so the
+    // next tree mutation copies each node it touches to a fresh page and
+    // rewrites the id->page slot.
     //
-    // Few distinct keys on purpose: ten values over thousands of documents means
-    // each value spans many leaves and most interior separators are duplicates,
-    // which is the shape the crash fuzzer fails on.
+    // Few distinct keys on purpose: ten values over thousands of documents
+    // means each value spans many leaves and most interior separators are
+    // duplicates, which is the shape the crash fuzzer fails on.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -6779,26 +6726,26 @@ test "a secondary index stays reachable across checkpoints, churn and a rebuild"
 
 test "an index created after the checkpoint indexes the documents that predate it" {
     // Found by tests/fuzz/crash-fuzz.js in --heavy mode, roughly once per 700
-    // crash/reopen cycles, as `find({k:v})` returning nothing for a key that has
-    // documents. `countDocuments` and `find({})` were right, so the documents
-    // were there and only the index's answer about them was wrong -- an index
-    // that under-approximates, which is silent by construction: the index only
-    // generates candidates and the full filter is re-applied to those, so a
+    // crash/reopen cycles, as `find({k:v})` returning nothing for a key that
+    // has documents. `countDocuments` and `find({})` were right, so the
+    // documents were there and only the index's answer was wrong: an index
+    // that under-approximates. That is silent by construction: the index only
+    // generates candidates and the full filter is re-applied to them, so a
     // missing entry is a missing result and nothing complains.
     //
     // The sequence needs three things at once: a checkpoint, a `createIndex`
     // logged after it, and a write after that.
     //
     //   1. documents exist and a checkpoint puts them in the durable image
-    //   2. createIndex is logged *after* the watermark
+    //   2. createIndex is logged after the watermark
     //   3. another document is written, also after the watermark
     //
     // On reopen the catalog restores step 1's documents but not the index, so
     // replay starts at the watermark and never sees them. Replay registers the
-    // index empty and -- because a checkpointed open maintains indexes as it
-    // replays -- step 3's document goes in. The index is now non-empty and
-    // incomplete, so `rebuild_index`'s `count() > 0` guard skips it and step 1's
-    // documents are never indexed at all.
+    // index empty and, because a checkpointed open maintains indexes as it
+    // replays, step 3's document goes in. The index is now non-empty and
+    // incomplete, so `rebuild_index`'s `count() > 0` guard skips it and step
+    // 1's documents are never indexed.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -6827,8 +6774,8 @@ test "an index created after the checkpoint indexes the documents that predate i
         defer spec.deinit();
         _ = try engine.create_index("app", "users", &spec);
 
-        // 3. And a write after that, which is what makes the index non-empty on
-        //    replay and so hides the two documents behind the `count() > 0` guard.
+        // 3. And a write after that, which makes the index non-empty on replay
+        //    and so hides the two documents behind the `count() > 0` guard.
         var d3 = try make_user(gpa, 3, "c@x.io");
         defer d3.deinit();
         try engine.insert("app", "users", &d3, &env.gen);
@@ -6842,8 +6789,8 @@ test "an index created after the checkpoint indexes the documents that predate i
     const coll = engine2.get_collection("app", "users").?;
     const ix = coll.find_index("email_1").?;
 
-    // One entry per document. Under-approximation is the whole failure mode, so
-    // the count is the assertion that matters.
+    // One entry per document. Under-approximation is the failure being tested,
+    // so the count is the assertion that matters.
     try testing.expectEqual(@as(u64, 3), coll.doc_count);
     try testing.expectEqual(@as(usize, 3), ix.count());
 
@@ -6863,10 +6810,9 @@ test "an index created after the checkpoint indexes the documents that predate i
 
 test "an index direction that is not 1 or -1 survives the catalog" {
     // `{a: 2}` is a legal index spec on mongod, which echoes the 2 back from
-    // `listIndexes`. Keeping it means the catalog storing the number, and it
-    // does that behind a fourth value of the per-component kind byte -- so a
-    // file written before this reads back exactly as it did, and
-    // `catalog_version` stays 1.
+    // `listIndexes`. Keeping it means the catalog stores the number, behind a
+    // fourth value of the per-component kind byte, so a file written before
+    // this reads back as it did and `catalog_version` stays 1.
     //
     // A checkpoint on purpose: without one the reopen replays the log, which
     // carries the spec document itself and would prove nothing about the
@@ -6908,20 +6854,21 @@ test "an index direction that is not 1 or -1 survives the catalog" {
     const coll = engine.get_collection("app", "c").?;
     const ix = coll.find_index("k_2").?;
     try testing.expectEqual(@as(f64, -2.5), ix.keys[0].direction);
-    // The sign is still what orders the component, and the value is what a
-    // client is told.
+    // The sign still orders the component, and the value is what a client is
+    // told.
     try testing.expect(ix.keys[0].descending());
     try testing.expectEqual(@as(f64, -2.5), ix.keys[0].pattern_value().double);
 }
 
 test "reopening without a checkpoint reuses the data file instead of appending to it" {
-    // Mutation check: delete the `loaded.generation == 0` reset of `alloc_tail`
-    // in `Pager.open`. Red -- each reopen starts allocating above the previous
-    // file end, so the file grows by a slab extent every time and no watermark
-    // exists to put the abandoned copy on a free list. Unbounded, and it needs no
-    // crash: a database too small to reach the checkpoint threshold never
-    // publishes a watermark, so every clean reopen took that path. Measured
-    // through the server at 20 documents per cycle: +17 MB per reopen.
+    // Mutation check: delete the `loaded.generation == 0` reset of
+    // `alloc_tail` in `Pager.open`. Red: each reopen starts allocating above
+    // the previous file end, so the file grows by a slab extent every time and
+    // no watermark exists to put the abandoned copy on a free list. Unbounded,
+    // and it needs no crash: a database too small to reach the checkpoint
+    // threshold never publishes a watermark, so every clean reopen took that
+    // path. Measured through the server at 20 documents per cycle: +17 MB per
+    // reopen.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -6931,7 +6878,7 @@ test "reopening without a checkpoint reuses the data file instead of appending t
     var tmp = try TmpLog.init(gpa);
     defer tmp.deinit(gpa);
 
-    // Three rounds of open, write a little, close -- with no checkpoint, so the
+    // Three rounds of open, write a little, close, with no checkpoint, so the
     // data file never gets a watermark and replay rebuilds everything each time.
     var tails: [3]u32 = undefined;
     for (0..3) |round| {
@@ -6959,19 +6906,19 @@ test "reopening without a checkpoint reuses the data file instead of appending t
 }
 
 test "an append after a checkpoint keeps its extent instead of abandoning it" {
-    // Mutation check: delete the `resumed` branch in `slab_reserve`. Red on the
-    // extent count -- every checkpoint would take a fresh 8 MiB extent per
-    // collection and leave the old one's remaining space stranded, reclaimable
-    // only by a rebuild. A pure-insert workload produces no garbage, so no
-    // rebuild is ever triggered and nothing gives it back: measured at 40
-    // collections, the data file reached 11.8x the live data and grew ~335 MB per
+    // Mutation check: delete the `resumed` branch in `slab_reserve`. Red on
+    // the extent count: every checkpoint would take a fresh 8 MiB extent per
+    // collection and strand the old one's remaining space, reclaimable only by
+    // a rebuild. A pure-insert workload produces no garbage, so no rebuild is
+    // ever triggered and nothing gives it back. Measured at 40 collections:
+    // the data file reached 11.8x the live data and grew ~335 MB per
     // checkpoint, on course for DatabaseTooLarge at ~6 GB of real data.
     //
     // Second mutation: round `resumed` to `pgr.page_size` instead of
-    // `pgr.map_align`. Red on the frozen-page assertion below on any host whose
-    // system page is larger than 4 KiB (16 KiB on Apple Silicon) -- a 4 KiB store
-    // dirties the whole system page, so a torn writeback would take the published
-    // bytes sharing it.
+    // `pgr.map_align`. Red on the frozen-page assertion below on any host
+    // whose system page is larger than 4 KiB (16 KiB on Apple Silicon): a
+    // 4 KiB store dirties the whole system page, so a torn writeback would
+    // take the published bytes sharing it.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7013,7 +6960,7 @@ test "an append after a checkpoint keeps its extent instead of abandoning it" {
     try testing.expect(coll.slab_tail > tail_at_checkpoint);
 
     // The document itself landed on the next system-page boundary past the
-    // frozen tail -- checked at the offset the index recorded, since `slab_tail`
+    // frozen tail. Checked at the offset the index recorded, since `slab_tail`
     // has already advanced past it by the document's length.
     const bob_enc = try id_key_for(gpa, bson.Value{ .int32 = 2 });
     defer gpa.free(bob_enc);
@@ -7024,8 +6971,8 @@ test "an append after a checkpoint keeps its extent instead of abandoning it" {
     // resumed append cannot have shared a page with the durable image.
     try testing.expect(!engine.pager.is_unpublished_at(tail_at_checkpoint - 1));
 
-    // Both documents readable, and the first one -- which lives below the
-    // checkpoint's tail -- unharmed.
+    // Both documents readable, and the first one (which lives below the
+    // checkpoint's tail) unharmed.
     try testing.expectEqual(@as(u64, 2), engine.live_docs);
     for ([_]i32{ 1, 2 }) |id| {
         const id_enc = try id_key_for(gpa, bson.Value{ .int32 = id });
@@ -7061,20 +7008,20 @@ test "every dead slab byte is counted in exactly one place" {
     //     sum of window counters + dead_unlocated == slab_used - live_bytes
     //
     // The left side is where the garbage is, the right side is how much there
-    // is; reclamation reads the first and the compaction trigger reads the
-    // second, so a drift between them is a rebuild that fires on a clean
-    // database or a window that is handed back with a document in it.
+    // is. Reclamation reads the first and the compaction trigger reads the
+    // second, so a drift between them means a rebuild that fires on a clean
+    // database or a window handed back with a document in it.
     //
-    // Both kinds of death are exercised: evicted documents, and the slab the
-    // appender writes off when a checkpoint freezes the page its cursor points
-    // into.
+    // Both kinds of dead bytes are exercised: evicted documents, and the slab
+    // the appender writes off when a checkpoint freezes the page its cursor
+    // points into.
     //
     // Mutation check: drop the `mark_dead` call from `note_skip`, or the
-    // `mark_dead` call from `evict_doc` -- each removes one of the two ways
-    // slab dies and the sides part company by that amount. The run *edges* are
-    // covered separately, by the test below, because whether a run's start is
-    // `map_align`-aligned is up to the allocator and not something an
-    // engine-level test can arrange.
+    // `mark_dead` call from `evict_doc`. Each removes one of the two ways slab
+    // dies, and the sides diverge by that amount. The run edges are covered
+    // separately by the test below, because whether a run's start is
+    // `map_align`-aligned depends on the allocator, which an engine-level test
+    // cannot arrange.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7104,8 +7051,8 @@ test "every dead slab byte is counted in exactly one place" {
     try engine.commit();
 
     const coll = engine.get_collection("app", "c").?;
-    // Some skipping must actually have happened, or the test proves only the
-    // easy half. 6000-byte documents never land flush against a page boundary.
+    // Some skipping must have happened, or the test proves only the easy
+    // half. 6000-byte documents never land flush against a page boundary.
     try testing.expect(coll.slab_used > coll.live_bytes);
     try testing.expectEqual(coll.slab_used - coll.live_bytes, dead_total(coll));
 
@@ -7117,22 +7064,21 @@ test "every dead slab byte is counted in exactly one place" {
     try engine.commit();
     try testing.expectEqual(coll.slab_used - coll.live_bytes, dead_total(coll));
     // And the evicted bytes are mostly placeable: 6000-byte documents are far
-    // smaller than a window, so they fall inside one rather than off its edge.
+    // smaller than a window, so they fall inside one, not off its edge.
     try testing.expect(coll.dead_located > coll.dead_unlocated);
 }
 
 test "dead bytes outside a whole window are counted but not placed" {
     // A run is allocated in 4 KiB pages but reclaimed in `map_align` windows,
-    // so unless the allocator happens to hand back an aligned run there is a
-    // head below its first window boundary and a tail above its last. Bytes
-    // that die there can never be given back on their own -- but they are
-    // still garbage, and if they were simply dropped the amount of garbage the
-    // collection reports would fall short of the amount it has, which is a
-    // compaction that never fires.
+    // so unless the allocator returns an aligned run there is a head below its
+    // first window boundary and a tail above its last. Bytes that die there
+    // can never be given back on their own, but they are still garbage. If
+    // they were dropped, the garbage the collection reports would fall short
+    // of what it has, and compaction would never fire.
     //
     // Driven against `mark_dead` directly: the alignment of a real slab extent
-    // is the allocator's business and an engine-level test cannot arrange for
-    // an unaligned one.
+    // depends on the allocator, and an engine-level test cannot arrange an
+    // unaligned one.
     //
     // Mutation checks, each red on its own: drop the trailing `if (pos <
     // stop)` and the tail bytes go uncounted; drop the leading `if (pos <
@@ -7188,7 +7134,7 @@ test "dead bytes outside a whole window are counted but not placed" {
 test "a slab run holds whole documents" {
     // `mark_dead` charges a document to the run holding its first byte and
     // asserts the rest is in the same run. That is only sound because
-    // `slab_reserve` never lets an append cross `slab_end` -- so check it
+    // `slab_reserve` never lets an append cross `slab_end`, so check it
     // against a collection that owns several runs, including one taken for a
     // single oversized document.
     var threaded: std.Io.Threaded = .init_single_threaded;
@@ -7234,14 +7180,15 @@ test "a slab run holds whole documents" {
 }
 
 test "a slab run recycled to a lower address keeps the list sorted" {
-    // Runs used to be held in allocation order, which was fine while an extent
-    // could only be appended. Reclamation makes a recycled run arrive at an
-    // address *below* one the collection already owns, and `run_of` is a binary
-    // search -- so the list has to be ordered by page, not by age.
+    // Runs used to be held in allocation order, which was fine while an
+    // extent could only be appended. With reclamation a recycled run can
+    // arrive at an address below one the collection already owns, and
+    // `run_of` is a binary search, so the list must be ordered by page, not by
+    // age.
     //
     // Exercised on the structure directly: producing a lower-addressed
-    // allocation through the engine needs the free list to be primed, which is
-    // 3.3's business, and this invariant should hold before then.
+    // allocation through the engine needs a primed free list, which is 3.3's
+    // job, and this invariant should hold before then.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7269,8 +7216,8 @@ test "a slab run recycled to a lower address keeps the list sorted" {
     for (coll.slab_runs.items[1..], 0..) |r, k| {
         try testing.expect(coll.slab_runs.items[k].first < r.first);
     }
-    // And every one of them is findable at its own address, which is the point
-    // of the ordering.
+    // And every one of them is findable at its own address, which is why
+    // they are ordered.
     for ([_]u32{ base, base + 100, base + 200 }) |first| {
         const off = @as(u64, first) << pgr.page_shift;
         const ri = coll.run_of(off) orelse return error.TestUnexpectedResult;
@@ -7280,12 +7227,12 @@ test "a slab run recycled to a lower address keeps the list sorted" {
 }
 
 test "a restart forgets where the garbage is, not that there is any" {
-    // The window map is deliberately not persisted: it would be a new catalog
-    // field, a new version, and a second read path, to save re-deriving
-    // something the collection can live without. What must survive is the
-    // *amount*, because that is what arms compaction -- so an open puts the
-    // whole of it into `dead_unlocated` and the identity still holds with every
-    // window counter at zero.
+    // The window map is not persisted on purpose: that would need a new
+    // catalog field, a new version and a second read path, to save
+    // re-deriving something the collection can do without. What must survive
+    // is the amount, because that triggers compaction. So an open puts all of
+    // it into `dead_unlocated`, and the identity still holds with every window
+    // counter at zero.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7337,19 +7284,18 @@ fn in_extents(list: []const pgr.Extent, page: u32) bool {
 }
 
 test "a slab window with one live document in it is never given back" {
-    // The load-bearing test of window reclamation. A window goes back when its
-    // counter reaches `map_align`, which is a statement about *bytes*, not
-    // about documents -- so the thing that must never happen is a window handed
-    // to the pager while a document still sits in it. The document would still
-    // read, because a freed page is only on a list, so the failure would be
-    // silent until the pages were handed out again and overwritten.
+    // The key test of window reclamation. A window goes back when its counter
+    // reaches `map_align`, which counts bytes, not documents, so a window must
+    // never go to the pager while a document still sits in it. The document
+    // would still read, because a freed page is only on a list, so the failure
+    // would be silent until the pages were handed out again and overwritten.
     //
     // Mutation check: relax the fullness test in `reclaim_windows` to
     // `r.dead[i] + 2048 < pgr.map_align`, so a window 2 KiB short of empty
     // qualifies. On its own that aborts the whole suite on the append-cursor
-    // assertion instead -- the appender's own window is the first thing a
-    // loosened test reaches, which is worth knowing. Drop that assertion too
-    // and this is the test that goes red, alone.
+    // assertion instead, because the appender's own window is the first thing
+    // a loosened test reaches. Drop that assertion too and this test alone
+    // goes red.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7406,13 +7352,13 @@ test "a slab window with one live document in it is never given back" {
 
 test "a reclaimed slab window is not reusable until two publishes later" {
     // Reclamation hands pages to `free_pages`, which withholds them for two
-    // generations -- and it has to, because the image one generation back is
-    // still the fallback a crash would open, and its catalog still claims them.
-    // Handing them straight out would let a write land on pages the recovery
-    // path is about to read as documents.
+    // generations. It has to: the image one generation back is still the
+    // fallback a crash would open, and its catalog still claims them. Handing
+    // them out at once would let a write land on pages the recovery path is
+    // about to read as documents.
     //
-    // Asserted on the pager's own lists rather than on `free_ready_pages()`,
-    // whose total also moves for copy-on-write victims and the catalog stream.
+    // Asserted on the pager's own lists, not on `free_ready_pages()`, whose
+    // total also moves for copy-on-write victims and the catalog stream.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7459,23 +7405,23 @@ test "a reclaimed slab window is not reusable until two publishes later" {
 }
 
 test "a churning collection reuses its slab instead of growing the file" {
-    // The one that decides whether any of this was worth doing. Reclamation can
-    // be working perfectly -- windows counted, pages handed back,
-    // `reclaimed_bytes` climbing -- and the file still grow by the whole write
+    // This test decides whether window reclamation pays off at all.
+    // Reclamation can work perfectly (windows counted, pages handed back,
+    // `reclaimed_bytes` climbing) and the file still grow by the whole write
     // volume, because nothing asks for the pages in the shape they come back
-    // in. That is what `alloc_slab_run` is for, and this is what says so.
+    // in. `alloc_slab_run` exists for that, and this test checks it.
     //
     // Delete-and-refill in rounds, with checkpoints per round so reclamation
-    // gets to run and what it frees becomes allocatable. The first round has to
-    // grow the file; the ones after it must not.
+    // runs and what it frees becomes allocatable. The first round has to grow
+    // the file; the ones after it must not.
     //
-    // Measured here: 2068 pages after the first round, 2083 after three more of
-    // the same volume -- 15 pages of growth against 4800 pages written.
+    // Measured here: 2068 pages after the first round, 2083 after three more
+    // of the same volume: 15 pages of growth against 4800 pages written.
     //
     // Mutation check: raise `slab_run_min_pages` to a whole extent, so no
     // reclaimed run is ever long enough to qualify and every extent request
-    // bumps the tail. Red -- which is also the measurement that says the floor
-    // has to stay well below an extent to be any use.
+    // bumps the tail. Red, which also shows the floor has to stay well below
+    // an extent to be useful.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7490,8 +7436,8 @@ test "a churning collection reuses its slab instead of growing the file" {
     try engine.lock();
     defer engine.unlock();
 
-    // Documents a whole window wide, which is the case the design is built for
-    // -- see the note on small documents in the churn gate.
+    // Documents a whole window wide, the case the design is built for; see
+    // the note on small documents in the churn gate.
     const doc_size = pgr.map_align;
     const per_round = 400;
     var round: i32 = 0;
@@ -7523,16 +7469,16 @@ test "a churning collection reuses its slab instead of growing the file" {
 }
 
 test "a rebuild copies only the collections that have garbage" {
-    // `compact` walked every collection unconditionally, so garbage in one paid
-    // for a full copy of all the others -- and a copy is not free even when it
+    // `compact` walked every collection unconditionally, so garbage in one
+    // paid for a full copy of all the others. A copy is not free even when it
     // reclaims nothing: it rewrites every document and every index, and it
     // bumps the layout epoch, which kills every open cursor on a collection
     // that had no reason to be touched.
     //
-    // The epoch is the observable, and it is also the user-visible harm: the
-    // clean collection's cursors survive.
+    // The epoch is what the test observes, and it is also the user-visible
+    // harm: the clean collection's cursors survive.
     //
-    // Mutation check: delete the `wants_rebuild` guard. Red -- the clean
+    // Mutation check: delete the `wants_rebuild` guard. Red: the clean
     // collection's epoch moves too.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
@@ -7573,16 +7519,16 @@ test "a rebuild copies only the collections that have garbage" {
     try testing.expect(dirty.layout_epoch != dirty_epoch);
     try testing.expectEqual(clean_epoch, clean.layout_epoch);
     // And it was not rewritten: a repack starts the slab over, so its byte
-    // count would not survive one unchanged.
+    // count would not survive unchanged.
     try testing.expectEqual(clean_used, clean.slab_used);
     try testing.expectEqual(@as(u64, 0), clean.slab_used - clean.live_bytes);
 }
 
 test "a replace that changes nothing is not a write" {
     // Mutation check: delete the byte comparison in `upsert`'s `.replace` arm.
-    // Red on all three: the log grows, the document is superseded so the engine
-    // counts garbage that does not exist, and `replace` claims `.modified` --
-    // which is what `nModified` reports to the client.
+    // Red on all three: the log grows, the document is superseded so the
+    // engine counts garbage that does not exist, and `replace` returns
+    // `.modified`, which is what `nModified` reports to the client.
     //
     // MongoDB counts a document as modified only if the update altered it, and
     // writes no oplog entry when it did not. `$set: {x: 11}` on a document
@@ -7654,7 +7600,7 @@ test "a damaged document is refused on read and stays detectable through compact
         defer d.deinit();
         try engine.insert("app", "c", &d, &env.gen);
     }
-    // A third of the slab dead, so `compact` really rebuilds the collection.
+    // A third of the slab dead, so `compact` rebuilds the collection.
     const gone_enc = try id_key_for(gpa, bson.Value{ .int32 = 3 });
     defer gpa.free(gone_enc);
     try testing.expect(try engine.remove("app", "c", gone_enc));
@@ -7688,9 +7634,9 @@ test "a damaged document is refused on read and stays detectable through compact
 test "compaction still triggers after a checkpoint has truncated the log" {
     // Mutation: gate `note_compact` on `self.log.data_bytes` (what it read
     // before the checkpoint existed) instead of `self.dead_bytes`. Red, because
-    // `truncate_to_header` zeroes that counter at every checkpoint -- the trigger
-    // then never fires and the doc slab grows without bound. This test exists
-    // because the churn gate measured exactly that: 4.1x live data.
+    // `truncate_to_header` zeroes that counter at every checkpoint, so the
+    // trigger never fires and the doc slab grows without bound. The churn gate
+    // measured exactly that: 4.1x live data.
     //
     // Second mutation: drop the `dead_bytes` accumulation from `read_catalog`.
     // Red in "reopen carries the garbage counter across a restart", which is
@@ -7727,7 +7673,8 @@ test "compaction still triggers after a checkpoint has truncated the log" {
     try testing.expect(live_after_load > 0);
 
     // Now make garbage. Every replace supersedes a document, so its slab bytes
-    // are dead: the data file holds them and only a rebuild reclaims them.
+    // are dead: the data file holds them until window reclamation or a rebuild
+    // gives them back.
     _ = engine.take_compact();
     for (0..200) |i| {
         var d = try make_doc(gpa, @intCast(i), "yy");
@@ -7740,15 +7687,15 @@ test "compaction still triggers after a checkpoint has truncated the log" {
     // Every superseded document, plus what the first replace after the
     // checkpoint had to skip: that checkpoint froze the page the append cursor
     // pointed into, so the cursor moved up to the next system page and the gap
-    // it stepped over is garbage too. Both are in the same total, which is the
-    // point -- the trigger reads one number.
+    // it stepped over is garbage too. Both are in the same total, because the
+    // trigger reads one number.
     const superseded = live_after_load;
     try testing.expect(engine.dead_bytes >= superseded);
     try testing.expect(engine.dead_bytes - superseded < pgr.map_align);
     try testing.expect(engine.dead_bytes >= engine.compact_threshold);
     try testing.expect(engine.take_compact());
 
-    // And the rebuild actually clears the garbage it was called for.
+    // And the rebuild clears the garbage it was called for.
     try engine.compact();
     try testing.expectEqual(@as(u64, 0), engine.dead_bytes);
     try testing.expectEqual(@as(u64, 200), engine.live_docs);
@@ -7760,11 +7707,11 @@ test "compaction still triggers after a checkpoint has truncated the log" {
 }
 
 test "a rebuild leaves the space it reclaimed ready to reuse" {
-    // Mutation check: delete the second `checkpoint()` at the end of `compact`.
-    // Red -- one publish only moves the abandoned extents from `pending` to
-    // `hold`, so nothing is reusable and the next rebuild grows the file instead.
-    // Measured on the churn gate as ~1.2x of extra steady-state size (3.58x live
-    // data against 2.47x) under sustained update churn.
+    // Mutation check: delete the second `checkpoint()` at the end of
+    // `compact`. Red: one publish only moves the abandoned extents from
+    // `pending` to `hold`, so nothing is reusable and the next rebuild grows
+    // the file instead. Measured on the churn gate as ~1.2x extra steady-state
+    // size (3.58x live data against 2.47x) under sustained update churn.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7784,11 +7731,11 @@ test "a rebuild leaves the space it reclaimed ready to reuse" {
         defer d.deinit();
         try engine.insert("app", "c", &d, &env.gen);
     }
-    // Every other one, so the garbage is interleaved with live documents and no
-    // window of the slab is wholly dead: window reclamation cannot take it and
-    // only a rebuild can. Replacing all of them made the dead prefix tile whole
-    // windows once documents grew a trailer, and `compact` then had nothing left
-    // to rebuild.
+    // Every other one, so the garbage is interleaved with live documents and
+    // no window of the slab is wholly dead: window reclamation cannot take it
+    // and only a rebuild can. Replacing all of them made the dead prefix tile
+    // whole windows once documents had a trailer, and `compact` then had
+    // nothing left to rebuild.
     for (0..300) |i| {
         if (i % 2 == 1) continue;
         var d = try make_doc(gpa, @intCast(i), "yy");
@@ -7802,10 +7749,10 @@ test "a rebuild leaves the space it reclaimed ready to reuse" {
     try testing.expect(engine.get_collection("app", "c").?.slab_runs.items[0].first != slab_before);
 
     // The rebuild abandoned the old slab extent and every page the old trees
-    // occupied. Those must be handed back, not merely queued.
+    // occupied. Those must be handed back, not only queued.
     try testing.expect(engine.pager.free_ready_pages() > 0);
 
-    // And the next allocation actually uses them rather than the tail.
+    // And the next allocation uses them instead of the tail.
     const tail_before = engine.pager.alloc_tail;
     for (0..300) |i| {
         var d = try make_doc(gpa, @intCast(i), "zzz");
@@ -7818,11 +7765,11 @@ test "a rebuild leaves the space it reclaimed ready to reuse" {
 }
 
 test "reopen carries the garbage counter across a restart" {
-    // It carries it by *recomputing* it: `read_catalog` sums
-    // `slab_used - live_bytes` over the collections the catalog lists, rather
-    // than trusting the watermark's cached copy. That is a stronger claim than
-    // the hint was -- a collection dropped since the last checkpoint is simply
-    // not in the sum, where the hint kept charging the engine for it.
+    // It carries it by recomputing it: `read_catalog` sums
+    // `slab_used - live_bytes` over the collections the catalog lists instead
+    // of trusting the watermark's cached copy. That is stronger than the hint
+    // was: a collection dropped since the last checkpoint is not in the sum,
+    // where the hint kept charging the engine for it.
     //
     // Mutation: drop the accumulation in `read_catalog`; `engine2.dead_bytes`
     // reads zero below.
@@ -7864,24 +7811,24 @@ test "reopen carries the garbage counter across a restart" {
     try testing.expectEqual(dead_before, engine2.dead_bytes);
     try testing.expectEqual(live_before, engine2.live_bytes);
     // And it is the sum over collections on both sides of the restart, not a
-    // number kept beside them.
+    // separately kept number.
     const reopened = engine2.get_collection("app", "c").?;
     try testing.expectEqual(reopened.slab_used - reopened.live_bytes, engine2.dead_bytes);
 }
 
 test "the slab counts what the appender skips" {
-    // `slab_used` only ever grew by a document's length, so the two places the
+    // `slab_used` only grew by a document's length, so the two places the
     // appender writes slab off went uncounted: the gap left when a checkpoint
     // freezes the page the cursor points into and the cursor moves up to the
-    // next system page, and the tail of an extent abandoned for a document that
-    // no longer fits. Real garbage -- only a rebuild gets it back -- and
-    // invisible to the trigger that decides whether a rebuild is worth doing.
+    // next system page, and the tail of an extent abandoned for a document
+    // that no longer fits. That is real garbage (only a rebuild gets it back),
+    // and it was invisible to the compaction trigger.
     //
     // Mutation: drop either `note_skip` call in `slab_reserve`. Red on the
     // matching half below. Dropping the one in `slab_append` is not covered
-    // here: it needs a publish between the reservation and the append, which is
-    // what "a checkpoint runs alongside writers on several collections"
-    // arranges, and the accounting assertion in `checkpoint` is what catches it.
+    // here: it needs a publish between the reservation and the append, which
+    // "a checkpoint runs alongside writers on several collections" arranges,
+    // and the accounting assertion in `checkpoint` catches it.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -7909,9 +7856,9 @@ test "the slab counts what the appender skips" {
     try testing.expectEqual(@as(u64, 0), engine.dead_bytes);
     try testing.expectEqual(coll.slab_used, coll.live_bytes);
 
-    // 1. The round-up. The checkpoint freezes the page the cursor is in, so the
-    //    next append resumes at the next system page and the bytes in between
-    //    are never written.
+    // 1. The round-up. The checkpoint freezes the page the cursor is in, so
+    //    the next append resumes at the next system page and the bytes in
+    //    between are never written.
     try engine.checkpoint();
     const tail_before = coll.slab_tail;
     const gap = std.mem.alignForward(u64, tail_before, pgr.map_align) - tail_before;
@@ -7926,11 +7873,12 @@ test "the slab counts what the appender skips" {
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
 
     // 2. The abandoned tail. A document bigger than the standard extent takes
-    //    one of its own, and everything left in the extent being walked away
-    //    from is unreachable -- the extent stays allocated to this collection.
+    //    one of its own, and everything left in the extent being left behind
+    //    is unreachable; the extent stays allocated to this collection.
     //
-    // 200 small documents have used a few KB of the collection's first extent,
-    // which is 256 KiB (`slab_extent_first_pages`), so nearly all of it is left.
+    // 200 small documents have used a few KB of the collection's first
+    // extent, which is 256 KiB (`slab_extent_first_pages`), so nearly all of
+    // it is left.
     const abandoned = coll.slab_end - coll.slab_tail;
     try testing.expect(abandoned > 128 * 1024);
     {
@@ -7945,10 +7893,9 @@ test "the slab counts what the appender skips" {
     try testing.expectEqual(gap + abandoned, engine.dead_bytes);
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
 
-    // And the next checkpoint gives most of it straight back. An abandoned
-    // extent tail is whole windows with nothing live in them, which is exactly
-    // what window reclamation is for -- so counting it was not bookkeeping for
-    // its own sake, it is what made this reclaimable at all.
+    // And the next checkpoint gives most of it back. An abandoned extent tail
+    // is whole windows with nothing live in them, which is what window
+    // reclamation is for. Counting it is what made it reclaimable at all.
     //
     // What stays is the edges: the round-up gap, which shares its window with
     // the live documents below it, and the bytes of the run outside any whole
@@ -7961,12 +7908,12 @@ test "the slab counts what the appender skips" {
 }
 
 test "a rebuild leaves behind what its own copying skipped" {
-    // `compact` used to set `dead_bytes = 0`, on the reasoning that a repack
-    // holds only live bytes. It does not: the repack appends through the same
-    // slab, so it abandons an extent tail whenever the next document no longer
-    // fits. Zeroing the counter there broke the identity the checkpoint asserts
-    // -- and understated the garbage, so a collection that fragments on every
-    // rebuild would never be rebuilt again.
+    // `compact` used to set `dead_bytes = 0`, reasoning that a repack holds
+    // only live bytes. It does not: the repack appends through the same slab,
+    // so it abandons an extent tail whenever the next document no longer fits.
+    // Zeroing the counter there broke the identity the checkpoint asserts, and
+    // understated the garbage, so a collection that fragments on every rebuild
+    // would never be rebuilt again.
     //
     // Mutation: put `self.dead_bytes = 0;` back. Red below, and the checkpoint
     // inside `compact` aborts on the accounting assertion before it gets there.
@@ -7985,8 +7932,8 @@ test "a rebuild leaves behind what its own copying skipped" {
     try engine.lock();
     defer engine.unlock();
 
-    // Documents big enough that two of them do not fit in one 8 MiB extent, so
-    // the copying itself has to abandon a tail.
+    // Documents big enough that two of them do not fit in one 8 MiB extent,
+    // so the copy itself has to abandon a tail.
     const big = try gpa.alloc(u8, 5 * 1024 * 1024);
     defer gpa.free(big);
     @memset(big, 'z');
@@ -8005,12 +7952,12 @@ test "a rebuild leaves behind what its own copying skipped" {
 
     const coll = engine.get_collection("app", "c").?;
     try testing.expectEqual(@as(u64, 2), coll.doc_count);
-    // The deleted document is gone from the slab, and the gap the copy left
-    // between the two survivors is now mostly gone too -- `compact` ends in a
-    // checkpoint, and a checkpoint reclaims whole windows. What survives is the
-    // edges of that gap, which is a smaller number than this test used to
-    // assert but the same statement: the counter is *not* zeroed, and it equals
-    // what the collection actually has.
+    // The deleted document is gone from the slab, and most of the gap the copy
+    // left between the two survivors is gone too: `compact` ends in a
+    // checkpoint, and a checkpoint reclaims whole windows. What survives is
+    // the edges of that gap. That is a smaller number than this test used to
+    // assert, but the claim is the same: the counter is not zeroed, and it
+    // equals what the collection has.
     try testing.expectEqual(coll.slab_used - coll.live_bytes, engine.dead_bytes);
     try testing.expect(engine.reclaimed_bytes > 2 * 1024 * 1024);
     try testing.expect(engine.dead_bytes > 0);
@@ -8019,12 +7966,11 @@ test "a rebuild leaves behind what its own copying skipped" {
 
 test "dropping a collection does not arm compaction" {
     // `free_collection` charged the engine's `dead_bytes` with the dropped
-    // collection's *live* bytes, having just handed every page it owned back to
-    // the pager on the following line. A drop of a large collection therefore
-    // asked for a rebuild -- a full copy of every collection that was left --
-    // to reclaim space that had already been reclaimed. Its own garbage was
-    // wrong the other way: it stayed on the engine's books after the pages
-    // holding it were gone.
+    // collection's live bytes, right before handing every page it owned back
+    // to the pager. A drop of a large collection therefore requested a rebuild
+    // (a full copy of every remaining collection) to reclaim space that had
+    // already been reclaimed. Its own garbage was wrong the other way: it
+    // stayed on the engine's books after the pages holding it were gone.
     //
     // Mutation: restore `self.dead_bytes += coll.live_bytes;`, or delete the
     // subtraction of `coll.slab_used - coll.live_bytes`. Either one is red on
@@ -8086,8 +8032,8 @@ test "dropping a collection does not arm compaction" {
     try testing.expectEqual(keep_dead, engine.dead_bytes);
     try testing.expectEqual(keep_live, engine.live_bytes);
 
-    // The next write reconsiders the trigger and finds nothing worth a rebuild:
-    // what the drop reclaimed is not garbage, it is free.
+    // The next write reconsiders the trigger and finds nothing worth a
+    // rebuild: what the drop reclaimed is not garbage, it is free.
     engine.note_compact();
     try testing.expect(!engine.take_compact());
 
@@ -8098,17 +8044,16 @@ test "dropping a collection does not arm compaction" {
 
 test "several collection locks are taken in one order, whatever order they are named in" {
     // `Collection.lock`'s header has said "never more than one collection lock
-    // at a time" since it was written, and nothing enforced it -- there was
-    // never a second lock to order against. A transaction spanning two
-    // collections is the first thing that needs two, and two callers taking
-    // (a, b) and (b, a) deadlock rather than failing.
+    // at a time" since it was written, and nothing enforced it: there was never
+    // a second lock to order against. A transaction spanning two collections
+    // is the first thing that needs two, and two callers taking (a, b) and
+    // (b, a) deadlock instead of failing.
     //
-    // The order is `(db, coll)` lexical and the set sorts itself, so the
-    // failure this test is really about -- an unordered acquisition -- cannot
-    // be written. What it checks is that the sort is the one claimed, that
-    // naming a collection twice takes its lock once (twice would self-deadlock
-    // on an RwLock), and that a missing namespace is skipped rather than
-    // created.
+    // The order is `(db, coll)` lexical and the set sorts itself, so an
+    // unordered acquisition cannot be written. This checks that the sort is
+    // the one claimed, that naming a collection twice takes its lock once
+    // (twice would self-deadlock on an RwLock), and that a missing namespace
+    // is skipped, not created.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -8158,7 +8103,7 @@ test "several collection locks are taken in one order, whatever order they are n
     set.release();
     engine.unlock_catalog(false);
 
-    // And the bound is a refusal rather than an overflow.
+    // And the bound is a refusal, not an overflow.
     var wide = Engine.LockSet.init(&engine, false);
     var names: [Engine.max_locked_collections + 1][8]u8 = undefined;
     for (&names, 0..) |*buf, i| {
@@ -8174,9 +8119,9 @@ test "several collection locks are taken in one order, whatever order they are n
 }
 
 test "a dropped namespace stays dropped across a reopen" {
-    // It did not. Neither `drop` nor `dropDatabase` wrote a log record, so
-    // replay rebuilt the collection out of the records that preceded the drop
-    // and handed back every document -- a client was told its data was gone
+    // This used to fail. Neither `drop` nor `dropDatabase` wrote a log record,
+    // so replay rebuilt the collection out of the records that preceded the
+    // drop and returned every document: a client was told its data was gone
     // and the next restart disagreed.
     //
     // Mutation check: remove the `log_append(.drop_collection, ...)` and the
@@ -8210,9 +8155,9 @@ test "a dropped namespace stays dropped across a reopen" {
         engine.unlock_catalog(true);
         try testing.expect(try engine.drop_database("scratch"));
 
-        // Re-created *after* the drop: what survives is the write that came
-        // after it, and nothing from before -- which is the ordering the
-        // replay has to respect rather than a special case.
+        // Re-created after the drop: what survives is the write that came
+        // after it, and nothing from before. That is the ordering replay has
+        // to respect, not a special case.
         var again = try make_doc(gpa, 3, "again");
         defer again.deinit();
         try engine.insert("app", "users", &again, &env.gen);
@@ -8387,19 +8332,19 @@ test "collection creation keeps the catalog exclusive until the collection is un
 }
 
 test "a checkpoint runs alongside writers on several collections" {
-    // `write_catalog` reads each collection's slab extents, indexes and byte
-    // counters while holding only the *shared catalog* lock -- and a writer
-    // holds that same lock shared, taking the collection's lock exclusively.
-    // So the snapshot walked structures its owner was free to mutate, and
+    // `write_catalog` read each collection's slab extents, indexes and byte
+    // counters while holding only the shared catalog lock, and a writer holds
+    // that same lock shared while taking the collection's lock exclusively. So
+    // the snapshot walked structures their owner was free to mutate, and
     // `slab_runs` is an ArrayList a new extent inserts into: a reallocation
     // mid-walk leaves the serializer reading freed memory.
     //
-    // Several collections rather than one, because the interesting overlap is a
-    // writer on collection B while the catalog is serializing collection A.
+    // Several collections instead of one, because the interesting overlap is
+    // a writer on collection B while the catalog is serializing collection A.
     //
     // Mutation check: drop the `lockShared` from `write_catalog`'s collection
-    // loop. Not reliably red -- a data race never is -- but it runs under
-    // ReleaseSafe, where the reads it makes are bounds-checked.
+    // loop. Not reliably red (a data race never is), but it runs under
+    // ReleaseSafe, where its reads are bounds-checked.
     const gpa = testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
@@ -8434,9 +8379,9 @@ test "a checkpoint runs alongside writers on several collections" {
                     defer e.unlock_collection(coll, true);
                     e.insert("app", name, &doc, undefined) catch return error.Canceled;
                 }
-                // As the dispatch epilogue does (commands.zig): the append bumps
-                // `seq`, the commit is what makes it durable, and a checkpoint
-                // may only describe what is durable.
+                // As the dispatch epilogue does (commands.zig): the append
+                // bumps `seq`, the commit makes it durable, and a checkpoint may
+                // only describe what is durable.
                 e.commit() catch return error.Canceled;
             }
         }
@@ -8444,9 +8389,9 @@ test "a checkpoint runs alongside writers on several collections" {
         fn checkpointer(e: *Engine, left: *std.atomic.Value(usize)) error{Canceled}!void {
             while (left.load(.acquire) > 0) {
                 try e.io.checkCancel();
-                // Errors are the point of the retry loop inside `checkpoint`,
-                // not a failure of this test; a checkpoint that gives up under
-                // sustained writes has still not corrupted anything.
+                // The retry loop inside `checkpoint` is expected to return
+                // errors; that is not a test failure. A checkpoint that gives up
+                // under sustained writes has still not corrupted anything.
                 e.checkpoint() catch {};
             }
         }
@@ -8459,8 +8404,8 @@ test "a checkpoint runs alongside writers on several collections" {
     try group.await(io);
 
     // Every write is still there, and the catalog the checkpoints wrote agrees
-    // with the engine -- the second half is what `write_catalog`'s own assertion
-    // checks on the way through.
+    // with the engine. `write_catalog`'s own assertion checks the second part
+    // on the way through.
     try engine.checkpoint();
     try engine.lock_read();
     defer engine.unlock_read();
@@ -8475,32 +8420,31 @@ test "a checkpoint runs alongside writers on several collections" {
         docs_sum += coll.doc_count;
     }
     // The engine's counters are the sums over collections, checked once
-    // everything is quiet rather than left to `checkpoint`'s own assertion --
-    // which only runs on a checkpoint that happened to fall in a gap between
-    // writes, so under sustained load it can go a whole run without firing.
-    // Every writer here held nothing but its own collection's lock while moving
-    // these, so a lost update lands exactly as a mismatch on one of these three.
+    // everything is quiet instead of relying on `checkpoint`'s own assertion,
+    // which only runs on a checkpoint that falls in a gap between writes, so
+    // under sustained load it can go a whole run without firing. Every writer
+    // here held only its own collection's lock while moving these, so a lost
+    // update shows up as a mismatch on one of these three.
     try testing.expectEqual(live_sum, engine.live_bytes);
     try testing.expectEqual(dead_sum, engine.dead_bytes);
     try testing.expectEqual(docs_sum, engine.live_docs);
 }
 
 test "checkpoints reclaim under concurrent writers without losing a page" {
-    // Reclamation is now a checkpoint phase, so it runs concurrently with
-    // writers and with a second checkpoint -- two are reachable without
-    // contrivance, since a writer's epilogue can claim the pending flag while
-    // another is inside `compact`, which checkpoints of its own.
+    // Reclamation is a checkpoint phase, so it runs concurrently with writers
+    // and with a second checkpoint. Two checkpoints can overlap in normal
+    // operation, since a writer's epilogue can claim the pending flag while
+    // another is inside `compact`, which runs its own checkpoint.
     //
     // The ownership assertion in `write_catalog` is armed here: no collection
-    // may claim a run the pager has already been given. That is the one failure
-    // this design can produce silently, and it is proven to fire -- have
-    // `reclaim_windows` free the pages and keep the old run list, and this test
-    // panics on it.
+    // may claim a run the pager has already been given. That is the one
+    // failure this design can produce silently, and the assertion has been
+    // shown to fire: have `reclaim_windows` free the pages and keep the old run
+    // list, and this test panics on it.
     //
-    // What it does *not* do is reproduce the interleaving `checkpoint_lock`
-    // exists for; removing that lock leaves this green. The lock is there by
-    // argument, and this is the harness that would catch the argument being
-    // wrong. Said plainly rather than left to be assumed.
+    // It does not reproduce the interleaving `checkpoint_lock` exists for;
+    // removing that lock leaves this green. The lock is justified by argument,
+    // and this is the harness that would catch the argument being wrong.
     const gpa = testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
@@ -8549,8 +8493,8 @@ test "checkpoints reclaim under concurrent writers without losing a page" {
     try group.concurrent(io, Worker.checkpointer, .{ &engine, &done });
     try group.await(io);
 
-    // Checkpoints actually happened, and the last one published cleanly: the
-    // watermark the pager loaded is the generation it just wrote.
+    // Checkpoints happened, and the last one published cleanly: the watermark
+    // the pager loaded is the generation it just wrote.
     const generation = engine.pager.generation;
     try testing.expect(generation > 1);
     try engine.checkpoint();
@@ -8643,15 +8587,15 @@ test "concurrent readers and writers on a threaded Io" {
 test "compact yields to a compaction already in flight" {
     // The guard's contract, checked deterministically. Two compactions at once
     // share one tmp path and each ends in a rename onto the log, so the second
-    // truncates and rewrites the file the first is about to publish -- and the
+    // truncates and rewrites the file the first is about to publish, and the
     // first then renames whatever the second left there over the live log.
     //
-    // The real interleaving is hard to force: `compact_snapshot_coll` holds each
-    // collection's write lock while writing its snapshot, so two compactions
-    // serialize there, and an insert cannot re-arm `compact_pending` while that
-    // lock is held either. The overlap window is only between the end of one
-    // snapshot and its rename. Rather than race for it, drive the flag directly
-    // and pin what the guard promises.
+    // The real interleaving is hard to force: `compact_snapshot_coll` holds
+    // each collection's write lock while writing its snapshot, so two
+    // compactions serialize there, and an insert cannot re-arm
+    // `compact_pending` while that lock is held either. The overlap window is
+    // only between the end of one snapshot and its rename. Instead of racing
+    // for it, drive the flag directly and check what the guard promises.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -8684,8 +8628,8 @@ test "compact yields to a compaction already in flight" {
     try engine.compact();
     try testing.expectEqual(dead_before, engine.dead_docs);
 
-    // With the slot free, the same call does the work -- proving the assertion
-    // above came from the guard and not from there being nothing to do.
+    // With the slot free, the same call does the work. This shows the
+    // assertion above came from the guard and not from having nothing to do.
     engine.compacting.store(false, .release);
     try engine.compact();
     try testing.expectEqual(@as(u64, 0), engine.dead_docs);
@@ -8696,18 +8640,18 @@ test "concurrent writers compacting: the log survives a reopen" {
     // following the lock sequence the server's dispatch uses (catalog ->
     // collection -> release both -> commit -> compact). Every other compaction
     // test is single-threaded, so this is the only coverage of the whole write
-    // path under genuine contention.
+    // path under real contention.
     //
     // What it proves: concurrent compaction leaves a log that replays to
-    // exactly the right documents. The count is checked exactly -- too few
-    // means a rewrite was published half-written, too many means a stale tmp
-    // tail was replayed as live data.
+    // exactly the right documents. The count is checked exactly: too few means
+    // a rewrite was published half-written, too many means a stale tmp tail
+    // was replayed as live data.
     //
     // What it does not prove: that either specific race is fixed. Both windows
-    // are too narrow to hit reliably (see the test above), and this test passes
-    // with the `compacting` guard removed. It is a smoke test for the path, not
-    // a regression test for the guard; the deterministic tests above and in
-    // storage.zig are what pin those two invariants.
+    // are too narrow to hit reliably (see the test above), and this test
+    // passes with the `compacting` guard removed. It is a smoke test for the
+    // path, not a regression test for the guard; the deterministic tests above
+    // and in storage.zig cover those two invariants.
     const gpa = testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .nothing });
     defer threaded.deinit();
@@ -8724,16 +8668,16 @@ test "concurrent writers compacting: the log survives a reopen" {
         var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
         // Every write wants a compaction, so writers pile into compact() with
-        // maximum overlap -- the point of the test.
+        // maximum overlap, which is what this test needs.
         engine.compact_threshold = 1;
 
         var next_id = std.atomic.Value(i32).init(1);
 
         const Worker = struct {
-            /// The in-lock half of a write command: the collection lock is
-            /// taken under the catalog lock, and both are released on return --
-            /// so the caller's commit runs holding neither, exactly as the
-            /// server's dispatch epilogue does.
+            /// The in-lock part of a write command: the collection lock is
+            /// taken under the catalog lock, and both are released on return,
+            /// so the caller's commit runs holding neither, as the server's
+            /// dispatch epilogue does.
             fn insert_locked(e: *Engine, doc: *bson.Document) !void {
                 var catalog_write = false;
                 try e.lock_catalog(false);
@@ -8770,8 +8714,8 @@ test "concurrent writers compacting: the log survives a reopen" {
         try group.await(io);
     }
 
-    // Reopen from disk: this replays the log that compaction left behind, which
-    // is the only place the races above are observable.
+    // Reopen from disk: this replays the log that compaction left behind, the
+    // only place the races above are observable.
     var reopened = try Engine.open_single_fiber(gpa, io, tmp.path);
     defer reopened.deinit();
     try reopened.lock_read();
@@ -8980,25 +8924,24 @@ test "index survives reopen and compaction" {
 }
 
 test "a checkpoint lets the next open skip the log it covers" {
-    // The point of the whole milestone: an open that finds a watermark loads the
+    // The purpose of the milestone: an open that finds a watermark loads the
     // data file and replays only what happened after it, instead of rebuilding
     // everything from the log.
     //
     // Mutation checks, red: publishing a watermark seq of 0; and removing the
     // index maintenance in apply_record, which leaves a replayed document
-    // present in the collection and absent from `_id_` -- which, once the
-    // hashmap goes, means simply absent.
+    // present in the collection and absent from `_id_`, which without the
+    // hashmap means absent.
     //
-    // Not covered, and worth stating rather than implying: removing
-    // `self.seq = @max(self.seq, record.seq)` from apply_record leaves this
-    // green. The sequence is seeded from the watermark on a checkpointed open,
-    // so it only drifts by the records replayed on top -- and every sequence
-    // reachable from here has the catalog carrying those same records, which
-    // masks the drift. Observing it needs a crash between a duplicate-sequence
-    // append and the checkpoint that would have captured it, which is the
-    // crash-injection harness's job, not this test's. The line stays because a
-    // log whose sequences are not monotonic has no total order, and
-    // `committed_seq <= seq` is asserted on every commit.
+    // Not covered: removing `self.seq = @max(self.seq, record.seq)` from
+    // apply_record leaves this green. The sequence is seeded from the
+    // watermark on a checkpointed open, so it only drifts by the records
+    // replayed on top, and every sequence reachable from here has the catalog
+    // carrying those same records, which hides the drift. Observing it needs a
+    // crash between a duplicate-sequence append and the checkpoint that would
+    // have captured it, which is the crash-injection harness's job. The line
+    // stays because a log whose sequences are not monotonic has no total
+    // order, and `committed_seq <= seq` is asserted on every commit.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -9047,7 +8990,7 @@ test "a checkpoint lets the next open skip the log it covers" {
         const coll = engine.get_collection("app", "users").?;
         try testing.expectEqual(@as(usize, 45), coll.id_index.count());
         try testing.expectEqual(@as(usize, 45), coll.id_index.count());
-        // And the sequence continued from the watermark rather than restarting.
+        // And the sequence continued from the watermark instead of restarting.
         try testing.expect(engine.seq >= engine.pager.loaded.seq);
     }
 
@@ -9077,19 +9020,20 @@ test "a checkpoint lets the next open skip the log it covers" {
 }
 
 test "a checkpoint reclaims the log and the data survives" {
-    // The payoff of a lagging checkpoint: once the data file holds the effect of
-    // a record, the record is redundant and the log can be reclaimed. Without
-    // this the log only ever grows and every open pays for every write ever made.
+    // The benefit of a lagging checkpoint: once the data file holds the effect
+    // of a record, the record is redundant and the log can be reclaimed.
+    // Without this the log only grows and every open pays for every write ever
+    // made.
     //
     // Mutation check, red: skipping the truncation.
     //
-    // Not covered: moving the truncation *before* the publish. That is still
-    // correct in the absence of a crash -- the publish follows immediately -- and
-    // the hazard is precisely a crash landing between the two, with the records
-    // gone from the log and not yet in any image. Catching it needs process-level
-    // crash injection, which the milestone's gates cover; an in-process test
-    // cannot express "stop here and die". The order stays because it is the
-    // whole reason a lagging checkpoint is safe.
+    // Not covered: moving the truncation before the publish. That is still
+    // correct without a crash, since the publish follows immediately. The
+    // hazard is a crash between the two, with the records gone from the log and
+    // not yet in any image. Catching it needs process-level crash injection,
+    // which the milestone's gates cover; an in-process test cannot express
+    // "stop here and die". The order stays because it is what makes a lagging
+    // checkpoint safe.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -9115,16 +9059,16 @@ test "a checkpoint reclaims the log and the data survives" {
         }
         engine.unlock();
 
-        // Commit first, so the records are actually on disk: appends buffer in
-        // the log's open block, and only a commit seals and writes it. Measuring
-        // before that reads a file that is still just its header.
+        // Commit first, so the records are on disk: appends buffer in the
+        // log's open block, and only a commit seals and writes it. Measuring
+        // before that reads a file that is still only its header.
         try engine.commit();
         const before = try engine.log.file.length(io);
         try testing.expect(before > storage.file_header_len);
 
         try engine.checkpoint();
         log_after_checkpoint = try engine.log.file.length(io);
-        // The log is back to just its header.
+        // The log is back to only its header.
         try testing.expect(log_after_checkpoint < before);
         try testing.expectEqual(@as(u64, storage.file_header_len), log_after_checkpoint);
         // And writing still works afterwards, at a sequence above the watermark.
@@ -9158,13 +9102,13 @@ test "a checkpoint reclaims the log and the data survives" {
 test "a rebuild reclaims dead document bytes and keeps every index valid" {
     // What a checkpoint cannot do. A replaced document leaves its old bytes
     // behind, and they cannot be reclaimed in place because every index leaf
-    // holds a physical offset -- so the rebuild has to move the documents *and*
+    // holds a physical offset. So the rebuild has to move the documents and
     // repack the indexes against the new offsets, together.
     //
-    // The assertion that matters is not the size but the second half: after the
-    // rebuild every document is still findable through both the _id_ index and a
-    // secondary one. A rebuild that moved documents and left one stale entry
-    // behind would shrink the file and return wrong answers.
+    // The important assertion is not the size but the second part: after the
+    // rebuild every document is still findable through both the _id_ index
+    // and a secondary one. A rebuild that moved documents and left one stale
+    // entry behind would shrink the file and return wrong answers.
     //
     // Mutation checks: skip the repack and the lookups go red (stale offsets);
     // skip the slab reset and the file never shrinks.
@@ -9212,10 +9156,10 @@ test "a rebuild reclaims dead document bytes and keeps every index valid" {
     try testing.expectEqual(@as(usize, 60), coll.id_index.count());
     try testing.expectEqual(@as(usize, 60), coll.id_index.count());
 
-    // The assertions that matter. Content alone proves nothing here: the old
+    // The important assertions. Content alone proves nothing here: the old
     // extents are only handed to the free list, not overwritten, so a stale
     // offset still reads a plausible document. What distinguishes a repacked
-    // index from a stale one is *where* the offset points -- every live offset
+    // index from a stale one is where the offset points: every live offset
     // must fall inside an extent the collection currently owns.
     try engine.lock();
     defer engine.unlock();
@@ -9228,9 +9172,9 @@ test "a rebuild reclaims dead document bytes and keeps every index valid" {
         defer enc.deinit(gpa);
         try bson.encode_key(.{ .int32 = i }, gpa, &enc);
         const from_index = coll.id_index.lookup_exact(enc.items) orelse return error.TestUnexpectedResult;
-        // The offset must be in the new slab. With the hashmap gone this is the
+        // The offset must be in the new slab. Without the hashmap this is the
         // whole check: there is no second structure to disagree with, so a
-        // rebuild that left stale offsets behind shows up here and nowhere else.
+        // rebuild that left stale offsets behind shows up only here.
         try testing.expect(offset_in_extents(coll, from_index));
         try testing.expect(std.mem.indexOf(u8, try coll.doc_bytes(from_index), "b@x.io") != null);
     }
@@ -9274,12 +9218,12 @@ test "index drop survives reopen" {
 }
 
 test "dropping an index does not move its siblings" {
-    // Indexes used to be stored by value, so `orderedRemove` memmoved the
-    // whole list and every `*Index` already handed out -- notably a query
-    // plan's `index` field -- silently referred to a *different* index
-    // afterwards. Nothing caught it: the collection's own bookkeeping stayed
-    // consistent, so only a caller holding a pointer across a drop would see
-    // it, and none of the tests did.
+    // Indexes used to be stored by value, so `orderedRemove` moved the whole
+    // list, and every `*Index` already handed out (notably a query plan's
+    // `index` field) silently referred to a different index afterwards.
+    // Nothing caught it: the collection's own bookkeeping stayed consistent,
+    // so only a caller holding a pointer across a drop would see it, and none
+    // of the tests did.
     //
     // Mutation check: restore `indexes` to ArrayListUnmanaged(index.Index)
     // (with the by-value append/remove that goes with it) and the b_1
@@ -9307,7 +9251,7 @@ test "dropping an index does not move its siblings" {
     }
 
     const coll = engine.get_collection("app", "users").?;
-    // Hold pointers across the drop, which is the whole point.
+    // Hold pointers across the drop; that is what this test checks.
     const b_ix = coll.find_index("b_1").?;
     const c_ix = coll.find_index("c_1").?;
 
@@ -9360,9 +9304,9 @@ test "drop_collection frees indexes; log without index records replays" {
     defer gpa.free(id_key);
     try testing.expect(engine2.get_doc("app", "plain", id_key) != null);
     // The drop is logged now, so the collection stays dropped and its index
-    // with it. This assertion used to read the other way round and cited the
-    // README, which documented the resurrection as a limitation; it was a
-    // client being told its data was gone and a restart disagreeing.
+    // with it. This assertion used to expect the opposite and cited the
+    // README, which documented the resurrection as a limitation; in fact a
+    // client was told its data was gone and a restart disagreed.
     try testing.expect(engine2.get_collection("app", "users") == null);
     engine2.unlock();
 }
@@ -9391,8 +9335,8 @@ test "ttl_sweep deletes expired documents and the deletion survives reopen" {
     const io = env.io;
     const gpa = testing.allocator;
 
-    // A fixed clock: the sweep takes `now` as a parameter precisely so the
-    // test does not depend on the wall clock.
+    // A fixed clock: the sweep takes `now` as a parameter so the test does
+    // not depend on the wall clock.
     const now_ms: i64 = 1_700_000_000_000;
 
     var tmp = try TmpLog.init(gpa);
@@ -9517,10 +9461,10 @@ test "ttl_sweep spans collections and several TTL indexes on one collection" {
 /// Report a replay eviction whose `_id` bytes differ from the incoming record's.
 ///
 /// `_id_` is keyed on the canonical `bson.encode_key`, under which int32 1,
-/// int64 1 and double 1.0 are one key -- as they are in MongoDB. A database
-/// written before that could legitimately hold two such documents, and replaying
-/// it now drops one. That is the intended semantics and a one-way migration, so
-/// it has to be said out loud rather than discovered.
+/// int64 1 and double 1.0 are one key, as in MongoDB. A database written
+/// before that could hold two such documents, and replaying it now drops one.
+/// That is the intended semantics and a one-way migration, so it is logged
+/// instead of left to be discovered.
 ///
 /// Best effort by design: this runs during replay, where nothing may refuse to
 /// start.
@@ -9548,9 +9492,9 @@ fn warn_on_equal_id_collision(
     );
 }
 
-/// The canonical `_id` key the engine looks documents up by, owned by the caller.
-/// Tests used `bson.serialize_value` when a hashmap keyed on it; `_id_` is keyed
-/// on `bson.encode_key`, which is the canonical encoding.
+/// The canonical `_id` key the engine looks documents up by, owned by the
+/// caller. Tests used `bson.serialize_value` when a hashmap was keyed on it;
+/// `_id_` is keyed on `bson.encode_key`, the canonical encoding.
 fn id_key_for(gpa: std.mem.Allocator, v: bson.Value) ![]u8 {
     var enc: std.ArrayListUnmanaged(u8) = .empty;
     errdefer enc.deinit(gpa);
@@ -9558,10 +9502,10 @@ fn id_key_for(gpa: std.mem.Allocator, v: bson.Value) ![]u8 {
     return enc.toOwnedSlice(gpa);
 }
 
-/// Whether an offset falls inside one of the collection's current slab extents.
-/// After a rebuild every live offset must, and that is what tells a repacked
-/// index from one still holding pre-rebuild offsets -- the old bytes are on the
-/// free list rather than overwritten, so reading them still succeeds.
+/// Whether an offset falls inside one of the collection's current slab
+/// extents. After a rebuild every live offset must, and that tells a repacked
+/// index from one still holding pre-rebuild offsets: the old bytes are on the
+/// free list, not overwritten, so reading them still succeeds.
 fn offset_in_extents(coll: *const Collection, off: u64) bool {
     return coll.run_of(off) != null;
 }
@@ -9587,8 +9531,8 @@ fn doc_checked_in(pager: *const pgr.Pager, off: u64) error{DocumentCorrupt}![]co
     return doc;
 }
 
-/// The trailer as stored, for the rebuild: a copy keeps it rather than hashing
-/// the bytes again, so a damaged document stays detectably damaged.
+/// The trailer as stored, for the rebuild: the copy keeps it instead of
+/// hashing the bytes again, so a damaged document stays detectably damaged.
 fn stored_trailer(pager: *const pgr.Pager, off: u64, doc_len: usize) [doc_trailer_len]u8 {
     return pager.bytes(off + doc_len, doc_trailer_len)[0..doc_trailer_len].*;
 }
@@ -9644,8 +9588,8 @@ const Reader = struct {
         return self.take(n);
     }
 
-    /// Whether anything is left. What lets a section be appended to the format
-    /// without a version bump: a catalog written before it simply ends here.
+    /// Whether anything is left. This lets a section be appended to the format
+    /// without a version bump: a catalog written before it ends here.
     fn eof(self: *const Reader) bool {
         return self.at >= self.b.len;
     }
@@ -9676,16 +9620,17 @@ test "session live native provenance validates booleans and conservatively reads
 }
 
 test "the epochs that invalidate a cursor move exactly when they must" {
-    // Three separate promises, each one load-bearing for an open cursor:
+    // Three separate promises, each required for an open cursor to be safe:
     //
     //  - a rebuild moves every document, so a saved slab offset is stale;
     //  - a drop-and-recreate under the same name is a different collection,
     //    which a cursor holding only namespace strings cannot otherwise see;
-    //  - `Index.reset_tree` re-creates node ids 0 and 1 as different nodes, so a
-    //    saved (leaf, slot) position becomes valid-and-wrong rather than absent.
+    //  - `Index.reset_tree` re-creates node ids 0 and 1 as different nodes, so
+    //    a saved (leaf, slot) position becomes valid but wrong instead of
+    //    absent.
     //
-    // A cursor's whole safety story is these three bumps, so assert them here
-    // rather than inferring them from cursor behaviour later.
+    // A cursor's safety depends entirely on these three bumps, so assert them
+    // here instead of inferring them from cursor behaviour later.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -9734,14 +9679,14 @@ test "the epochs that invalidate a cursor move exactly when they must" {
     try testing.expect(after_recreate != after_rebuild);
     try testing.expect(after_recreate != before);
 
-    // Reclamation does not move a live document, so a cursor's *live* offsets
-    // stay good -- but the pages it gives back can be handed out again, and a
-    // cursor's saved offset list may name one of them. Same remedy, and the
-    // same token.
+    // Reclamation does not move a live document, so a cursor's live offsets
+    // stay good, but the pages it gives back can be handed out again, and a
+    // cursor's saved offset list may name one of them. Same remedy, same
+    // token.
     //
-    // Both halves matter. A checkpoint that reclaims nothing must leave the
-    // epoch alone, or every open cursor on a busy collection dies on the
-    // checkpoint cadence for nothing.
+    // Both directions matter. A checkpoint that reclaims nothing must leave
+    // the epoch alone, or every open cursor on a busy collection dies at every
+    // checkpoint for nothing.
     try engine.lock();
     var j: i32 = 0;
     while (j < 200) : (j += 1) {
@@ -9771,7 +9716,7 @@ test "the epochs that invalidate a cursor move exactly when they must" {
 }
 
 /// An index spec with a `partialFilterExpression`, which `index_spec` has no
-/// parameter for -- the filter is the only option that is a document.
+/// parameter for: the filter is the only option that is a document.
 fn partial_index_spec(
     gpa: std.mem.Allocator,
     path: []const u8,
@@ -9807,12 +9752,12 @@ fn doc_at(gpa: std.mem.Allocator, id: i32, a_val: i32, t: bool) !bson.Document {
 }
 
 test "a unique partial index constrains only the documents its filter selects" {
-    // The row the whole feature exists for, and the one this server used to
-    // get wrong in the direction that refuses legal writes.
+    // The main case for the feature, and one this server used to get wrong by
+    // refusing legal writes.
     //
     // Mutation check: delete the `self.partial` block in `build_entries` and
-    // the first insert pair goes red with E11000 -- which is exactly the
-    // answer this server gave before the filter was honoured.
+    // the first insert pair goes red with E11000, which is what this server
+    // answered before the filter was honoured.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     var env = test_env(&threaded);
@@ -9851,10 +9796,9 @@ test "a unique partial index constrains only the documents its filter selects" {
         defer dup.deinit();
         try testing.expectError(error.DuplicateKeyIndex, engine.insert("app", "acct", &dup, &env.gen));
 
-        // A document leaving the filter frees the value it held. This is the
-        // half that needs the insert and the remove path to agree about which
-        // documents the index holds -- they do, because both go through
-        // `build_entries`.
+        // A document leaving the filter frees the value it held. This needs
+        // the insert and the remove path to agree about which documents the
+        // index holds. They do, because both go through `build_entries`.
         var left = try doc_at(gpa, 3, 9, false);
         defer left.deinit();
         _ = try engine.replace("app", "acct", &left, &env.gen);
@@ -9869,8 +9813,8 @@ test "a unique partial index constrains only the documents its filter selects" {
 
     // The filter is part of the index, so it has to come back with it: a
     // reopen that forgot it would index every document and start refusing the
-    // writes above. Mutation check: drop the flag bit in
-    // `write_index_catalog` and this reopen sees an index over 4 documents.
+    // writes above. Mutation check: drop the flag bit in `write_index_catalog`
+    // and this reopen sees an index over 4 documents.
     {
         var engine = try Engine.open_single_fiber(gpa, io, tmp.path);
         defer engine.deinit();
@@ -9894,7 +9838,7 @@ test "a unique partial index constrains only the documents its filter selects" {
 test "a hashed key survives a checkpoint as a hash, not as a direction" {
     // The per-component byte the catalog has always written held 0 or 1 and
     // now holds 2. Reading it back as a bool would leave an index whose
-    // entries are hashes and whose lookups are not -- a tree that answers
+    // entries are hashes and whose lookups are not: a tree that answers
     // nothing and reports no error.
     //
     // Mutation check: write `@intFromBool(k.kind == .descending)` in
@@ -9935,8 +9879,8 @@ test "a hashed key survives a checkpoint as a hash, not as a direction" {
         try testing.expectEqual(@as(usize, 3), ix.count());
 
         // Found through the reopened tree, and through a numeric type the
-        // document was not stored with -- the two halves of the encoding
-        // agreeing across a restart.
+        // document was not stored with: both sides of the encoding agree
+        // across a restart.
         var offs: std.ArrayListUnmanaged(u64) = .empty;
         defer offs.deinit(gpa);
         try ix.lookup_eq(gpa, &.{.{ .double = 20.0 }}, &offs);

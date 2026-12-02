@@ -47,7 +47,7 @@ that led to the implementation.
 | Authentication and authorization | [Original M7 authentication](M7_AUTH_DESIGN_REVIEW.md); P2 decisions in [PLAN §6](../PLAN.md#6-deferred-designs-grill-each-at-its-milestone) | [Authorization](../tests/spec/authorization/README.md) |
 | Admin/ops | Measurements in PLAN §6 | [Admin corpus](../tests/spec/admin/README.md) |
 
-## Embedding, deployment and releases
+## C library, deployment and releases
 
 - [C API design](C_API_DESIGN_REVIEW.md), [public header](../include/multiforadb.h)
   and [C API fixtures](../tests/capi/).

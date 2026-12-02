@@ -2,15 +2,15 @@
 //
 // Partial and hashed indexes: M3's last row. `docs/M3_INDEX_TYPES_DESIGN_REVIEW.md`
 // found that `partialFilterExpression` was accepted and ignored here, which
-// made a *unique* partial index refuse inserts mongod accepts -- and that no
-// test in this repository covered the row, in any suite. The pinned corpus is
+// made a unique partial index refuse inserts mongod accepts, and that no test
+// in this repository covered the row, in any suite. The pinned corpus is
 // crud and aggregate; `e2e5.js` and `e2e6.js` test indexes but write neither
 // a partial nor a hashed spec.
 //
-// Unlike `tests/spec/operators/`, a case here is a *sequence*: create an
-// index, insert against it, read back, list it. So the source format carries
-// a list of operations rather than one, and the recorder walks them in order,
-// stopping at the first that throws -- which is what a client would see.
+// Unlike `tests/spec/operators/`, a case here is a sequence: create an index,
+// insert against it, read back, list it. So the source format carries a list
+// of operations, and the recorder walks them in order, stopping at the first
+// that throws, as a client would.
 //
 //   node tests/spec/indexes/record.js --mongod-port 27099
 //
@@ -68,14 +68,13 @@ async function main() {
         .filter((f) => !ONLY || f === ONLY || f === ONLY + '.json')
         .sort();
     for (const file of sources) {
-        // Plain JSON, deliberately, and the cost is worth stating: a source
-        // cannot name a BSON type the JSON grammar has no syntax for, so
-        // `5.0` reaches the driver as an int32 and no source here can ask a
-        // cross-type question. Reading sources as EJSON instead was tried and
-        // reverted -- EJSON's wrapper namespace collides with the query
-        // operators these sources are made of. `{"$regex": "x"}` parses to a
-        // BSONRegExp, `structuredClone` below then flattens it to
-        // `{pattern, options}`, and "a filter using $regex is refused"
+        // Plain JSON, with a known limit: a source cannot name a BSON type the
+        // JSON grammar has no syntax for, so `5.0` reaches the driver as an
+        // int32 and no source here can ask a cross-type question. Reading
+        // sources as EJSON was tried and reverted: EJSON's wrapper namespace
+        // collides with the query operators these sources use. `{"$regex":
+        // "x"}` parses to a BSONRegExp, `structuredClone` below then flattens
+        // it to `{pattern, options}`, and "a filter using $regex is refused"
         // silently became a filter mongod accepts.
         const src = JSON.parse(fs.readFileSync(path.join(SRC_DIR, file), 'utf8'));
         const name = path.basename(file, '.json');
@@ -95,7 +94,7 @@ async function record(client, name, src) {
 
     for (const c of src.cases) {
         const documents = c.documents === undefined ? src.documents : c.documents;
-        // Dropped rather than emptied: an index outlives a `deleteMany`, and
+        // Dropped, not emptied: an index outlives a `deleteMany`, and
         // every case here is about which indexes exist.
         await coll.drop().catch(() => {});
         if (documents.length) await coll.insertMany(structuredClone(documents));
@@ -119,7 +118,7 @@ async function record(client, name, src) {
                 rec.expectResult = mask(await invoke(coll, op.name, structuredClone(op.arguments)));
             } catch (e) {
                 // The code, not the message. mongod's index-specification
-                // errors embed a rendering of the whole spec, which no
+                // errors include a rendering of the whole spec, which no
                 // formatter here produces.
                 delete rec.expectResult;
                 rec.expectError = { isError: true, errorCode: e.code };

@@ -29,7 +29,7 @@
   <div class="field" data-field data-sink="app.log" aria-hidden="true"><canvas></canvas></div>
   <div class="container hero__grid">
     <div class="hero__text">
-      <h1>Speaks MongoDB.<br>Lives in one file.</h1>
+      <h1>MongoDB wire protocol.<br>One binary, two files.</h1>
       <p class="lead">A document database server in Zig: mongosh, Node and PyMongo connect unchanged.</p>
       <div class="hero__act">
         <div class="cmd cut">
@@ -49,8 +49,8 @@
 <section class="section" id="clients" aria-labelledby="clients-h">
   <div class="container">
     <div class="head">
-      <h2 id="clients-h">Your driver connects as it is</h2>
-      <p class="lead">OP_MSG with maxWireVersion 9: keep mongodb://127.0.0.1:27017 and the code you have.</p>
+      <h2 id="clients-h">Drivers connect without changes</h2>
+      <p class="lead">OP_MSG with maxWireVersion 9. Use mongodb://127.0.0.1:27017 and your existing code.</p>
     </div>
     <div data-switch>
       <div class="tabs" role="tablist" aria-label="Client">
@@ -107,11 +107,11 @@ cur, err := orders.Find(ctx, bson.D{{"qty", bson.D{{"$gt", 1}}}})
   </div>
 </section>
 
-<section class="section section--l" id="embedded" aria-labelledby="embedded-h">
+<section class="section section--l" id="library" aria-labelledby="library-h">
   <div class="container">
     <div class="head">
-      <h2 id="embedded-h">Over TCP, or inside your process</h2>
-      <p class="lead">Both front-ends call one dispatcher, and a gate compares their replies byte for byte.</p>
+      <h2 id="library-h">Over TCP, or inside your process</h2>
+      <p class="lead">Both front-ends call one dispatcher. A test compares their replies byte for byte.</p>
     </div>
     <div class="map">
       <div class="map__pane cut">
@@ -135,7 +135,7 @@ mfdb_close(h);</code></pre>
       <svg viewBox="0 0 100 100" preserveAspectRatio="none"><path d="M25 0 V50 H50 V100 M75 0 V50 H50"/></svg>
     </div>
     <div class="map__reply">
-      <div class="cut"><code>{ n: 1, ok: 1 }</code><small>One reply, the same bytes</small></div>
+      <div class="cut"><code>{ n: 1, ok: 1 }</code><small>The same reply bytes from both</small></div>
     </div>
   </div>
 </section>
@@ -144,7 +144,7 @@ mfdb_close(h);</code></pre>
   <div class="container">
     <div class="head">
       <h2 id="speed-h">Fast with fsync on every write</h2>
-      <p class="lead">In every row, no slower than mongod 8.3.7 on the same machine.</p>
+      <p class="lead">Each result is as fast as mongod 8.3.7 on the same machine, or faster.</p>
     </div>
     <table class="bench">
       <thead><tr><th scope="col">Operation</th><th scope="col">Command</th><th scope="col">Time</th></tr></thead>
@@ -166,14 +166,14 @@ mfdb_close(h);</code></pre>
 <section class="section section--l" id="compat" aria-labelledby="compat-h">
   <div class="container">
     <div class="head head--stack">
-      <h2 id="compat-h">What it answers, and what it refuses</h2>
+      <h2 id="compat-h">Supported and refused</h2>
     </div>
     <dl class="rows">
       <div><dt>CRUD and indexes</dt><dd>Unique, sparse, compound, partial, hashed and TTL indexes on a B+tree.</dd></div>
       <div><dt>Aggregation</dt><dd>24 stages and 117 operators, held to 840 recorded cases.</dd></div>
       <div><dt>Transactions and change streams</dt><dd>Snapshot isolation over MVCC, retryable writes, <code>watch()</code> with resume tokens.</dd></div>
       <div><dt>Auth and replica sets</dt><dd>SCRAM-SHA-256 and five built-in roles. Raft replica sets are in main, unreleased.</dd></div>
-      <div class="rows__rule"><dt>Refused, not ignored</dt><dd>Anything unimplemented is an error, never an empty result. <a class="text" href="./docs/compatibility.html">The full list</a></dd></div>
+      <div class="rows__rule"><dt>Refused, not ignored</dt><dd>An unimplemented feature returns an error, not an empty result. <a class="text" href="./docs/compatibility.html">The full list</a></dd></div>
     </dl>
   </div>
 </section>
@@ -200,7 +200,7 @@ mfdb_close(h);</code></pre>
         <div class="files__row"><code>app.log</code><span>write-ahead log</span></div>
         <div class="files__row"><code>app.log.data</code><span>checkpoint, B+tree pages</span></div>
       </div>
-      <p class="files__cmd">That pair is the whole database.</p>
+      <p class="files__cmd">These two files are the whole database.</p>
     </div>
   </div>
 </section>

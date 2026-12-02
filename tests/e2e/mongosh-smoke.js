@@ -2,16 +2,16 @@
 //
 //   mongosh --port 27020 --quiet --file tests/e2e/mongosh-smoke.js
 //
-// It is run by `mongosh` rather than the driver, deliberately. The shell is not
-// a thin wrapper: `db.c.stats()` is an **aggregation** (`$collStats`) in
-// mongosh 2.x, `db.stats()` is the `dbStats` command, and `show dbs` is
-// `listDatabases` on `admin`. With only the commands implemented and not the
-// stage, the first thing a person types after connecting still failed -- which
-// is exactly the class of gap a driver-level suite does not see.
+// It is run by `mongosh`, not the driver. The shell is not a thin wrapper:
+// `db.c.stats()` is an aggregation (`$collStats`) in mongosh 2.x, `db.stats()`
+// is the `dbStats` command, and `show dbs` is `listDatabases` on `admin`. With
+// the commands implemented but not the stage, the first thing a person types
+// after connecting still failed. A driver-level suite does not see that kind
+// of gap.
 //
-// Every expectation here is a *shape*: a field that must be present, a count
-// that must be right, a call that must not throw. The numbers themselves belong
-// to the storage engine and are compared against mongod in
+// Every expectation here is a shape: a field that must be present, a count
+// that must be right, a call that must not throw. The numbers themselves are
+// storage-engine specific and are compared against mongod in
 // `tests/spec/admin/`.
 const D = 'mongosh_smoke';
 const t = db.getSiblingDB(D);
@@ -83,7 +83,7 @@ ok('db.c.explain-free read after write', () => {
     return t.c.findOne({ _id: 1 }).n === 'z';
 });
 
-// The refusals a shell can reach, which must be refusals and not empty answers.
+// The refusals a shell can reach, which must be refusals, not empty answers.
 function refuses(label, code, f) {
     ok(label, () => {
         try { f(); } catch (e) { if (e.code === code) return true; throw new Error(`code ${e.code}, wanted ${code}`); }

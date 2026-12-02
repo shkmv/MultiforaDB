@@ -9,7 +9,7 @@ Implemented:
   A retry/transaction checkout waits for prior owners without holding the cluster
   gate, then durably touches only existing canonical history. Unknown touches do
   not create canonical rows/floors. Repeated commits wait for the lease's write
-  concern. Metadata uses preceding applied operation time rather than gossip.
+  concern. Metadata uses preceding applied operation time, not gossip.
   Backward wall time cannot move a member's in-memory lease backwards.
 
   Native framing reservations now take the Engine log lock. Preparation errors

@@ -1,9 +1,10 @@
 //! The cluster VOPR: whole replica sets of MultiforaDB members in one process,
 //! on the deterministic Io in `sim_io.zig`, under crashes, partitions and a
-//! lossy disk -- TigerBeetle's simulator, for this database's Raft.
+//! lossy disk. Modeled on TigerBeetle's simulator, applied to this database's
+//! Raft.
 //!
-//! Every member runs the production code path -- `repl_node.Node.init`, then
-//! `server.Server.serve` -- with its peers reached over the simulated network.
+//! Every member runs the production code path (`repl_node.Node.init`, then
+//! `server.Server.serve`) and reaches its peers over the simulated network.
 //! Clients are tasks on the harness machine speaking the wire protocol. One
 //! seed decides the configuration (swarm testing), every interleaving, every
 //! latency and every fault, so a failing seed replays exactly.
@@ -90,10 +91,10 @@ fn dump_log() void {
 
 // ---------------------------------------------------------------------------
 // `--viz FILE`: the run as a page (tests/sim/viz.html with the trace inside).
-// A frame samples every member after each harness step, sound for the reason
-// `check_leaders` gives; events are what the harness and its clients did. It
-// only reads the simulation and draws no randomness, so a seed's run is the
-// same with or without it.
+// A frame samples every member after each harness step; this is sound for the
+// reason `check_leaders` gives. Events are what the harness and its clients
+// did. It only reads the simulation and draws no randomness, so a seed's run is
+// the same with or without it.
 // ---------------------------------------------------------------------------
 
 const viz_page = @embedFile("viz.html");
@@ -233,7 +234,7 @@ const Options = struct {
     /// threshold at its minimum: 0 leaves journal compaction (and the
     /// snapshot transfer a lagging member then needs) out of the run.
     pad_bytes_max: u32,
-    /// A client's pause before each op: without it a workload ends inside a
+    /// A client's pause before each op. Without it a workload ends within one
     /// second of virtual time, before most faults (or a snapshot) can happen.
     think_ms_max: u32,
 };
@@ -500,7 +501,7 @@ const Harness = struct {
         }
     }
 
-    /// Election safety, read straight off each live member between task
+    /// Election safety, read directly from each live member between task
     /// switches. Sound because a member never blocks while holding its Raft
     /// mutex, so between switches its role and term are consistent.
     fn check_leaders(self: *Harness) void {
@@ -784,7 +785,7 @@ fn initiate_main(h: *Harness) !void {
 
 const barrier_key: i64 = -1;
 
-/// A write every member must acknowledge: proof the set is whole again.
+/// A write every member must acknowledge, which shows the set is whole again.
 fn barrier(s: *Session, marker: i64) bool {
     const q = [_]bson.Pair{.{ .key = "_id", .value = .{ .int64 = barrier_key } }};
     const set = [_]bson.Pair{.{ .key = "v", .value = .{ .int64 = marker } }};

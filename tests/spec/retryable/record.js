@@ -3,9 +3,8 @@
 //
 // Unlike the other four corpora this one records against `:27098`, a
 // single-node replica set, not against the standalone on `:27099`. A
-// standalone refuses `txnNumber` outright -- that is M4's row, and
-// `tests/spec/concerns/` already holds it -- so the standalone has nothing to
-// say about what a retry does.
+// standalone refuses `txnNumber` outright (M4's row, already covered by
+// `tests/spec/concerns/`), so it cannot show what a retry does.
 //
 //   mongod --port 27098 --replSet rs0 --dbpath <dir>   # then rs.initiate()
 //   node tests/spec/retryable/record.js --mongod-port 27098
@@ -57,7 +56,7 @@ async function main() {
 }
 
 async function record(raw, c) {
-    // Dropped rather than emptied: a case may leave an index behind, and every
+    // Dropped, not emptied: a case may leave an index behind, and every
     // session here is distinct so nothing else carries over.
     await raw.cmd({ drop: COLL, $db: DB });
     if (c.documents.length) {

@@ -35,7 +35,7 @@ job terminates. A scope marker or report file alone does not prove completion.
 The full snapshot objective also still owes default automatic/concurrent-job
 space/cost, pinned-committed-COW comparison, compatibility scorecard and benchmark
 parity evidence. The measured pilot costs, including multi-second write pauses,
-remain in snapshot-scale-pilot-20261031.txt rather than being hidden by green checks.
+are recorded in snapshot-scale-pilot-20261031.txt.
 
 Later verified observation, same original job (2026-10-31 Moscow):
   The load completes: 21,474,889,566 BSON bytes / 327,431 rows; 1,102.616 s.

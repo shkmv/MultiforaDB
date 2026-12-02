@@ -10,8 +10,8 @@ Scope and implementation:
   outcomes continue to decode with their previous session-expiry semantics.
 
   Version-2 ordinary data has a zero metadata tag and retained session epochs.
-  Explicit retirement, rather than a gap between recorded timestamps, ends an
-  epoch. A higher txnNumber still supersedes its earlier statements. Batch opt-in
+  Explicit retirement ends an epoch, not a gap between recorded timestamps.
+  A higher txnNumber still supersedes its earlier statements. Batch opt-in
   defaults to false; the production Capture has not enabled this new mode yet.
 
   Table history restoration and prepared publication now receive an explicit

@@ -1,27 +1,25 @@
 // W2: the wasm engine's reply bytes against a real TCP server's, frame for frame.
 //
-// The wasm module's whole claim is that it is the same database, not a model of
-// one. Comparing decoded fields would not establish that -- two different
-// implementations can agree on `{ok: 1}` and disagree on everything about how they
-// said it. Comparing the frames does: same header, same flag word, same section
-// kind, same BSON down to field order and encoded integer widths.
+// The wasm module is meant to be the same database, not a model of one.
+// Comparing decoded fields would not show that: two implementations can agree
+// on `{ok: 1}` and differ in how they encode it. Comparing the frames does:
+// same header, same flag word, same section kind, same BSON down to field order
+// and encoded integer widths.
 //
-// Both sides are run as standalones (`--repl-set ""`). That is not to make the
-// test easier: `add_cluster_time` returns early when `repl_set == null`
-// (commands.zig:1436), so a standalone reply carries no timestamp, and there is
-// nothing volatile left to mask. A replica set would put `$clusterTime` and
-// `operationTime` on every reply and the comparison would be against a mask
-// instead of against the bytes.
+// Both sides run as standalones (`--repl-set ""`). `add_cluster_time` returns
+// early when `repl_set == null` (commands.zig:1436), so a standalone reply
+// carries no timestamp and nothing volatile is left to mask. A replica set
+// would put `$clusterTime` and `operationTime` on every reply, and the
+// comparison would be against a mask instead of the bytes.
 //
-// The reply header is included in the comparison rather than skipped. Both sides
-// start `reply_request_id` at 1 and increment once per reply actually sent
-// (server.zig:257, wasm.zig's run_command), so a matching request sequence must
-// produce matching `requestID`/`responseTo` too -- and if it ever does not, that
-// is a real divergence in the reply bookkeeping a driver depends on.
+// The reply header is compared too. Both sides start `reply_request_id` at 1
+// and increment once per reply sent (server.zig:257, wasm.zig's run_command),
+// so a matching request sequence must produce matching `requestID`/`responseTo`.
+// A mismatch is a real divergence in reply bookkeeping a driver depends on.
 //
-// This client is deliberately not tests/spec/retryable/raw.js: that one
-// deserializes the body and throws the frame away, and sends an implicit `hello`
-// on connect, which would advance one side's reply-id counter and not the other's.
+// This client is not tests/spec/retryable/raw.js: that one deserializes the
+// body and discards the frame, and sends an implicit `hello` on connect, which
+// would advance one side's reply-id counter and not the other's.
 //
 // Run: zig build && zig build sim && node tests/wasm/wire-diff.js
 
@@ -91,8 +89,8 @@ async function wait_for_port(port, timeout_ms = 10000) {
     throw new Error(`server did not accept on ${port} within ${timeout_ms}ms`);
 }
 
-/// Every command is deterministic on purpose: explicit `_id`s, so no ObjectId is
-/// ever generated, and nothing that reports a clock or an uptime.
+/// Every command is deterministic: explicit `_id`s, so no ObjectId is generated,
+/// and nothing that reports a clock or an uptime.
 const COMMANDS = [
     { insert: 'users', documents: [
         { _id: 1, name: 'ada', born: 1815, tags: ['analytical engine'] },
@@ -104,8 +102,8 @@ const COMMANDS = [
     { find: 'users', filter: { tags: 'compiler' }, $db: 'test' },
     { find: 'users', filter: {}, projection: { name: 1 }, sort: { _id: 1 }, $db: 'test' },
     { find: 'users', filter: {}, sort: { _id: 1 }, batchSize: 2, $db: 'test' },
-    // Continue the cursor each side actually opened. The two requests differ --
-    // they have to, the ids are random -- and the replies must still match.
+    // Continue the cursor each side opened. The two requests differ because the
+    // ids are random, and the replies must still match.
     { derive: (state) => ({ getMore: state.cursor_id, collection: 'users', $db: 'test' }) },
     { count: 'users', query: { born: { $gt: 1900 } }, $db: 'test' },
     { distinct: 'users', key: 'born', $db: 'test' },
@@ -137,16 +135,16 @@ const COMMANDS = [
 
 /// Blank every `cursor.id` in a frame, reporting how many were found.
 ///
-/// The one field that must *not* match. `cursor.Store.init` seeds a random nonce
-/// and mixes it into every id, and the comment there says why: without it a stale
-/// `getMore` addressing a recycled slot reads another client's cursor. Two
-/// separate processes agreeing on a cursor id would mean that nonce was not
-/// random, so this is the rare case where identical bytes would be the bug.
+/// The one field that must not match. `cursor.Store.init` seeds a random nonce
+/// and mixes it into every id (the comment there explains: without it a stale
+/// `getMore` addressing a recycled slot reads another client's cursor). Two
+/// processes agreeing on a cursor id would mean the nonce was not random, so
+/// here identical bytes would be a bug.
 ///
 /// Masked in place, by finding the BSON int64 tag (0x12) followed by the key
-/// "id", rather than by decoding and re-serializing -- a round trip through a
-/// second BSON implementation would be testing that implementation's encoder.
-/// The count is returned so a mask can never be silent.
+/// "id", instead of decoding and re-serializing: a round trip through a second
+/// BSON implementation would test that implementation's encoder. The count is
+/// returned so a mask is never silent.
 function mask_cursor_ids(frame) {
     const out = Buffer.from(frame);
     const needle = Buffer.from([0x12, 0x69, 0x64, 0x00]); // int64, "id", NUL
@@ -226,11 +224,11 @@ try {
         const a = mask_cursor_ids(from_tcp);
         const b = mask_cursor_ids(from_wasm);
 
-        // A cursor that stayed *open* got a random id, and the two sides must have
-        // drawn different ones -- otherwise the mask would be hiding a broken
-        // nonce rather than an expected difference. A cursor the command exhausted
-        // reports id 0 on both sides, where identical is the correct answer, so the
-        // check applies only when at least one side handed out a live cursor.
+        // A cursor that stayed open got a random id, and the two sides must have
+        // drawn different ones; otherwise the mask would hide a broken nonce. A
+        // cursor the command exhausted reports id 0 on both sides, which is
+        // correct, so the check applies only when at least one side handed out a
+        // live cursor.
         const live = !is_zero(ids.tcp) || !is_zero(ids.wasm);
         if (live && String(ids.tcp) === String(ids.wasm)) {
             failures++;

@@ -36,7 +36,7 @@ Compared with the same binary's serial run (ab-d-2g-20261105.json):
   follower fsync>=500ms: 481 sum=429s max=6105 >=2s:11
   gate holds>=500ms: 22 max=888
 
-Reading, measured rather than accepted:
+Observed costs:
   - Peak allocated fixture space rises 24.04 -> 32.36 GB (+35%), RSS 5.81 -> 9.76 GB:
     concurrent jobs hold their scratch Engines and images at the same time.
   - One leader checkpoint held the write gate 24,009 ms, 24,008 ms of it the data

@@ -24,13 +24,12 @@ export CMPDIR="${CMPDIR:-${TMPDIR:-/tmp}/mongo-cmp}"
 trap 'rm -rf "$TMP"' EXIT
 
 # ---- main suite ----------------------------------------------------------
-# **Repeated, and the report is the median.** One run of this suite cannot tell
-# a 20% change from the machine: measured on an unchanged binary, the same read
-# metrics moved -41%, -31% and -29% between two consecutive runs, which is
-# larger than any regression worth chasing. A single number here was therefore
-# not a measurement but a coin flip, and two milestones' worth of comparisons
-# rested on one. Three runs, median per metric, and the spread printed beside
-# it so a reader can see when the number is not to be trusted.
+# Repeated; the report is the median. One run of this suite cannot separate a
+# 20% change from machine noise: on an unchanged binary, the same read metrics
+# moved -41%, -31% and -29% between two consecutive runs, more than any
+# regression worth chasing. Two milestones of comparisons rested on single
+# runs. Now: three runs, median per metric, with the spread printed beside it
+# so a reader can see when the number is unreliable.
 REPEAT="${REPEAT:-3}"
 for r in $(seq 1 "$REPEAT"); do
   echo "### main suite, run $r of $REPEAT" >&2
@@ -98,7 +97,7 @@ kill -9 $MD_PID $MFDB_PID 2>/dev/null; wait 2>/dev/null
       return m;
     };
     // Median across the repeats, and the spread of the multiforadb column, so a
-    // metric whose runs disagree says so in the report rather than in whoever
+    // metric whose runs disagree is flagged in the report, not left for whoever
     // reads it next.
     const num = (v) => { const m = String(v).match(/-?[0-9.]+/); return m ? Number(m[0]) : null; };
     const medianOf = (dir, prefix, n) => {
@@ -160,7 +159,7 @@ if [ -f "$LATEST" ]; then
       for (const line of body.split("\n")) {
         const p = line.split("\t");
         if (p.length >= 3 && !line.startsWith("#")) {
-          // concurrency rows are "clients\t<N>\t<docs/s>..." — key on the
+          // concurrency rows are "clients\t<N>\t<docs/s>...": key on the
           // client count, not the literal "clients".
           const key = p[0] === "clients" ? p[0] + p[1] : p[0];
           const val = p[0] === "clients" ? p[2] : p[1];
@@ -192,11 +191,10 @@ else
   echo "(no previous run to diff — this is the baseline)"
 fi
 # bench-latest.txt is the baseline the next run diffs against, and PLAN D7.5
-# makes "no phase8 row regresses" a milestone gate -- so a run that only
-# half-produced its numbers must not become the thing we compare to. This used
-# to be an unconditional copy, which meant a degraded run silently replaced the
-# baseline it was supposed to be measured against, and the missing rows then
-# read as "no change" forever.
+# makes "no phase8 row regresses" a milestone gate, so a run that produced only
+# part of its numbers must not become the baseline. This used to be an
+# unconditional copy: a degraded run silently replaced the baseline, and the
+# missing rows then read as "no change" forever.
 if [ "${DEGRADED:-0}" = "1" ]; then
   echo >&2
   echo "NOT updating $LATEST: this run was degraded (see WARNING above)." >&2

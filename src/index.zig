@@ -4,9 +4,8 @@
 //!
 //! The governing invariant: an index is only ever used to produce a
 //! candidate id set; the full filter is re-applied to every candidate. An
-//! index that over-approximates is merely slow, never wrong. The entire
-//! correctness risk collapses onto one question — can the index ever
-//! under-approximate? Every design decision here answers that with *no*:
+//! index that over-approximates is slow, not wrong. The correctness risk is
+//! under-approximation, and every design decision here prevents it:
 //!
 //! - Entry generation mirrors field_matches (src/query.zig) exactly,
 //!   indexing the value at the path plus the elements of any array there,
@@ -22,11 +21,11 @@
 //!
 //! `Entry.key` is an owned, order-preserving byte encoding of the indexed
 //! values (see bson.encode_key), so comparing two entries is a memcmp
-//! rather than a walk over Values that each live in a different document's
+//! instead of a walk over Values that each live in a different document's
 //! arena. An entry carries no reference to its document: the leaf record's
 //! payload is the document's slab offset, so a candidate produced by a lookup
-//! *is* the location of the document, and it is a value rather than a slice
-//! that tree mutation could invalidate.
+//! is the location of the document. It is a value, not a slice that tree
+//! mutation could invalidate.
 //!
 //! Entries live in a B+tree (item 1 of the performance roadmap) instead of
 //! one sorted array, so inserting into an already-built index costs O(log n)
@@ -36,8 +35,8 @@
 //! append-only overflow slab (BSON strings reach 16 MB). Deletion does not
 //! rebalance: leaves may sit underfull until emptied (an emptied leaf is
 //! unlinked and dropped from its parent), and internal nodes may carry one
-//! child — both are correct, and a fresh tree is rebuilt from the log on
-//! every open anyway.
+//! child. Both are correct, and a fresh tree is rebuilt from the log on every
+//! open.
 
 const std = @import("std");
 const bson = @import("bson.zig");
@@ -60,35 +59,34 @@ const max_combos: u64 = 100;
 
 /// How one key component is stored.
 ///
-/// The enum values *are* the on-disk encoding: `write_index_catalog` has
-/// always written one byte per component, and that byte has only ever held 0
-/// or 1. A third value costs no format change and no `catalog_version` bump,
-/// which is why hashed lives here rather than in the index-wide flags byte
-/// the design review guessed at -- hashed is a property of a component, and
-/// a compound index may hold one hashed component beside range ones.
+/// The enum values are the on-disk encoding: `write_index_catalog` writes
+/// one byte per component, and that byte held only 0 or 1 before hashed. A
+/// third value needs no format change and no `catalog_version` bump, so hashed
+/// lives here instead of in the index-wide flags byte the design review
+/// proposed. Hashed is a property of a component: a compound index may hold
+/// one hashed component beside range ones.
 pub const KeyKind = enum(u8) {
     ascending = 0,
     descending = 1,
-    /// The tree holds a hash of the value rather than the value. Ordered by
-    /// that hash, which is to say not usefully ordered at all: such a
-    /// component answers equality and nothing else.
+    /// The tree holds a hash of the value instead of the value. The order is
+    /// the hash order, which is meaningless, so such a component answers
+    /// equality only.
     hashed = 2,
     /// A direction that is not exactly 1 or -1. The byte is followed by the
-    /// number itself; the *sign* is the direction and the value is kept only
-    /// so `listIndexes` can hand it back. A fourth value, and still no format
-    /// change: no file written before this could hold it, and one written
-    /// after only does when a client asks for something unusual.
+    /// number itself. The sign is the direction; the value is kept only so
+    /// `listIndexes` can return it. This is still no format change: no file
+    /// written before this value existed holds it, and a newer file holds it
+    /// only when a client asks for such a direction.
     unusual = 3,
 };
 
 /// One key in an index spec. `path` is owned by the Index.
 ///
-/// `direction` is the number the client wrote. mongod takes **any** non-zero,
-/// non-NaN number as a direction -- `{a: 2}` and `{a: -0.5}` are both legal
-/// index specs -- reads the sign, and echoes the value back verbatim from
-/// `listIndexes`. Two indexes differing only in it are two indexes, so it is
-/// part of what a key pattern *is* rather than a decoration on one; that is
-/// why it is here and not dropped at parse time, which is what this file did.
+/// `direction` is the number the client wrote. mongod takes any non-zero,
+/// non-NaN number as a direction (`{a: 2}` and `{a: -0.5}` are both legal
+/// index specs), reads the sign, and returns the value verbatim from
+/// `listIndexes`. Two indexes that differ only in it are two indexes, so it is
+/// part of the key pattern. This file used to drop it at parse time.
 pub const IndexKey = struct {
     path: []const u8,
     kind: KeyKind = .ascending,
@@ -99,15 +97,14 @@ pub const IndexKey = struct {
     }
 
     /// This component as a key-pattern value: what `listIndexes` echoes and
-    /// what a duplicate-key reply names the index by. One definition, because
-    /// a client comparing the two would notice them disagreeing.
+    /// what a duplicate-key reply names the index by. One definition, so the
+    /// two cannot disagree.
     pub fn pattern_value(self: IndexKey) bson.Value {
-        // A client is told the plugin's name, never the hash -- which is what
-        // leaves the encoding a private choice.
+        // A client sees the plugin's name, never the hash, so the encoding
+        // stays private.
         if (self.kind == .hashed) return .{ .string = "hashed" };
-        // The number the client wrote, handed back. mongod echoes the key
-        // pattern verbatim, so `{a: 2}` reads back as 2 and not as the 1 its
-        // sign means.
+        // The number the client wrote. mongod echoes the key pattern
+        // verbatim, so `{a: 2}` reads back as 2, not as 1.
         return direction_value(self.direction);
     }
 
@@ -123,13 +120,12 @@ pub const IndexKey = struct {
 /// One index entry: the gpa-owned encoded form of a document's values for the
 /// index's paths, concatenated column by column (see bson.encode_key).
 ///
-/// Deliberately carries no reference to the document. Every entry one document
-/// contributes shares one document, so which document it is belongs on the call
-/// that commits the entries, not on each entry -- which also makes it
-/// impossible to confuse the offset a replace is *removing* with the one it is
-/// *inserting*. It used to hold an `id` slice aliasing the docs map's key, an
-/// aliasing that only held because removal happened at the single chokepoint
-/// where a document dies (PLAN amendment A3).
+/// Carries no reference to the document. All entries from one document share
+/// it, so the document is passed to the call that commits the entries. This
+/// also prevents a replace from confusing the offset it removes with the one
+/// it inserts. It used to hold an `id` slice aliasing the docs map's key,
+/// which was safe only because removal happened at the single point where a
+/// document dies (PLAN amendment A3).
 pub const Entry = struct {
     key: []const u8,
 };
@@ -199,13 +195,13 @@ const Node = extern struct {
     buf: [page_data]u8,
 };
 
-// These layouts are about to become an on-disk format: M0 maps the node arena
-// straight out of the data file, with no serialization on page-in, so a page
-// written by one build must be readable by the next. Nothing pinned them
-// before, which meant a field added to Node or a change in how Zig lays out a
-// packed Slot would silently reshape the file. `@sizeOf(Slot)` in particular
-// is not obvious from its declaration -- a packed struct's size depends on the
-// alignment of its backing integer, so the 160 declared bits round up.
+// These layouts are an on-disk format: M0 maps the node arena straight out of
+// the data file, with no serialization on page-in, so a page written by one
+// build must be readable by the next. Without these asserts, a field added to
+// Node or a change in how Zig lays out a packed Slot would silently reshape
+// the file. `@sizeOf(Slot)` is not obvious from its declaration: a packed
+// struct's size depends on the alignment of its backing integer, so the 160
+// declared bits round up.
 comptime {
     std.debug.assert(page_size == 4096);
     std.debug.assert(@sizeOf(Node) == page_size);
@@ -214,11 +210,11 @@ comptime {
     std.debug.assert(@offsetOf(Node, "buf") == 32);
     std.debug.assert(@bitSizeOf(Slot) == 160);
     // 160 declared bits is 20 bytes, but the backing integer's 16-byte
-    // alignment rounds @sizeOf up to 32 -- so 12 of every 32 slot bytes are
-    // padding, and a node holds 127 slots where a 20-byte slot would give it
-    // 203. Pinned rather than fixed: narrowing the slot changes the fanout
-    // and therefore the on-disk shape of every index, which belongs in the
-    // commit that reshapes leaf records, not in a refactor.
+    // alignment rounds @sizeOf up to 32. So 12 of every 32 slot bytes are
+    // padding, and a node holds 127 slots where a 20-byte slot would give
+    // 203. Pinned, not fixed: narrowing the slot changes the fanout and so
+    // the on-disk shape of every index. That belongs in the commit that
+    // reshapes leaf records, not in a refactor.
     std.debug.assert(slot_size == 32);
     std.debug.assert(max_slots * slot_size <= page_data);
     // Node pages are raw host memory in the data file, so the file is
@@ -236,39 +232,37 @@ pub const EntryRef = struct {
 
 /// A leaf record's payload: the document's slab offset, little-endian, so a
 /// record is `key ++ off_le` and every leaf slot's `extra` is exactly this.
-/// Fixing the payload width is what keeps every byte-accounting site --
-/// `fits`, `record_cost`, `slot_cost`, `balanced_cut`, `repack_keep_prefix` --
+/// The fixed payload width kept every byte-accounting site (`fits`,
+/// `record_cost`, `slot_cost`, `balanced_cut`, `repack_keep_prefix`)
 /// unchanged by the switch away from id bytes.
 const off_len: u32 = @sizeOf(u64);
 
 /// The stored form of a hashed component: a tag byte and a 64-bit hash, big
-/// endian for the same reason datetimes are -- every other fixed-width column
-/// in an encoded key reads that way, even where the order is meaningless.
+/// endian like datetimes and every other fixed-width column in an encoded key,
+/// even where the order is meaningless.
 ///
-/// The hash is taken over the value's *ordinary* encoded bytes, not over the
-/// value, and that is what makes `{a: 5}` and `{a: 5.0}` land on the same
-/// entry for free: `bson.encode_key` already normalizes every numeric type
-/// through f128, because two values that compare `.eq` have to encode
-/// identically for the tree to be a memcmp.
+/// The hash is taken over the value's ordinary encoded bytes, not over the
+/// value. So `{a: 5}` and `{a: 5.0}` land on the same entry:
+/// `bson.encode_key` already normalizes every numeric type through f128,
+/// because two values that compare `.eq` must encode identically for the tree
+/// to be a memcmp.
 ///
-/// Collisions are harmless. This file's governing invariant is that an index
-/// only generates candidates and the full filter is re-applied to every one,
-/// so two values sharing a hash cost a rejected candidate and nothing else.
-/// The single place that would *not* survive a collision is uniqueness, which
-/// is why `unique` on a hashed index is refused outright.
+/// Collisions are harmless. An index only generates candidates and the full
+/// filter is re-applied to every one, so two values sharing a hash cost one
+/// rejected candidate. Uniqueness cannot tolerate a collision, so `unique` on
+/// a hashed index is refused.
 const hashed_tag: u8 = 0xff;
 const hashed_width: usize = 1 + @sizeOf(u64);
 
-/// Whether an array appears anywhere along `path` in the document `bytes` --
-/// at the end of the path or stepped through on the way to it.
+/// Whether an array appears anywhere along `path` in the document `bytes`:
+/// at the end of the path or on the way to it.
 ///
-/// The one question a hashed component asks of a document, and it has its own
-/// walker rather than a flag on `query.collect_values_bytes` for two reasons:
-/// that function is on every filter's hot path, and an array *through* a path
-/// is invisible in its output anyway. `{a: [{b: 1}]}` and `{a: {b: 1}}` both
-/// yield exactly one value for `a.b`, and mongod refuses the first -- measured
-/// on 8.3.7, which reports "Found array at path: a" for a one-element array
-/// just as it does for a longer one.
+/// A hashed component needs this check. It has its own walker instead of a
+/// flag on `query.collect_values_bytes` for two reasons: that function is on
+/// every filter's hot path, and an array inside a path is invisible in its
+/// output. `{a: [{b: 1}]}` and `{a: {b: 1}}` both yield one value for `a.b`,
+/// and mongod refuses the first. Measured on 8.3.7, which reports "Found array
+/// at path: a" for a one-element array as for a longer one.
 fn array_on_path(bytes: []const u8, path: []const u8) bool {
     var it = std.mem.splitScalar(u8, path, '.');
     const first = it.next() orelse return false;
@@ -318,44 +312,43 @@ pub const Index = struct {
     /// whose indexed value is a datetime older than this many seconds are
     /// deleted by Engine.ttl_sweep (src/db.zig); the index itself only
     /// carries the setting. Always within
-    /// [0, max_expire_after_seconds] — parse_spec is the only producer.
+    /// [0, max_expire_after_seconds]; parse_spec is the only producer.
     ttl: ?i64,
     /// The `partialFilterExpression` this index was created with, or null.
     /// Owns its arena.
     ///
-    /// Consulted in exactly one place -- `build_entries` -- which is what
-    /// keeps the insert and the remove path from ever disagreeing about which
-    /// documents this index holds. A filter applied on one side and not the
-    /// other would leave entries pointing at documents that are gone.
+    /// Consulted only in `build_entries`, so the insert and remove paths
+    /// always agree about which documents this index holds. A filter applied
+    /// on one side and not the other would leave entries pointing at documents
+    /// that are gone.
     partial: ?bson.Document,
     multikey: bool,
 
     // -- the tree ----------------------------------------------------------
     /// The data file the node pages and the overflow slab live in.
     pager: *pgr.Pager,
-    /// Node id -> page number. A node is one page, but its id is *not* its page
-    /// number, and PLAN amendment A1 explains why: `Node.parent`, `next`, `prev`
-    /// and an internal slot's `extra` are back-pointers by id, so copy-on-write
-    /// moving a page would force every node referring to it to move too --
-    /// COWing one leaf would cascade through the whole leaf level, and one
-    /// internal node through its entire subtree.
+    /// Node id -> page number. A node is one page, but its id is not its page
+    /// number (PLAN amendment A1): `Node.parent`, `next`, `prev` and an
+    /// internal slot's `extra` are back-pointers by id. If copy-on-write moved
+    /// a page, every node referring to it would have to move too: COWing one
+    /// leaf would cascade through the whole leaf level, and one internal node
+    /// through its entire subtree.
     ///
-    /// With this indirection the table slot is the single owner of a page
-    /// number, so copy-on-write has exactly one pointer to fix. It costs one
-    /// dependent load per node access and 4 bytes per node -- about 5.6 MB at
-    /// 100M documents, against the 64-100 bytes *per document* of the hashmap
-    /// this milestone removes.
+    /// With this indirection the table slot is the only owner of a page
+    /// number, so copy-on-write fixes one pointer. It costs one dependent load
+    /// per node access and 4 bytes per node: about 5.6 MB at 100M documents,
+    /// against the 64-100 bytes per document of the hashmap this milestone
+    /// removed.
     node_pages: std.ArrayListUnmanaged(u32),
     /// Spilled records live in the data file, in extents this index owns.
     /// Append-only and never rewritten, so a `Slot.off` into it stays valid for
-    /// the life of the tree. Those offsets are *absolute file offsets* now,
-    /// which is the same change documents went through -- and the reason
-    /// `Slot.off` means two different things depending on `spill` is unchanged,
-    /// only the second meaning moved.
+    /// the life of the tree. Those offsets are absolute file offsets, the same
+    /// change documents went through. `Slot.off` still means two things
+    /// depending on `spill`; only the second meaning changed.
     ovf_extents: std.ArrayListUnmanaged(pgr.Extent),
-    /// This index's outstanding page promise. Per index rather than per pager
-    /// because two collections are written concurrently and each one's promise
-    /// has to survive the other's release -- see `pager.Reservation`.
+    /// This index's outstanding page reservation. Per index, not per pager,
+    /// because two collections are written concurrently and each one's
+    /// reservation must survive the other's release. See `pager.Reservation`.
     hold: pgr.Reservation,
     prepared_cow: bool = false,
     ovf_tail: u64,
@@ -371,9 +364,9 @@ pub const Index = struct {
     depth: u32,
     /// Total entries, maintained incrementally.
     entry_count: usize,
-    /// Bumped whenever a node id stops meaning what it meant, which is the one
-    /// thing that makes a saved `(leaf, slot)` position dangerous rather than
-    /// merely stale. Node ids are otherwise append-only (`alloc_node`, and
+    /// Bumped whenever a node id stops meaning what it meant. That is what
+    /// makes a saved `(leaf, slot)` position dangerous instead of only stale.
+    /// Node ids are otherwise append-only (`alloc_node`, and
     /// `drop_child` abandons a page without recycling its id), and `page()`
     /// resolves ids through `node_pages`, so copy-on-write and checkpoints move
     /// pages without disturbing ids. Only `reset_tree` and
@@ -464,11 +457,10 @@ pub const Index = struct {
     /// Bytes of the data file this index occupies: one page per node, plus the
     /// extents its spilled records live in.
     ///
-    /// This is what `collStats` reports per index and what `dbStats` sums, and
-    /// it is deliberately storage rather than content -- a tree that has split
-    /// and not been repacked holds pages that are half empty, which is exactly
-    /// the number an operator watching an index grow wants to see. `entry_count`
-    /// answers the other question and is already reported by `listIndexes`.
+    /// `collStats` reports this per index and `dbStats` sums it. It measures
+    /// storage, not content: a tree that has split and not been repacked holds
+    /// half-empty pages, and an operator watching an index grow needs to see
+    /// them. `entry_count` measures content and is reported by `listIndexes`.
     pub fn stored_bytes(self: *const Index) u64 {
         var total: u64 = self.node_pages.items.len * pgr.page_size;
         for (self.ovf_extents.items) |e| total += @as(u64, e.pages) * pgr.page_size;
@@ -488,10 +480,10 @@ pub const Index = struct {
 
     /// Attach a partial filter after construction.
     ///
-    /// A separate call rather than an `init` parameter because `init` has nine
-    /// call sites and eight of them are harnesses that will never want one --
-    /// and because the two that do (`parse_spec` and the catalog reader) both
-    /// already build the index first and settle its identity afterwards.
+    /// A separate call instead of an `init` parameter: `init` has nine call
+    /// sites, eight of them harnesses that never need one, and the two that do
+    /// (`parse_spec` and the catalog reader) already build the index first and
+    /// set its identity afterwards.
     pub fn set_partial(self: *Index, gpa: std.mem.Allocator, pairs: []const bson.Pair) !void {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
@@ -506,12 +498,11 @@ pub const Index = struct {
 
     // -- entry generation ---------------------------------------------------
 
-    /// Encode component `i` of a key the way *this* index stores it.
+    /// Encode component `i` of a key the way this index stores it.
     ///
-    /// The single definition, shared by entry generation and by both lookup
-    /// paths. A hashed component that were hashed on the way in and not on
-    /// the way out would simply never find anything, which is the kind of
-    /// bug a search silently returns zero rows for.
+    /// Shared by entry generation and both lookup paths. A component hashed on
+    /// insert but not on lookup would never match, and the search would
+    /// silently return zero rows.
     fn encode_component(
         self: *const Index,
         i: usize,
@@ -543,10 +534,9 @@ pub const Index = struct {
         const a = arena.allocator();
 
         // A partial index holds only the documents its filter selects. This is
-        // the *only* place that is decided, so an insert and the matching
-        // remove always agree -- the alternative, filtering at each call site,
-        // is how an index ends up with entries pointing at documents that no
-        // longer exist.
+        // the only place that is decided, so an insert and the matching remove
+        // always agree. Filtering at each call site could leave entries
+        // pointing at documents that no longer exist.
         if (self.partial) |filter| {
             if (!try query.matches_bytes(a, filter.pairs, doc)) {
                 return .{ .entries = .empty, .multikey = false };
@@ -562,11 +552,10 @@ pub const Index = struct {
             try query.collect_values_bytes(a, doc, k.path, &values, 0);
             // Index the array itself and each element, like field_matches.
             const direct = values.items.len;
-            // Except under a hashed component, where mongod refuses the
-            // document instead -- at *insert* time, not at creation (16766).
-            // A hash of an array and a hash of its elements are unrelated
-            // values, so there is no reading of "multikey" a hashed tree
-            // could answer equality from.
+            // Except under a hashed component: mongod refuses the document
+            // at insert time, not at index creation (16766). A hash of an
+            // array and the hashes of its elements are unrelated, so a hashed
+            // tree cannot answer equality on a multikey value.
             if (k.kind == .hashed and array_on_path(doc, k.path)) return error.HashedArray;
             var i: usize = 0;
             while (i < direct) : (i += 1) {
@@ -626,10 +615,10 @@ pub const Index = struct {
     // -- mutation -----------------------------------------------------------
 
     /// Reserve everything `insert_entries` of this batch will need, so that
-    /// insertion — which runs after the log append — is infallible: node
-    /// pages for the worst-case splits of a batch (each entry creates at
+    /// insertion (which runs after the log append) is infallible: node pages
+    /// for the worst-case splits of a batch (each entry creates at
     /// most one leaf plus a bounded share of internal splits; batches are
-    /// sorted, so new leaves are packed, but reserve the trivial bound),
+    /// sorted, so new leaves are packed, but the trivial bound is reserved),
     /// and the exact overflow bytes (spilled records are copied once).
     pub fn reserve_for(self: *Index, gpa: std.mem.Allocator, entries: []const Entry) !void {
         const n: u64 = entries.len;
@@ -638,34 +627,33 @@ pub const Index = struct {
         // `levels == depth + 1`.
         //
         // A batch can also deepen the tree as it goes, and each added level
-        // costs one more node per remaining entry -- so the bound has to use
-        // the *final* depth. Growing by one level means splitting the root,
+        // costs one more node per remaining entry, so the bound must use the
+        // final depth. Growing by one level means splitting the root,
         // which means filling it first, and the smallest root a split can
         // leave holds one separator: refilling it to a split takes at least
         // two more arrivals from below, each of which needs a split one
         // level down. So g added levels take at least 2^g entries, and
         // `log2_ceil(n+1) + 1` bounds g.
         //
-        // This replaces an earlier `n/8` stand-in for g, which was ~125
-        // levels for a 1000-entry batch -- harmless as ArrayList capacity,
-        // but it becomes real file growth once the arena is file-backed
-        // (~528 MiB of demanded headroom for that batch, against ~70 MiB
-        // here). Tightening it further needs an amortized argument rather
-        // than this per-entry one, since no single insertion can split a
-        // full path twice in a row.
+        // This replaces an earlier `n/8` estimate of g, which was ~125
+        // levels for a 1000-entry batch. That was harmless as ArrayList
+        // capacity but is real file growth once the arena is file-backed
+        // (~528 MiB of headroom for that batch, against ~70 MiB here). A
+        // tighter bound needs an amortized argument instead of this
+        // per-entry one, since no single insertion can split a full path
+        // twice in a row.
         //
-        // Note what does and does not guard this arithmetic: `alloc_node`'s
-        // assert catches an overrun of the *actual* capacity, and
-        // ensureUnusedCapacity over-allocates geometrically, so a bound
+        // `alloc_node`'s assert catches an overrun of the actual capacity,
+        // but ensureUnusedCapacity over-allocates geometrically, so a bound
         // that is slightly too small is usually masked here. (Mutation-
-        // checked by dropping the reservation entirely, which does fire it
-        // -- six tests.) Once the arena is file-backed and the reservation
-        // is exact, that assert becomes a real check on this expression.
+        // checked by dropping the reservation entirely, which fires it in
+        // six tests.) Once the arena is file-backed and the reservation is
+        // exact, that assert checks this expression directly.
         const growth: u64 = std.math.log2_int_ceil(u64, n + 1) + 1;
         const extra_nodes: u64 = n * (self.depth + 2 + growth) + 4;
-        // Two reservations, because a node now needs both a page in the file and
-        // a slot in the id->page table, and the insertion after the log append
-        // must not be able to fail on either.
+        // Two reservations: a node needs both a page in the file and a slot in
+        // the id->page table, and the insertion after the log append must not
+        // fail on either.
         try self.node_pages.ensureUnusedCapacity(gpa, @intCast(extra_nodes));
         try self.pager.reserve_pages(&self.hold, @intCast(extra_nodes));
         try self.reserve_overflow(gpa, entries);
@@ -685,11 +673,11 @@ pub const Index = struct {
             if (rec_len > inline_limit) overflow_bytes += rec_len;
         }
         if (overflow_bytes == 0) return;
-        // Same rules as the document slab, for the same reasons. Ask whether the
-        // bytes are in the published image rather than where they sit, because a
-        // recycled extent is below the stable mark and still writable; and when
-        // the tail's page is frozen, skip to the next system page and keep the
-        // extent rather than abandoning what is left of it.
+        // Same rules as the document slab. Ask whether the bytes are in the
+        // published image, not where they sit, because a recycled extent is
+        // below the stable mark and still writable. When the tail's page is
+        // frozen, skip to the next system page and keep the extent instead of
+        // abandoning what is left of it.
         if (self.pager.is_unpublished_at(self.ovf_tail) and self.ovf_tail + overflow_bytes <= self.ovf_end) return;
         const resumed = std.mem.alignForward(u64, self.ovf_tail, pgr.map_align);
         if (self.ovf_tail != 0 and resumed + overflow_bytes <= self.ovf_end) {
@@ -716,8 +704,8 @@ pub const Index = struct {
     /// Infallible: reserve_for must have run first. The tree copies each
     /// key, so ownership stays with the batch and its deinit frees them.
     /// `off` is where the document these entries describe lives in the slab.
-    /// Passed here rather than carried on each entry so a replace cannot mix up
-    /// the offset it is removing with the one it is inserting.
+    /// Passed here instead of carried on each entry, so a replace cannot mix
+    /// up the offset it removes with the one it inserts.
     pub fn insert_entries(self: *Index, built: *BuiltEntries, off: u64) void {
         for (built.entries.items) |e| {
             self.insert_entry(e.key, off);
@@ -746,13 +734,13 @@ pub const Index = struct {
         for (built.entries.items) |entry| assert(self.remove_entry(entry.key, off));
     }
 
-    /// Build, check, and insert entries for one document — the whole
+    /// Build, check, and insert entries for one document: the whole
     /// entry-commit protocol in one call, used everywhere a single document
     /// joins an index (create, rebuild on open). Writes that must reserve
     /// capacity before a log append use the split build/reserve/insert form
     /// directly.
     ///
-    /// With `enforce_unique` false a duplicate is tolerated rather than
+    /// With `enforce_unique` false a duplicate is tolerated instead of
     /// rejected (the rebuild path keeps the index and warns); the return
     /// value reports whether that happened.
     pub fn add_doc(
@@ -787,8 +775,8 @@ pub const Index = struct {
     ///
     /// Inserting documents one at a time keeps a sorted array memmoved on
     /// every entry, so building an index over n documents would move O(n²)
-    /// bytes — that was the whole cost of createIndex on a large
-    /// collection. Staging and packing is O(n log n) and no memmove.
+    /// bytes. That was the whole cost of createIndex on a large collection.
+    /// Staging and packing is O(n log n) with no memmove.
     pub fn append_doc_entries(
         self: *Index,
         gpa: std.mem.Allocator,
@@ -809,7 +797,7 @@ pub const Index = struct {
     /// Sort the staging collected by `append_doc_entries`, check a unique
     /// index for duplicate keys (one adjacent-pair scan), and pack the tree.
     ///
-    /// With `enforce_unique` false a duplicate is tolerated rather than
+    /// With `enforce_unique` false a duplicate is tolerated instead of
     /// rejected, matching `add_doc`; the return value reports whether that
     /// happened.
     /// The error set widened when the overflow slab moved into the data file:
@@ -827,8 +815,8 @@ pub const Index = struct {
                 // Sorting puts equal keys next to each other.
                 if (!std.mem.eql(u8, prev.key, cur.key)) continue;
                 // A document's own entries were deduped at build time, so
-                // equal keys from one document are not a conflict — the same
-                // rule as check_unique's exclude.
+                // equal keys from one document are not a conflict (the same
+                // rule as check_unique's exclude).
                 if (prev.off == cur.off) continue;
                 if (enforce_unique) return error.DuplicateKeyIndex;
                 duplicate = true;
@@ -844,7 +832,7 @@ pub const Index = struct {
 
     /// Throw the tree away and start from an empty root, so a rebuild can pack a
     /// fresh one. The old pages go on the free list, which withholds them for two
-    /// generations -- the image that still references them stays intact.
+    /// generations, so the image that still references them stays intact.
     pub fn reset_tree(self: *Index, gpa: std.mem.Allocator) !void {
         for (self.node_pages.items) |p| try self.pager.free_pages(p, 1);
         for (self.ovf_extents.items) |e| try self.pager.free_pages(e.first, e.pages);
@@ -864,9 +852,9 @@ pub const Index = struct {
         self.depth = 0;
         self.entry_count = 0;
         self.multikey = false;
-        // Node ids 0 and 1 were just re-created as different nodes, so every
-        // position anyone saved into the old tree now points somewhere valid
-        // and wrong. This is the bump that tells them apart.
+        // Node ids 0 and 1 were re-created as different nodes, so every
+        // position saved into the old tree now points at a valid but wrong
+        // node. The epoch bump lets holders detect that.
         self.epoch += 1;
     }
 
@@ -893,22 +881,21 @@ pub const Index = struct {
     ///
     /// Entry generation is a pure function of the document, so the entries
     /// to remove can be regenerated and looked up directly; each is a
-    /// descent plus a leaf-local scan of its key band (equal keys may
-    /// legitimately span several leaves). `remove_id` walks every leaf
-    /// comparing ids, which made a single document update cost O(index
-    /// size) per index.
+    /// descent plus a leaf-local scan of its key band (equal keys may span
+    /// several leaves). `remove_id` walks every leaf comparing ids, which made
+    /// a single document update cost O(index size) per index.
     ///
-    /// Infallible by construction: regeneration allocates and can fail, and
-    /// a document the index cannot key contributed nothing to remove, so
-    /// either way it falls back to the scan, which is always correct.
+    /// Infallible: regeneration allocates and can fail, and a document the
+    /// index cannot key contributed nothing to remove. In both cases it falls
+    /// back to the scan, which is always correct.
     pub fn remove_doc(self: *Index, gpa: std.mem.Allocator, doc: []const u8, off: u64) void {
         var built = self.build_entries(gpa, doc) catch return self.remove_off(off);
         defer built.deinit(gpa);
         // Sparse index that skipped this document: nothing was inserted.
         if (built.entries.items.len == 0) return;
         for (built.entries.items) |want| {
-            // A document that generated entries we cannot find would leave
-            // the index stale, which is worse than being slow.
+            // An entry we cannot find would leave the index stale, which is
+            // worse than slow, so fall back to the scan.
             if (!self.remove_entry(want.key, off)) return self.remove_off(off);
         }
     }
@@ -917,11 +904,10 @@ pub const Index = struct {
     /// different id. Entries with `exclude_id` (the replacing document's
     /// own old entries) are allowed.
     /// `exclude_id` is the document whose own existing entries do not count as
-    /// duplicates -- a replace re-inserts its entries, so its old ones must be
-    /// ignored. It must be **null for an insert**, where the document has no
-    /// entries yet: passing its id there would make a colliding entry with the
-    /// *same* id invisible, which is exactly the case the implicit `_id_` index
-    /// has to catch.
+    /// duplicates: a replace re-inserts its entries, so its old ones are
+    /// ignored. It must be null for an insert, where the document has no
+    /// entries yet. Passing its id there would hide a colliding entry with the
+    /// same id, which is the case the implicit `_id_` index has to catch.
     pub fn check_unique(
         self: *const Index,
         new_entries: []const Entry,
@@ -937,9 +923,9 @@ pub const Index = struct {
         }
     }
 
-    /// The id stored under exactly `key`, or null. Exact byte equality rather
-    /// than `cmp_prefix`, because this answers "is this document present"
-    /// rather than "what is in this key band". On a non-unique index it
+    /// The id stored under exactly `key`, or null. Uses exact byte equality
+    /// instead of `cmp_prefix`, because this answers "is this document
+    /// present", not "what is in this key band". On a non-unique index it
     /// returns the first entry of the band.
     pub fn lookup_exact(self: *const Index, key: []const u8) ?u64 {
         var it = self.seek(key);
@@ -985,15 +971,15 @@ pub const Index = struct {
         // is a lower-bound seek (encoded bytes are self-delimiting: the
         // extended key orders within the prefix's own band). The scan
         // starts at the lower bound and stops at the first key beyond the
-        // band or the upper bound — no slice ends to compute.
+        // band or the upper bound, so no slice ends are computed.
         var enc_a: std.ArrayListUnmanaged(u8) = .empty;
         var enc_b: std.ArrayListUnmanaged(u8) = .empty;
         defer enc_a.deinit(gpa);
         defer enc_b.deinit(gpa);
         // The bounds land on the component after the prefix, and that
-        // component is never hashed: a hash orders nothing, so `evaluate_index`
-        // refuses to put a range on one. Asserted rather than handled --
-        // encoding a bound as a hash would silently return the wrong rows.
+        // component is never hashed: a hash has no order, so `evaluate_index`
+        // refuses to put a range on one. Asserted, not handled: encoding a
+        // bound as a hash would silently return the wrong rows.
         assert_msg(
             (lo == null and hi == null) or self.keys[prefix.len].kind != .hashed,
             "a range bound on a hashed component",
@@ -1105,12 +1091,12 @@ pub const Index = struct {
     /// findable by descending from the root.
     ///
     /// Iteration and descent are two independent ways to reach an entry, and a
-    /// query only ever uses descent. `count()` cannot tell them apart -- it
-    /// returns a stored counter -- so an index whose leaves are intact but whose
-    /// interior nodes no longer route to them looks perfectly healthy by every
-    /// other measure, and silently answers a query with fewer documents than it
-    /// holds. That is what the crash fuzzer caught: a handful of key values
-    /// returning nothing while every other value was exact.
+    /// query only uses descent. `count()` returns a stored counter and cannot
+    /// tell them apart. An index whose leaves are intact but whose interior
+    /// nodes no longer route to them looks healthy by every other measure, and
+    /// silently answers a query with fewer documents than it holds. The crash
+    /// fuzzer found this: a few key values returned nothing while every other
+    /// value was exact.
     ///
     /// O(distinct keys x depth). For assertions and tests, not for the hot path.
     pub fn unreachable_key_count(self: *const Index) u32 {
@@ -1132,17 +1118,17 @@ pub const Index = struct {
         return bad;
     }
 
-    /// Reverse ordered iteration. Leaves are doubly linked and `prev` has
-    /// always been maintained -- nothing walked it until now, so a descending
-    /// scan had to materialize every candidate and reverse the list. This turns
-    /// `find({}).sort({_id: -1}).limit(20)` from O(collection) into O(20).
+    /// Reverse ordered iteration over the doubly linked leaves. Before this,
+    /// nothing walked `prev`, so a descending scan materialized every candidate
+    /// and reversed the list. This makes `find({}).sort({_id: -1}).limit(20)`
+    /// O(20) instead of O(collection).
     pub const RevIter = struct {
         ix: *const Index,
         leaf: u32,
         /// One past the slot to yield next, so 0 means this leaf is done.
         slot: u32,
 
-        /// As `Iter.positioned`, but `RevIter.next` decrements *onto* the entry
+        /// As `Iter.positioned`, but `RevIter.next` decrements onto the entry
         /// it yields, so the slot needs no adjustment.
         pub fn positioned(self: *RevIter) ?Positioned {
             const e = self.next() orelse return null;
@@ -1174,8 +1160,8 @@ pub const Index = struct {
 
     /// The rightmost leaf. An internal node's children are `first_child`
     /// followed by one per separator, so the last child is the last slot's
-    /// `extra` (or `first_child` when the node holds no separators -- which
-    /// removal can leave behind, since it never rebalances).
+    /// `extra` (or `first_child` when the node holds no separators, which
+    /// removal can leave behind since it never rebalances).
     fn descend_last(self: *const Index) u32 {
         var node_id = self.root;
         while (self.page(node_id).is_leaf == 0) {
@@ -1199,9 +1185,9 @@ pub const Index = struct {
     // -- resuming an interrupted scan ---------------------------------------
 
     /// Entries a resume will walk past before giving up and reporting `capped`.
-    /// A bound rather than a hope: `seek` lands at the *start* of an equal-key
-    /// band, so without one a key with millions of duplicates would make every
-    /// batch cost O(band) and a full drain quadratic.
+    /// `seek` lands at the start of an equal-key band, so without a bound a key
+    /// with millions of duplicates would make every batch cost O(band) and a
+    /// full drain quadratic.
     pub const resume_walk_max: u32 = 1 << 16;
 
     /// One entry, with enough of its position to resume after it next time.
@@ -1214,21 +1200,20 @@ pub const Index = struct {
 
     /// A resumed forward walk. `capped` means the anchor could not be located
     /// within `resume_walk_max` steps, so the position is not trustworthy and
-    /// the caller must fail rather than return documents from the wrong place.
+    /// the caller must fail instead of returning documents from the wrong place.
     pub const Resumed = struct { it: Iter, capped: bool = false };
     pub const ResumedRev = struct { it: RevIter, capped: bool = false };
 
     /// Does `(leaf, slot)` still hold exactly `(key, off)`?
     ///
-    /// A hint is never believed, only checked, and the checks are ordered so the
-    /// cheap structural ones run first: `off_of` asserts `is_leaf` with
-    /// `std.debug.assert`, which in ReleaseFast is a promise to the optimizer
-    /// rather than a check, so `is_leaf` must be tested for real beforehand.
+    /// A hint is always checked, never trusted, and the cheap structural checks
+    /// run first: `off_of` asserts `is_leaf` with `std.debug.assert`, which in
+    /// ReleaseFast is an optimizer assumption, not a check, so `is_leaf` must be
+    /// tested beforehand.
     ///
-    /// Node ids are append-only, so a stale id is always in bounds; what makes a
-    /// hint dangerous rather than merely wrong is `reset_tree` re-creating ids 0
-    /// and 1 as different nodes, and `Index.epoch` is what the caller compares
-    /// for that.
+    /// Node ids are append-only, so a stale id is always in bounds. A hint
+    /// becomes dangerous, not only wrong, when `reset_tree` re-creates ids 0
+    /// and 1 as different nodes; the caller compares `Index.epoch` for that.
     fn hint_holds(self: *const Index, leaf: u32, slot: u32, key: []const u8, off: u64) bool {
         if (leaf == 0 or leaf >= self.node_pages.items.len) return false;
         const node = self.page(leaf);
@@ -1240,35 +1225,32 @@ pub const Index = struct {
 
     /// Locate the anchor `(key, off)` by walking its equal-key band.
     ///
-    /// Comparison is `std.mem.order`, not `cmp_prefix`, because the band is
-    /// defined as the entries whose key is byte-equal to the anchor's and prefix
-    /// semantics would call `"ab"` and `"abc"` equal. In fairness the two happen
-    /// to agree on where this function resumes -- the fallback is positional, and
-    /// the first out-of-band entry is the same entry either way -- so this is a
-    /// clarity choice, not a bug fix; an attempted mutation to `cmp_prefix` does
-    /// not change any observable result. What does matter is that `lower_bound`
-    /// uses prefix semantics and therefore errs *before* the band, never past it,
-    /// so the walk cannot start beyond the anchor and skip it.
+    /// Comparison is `std.mem.order`, not `cmp_prefix`, because the band is the
+    /// entries whose key is byte-equal to the anchor's, and prefix semantics
+    /// would call `"ab"` and `"abc"` equal. The two agree on where this
+    /// function resumes (the fallback is positional, and the first out-of-band
+    /// entry is the same either way), so this is for clarity, not a bug fix; a
+    /// mutation to `cmp_prefix` changes no observable result. What matters is
+    /// that `lower_bound` uses prefix semantics and so lands before the band,
+    /// never past it, and the walk cannot start beyond the anchor and skip it.
     ///
-    /// When the anchor is gone, "gone" turns out to mean two different things and
-    /// they want opposite answers:
+    /// When the anchor is gone, there are two cases with opposite answers:
     ///
-    ///   - **Deleted.** A sibling has moved up into the anchor's band position, and
-    ///     that sibling has not been returned yet. Resume *at* band position
-    ///     `band_index`. Resuming after the whole band instead would silently drop
-    ///     every remaining member, which on a three-value index is most of the
-    ///     collection.
-    ///   - **Updated.** The document was rewritten, so its key is unchanged but its
-    ///     offset moved. The entry at the anchor's band position *is* the anchor,
-    ///     already returned. Resume *after* it.
+    ///   - Deleted. A sibling has moved up into the anchor's band position and
+    ///     has not been returned yet. Resume at band position `band_index`.
+    ///     Resuming after the whole band would silently drop every remaining
+    ///     member, which on a three-value index is most of the collection.
+    ///   - Updated. The document was rewritten, so its key is unchanged but its
+    ///     offset moved. The entry at the anchor's band position is the anchor,
+    ///     already returned. Resume after it.
     ///
-    /// The index cannot tell these apart in general -- both look like "same key,
-    /// different offset". On a **unique** index it can: two entries cannot share a
-    /// key, so a same-key entry is necessarily the same document, hence the update
-    /// case, hence resume past the band. That covers `_id_` and so every unsorted
-    /// scan and every `_id` sort, which is where an update-during-drain otherwise
-    /// returns a document twice -- observed as duplicate `_id`s draining a
-    /// collection that was being updated underneath.
+    /// The index cannot tell these apart in general: both look like "same key,
+    /// different offset". On a unique index it can: two entries cannot share a
+    /// key, so a same-key entry is the same document, which is the update case,
+    /// so resume past the band. That covers `_id_` and so every unsorted scan
+    /// and every `_id` sort, where an update during a drain otherwise returns a
+    /// document twice. This was observed as duplicate `_id`s while draining a
+    /// collection that was being updated.
     ///
     /// On a non-unique index the positional fallback stands, so an updated document
     /// may come back a second time. That is legal: MongoDB documents that a
@@ -1281,7 +1263,7 @@ pub const Index = struct {
         var steps: u32 = 0;
         while (steps < resume_walk_max) : (steps += 1) {
             // The iterator state that would yield the entry we are about to
-            // look at, i.e. "resume *at* this entry".
+            // look at, i.e. "resume at this entry".
             const before = it;
             const e = it.next() orelse break;
             if (std.mem.order(u8, e.key, key) != .eq) {
@@ -1321,18 +1303,19 @@ pub const Index = struct {
     /// A reverse walk positioned just before `(key, off)` in key order, i.e. at
     /// the next entry a descending scan owes.
     ///
-    /// `RevIter` decrements before yielding, so slot `s` yields `s - 1` -- the
-    /// entry immediately below the anchor -- and crosses into `prev` when the
+    /// `RevIter` decrements before yielding, so slot `s` yields `s - 1` (the
+    /// entry immediately below the anchor) and crosses into `prev` when the
     /// anchor sat at slot 0.
     ///
-    /// Known limitation, and it is a deliberate trade. When the anchor is gone
-    /// *and* it had duplicates, this resumes below the whole band rather than at
-    /// the anchor's position within it, so the band's remaining members are not
-    /// returned. Placing a reverse fallback exactly would need the band's length,
-    /// which is only known after walking it, hence a second walk on a path that
-    /// requires a descending scan over a duplicate-heavy index whose anchor was
-    /// deleted mid-cursor. Forward resumes -- every unsorted scan and every
-    /// ascending sort -- use `band_index` and have no such gap.
+    /// Known limitation, by choice: when the anchor is gone and it had
+    /// duplicates, this resumes below the whole band instead of at the anchor's
+    /// position within it, so the band's remaining members are not returned.
+    /// Placing a reverse fallback exactly needs the band's length, known only
+    /// after walking it, so it would cost a second walk on a path that only a
+    /// descending scan over a duplicate-heavy index whose anchor was deleted
+    /// mid-cursor reaches.
+    /// Forward resumes (every unsorted scan and every ascending sort) use
+    /// `band_index` and have no such gap.
     pub fn resume_reverse(
         self: *const Index,
         key: []const u8,
@@ -1428,16 +1411,16 @@ pub const Index = struct {
     const Record = struct {
         key: []const u8,
         /// Set for a leaf record: the document's slab offset. `child` is set
-        /// for an internal separator instead. Never both -- the optional is
-        /// what tells `store_record` which kind it is holding.
+        /// for an internal separator instead. Never both: the optional tells
+        /// `store_record` which kind it is holding.
         off: ?u64 = null,
         child: u32 = 0,
         /// When set, key+id already live in the overflow slab at this
-        /// offset and are referenced rather than copied (moved leaf
-        /// records, promoted separators). Optional rather than a 0
-        /// sentinel: offset 0 is a real slab position, held by the first
-        /// record that ever spilled -- which would otherwise be copied into
-        /// the slab again on every move, past the reserved capacity.
+        /// offset and are referenced instead of copied (moved leaf records,
+        /// promoted separators). Optional instead of a 0 sentinel: offset 0
+        /// is a real slab position, held by the first record that ever
+        /// spilled, which would otherwise be copied into the slab again on
+        /// every move, past the reserved capacity.
         spill_off: ?u64 = null,
     };
 
@@ -1471,13 +1454,12 @@ pub const Index = struct {
     /// Allocate a node id. Infallible: insert paths reserve capacity first;
     /// the pack path reserves via reserve_for before packing.
     ///
-    /// The assert is the tripwire for `reserve_for`'s bound. Overrunning the
-    /// reservation is not a graceful failure: `appendAssumeCapacity` writes
-    /// past the buffer, and in ReleaseFast (this project's default) nothing
-    /// else checks. It also cannot be reported to the caller -- this runs
-    /// after the log append, on the path whose whole point is that a
-    /// document can never be live but unindexed -- so panicking is the only
-    /// honest response.
+    /// The assert guards `reserve_for`'s bound. Overrunning the reservation
+    /// is not a graceful failure: `appendAssumeCapacity` writes past the
+    /// buffer, and in ReleaseFast (this project's default) nothing else
+    /// checks. It cannot be reported to the caller either: this runs after the
+    /// log append, on the path that guarantees a document is never live but
+    /// unindexed. So it panics.
     fn alloc_node(self: *Index) u32 {
         assert_msg(self.node_pages.items.len < self.node_pages.capacity, "node allocation overran reserve_for's bound");
         const p = self.pager.alloc_pages_assume_reserved(&self.hold, 1);
@@ -1502,27 +1484,26 @@ pub const Index = struct {
     //
     // Every read of a node page goes through `page`, every write through
     // `page_mut`, and every overflow-slab read through `ovf`. Nothing else
-    // touches `nodes.items` or `overflow.items`. That is not style: M0 moves
+    // touches `nodes.items` or `overflow.items`. This is required: M0 moves
     // both stores into an mmap'd data file, where a write to a page belonging
     // to the last durable checkpoint has to copy the page first (PLAN
-    // Amendment A1). Funnelling writes through one function is what makes
-    // that a change of three bodies instead of sixty call sites, and what
-    // lets a debug build enforce "no store below the stable mark".
+    // Amendment A1). With writes funnelled through one function, that is a
+    // change to three bodies instead of sixty call sites, and a debug build
+    // can enforce "no store below the stable mark".
     //
-    // The rule that copy-on-write will impose, worth honouring already: do
-    // not hold a `*Node` across a `page_mut` of *the same* id. Under COW the
-    // second call can move that id to a fresh page, leaving the first
-    // pointer aimed at a page nothing will ever read again. Holding pointers
-    // to two *different* ids at once stays fine.
+    // Copy-on-write rule: do not hold a `*Node` across a `page_mut` of the
+    // same id. Under COW the second call can move that id to a fresh page,
+    // leaving the first pointer aimed at a page nothing reads again. Holding
+    // pointers to two different ids at once is fine.
     //
-    // The helpers that take a node id rather than a `*Node` -- store_record,
-    // remove_record, repack_keep_prefix -- each re-acquire the page, so they
+    // The helpers that take a node id instead of a `*Node` (store_record,
+    // remove_record, repack_keep_prefix) each re-acquire the page, so they
     // are where a caller could break the rule. Every caller currently
-    // complies, and where it is not obvious it is because a value was read
-    // out first: `insert_rec` passes `node.count` to repack_keep_prefix and
-    // never touches `node` again afterwards. Audited as part of introducing
-    // these accessors; re-audit when COW lands, and consider passing the
-    // `*Node` down so the copy happens once at the top of the call.
+    // complies; where it is not obvious, a value was read out first:
+    // `insert_rec` passes `node.count` to repack_keep_prefix and does not
+    // touch `node` afterwards. Audited when these accessors were introduced;
+    // re-audit when COW lands, and consider passing the `*Node` down so the
+    // copy happens once at the top of the call.
 
     /// The page holding node `id`, for reading.
     inline fn page(self: *const Index, id: u32) *const Node {
@@ -1533,8 +1514,8 @@ pub const Index = struct {
     /// Writable, via copy-on-write: a node inside the published image is copied
     /// to a fresh page and its table slot updated, so the durable bytes are
     /// never disturbed. Infallible in practice because `reserve_for` reserves
-    /// the pages a batch can need -- the `catch` here would mean the reservation
-    /// was short, which its own assert reports first and more precisely.
+    /// the pages a batch can need. Reaching the `catch` would mean the
+    /// reservation was short, which its own assert reports first.
     inline fn page_mut(self: *Index, id: u32) *Node {
         if (self.prepared_cow) {
             return @ptrCast(self.pager.page_mut_cow_reserved(&self.node_pages.items[id], &self.hold));
@@ -1597,8 +1578,8 @@ pub const Index = struct {
         const node = self.page_mut(node_id);
         // A leaf record carries the 8-byte offset; an internal separator
         // carries none, and puts its child node id in `extra` instead. The
-        // optional is the discriminator: the old convention keyed off a
-        // zero-length payload, which silently aliased onto child id 0.
+        // optional is the discriminator. The old convention keyed off a
+        // zero-length payload, which aliased onto child id 0.
         const payload: u32 = if (rec.off != null) off_len else 0;
         const rec_len: u64 = rec.key.len + payload;
         var s: Slot = .{
@@ -1612,9 +1593,9 @@ pub const Index = struct {
             s.off = off;
             s.spill = true;
         } else if (rec_len > inline_limit) {
-            // Tripwire for reserve_overflow, for the same reason as
-            // alloc_node's: this append runs after the log append and cannot
-            // fail back to the caller.
+            // Guards reserve_overflow, as alloc_node's assert does: this
+            // append runs after the log append and cannot fail back to the
+            // caller.
             assert_msg(self.ovf_tail + rec_len <= self.ovf_end, "spilled record overran reserve_overflow's bound");
             s.off = self.ovf_tail;
             @memcpy(self.pager.bytes_mut(self.ovf_tail, rec.key.len), rec.key);
@@ -1733,8 +1714,8 @@ pub const Index = struct {
     /// half the total cost by more than one record: the first cut whose
     /// left half would pass half the total. A page's live records plus one
     /// new record cost at most page_data plus one record, so both halves
-    /// are then guaranteed to fit a page. Cutting by slot count is not:
-    /// every large record can sit on one side of the count midpoint.
+    /// fit a page. Cutting by slot count does not guarantee that: every large
+    /// record can sit on one side of the count midpoint.
     fn balanced_cut(costs: []const u32) u32 {
         var total: u64 = 0;
         for (costs) |c| total += c;
@@ -1766,22 +1747,21 @@ pub const Index = struct {
     /// The slot at which a new right sibling of `left` belongs: immediately after
     /// `left`'s own position among this node's children.
     ///
-    /// Deliberately positional, not a search for the promoted key. The two agree
-    /// only while separators are distinct. When several children share a
-    /// separator -- ten distinct values across thousands of documents, so each
-    /// value spans dozens of leaves -- `separator_pos` returns the slot after the
-    /// *whole* equal-key run, which puts the new sibling at the end of that run
-    /// while the leaf chain has it immediately after `left`.
+    /// Positional, not a search for the promoted key. The two agree only while
+    /// separators are distinct. When several children share a separator (ten
+    /// distinct values across thousands of documents, so each value spans
+    /// dozens of leaves), `separator_pos` returns the slot after the whole
+    /// equal-key run. That puts the new sibling at the end of the run, while the
+    /// leaf chain has it immediately after `left`.
     ///
-    /// Parent child order then no longer matches leaf chain order, and that is
-    /// the one thing a lookup cannot survive: `descend_lower` picks the last
-    /// child of the equal run, and `lookup_eq` walks forward from there over keys
-    /// that are *smaller* than the one it wants, so it stops at the first
-    /// mismatch and reports nothing. The entries are all present, the chain is
-    /// correctly ordered, `count()` is right -- and a query returns an empty
-    /// result. Found by tests/fuzz/crash-fuzz.js after ~700 heavy cycles as
-    /// `find({k: 3})` returning 0 of 401 documents while every other key was
-    /// exact.
+    /// Parent child order then no longer matches leaf chain order, and lookups
+    /// break: `descend_lower` picks the last child of the equal run, and
+    /// `lookup_eq` walks forward from there over keys smaller than the one it
+    /// wants, stops at the first mismatch and reports nothing. The entries are
+    /// all present, the chain is ordered, `count()` is right, and a query
+    /// returns an empty result. Found by tests/fuzz/crash-fuzz.js after ~700
+    /// heavy cycles as `find({k: 3})` returning 0 of 401 documents while every
+    /// other key was exact.
     fn child_slot_after(self: *const Index, node_id: u32, left: u32) u32 {
         const node = self.page(node_id);
         if (node.first_child == left) return 0;
@@ -1890,9 +1870,9 @@ pub const Index = struct {
             }
             // remove_record leaves freed bytes dead at the top of the page,
             // so a churned leaf can run out of room with only a few live
-            // records. Reclaim the dead bytes first; a leaf with a handful
-            // of <= 1 KiB records always fits after that, so the split below
-            // only ever sees a genuinely full leaf with count >= 2.
+            // records. Reclaim the dead bytes first; a leaf with a few
+            // <= 1 KiB records always fits after that, so the split below
+            // only sees a full leaf with count >= 2.
             self.repack_keep_prefix(node_id, node.count);
             if (self.fits(node_id, key.len + off_len)) {
                 self.store_record(node_id, self.leaf_pos(node_id, key, off), .{ .key = key, .off = off });
@@ -1909,14 +1889,14 @@ pub const Index = struct {
     /// Split a full leaf around the record being inserted. The new record
     /// takes its place in the leaf's key order and the merged run is cut
     /// where the two halves come closest to equal cost, so the half the new
-    /// record lands in is guaranteed to have room for it. Records equal to
+    /// record lands in has room for it. Records equal to
     /// the boundary key may end up on both sides; lookups scan whole key
     /// bands, so that is fine. The right half moves to a new leaf and its
     /// first key is promoted.
     fn split_leaf(self: *Index, leaf_id: u32, key: []const u8, off: u64) Split {
         // insert_rec reclaims dead bytes before giving up on a page, so the
-        // page is genuinely full here and holds at least two records --
-        // which is what makes both halves below non-empty.
+        // page is full here and holds at least two records. That makes both
+        // halves below non-empty.
         const old_count = self.page(leaf_id).count;
         std.debug.assert(old_count >= 2);
         const pos = self.leaf_pos(leaf_id, key, off);
@@ -1988,8 +1968,8 @@ pub const Index = struct {
             break :blk local[0..split.key.len];
         };
         // As in a leaf: a dropped child leaves its separator's bytes dead
-        // in the page, so reclaim before believing the page is full. This
-        // is also what guarantees at least two separators at the split.
+        // in the page, so reclaim before treating the page as full. This
+        // also guarantees at least two separators at the split.
         if (!self.fits(node_id, key.len)) {
             self.repack_keep_prefix(node_id, self.page(node_id).count);
         }
@@ -2008,7 +1988,7 @@ pub const Index = struct {
     /// Split a full internal node around the separator being inserted: the
     /// new separator joins the node's order, the merged run is cut where
     /// the halves come closest to equal cost (see split_leaf), and the
-    /// separator at the cut is promoted -- its child becoming the right
+    /// separator at the cut is promoted, and its child becomes the right
     /// node's first child.
     fn split_internal(
         self: *Index,
@@ -2031,7 +2011,7 @@ pub const Index = struct {
             else
                 self.slot_cost(node_id, @intCast(if (m < pos) m else m - 1));
         }
-        // The cut is promoted rather than kept, so only the right half
+        // The cut is promoted, not kept, so only the right half
         // needs a separator left over.
         const mid = @min(balanced_cut(costs[0..n]), n - 1);
 
@@ -2087,7 +2067,7 @@ pub const Index = struct {
 
     /// Remove the exact entry (key, id). Equal keys may span several
     /// leaves, so the entry is found by scanning its key band from the
-    /// lower bound rather than by a straight descent.
+    /// lower bound instead of by a straight descent.
     fn remove_entry(self: *Index, key: []const u8, off: u64) bool {
         var it = self.seek(key);
         while (it.next()) |e| {
@@ -2135,9 +2115,9 @@ pub const Index = struct {
     }
 
     /// Remove `child` from `parent`'s child list. Infallible; `child`'s
-    /// node is abandoned in place (its page is simply never referenced
-    /// again — node ids are append-only, so this is a leak of at most the
-    /// peak tree size, exactly what the old entry array's capacity was).
+    /// node is abandoned in place (its page is never referenced again; node
+    /// ids are append-only, so this leaks at most the peak tree size, the same
+    /// as the old entry array's capacity).
     fn drop_child(self: *Index, parent_id: u32, child_id: u32) void {
         const pnode = self.page_mut(parent_id);
         if (pnode.first_child == child_id) {
@@ -2263,23 +2243,22 @@ pub const Index = struct {
 };
 
 /// The index whose key pattern is exactly `key_pairs` (same paths, same
-/// order, same directions), or null. Keeps the IndexKey layout — and what
-/// counts as a match — inside this module.
+/// order, same directions), or null. Keeps the IndexKey layout, and what
+/// counts as a match, inside this module.
 pub fn find_by_key_pattern(indexes: []const *Index, key_pairs: []const bson.Pair) ?*const Index {
     for (indexes) |ix| {
         if (ix.keys.len != key_pairs.len) continue;
         var match = true;
         for (ix.keys, key_pairs) |k, kp| {
-            // A pattern component this server cannot name at all matches
-            // nothing, which is what an unknown plugin should do here: the
-            // caller is naming an index it could not have created.
+            // A pattern component this server cannot name matches nothing:
+            // the caller is naming an index it could not have created.
             const want = key_component(kp.value) catch {
                 match = false;
                 break;
             };
-            // The raw direction is part of the pattern, not a decoration on
-            // it: mongod keeps `{a: 1}` and `{a: 2}` as two indexes, so a
-            // `dropIndexes` naming one must not find the other.
+            // The raw direction is part of the pattern: mongod keeps `{a: 1}`
+            // and `{a: 2}` as two indexes, so a `dropIndexes` naming one must
+            // not find the other.
             if (!std.mem.eql(u8, k.path, kp.key) or
                 k.kind != want.kind or k.direction != want.direction)
             {
@@ -2295,9 +2274,9 @@ pub fn find_by_key_pattern(indexes: []const *Index, key_pairs: []const bson.Pair
 pub const SpecError = error{ InvalidIndexSpec, TtlOnCompoundIndex, InvalidExpireAfterSeconds, OutOfMemory };
 
 /// Parse {key: {...}, name?, unique?, sparse?, expireAfterSeconds?} from a
-/// spec document — the form drivers send and the form the log stores.
-/// The error set is inferred rather than `SpecError`, because building an index
-/// now allocates pages in the data file and so can fail on file growth too.
+/// spec document, the form drivers send and the log stores.
+/// The error set is inferred instead of `SpecError`, because building an index
+/// allocates pages in the data file and so can also fail on file growth.
 pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.Document) !Index {
     const key_value = bson.get_pair(spec.pairs, "key") orelse return error.InvalidIndexSpec;
     const key_pairs = switch (key_value) {
@@ -2311,8 +2290,8 @@ pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.D
         keys[i].path = p.key;
     }
     // Measured: 31303. Two hashed components would each need their own
-    // equality predicate to be usable at all, and their product orders
-    // nothing, so mongod caps it at one and so does this.
+    // equality predicate to be usable, and their product has no order, so
+    // mongod allows at most one, and so does this.
     if (hashed_components(keys[0..key_pairs.len]) > 1) return error.TwoHashedComponents;
     var unique = false;
     var sparse = false;
@@ -2335,10 +2314,10 @@ pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.D
             else => return error.PartialFilterNotDocument,
         };
         try check_partial_filter(partial.?);
-        // Measured: mongod refuses the combination outright rather than
-        // picking one. They overlap -- a sparse index is a partial one whose
-        // filter is `{path: {$exists: true}}` -- and a document satisfying one
-        // and not the other has no defined answer.
+        // Measured: mongod refuses the combination instead of picking one.
+        // They overlap (a sparse index is a partial one whose filter is
+        // `{path: {$exists: true}}`), and a document satisfying one and not
+        // the other has no defined answer.
         if (sparse) return error.PartialAndSparse;
     }
 
@@ -2361,11 +2340,11 @@ pub fn parse_spec(gpa: std.mem.Allocator, pager: *pgr.Pager, spec: *const bson.D
 
 /// Which predicates a `partialFilterExpression` may hold.
 ///
-/// mongod restricts it, and the restriction is what makes a future
-/// implication test possible: every operator here narrows a set in a way that
-/// another predicate can be checked against. `$ne` and `$regex` do not, and
-/// are refused -- both measured on 8.3.7, along with `$in`, which is
-/// *allowed* and which this server would otherwise have grouped with them.
+/// mongod restricts it, and the restriction makes a future implication test
+/// possible: every operator here narrows a set in a way another predicate can
+/// be checked against. `$ne` and `$regex` do not, and are refused. Both were
+/// measured on 8.3.7, along with `$in`, which is allowed (this server would
+/// otherwise have grouped it with them).
 fn check_partial_filter(filter: []const bson.Pair) !void {
     for (filter) |p| {
         if (std.mem.eql(u8, p.key, "$and") or std.mem.eql(u8, p.key, "$or")) {
@@ -2380,9 +2359,9 @@ fn check_partial_filter(filter: []const bson.Pair) !void {
             continue;
         }
         if (p.key.len > 0 and p.key[0] == '$') return error.PartialFilterUnsupported;
-        // A plain value is an equality, which is always allowed -- except a
-        // regex, which a driver sends as a BSON value rather than as
-        // `{$regex: ...}` and which mongod refuses either way.
+        // A plain value is an equality, which is always allowed, except a
+        // regex: a driver sends it as a BSON value instead of as
+        // `{$regex: ...}`, and mongod refuses it either way.
         const ops = switch (p.value) {
             .doc => |d| d,
             .regex => return error.PartialFilterUnsupported,
@@ -2408,9 +2387,9 @@ pub const max_expire_after_seconds: i64 = 2147483647;
 /// The seconds in an `expireAfterSeconds` option: integral and within
 /// [0, max_expire_after_seconds]. 0 is legal (expire at the stored instant);
 /// a negative, fractional, out-of-range or non-numeric value is not. A
-/// double is accepted because that is what a JavaScript driver sends for a
-/// plain number — and the range check runs before the conversion, so
-/// @intFromFloat is always defined.
+/// double is accepted because a JavaScript driver sends one for a plain
+/// number. The range check runs before the conversion, so @intFromFloat is
+/// always defined.
 fn expire_after_seconds(v: bson.Value) error{InvalidExpireAfterSeconds}!i64 {
     const secs: i64 = switch (v) {
         .int32 => |n| n,
@@ -2431,23 +2410,21 @@ pub const KeyPatternError = error{
     UnknownIndexPlugin,
     /// `{a: 0}`, and `-0.0` with it: a direction with no sign.
     ZeroKeyDirection,
-    /// `{a: NaN}`. Its own sentence on mongod, and its own error here for the
-    /// same reason -- it is the one number that is neither positive nor
-    /// negative nor zero.
+    /// `{a: NaN}`. mongod has its own message for it, and so this has its
+    /// own error: NaN is neither positive nor negative nor zero.
     NaNKeyDirection,
     /// `{a: true}`, `{a: null}`, `{a: {}}`, `{a: []}`: only numbers and
-    /// strings may be key-pattern values at all.
+    /// strings may be key-pattern values.
     KeyTypeNotAllowed,
 };
 
 /// What one key-pattern value asks for: which way the component is ordered,
 /// and the number the client wrote for it.
 ///
-/// **Any non-zero, non-NaN number is a direction.** `{a: 2}` and `{a: -0.5}`
-/// are accepted by mongod, `{a: 1e300}` and `{a: -Infinity}` with them; only
-/// the sign is read. This file took ±1 and refused the rest, which is a legal
-/// index spec refused -- and it is the one place a number's *magnitude* is not
-/// a rounding question, because `listIndexes` hands it back.
+/// Any non-zero, non-NaN number is a direction. mongod accepts `{a: 2}`,
+/// `{a: -0.5}`, `{a: 1e300}` and `{a: -Infinity}`; only the sign is read. This
+/// file used to accept only ±1 and refuse the rest, which refused legal index
+/// specs. The magnitude matters because `listIndexes` returns it.
 pub fn key_component(v: bson.Value) KeyPatternError!IndexKey {
     const direction: f64 = switch (v) {
         .int32 => |n| @floatFromInt(n),
@@ -2472,20 +2449,20 @@ pub fn key_component(v: bson.Value) KeyPatternError!IndexKey {
 /// shared with dropIndexes' key-pattern matching.
 ///
 /// A string names an index type, so an unrecognised one is `UnknownIndexPlugin`
-/// (67) rather than a malformed spec -- measured, and the distinction matters
-/// to a client that is probing for a capability.
+/// (67), not a malformed spec. Measured; the distinction matters to a client
+/// probing for a capability.
 pub fn key_kind(v: bson.Value) KeyPatternError!KeyKind {
     return (try key_component(v)).kind;
 }
 
 /// A stored direction, as a value a reply can carry. Integral and inside int32
-/// goes back as an int32, which is what the overwhelming majority of specs are
-/// (`1` and `-1`); anything else is a double.
+/// goes back as an int32, which covers almost all specs (`1` and `-1`);
+/// anything else is a double.
 ///
-/// mongod keeps the client's *BSON type* rather than its value, so a `long` 3
-/// comes back a long there and an int here. Measured, and recorded rather than
-/// chased: carrying the type would mean the catalog storing a type tag per
-/// component for a case no driver produces.
+/// mongod keeps the client's BSON type, so a `long` 3 comes back a long there
+/// and an int here. Measured and accepted as a difference: carrying the type
+/// would need a type tag per component in the catalog, for a case no driver
+/// produces.
 fn direction_value(direction: f64) bson.Value {
     if (direction == @trunc(direction) and
         direction >= std.math.minInt(i32) and direction <= std.math.maxInt(i32))
@@ -2518,11 +2495,10 @@ fn default_name(gpa: std.mem.Allocator, key_pairs: []const bson.Pair) ![]u8 {
         const k = try key_component(p.value);
         switch (k.kind) {
             .hashed => try out.appendSlice(gpa, "hashed"),
-            // Rendered the way the number was written, so `{a: 2}` names
-            // itself `a_2`. Every official driver sends a name of its own --
-            // mongod *requires* one in a raw `createIndexes` -- so this is the
-            // fallback for a client that does not, and it agrees with what the
-            // drivers generate.
+            // Rendered the way the number was written, so `{a: 2}` is named
+            // `a_2`. Every official driver sends its own name (mongod requires
+            // one in a raw `createIndexes`), so this is the fallback for a
+            // client that does not, and it matches what the drivers generate.
             else => try render_direction(gpa, &out, k.direction),
         }
     }
@@ -2537,16 +2513,16 @@ fn default_name(gpa: std.mem.Allocator, key_pairs: []const bson.Pair) ![]u8 {
 /// order batches are sorted into before packing.
 ///
 /// bson.encode_key guarantees this reproduces component-wise bson.compare
-/// exactly, so ordering is a memcmp. Key direction is deliberately not
-/// applied here: uniqueness and candidate generation are direction
-/// independent, and sorting handles direction itself.
+/// exactly, so ordering is a memcmp. Key direction is not applied here:
+/// uniqueness and candidate generation are direction independent, and sorting
+/// handles direction itself.
 /// Entry ordering. No tie-break beyond the key: entries no longer carry a
-/// document, and within one document's batch equal keys are deduped anyway.
+/// document, and within one document's batch equal keys are deduped.
 /// A stream of candidate slab offsets, however they were produced: a plan's
-/// materialized lookups, or the index read end to end. The point is that the
-/// consumer is one loop, so the governing invariant of this file -- an index
-/// only generates candidates, the full filter is re-applied to every one --
-/// lives in exactly one place regardless of which shape produced them.
+/// materialized lookups, or the index read end to end. The consumer is one
+/// loop, so this file's governing invariant (an index only generates
+/// candidates, the full filter is re-applied to every one) lives in one place
+/// regardless of which shape produced them.
 ///
 /// A `.scan`/`.scan_rev` holds an iterator positioned in the tree, so it must
 /// be drained (or dropped) before this collection is written to. The offsets it
@@ -2667,7 +2643,7 @@ const CompInfo = struct {
 /// Extract the usable constraint from one clause value: a bare non-regex
 /// equality, or an operator doc whose operators are all in
 /// {$eq, $in, $gt, $gte, $lt, $lte}. Anything else leaves the info
-/// untouched (unusable — the full filter is re-applied anyway).
+/// untouched (unusable; the full filter is re-applied).
 fn analyze_clause(value: bson.Value, info: *CompInfo) void {
     if (value == .doc) {
         const pairs = value.doc;
@@ -2735,22 +2711,21 @@ pub const Plan = struct {
 
     /// Whether this plan reads the whole index with no narrowing, which is
     /// the case a streaming leaf walk can answer without materializing
-    /// anything. At the M0 scale that matters: a `countDocuments({})` over
+    /// anything. At the M0 scale this matters: a `countDocuments({})` over
     /// 20 million documents would otherwise build a 160 MB list of offsets
     /// before the caller sees the first one.
     ///
     /// Multikey indexes are excluded. One document contributes several entries
-    /// there, so a full walk yields it more than once -- `search` dedupes, a
+    /// there, so a full walk yields it more than once; `search` dedupes, a
     /// stream cannot.
     ///
     /// That check is currently redundant: `index_provides_sort` refuses
     /// multikey, and a run-0 plan with no range is only formed when it supplies
-    /// the sort, so no multikey plan reaches here today. Kept deliberately --
-    /// the two guards protect different things, and if the planner ever learns
-    /// to order a multikey index, streaming must not silently start returning
-    /// duplicates. Verified by removing both: the commands.zig test
-    /// "a sorted full scan over a multikey index returns each document once"
-    /// goes red only then, which is the honest statement of what pins this.
+    /// the sort, so no multikey plan reaches here today. It is kept because the
+    /// two guards protect different things: if the planner learns to order a
+    /// multikey index, streaming must not start returning duplicates. Verified
+    /// by removing both: the commands.zig test "a sorted full scan over a
+    /// multikey index returns each document once" goes red only then.
     pub fn full_scan(self: *const Plan) bool {
         if (self.index.multikey) return false;
         if (self.lo != null or self.hi != null) return false;
@@ -2785,13 +2760,13 @@ pub const Plan = struct {
         deadline: ?Deadline,
     ) !void {
         for (self.lookup_keys.items) |key| {
-            // **Checked here and not only in the caller's scan loop**, because
-            // this runs to completion *before* that loop starts: a `$in` with
+            // Checked here and not only in the caller's scan loop, because
+            // this runs to completion before that loop starts: a `$in` with
             // ten thousand keys does ten thousand descents, and a wide range
-            // materializes the whole collection, all of it invisible to a check
-            // placed after `search` returns. Per key rather than per entry --
-            // one key's work is bounded by the tree depth plus its range, and
-            // a clock read per entry would be on the hottest path there is.
+            // materializes the whole collection, all invisible to a check
+            // placed after `search` returns. Per key, not per entry: one key's
+            // work is bounded by the tree depth plus its range, and a clock
+            // read per entry would be on the hottest path.
             if (deadline) |d| try d.check();
             if (self.lo == null and self.hi == null) {
                 try self.index.lookup_eq(gpa, key, out);
@@ -2800,10 +2775,10 @@ pub const Plan = struct {
             }
         }
         // Entries come out of the leaves in key order, so a forward scan is
-        // already sorted; a backward one just reads it the other way. This
-        // must happen before the dedupe pass below, which sorts by offset
-        // and would destroy the order — the conditions that set provides_sort
-        // are exactly the ones under which that pass is skipped.
+        // already sorted; a backward one reads it the other way. This must
+        // happen before the dedupe pass below, which sorts by offset and
+        // would destroy the order. The conditions that set provides_sort are
+        // exactly the ones under which that pass is skipped.
         if (self.provides_sort and self.backward) std.mem.reverse(u64, out.items);
 
         const may_repeat = self.index.multikey or self.lookup_keys.items.len > 1;
@@ -2822,10 +2797,10 @@ pub const Plan = struct {
 };
 
 /// A `maxTimeMS` deadline, in the narrowest shape that lets this module honour
-/// one without learning about `commands.zig`.
+/// one without depending on `commands.zig`.
 ///
-/// The module is deliberately pure -- `std`, `bson`, `assert` -- so it takes the
-/// clock and the instant rather than a Context. `commands.Context` builds one.
+/// The module depends only on `std`, `bson` and `assert`, so it takes the clock
+/// and the instant instead of a Context. `commands.Context` builds one.
 pub const Deadline = struct {
     io: std.Io,
     at_ms: i64,
@@ -2842,25 +2817,25 @@ pub const Deadline = struct {
 // ---------------------------------------------------------------------------
 
 /// Whether every document this query matches is one the partial filter also
-/// matches — the test that decides when a partial index may answer a read.
+/// matches. This decides when a partial index may answer a read.
 ///
 /// A partial index holds a subset of the collection, so reading from it is
 /// only correct when the query cannot match a document the filter left out.
-/// Too few documents is the one failure worse than having no index at all, so
-/// every answer here is one-sided: a `false` costs a scan, a `true` has to be
-/// right. Everything below is written to be wrong in that direction.
+/// Returning too few documents is worse than having no index, so every answer
+/// here is one-sided: a `false` costs a scan, a `true` must be right. Every
+/// uncertain case below answers `false`.
 ///
-/// Soundness is judged against *this server's* matcher, not mongod's. Both
-/// halves of the question are decided by the same code: `query.matches_bytes`
-/// is what `build_entries` consults to decide the index's contents, and what
-/// every candidate this plan yields is re-filtered through. Where this
-/// server's comparison differs from mongod's — PLAN §6 records that the
-/// comparison operators are not type-bracketed — both halves are wrong
-/// together, which is a matching bug and not a lost document.
+/// Soundness is judged against this server's matcher, not mongod's. Both
+/// halves of the question use the same code: `build_entries` consults
+/// `query.matches_bytes` to decide the index's contents, and every candidate
+/// this plan yields is re-filtered through it. Where this server's comparison
+/// differs from mongod's (PLAN §6 records that the comparison operators are
+/// not type-bracketed), both halves are wrong together: a matching bug, not a
+/// lost document.
 ///
 /// Only the operators `check_partial_filter` admits can appear on the filter
-/// side, and every one of them is *existential*: "some value at this path
-/// satisfies it". That is what the two routes below rest on.
+/// side, and each is existential: "some value at this path satisfies it". The
+/// two routes below rely on that.
 fn query_implies_filter(
     gpa: std.mem.Allocator,
     filter: []const bson.Pair,
@@ -2872,7 +2847,7 @@ fn query_implies_filter(
     return true;
 }
 
-// Explicit rather than inferred: this and `query_implies_filter` call each
+// Explicit, not inferred: this and `query_implies_filter` call each
 // other, which an inferred error set cannot resolve.
 fn conjunct_implied(
     gpa: std.mem.Allocator,
@@ -2895,10 +2870,10 @@ fn conjunct_implied(
             return true;
         }
         if (std.mem.eql(u8, f.key, "$or")) {
-            // One implied branch is enough. Implying none is not proof that
-            // the disjunction fails -- a query can imply `{$or: [A, B]}`
-            // without implying either -- so this is sufficient and not
-            // necessary, which is the side to be wrong on.
+            // One implied branch is enough. Implying none does not prove the
+            // disjunction fails (a query can imply `{$or: [A, B]}` without
+            // implying either), so this test is sufficient, not necessary,
+            // which errs on the safe side.
             for (branches) |b| {
                 const sub = switch (b) {
                     .doc => |d| d,
@@ -2912,9 +2887,9 @@ fn conjunct_implied(
     }
 
     // The query's constraint on this path, accumulated exactly the way
-    // `evaluate_index` accumulates it. Whatever survives is a *necessary*
+    // `evaluate_index` accumulates it. Whatever survives is a necessary
     // condition of matching the query: an operator this does not understand
-    // clears the info rather than weakening it.
+    // clears the info instead of weakening it.
     var qi = CompInfo{};
     for (clauses) |cl| {
         if (std.mem.eql(u8, cl.path, f.key)) analyze_clause(cl.value, &qi);
@@ -2948,22 +2923,22 @@ fn pinned_values_imply(
 /// there.
 ///
 /// Answered by running the real matcher against a stand-in document holding
-/// exactly `v` at `path`, rather than by reimplementing eight operators
-/// against a comparison that would then have two definitions. It is sound
-/// because the filter's operators are existential, so a document with *more*
-/// values at the path satisfies them at least as easily -- and every document
-/// the query matches has `v` among its values there.
+/// exactly `v` at `path`, instead of reimplementing eight operators against a
+/// second definition of the comparison. It is sound because the filter's
+/// operators are existential, so a document with more values at the path
+/// satisfies them at least as easily, and every document the query matches
+/// has `v` among its values there.
 ///
-/// Two shapes break that argument and are refused rather than approximated:
+/// Two shapes break that argument and are refused, not approximated:
 ///
-///   - **`v` is an array.** `{a: [1, 2]}` matches `{a: [[1, 2], 3]}`, whose
-///     values at `a` are the outer array, `[1, 2]` and `3` -- only one level
+///   - `v` is an array. `{a: [1, 2]}` matches `{a: [[1, 2], 3]}`, whose
+///     values at `a` are the outer array, `[1, 2]` and `3`. Only one level
 ///     is expanded, so 1 and 2 are not among them and the real document's
 ///     value set is not a superset of the stand-in's.
-///   - **`v` is null.** `{a: null}` also matches a document with no `a` at
-///     all, which has *no* values at the path rather than more of them. The
-///     stand-in alone would report `{a: {$exists: true}}` as implied, so an
-///     empty document is tested too and both have to agree.
+///   - `v` is null. `{a: null}` also matches a document with no `a`, which
+///     has no values at the path, not more of them. The stand-in alone would
+///     report `{a: {$exists: true}}` as implied, so an empty document is
+///     tested too and both must agree.
 fn value_implies(
     gpa: std.mem.Allocator,
     path: []const u8,
@@ -3021,10 +2996,10 @@ fn nest_value(
 }
 
 /// Route two: the query's bounds on a path are at least as tight as the
-/// filter's. The only route that needs neither side to name a document --
+/// filter's. The only route that needs neither side to name a document:
 /// `{a: {$gt: 5}}` implies `{a: {$gt: 0}}` with no value in common.
 ///
-/// Restricted to the operators whose implication *is* an order comparison.
+/// Restricted to the operators whose implication is an order comparison.
 /// Anything else in the filter predicate leaves this to route one.
 fn bounds_imply(fv: bson.Value, qi: CompInfo) bool {
     const ops = switch (fv) {
@@ -3052,8 +3027,8 @@ fn bounds_imply(fv: bson.Value, qi: CompInfo) bool {
             hi = op.value;
             hi_incl = true;
         } else if (std.mem.eql(u8, op.key, "$exists")) {
-            // `$exists: false` is anti-monotone -- more values at a path make
-            // it *less* true -- so none of the reasoning here applies to it.
+            // `$exists: false` is anti-monotone (more values at a path make
+            // it less true), so none of the reasoning here applies to it.
             if (op.value != .bool or !op.value.bool) return false;
             wants_exists = true;
         } else {
@@ -3098,13 +3073,13 @@ fn bound_implies(
 /// Pick the index (if any) that can generate a superset of the matching
 /// documents: the one covering the longest leading run of equality/$in
 /// predicates, optionally with a range on the next key. Returns null when
-/// nothing usable remains — the caller scans.
+/// nothing usable remains; the caller then scans.
 ///
 /// `id_ix` is the collection's implicit `_id_` index (kept separate from
 /// the secondary `indexes` list so the listing/drop commands stay
 /// unchanged). Every document has an `_id` and the index is not sparse, so
-/// a full scan of it cannot miss a document — which is what the sort
-/// planner's full-scan plan relies on. The encoded keys are canonical, so
+/// a full scan of it cannot miss a document. The sort planner's full-scan
+/// plan relies on that. The encoded keys are canonical, so
 /// `_id` equality on compare-equal values (int32 1, int64 1, double 1.0)
 /// finds the same entries.
 pub fn plan(
@@ -3126,7 +3101,7 @@ pub fn plan(
         }
     }
     for (indexes) |ix| {
-        // A partial index holds a *subset* of the collection, so it may only
+        // A partial index holds a subset of the collection, so it may only
         // answer a query that cannot match a document its filter left out.
         if (ix.partial) |f| {
             if (!try query_implies_filter(gpa, f.pairs, clauses.items)) continue;
@@ -3158,7 +3133,7 @@ fn plan_better(a: *const Plan, b: *const Plan) bool {
 
 /// Whether a bound of this value can select a document that has no field at
 /// all. Null is the obvious one; the two ends of the type order are the other,
-/// because they compare against every type rather than sitting in one.
+/// because they compare against every type instead of sitting in one.
 fn reaches_missing(v: bson.Value) bool {
     return v == .null or v == .min_key or v == .max_key;
 }
@@ -3170,22 +3145,21 @@ fn reaches_missing(v: bson.Value) bool {
 /// equality-pinned prefix: those components are fixed to one value each, so
 /// they do not affect the order of what remains.
 ///
-/// **A key component's declared direction says nothing about the leaves.**
-/// `encode_key` never applies it -- the header above `entry_less` says so
-/// outright, "sorting handles direction itself" -- so every tree in this file
-/// is ascending in every component, and `{a: 1, b: -1}` is laid out exactly as
-/// `{a: 1, b: 1}`. This function used to compare each sort key against the
-/// component's direction, which is mongod's rule for mongod's layout and a
-/// wrong answer here: a `{a: -1}` index answered `sort({a: 1})` by reading the
-/// (ascending) leaves backwards and handing back a *descending* result, and a
-/// `{a: 1, b: -1}` index answered `sort({a: 1, b: -1})` forwards, which orders
-/// `b` the wrong way round. Silently, in both cases -- a wrong order is a
-/// wrong answer no error accompanies.
+/// A key component's declared direction does not affect the leaves.
+/// `encode_key` never applies it (see the comment above `entry_less`: "sorting
+/// handles direction itself"), so every tree in this file is ascending in every
+/// component, and `{a: 1, b: -1}` is laid out exactly as `{a: 1, b: 1}`. This
+/// function used to compare each sort key against the component's direction.
+/// That is mongod's rule for mongod's layout and wrong here: a `{a: -1}` index
+/// answered `sort({a: 1})` by reading the ascending leaves backwards and
+/// returned a descending result, and a `{a: 1, b: -1}` index answered
+/// `sort({a: 1, b: -1})` forwards, which orders `b` the wrong way. Both were
+/// silent wrong answers.
 ///
-/// So the rule is the layout's: one direction for the whole scan. All keys
-/// ascending reads forwards, all descending reads backwards, and a mixed sort
-/// is not something a single scan of these leaves can produce -- it sorts in
-/// memory instead, which is correct and merely slower.
+/// So the rule follows the layout: one direction for the whole scan. All keys
+/// ascending reads forwards, all descending reads backwards. A single scan of
+/// these leaves cannot produce a mixed sort, so a mixed sort is done in
+/// memory, which is correct and only slower.
 ///
 /// A multikey index is excluded: it emits a document once per indexed
 /// value, so its order is not an order on documents.
@@ -3193,10 +3167,9 @@ fn index_provides_sort(ix: *const Index, run: usize, sort: []const query.SortKey
     if (sort.len == 0 or ix.multikey) return null;
     if (run + sort.len > ix.keys.len) return null;
 
-    // A hashed component orders by hash, so reading the leaves in order is
-    // not reading the values in order. Never providing a sort from one is
-    // exactly why `find({}, {sort: {a: 1}})` over a hashed index still comes
-    // back correct.
+    // A hashed component orders by hash, so reading the leaves in order does
+    // not read the values in order. Never providing a sort from one keeps
+    // `find({}, {sort: {a: 1}})` over a hashed index correct.
     for (0..sort.len) |i| {
         if (ix.keys[run + i].kind == .hashed) return null;
     }
@@ -3232,9 +3205,9 @@ fn evaluate_index(
     var hi: ?bson.Value = null;
     var hi_incl = false;
     // A hashed component is ordered by its hash, so a range over it selects
-    // an arbitrary set of values -- correct answers are not a contiguous band
-    // of leaves. Equality survives the hash and nothing else does, which is
-    // the whole of what a hashed index can be read for.
+    // an arbitrary set of values: correct answers are not a contiguous band
+    // of leaves. Only equality survives the hash, so a hashed index is read
+    // for equality only.
     if (run < n and ix.keys[run].kind != .hashed) {
         lo = infos[run].lo;
         lo_incl = infos[run].lo_incl;
@@ -3243,23 +3216,23 @@ fn evaluate_index(
     }
     const sort_dir = index_provides_sort(ix, run, sort);
     // With no filter to narrow anything down, a full index scan is only
-    // worth it when it is what produces the ordering — otherwise scanning
-    // the docs map directly is strictly cheaper.
+    // worth it when it produces the ordering; otherwise scanning the docs
+    // map directly is cheaper.
     if (run == 0 and lo == null and hi == null and sort_dir == null) return null;
 
     // A two-sided range on a multikey index can under-approximate: a doc
     // like {a: [1, 2]} satisfies {a: {$gt: 5, $lt: 25}} with the array for
     // the lower bound (rank 5 > 5) and an element for the upper (1 < 25),
-    // so no single entry lies inside (5, 25) — the range scan would miss
+    // so no single entry lies inside (5, 25), and the range scan would miss
     // it. One-sided ranges are safe: whichever candidate satisfies the
     // bound is itself an entry inside it. Equality/$in are unaffected.
     if (ix.multikey and lo != null and hi != null) return null;
 
     // A sparse index skips documents missing a field; {a: null} would
-    // otherwise miss them. Never use a sparse index for a null component --
+    // otherwise miss them. Never use a sparse index for a null component,
     // nor for a `minKey`/`maxKey` bound, which is the other way a predicate
     // reaches a missing field: `{a: {$gte: MinKey()}}` matches a document with
-    // no `a` at all, and a sparse index does not hold one to find.
+    // no `a`, and a sparse index does not hold it.
     if (ix.sparse) {
         for (0..run) |i| {
             if (infos[i].eq) |v| {
@@ -3338,18 +3311,18 @@ fn bytes_of(gpa: std.mem.Allocator, pairs: []const bson.Pair) ![]u8 {
 }
 
 /// A fabricated tree document for functions that still parse specs from
-/// pairs (parse_spec). Never deinit'd — mirrors the old doc_of.
+/// pairs (parse_spec). Never deinit'd; mirrors the old doc_of.
 fn doc_of(pairs: []const bson.Pair) bson.Document {
     return .{ .arena = undefined, .pairs = pairs };
 }
 
 /// One data file shared by every test in this file, created on first use.
 ///
-/// Shared rather than per-test because a pager needs an `io` and a temp path,
-/// and threading both through twenty tests would bury what each is about. The
-/// tests are independent regardless: each Index owns its own pages, and nothing
-/// here frees any, so they cannot interfere. Allocated from the page allocator
-/// so it is not reported as a leak by whichever test happens to create it.
+/// Shared instead of per-test because a pager needs an `io` and a temp path,
+/// and threading both through twenty tests would obscure each test. The tests
+/// stay independent: each Index owns its own pages, and nothing here frees
+/// any. Allocated from the page allocator so it is not reported as a leak by
+/// whichever test creates it.
 var test_pager_state: ?struct {
     threaded: *std.Io.Threaded,
     pager: *pgr.Pager,
@@ -3382,9 +3355,9 @@ fn simple_index(
 test "a bulk build with many duplicate keys stays reachable for every key" {
     // The shape the crash fuzzer failed on: ~4000 entries over 10 distinct key
     // values, so each value spans several leaves and the interior separators
-    // repeat. `find({k:v})` came back empty for a few values and exactly right
-    // for the rest, with `count()` still reporting every entry -- entries that
-    // exist and cannot be reached.
+    // repeat. `find({k:v})` came back empty for a few values and exact for
+    // the rest, with `count()` still reporting every entry: the entries existed
+    // but could not be reached.
     const gpa = testing.allocator;
     var ix = try simple_index(gpa, test_pager(), &.{"k"}, false, false);
     defer ix.deinit(gpa);
@@ -3425,7 +3398,7 @@ test "a bulk build with many duplicate keys stays reachable for every key" {
 
 /// Look up the documents under `key` and compare with the expected offsets.
 /// A leaf record's payload is a slab offset now, so tests identify documents by
-/// small distinct numbers rather than by byte-string ids.
+/// small distinct numbers instead of byte-string ids.
 fn expect_offs(
     gpa: std.mem.Allocator,
     ix: *const Index,
@@ -3479,7 +3452,7 @@ test "entries sort across numeric types and string/null/objectid" {
     try expect_offs(gpa, &ix, &.{.{ .string = "b" }}, &.{3});
     try expect_offs(gpa, &ix, &.{.{ .object_id = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } }}, &.{5});
 
-    // Full order: null, 5, 5, "b", oid — iteration respects it (equal
+    // Full order: null, 5, 5, "b", oid; iteration respects it (equal
     // keys tie-break by id, as the leaf position rule does).
     var refs: std.ArrayListUnmanaged(EntryRef) = .empty;
     defer refs.deinit(gpa);
@@ -3520,7 +3493,7 @@ test "multikey expansion indexes the array and its elements" {
     // Element query.
     try expect_offs(gpa, &ix, &.{.{ .string = "a" }}, &.{1});
     try expect_offs(gpa, &ix, &.{.{ .string = "b" }}, &.{1});
-    // Whole-array equality — the reason arrays are indexed twice.
+    // Whole-array equality: the reason arrays are indexed twice.
     try expect_offs(gpa, &ix, &.{.{ .array = &.{ .{ .string = "a" }, .{ .string = "b" } } }}, &.{1});
     try expect_offs(gpa, &ix, &.{.{ .array = &.{ .{ .string = "b" }, .{ .string = "a" } } }}, &.{});
 }
@@ -3583,14 +3556,13 @@ test "unique conflict across documents, replace of own entries allowed" {
 }
 
 test "iter_reverse yields every entry in exact reverse order" {
-    // Node.prev has always been maintained and nothing walked it, so a
-    // descending scan materialized the whole index and reversed the list. The
-    // interesting cases are structural, not arithmetic: enough entries to build
-    // several leaves and an interior level, so descend_last has to follow the
-    // last separator's child rather than first_child, and a run of removals
-    // afterwards because removal never rebalances -- it can leave an internal
-    // node with no separators at all, which is the branch descend_last would
-    // otherwise get wrong.
+    // Node.prev was maintained but nothing walked it, so a descending scan
+    // materialized the whole index and reversed the list. The cases tested are
+    // structural: enough entries to build several leaves and an interior
+    // level, so descend_last has to follow the last separator's child instead
+    // of first_child; then a run of removals, because removal never
+    // rebalances and can leave an internal node with no separators, the
+    // branch descend_last could get wrong.
     //
     // Mutation checks: start iter_reverse at `first_leaf` and the order is
     // wrong from the first entry; make descend_last follow `first_child`
@@ -3646,13 +3618,13 @@ test "iter_reverse yields every entry in exact reverse order" {
 
 test "Candidates streams the same offsets a materialized plan would" {
     // The streaming path and the materializing path must be interchangeable,
-    // because scan_sorted picks between them on a property of the plan. Compare
-    // them directly rather than trusting that.
+    // because scan_sorted picks between them on a property of the plan. This
+    // compares them directly.
     //
-    // The multikey hazard full_scan() guards against lives in commands.zig's
+    // The multikey hazard full_scan() guards against is tested in commands.zig's
     // "a sorted full scan over a multikey index returns each document once",
-    // not here -- this index is not multikey. See Plan.full_scan for why that
-    // test only reddens when *both* multikey guards are removed.
+    // not here; this index is not multikey. See Plan.full_scan for why that
+    // test only fails when both multikey guards are removed.
     const gpa = testing.allocator;
     var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
@@ -3684,11 +3656,11 @@ test "Candidates streams the same offsets a materialized plan would" {
 }
 
 test "lookup_exact matches whole keys only" {
-    // The point of exact byte equality rather than cmp_prefix: this answers
-    // "is this document present", which is what the engine will ask once the
-    // docs hashmap is gone, and a prefix match would answer yes for a longer
-    // key that merely starts the same way. Compound keys make that concrete --
-    // the encoding of {a: 1} is a prefix of the encoding of {a: 1, b: 2}.
+    // Exact byte equality instead of cmp_prefix: this answers "is this
+    // document present", which the engine will ask once the docs hashmap is
+    // gone, and a prefix match would answer yes for a longer key that starts
+    // the same way. With compound keys, the encoding of {a: 1} is a prefix of
+    // the encoding of {a: 1, b: 2}.
     const gpa = testing.allocator;
     var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
@@ -3816,9 +3788,8 @@ test "remove_doc leaves the index identical to a full scan removal" {
     // remove_doc finds entries by regenerating them from the document
     // instead of scanning for the id. If regeneration ever disagreed with
     // what was inserted, entries would be left behind and the index would
-    // silently return stale ids -- so check it against the scan directly,
-    // over documents that exercise multikey arrays, missing fields and
-    // duplicate values.
+    // silently return stale ids. So check it against the scan directly, over
+    // documents with multikey arrays, missing fields and duplicate values.
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xDEADBEEF);
     const rand = prng.random();
@@ -3872,7 +3843,7 @@ test "remove_doc leaves the index identical to a full scan removal" {
         _ = try by_scan.finish_bulk(gpa, false);
         try testing.expectEqual(by_scan.count(), by_doc.count());
 
-        // Remove in a shuffled order, so removals interleave rather than
+        // Remove in a shuffled order, so removals interleave instead of
         // peeling the leaves from one end.
         var order: [n]usize = undefined;
         for (0..n) |i| order[i] = i;
@@ -3963,14 +3934,14 @@ test "incremental inserts and removals stay identical to a brute-force model" {
 }
 
 test "splitting inside a run of equal separators keeps every key reachable" {
-    // The crash fuzzer's exact shape, and the reason the two differentials above
-    // miss it: bulk-pack first, *then* keep inserting.
+    // The crash fuzzer's exact shape, which the two differentials above miss:
+    // bulk-pack first, then keep inserting.
     //
     // A packed tree has full leaves, so the next inserts split leaves in the
-    // middle of a run of equal separators -- and a new right sibling placed by
-    // key rather than by position lands at the end of that run, so the parent's
+    // middle of a run of equal separators. A new right sibling placed by key
+    // instead of by position lands at the end of that run, so the parent's
     // child order stops matching the leaf chain. A purely incremental build
-    // leaves leaves half full and rarely produces the geometry.
+    // leaves leaves half full and rarely produces this shape.
     const gpa = testing.allocator;
     var ix = try simple_index(gpa, test_pager(), &.{"k"}, false, false);
     defer ix.deinit(gpa);
@@ -3989,11 +3960,11 @@ test "splitting inside a run of equal separators keeps every key reachable" {
     _ = try ix.finish_bulk(gpa, false);
     ix.pager.release_reservation(&ix.hold);
 
-    // Phase 2: grow it in random key order, which is what puts a split on the
-    // leaf *before* an equal-key run -- the case where the new right sibling's
-    // promoted key equals the run's key while its chain position is at the run's
-    // start. Round-robin never produces it: every insert routes to the last
-    // child of its run, and a split there belongs at the end of the run anyway.
+    // Phase 2: grow it in random key order. That puts a split on the leaf
+    // before an equal-key run, where the new right sibling's promoted key
+    // equals the run's key while its chain position is at the run's start.
+    // Round-robin never produces it: every insert routes to the last child of
+    // its run, and a split there belongs at the end of the run anyway.
     var prng = std.Random.DefaultPrng.init(0xbad_5eed);
     const rand = prng.random();
     for (0..grown_docs) |j| {
@@ -4042,11 +4013,11 @@ test "an incrementally built index with few distinct keys stays reachable" {
     // key with only ten distinct values over thousands of documents, so each
     // value spans dozens of leaves and most interior separators are duplicates.
     // The compound-key differential above uses ~961 combinations over 600
-    // inserts, which is almost no duplication at all.
+    // inserts, which is almost no duplication.
     //
-    // Symptom being hunted: `lookup_eq` returning nothing for a few values while
-    // every other value is exactly right, and `count()` still reporting every
-    // entry -- entries that exist and cannot be reached by descent.
+    // Symptom checked for: `lookup_eq` returning nothing for a few values while
+    // every other value is exact, and `count()` still reporting every entry:
+    // entries that exist but cannot be reached by descent.
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xd0_0d_1e);
     const rand = prng.random();
@@ -4060,17 +4031,17 @@ test "an incrementally built index with few distinct keys stays reachable" {
     var live: std.ArrayListUnmanaged(bool) = .empty;
     defer live.deinit(gpa);
 
-    // Interleave inserts and removals, which is what a real workload does and
-    // what leaves half-empty leaves and one-child internal nodes behind.
+    // Interleave inserts and removals, as a real workload does; this leaves
+    // half-empty leaves and one-child internal nodes behind.
     for (0..n) |i| {
         const k = rand.intRangeAtMost(i32, 0, n_keys - 1);
         const off: u64 = @intCast(i + 1);
         const d = try bytes_of(gpa, &.{.{ .key = "k", .value = .{ .int32 = k } }});
         defer gpa.free(d);
         _ = try ix.add_doc(gpa, d, off, false);
-        // A bare index test has no engine to do this at a write boundary, and
-        // without it the promise accumulates and grows the shared test file
-        // without bound.
+        // A bare index test has no engine to do this at a write boundary.
+        // Without it the reservation accumulates and grows the shared test
+        // file without bound.
         ix.pager.release_reservation(&ix.hold);
         try keys.append(gpa, k);
         try live.append(gpa, true);
@@ -4087,7 +4058,7 @@ test "an incrementally built index with few distinct keys stays reachable" {
         }
 
         // Every value must be reachable by descent, and the counts must match a
-        // brute-force pass over the model. Checked periodically rather than every
+        // brute-force pass over the model. Checked periodically, not every
         // step: this is 10 descents over a tree of thousands of entries.
         if (i % 250 != 0 and i != n - 1) continue;
         var k_check: i32 = 0;
@@ -4158,8 +4129,8 @@ test "lookup_range matches a brute-force filter over random data" {
     // lookup_range seeks both ends of the range inside the tree instead of
     // scanning the whole equality band. Bounds like that are easy to get
     // subtly wrong at the inclusive/exclusive edges and where the band
-    // ends, so check the whole result set against the definition rather
-    // than spot-checking.
+    // ends, so check the whole result set against the definition instead
+    // of spot-checking.
     var prng = std.Random.DefaultPrng.init(0x5eed_1234);
     const rand = prng.random();
 
@@ -4169,8 +4140,8 @@ test "lookup_range matches a brute-force filter over random data" {
     var ix = try simple_index(gpa, test_pager(), &.{ "a", "b" }, false, false);
     defer ix.deinit(gpa);
 
-    // Deliberately few distinct values so equal keys, and therefore the
-    // boundaries between them, come up constantly.
+    // Few distinct values, so equal keys, and the boundaries between them,
+    // come up constantly.
     const n = 400;
     var facts: [n]struct { a: i32, b: i32 } = undefined;
     for (0..n) |i| {
@@ -4271,7 +4242,7 @@ test "TTL spec round-trips through write_spec and compares in spec_equal" {
     try testing.expect(!Index.spec_equal(&ix, &ix3));
 
     // The largest legal expiry, arriving as an int64, still round-trips as
-    // an int32 — the only type this ever emits.
+    // an int32, the only type this emits.
     const big = doc_of(&.{
         .{ .key = "key", .value = .{ .doc = &.{.{ .key = "expireAt", .value = .{ .int32 = 1 } }} } },
         .{ .key = "expireAfterSeconds", .value = .{ .int64 = max_expire_after_seconds } },
@@ -4312,8 +4283,8 @@ test "a hashed spec names the plugin and refuses what it cannot honour" {
     try testing.expectEqualStrings("a_hashed", ix.name);
     try testing.expectEqual(KeyKind.hashed, ix.keys[0].kind);
 
-    // What a client is told: the plugin's name, never the hash. That is what
-    // leaves the encoding a private choice, so it round-trips through the log.
+    // A client sees the plugin's name, never the hash. That keeps the
+    // encoding private, and it round-trips through the log.
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(gpa);
     try ix.write_spec(gpa, &bytes);
@@ -4325,7 +4296,7 @@ test "a hashed spec names the plugin and refuses what it cannot honour" {
     try testing.expect(Index.spec_equal(&ix, &ix2));
 
     // Same path, different kind: not the same index. mongod keeps both, and
-    // `spec_equal` returning true here is what would silently drop one.
+    // `spec_equal` returning true here would silently drop one.
     const asc = doc_of(&.{
         .{ .key = "key", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
         .{ .key = "name", .value = .{ .string = "a_hashed" } },
@@ -4384,8 +4355,8 @@ test "a hashed component answers equality across numeric types and nothing else"
     defer gpa.free(dnone);
     _ = try ix.add_doc(gpa, dnone, 20, true);
 
-    // The load-bearing property: the hash is taken over `encode_key`'s
-    // output, which normalizes every numeric type through f128. Stored as an
+    // The key property: the hash is taken over `encode_key`'s output,
+    // which normalizes every numeric type through f128. Stored as an
     // int32, found as a double. Mutation: hash the serialized value instead
     // and this line finds nothing.
     try expect_offs(gpa, &ix, &.{.{ .double = 5.0 }}, &.{10});
@@ -4394,9 +4365,9 @@ test "a hashed component answers equality across numeric types and nothing else"
     try expect_offs(gpa, &ix, &.{.{ .int32 = 6 }}, &.{});
 
     // Equality plans; a range and a sort do not. Both would read a band of
-    // leaves ordered by hash, which is an arbitrary set of values -- the one
-    // failure worse than not using an index. Mutation: drop either guard and
-    // the corresponding case here starts producing a plan.
+    // leaves ordered by hash, which is an arbitrary set of values, and that is
+    // worse than not using an index. Mutation: drop either guard and the
+    // corresponding case here starts producing a plan.
     {
         const f = [_]bson.Pair{.{ .key = "a", .value = .{ .int32 = 5 } }};
         var p = (try plan(gpa, null, &.{&ix}, &f, &.{})).?;
@@ -4424,10 +4395,10 @@ test "an array anywhere along a hashed path has no single hash" {
     var ix = try parse_spec(gpa, test_pager(), &spec);
     defer ix.deinit(gpa);
 
-    // An array *through* the path, with a single element. Measured: mongod
-    // refuses this exactly as it refuses a longer one, and one element is the
-    // case a value count cannot tell apart from `{a: {b: 1}}` -- which is why
-    // `array_on_path` walks rather than counting.
+    // An array inside the path, with a single element. Measured: mongod
+    // refuses this as it refuses a longer one. A value count cannot tell one
+    // element apart from `{a: {b: 1}}`, so `array_on_path` walks the path
+    // instead of counting.
     const one = try bytes_of(gpa, &.{
         .{ .key = "_id", .value = .{ .int32 = 1 } },
         .{ .key = "a", .value = .{ .array = &.{.{ .doc = &.{
@@ -4464,7 +4435,7 @@ test "an array anywhere along a hashed path has no single hash" {
     defer gpa.free(empty);
     try testing.expectError(error.HashedArray, end.add_doc(gpa, empty, 4, true));
 
-    // An array *beside* the path is nothing to do with it.
+    // An array beside the path does not matter.
     const beside = try bytes_of(gpa, &.{
         .{ .key = "_id", .value = .{ .int32 = 5 } },
         .{ .key = "a", .value = .{ .int32 = 1 } },
@@ -4674,7 +4645,7 @@ test "the _id index plan covers equality, ranges and _id sort order" {
         try testing.expectEqual(@as(u64, 5), ids.items[2]);
     }
     // sort({_id: 1}) with no filter: a full index scan that supplies the
-    // order — the plan the sort planner needs to stop materializing.
+    // order, which the sort planner needs to stop materializing.
     {
         const sort = [_]query.SortKey{.{ .path = "_id", .descending = false }};
         var p = (try plan(gpa, &ix, &.{}, &.{}, &sort)).?;
@@ -4709,9 +4680,9 @@ test "the _id index plan covers equality, ranges and _id sort order" {
 test "a key's declared direction does not decide which way the leaves are read" {
     // The trees here are ascending in every component whatever the spec says,
     // because `encode_key` never applies a direction. So a `{a: -1}` index
-    // reads *forwards* for `sort({a: 1})`, and the old rule -- compare the
-    // sort key against the component's direction, which is mongod's rule for
-    // mongod's layout -- read it backwards and answered in descending order.
+    // reads forwards for `sort({a: 1})`. The old rule (compare the sort key
+    // against the component's direction, mongod's rule for mongod's layout)
+    // read it backwards and answered in descending order.
     //
     // Mutation check: restore that rule and 8 of `tests/spec/indexes/
     // sorting.json`'s 14 cases go red.
@@ -4744,8 +4715,8 @@ test "a key's declared direction does not decide which way the leaves are read" 
     try testing.expect(q.provides_sort and q.backward);
 
     // A compound index whose components disagree can still only be read one
-    // way, so a mixed sort is not something a scan of it provides -- it is
-    // sorted in memory instead, which is slower and right.
+    // way, so a scan of it cannot provide a mixed sort. Such a sort is done
+    // in memory instead, which is slower and correct.
     const mixed_keys = [_]IndexKey{
         .{ .path = "a" },
         .{ .path = "b", .kind = .descending },
@@ -4768,10 +4739,9 @@ test "a partial index answers only a query that implies its filter" {
     const gpa = testing.allocator;
 
     // Every row is a (partial filter, query) pair and whether the query is
-    // allowed to read the index. The two halves this table is really about
-    // are opposite failures: a `true` that should be false loses documents
-    // silently, a `false` that should be true only costs a scan. So the rows
-    // are weighted towards the first.
+    // allowed to read the index. The two failure modes differ: a `true` that
+    // should be false loses documents silently, a `false` that should be true
+    // only costs a scan. So the rows are weighted towards the first.
     const Row = struct {
         filter: []const bson.Pair,
         query: []const bson.Pair,
@@ -4820,9 +4790,9 @@ test "a partial index answers only a query that implies its filter" {
         .{ .why = "an equality implies $exists", .implied = true, .filter = exists, .query = &.{
             .{ .key = "n", .value = .{ .int32 = 5 } },
         } },
-        // `{n: null}` matches a document with no `n` at all, so it cannot
-        // imply that `n` exists. This is the row that makes the stand-in
-        // document insufficient on its own.
+        // `{n: null}` matches a document with no `n`, so it cannot imply
+        // that `n` exists. This row is why the stand-in document is not
+        // enough on its own.
         .{ .why = "equality to null does not imply $exists", .implied = false, .filter = exists, .query = &.{
             .{ .key = "n", .value = .null },
         } },
@@ -4847,8 +4817,8 @@ test "a partial index answers only a query that implies its filter" {
         .{ .why = "a looser lower bound", .implied = false, .filter = gt_zero, .query = &.{
             .{ .key = "n", .value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = -1 } }} } },
         } },
-        // $gte 0 admits 0 where the filter's $gt 0 excludes it -- the whole
-        // of what inclusivity decides.
+        // $gte 0 admits 0 where the filter's $gt 0 excludes it; this is all
+        // that inclusivity decides.
         .{ .why = "the same endpoint, inclusive against exclusive", .implied = false, .filter = gt_zero, .query = &.{
             .{ .key = "n", .value = .{ .doc = &.{.{ .key = "$gte", .value = .{ .int32 = 0 } }} } },
         } },
@@ -4859,7 +4829,7 @@ test "a partial index answers only a query that implies its filter" {
             .{ .key = "n", .value = .{ .doc = &.{.{ .key = "$lt", .value = .{ .int32 = 5 } }} } },
         } },
         // An operator the analysis does not understand clears the info, so
-        // the tight bound beside it cannot be leaned on.
+        // the tight bound beside it cannot be used.
         .{ .why = "an unusable operator beside a bound", .implied = false, .filter = gt_zero, .query = &.{
             .{ .key = "n", .value = .{ .doc = &.{
                 .{ .key = "$gt", .value = .{ .int32 = 5 } },
@@ -4924,11 +4894,11 @@ test "a partial index answers only a query that implies its filter" {
         try testing.expectEqual(r.implied, try query_implies_filter(gpa, r.filter, clauses.items));
     }
 
-    // And the whole point of the answer: a partial index the query implies is
-    // planned, one it does not is left alone. Mutation check: make
+    // The planner uses the answer: a partial index the query implies is
+    // planned, one it does not is skipped. Mutation check: make
     // `query_implies_filter` return true unconditionally and the second
-    // expectation here starts producing a plan -- which is the shape of a
-    // read that silently returns too few documents.
+    // expectation here starts producing a plan, which would be a read that
+    // silently returns too few documents.
     var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
     try ix.set_partial(gpa, eq_true);
@@ -5013,9 +4983,9 @@ test "planner picks eq run, ranges, and bails on sparse null" {
         try testing.expect((try plan(gpa, null, &.{&sp}, &fin, &.{})) == null);
     }
     // And on a bound that reaches a missing field the other way. `{$gte:
-    // MinKey()}` matches a document with no field at all -- measured on
-    // mongod, and the reason this is not just about null: a sparse index does
-    // not hold those documents, so answering from one loses them.
+    // MinKey()}` matches a document with no field (measured on mongod), so
+    // this is not only about null: a sparse index does not hold those
+    // documents, so answering from one loses them.
     {
         for ([_]bson.Value{ .min_key, .max_key }) |end| {
             const f = [_]bson.Pair{
@@ -5105,27 +5075,27 @@ fn drain_resuming(
 }
 
 test "a resumed walk yields exactly what an uninterrupted one does" {
-    // The property the whole streaming cursor rests on: stopping and restarting
-    // a scan changes nothing about what it returns, in either direction, at any
-    // batch size, including one entry at a time.
+    // The streaming cursor depends on this: stopping and restarting a scan
+    // changes nothing about what it returns, in either direction, at any batch
+    // size, including one entry at a time.
     //
     // Mutation-checked: changing `resume_forward`'s `hint_slot + 1` to
-    // `hint_slot` makes every batch boundary repeat an entry, and this test goes
-    // red. (A third mutation was tried and rejected as meaningless: swapping
+    // `hint_slot` makes every batch boundary repeat an entry, and this test
+    // goes red. (A third mutation was tried and dropped: swapping
     // `std.mem.order` for `cmp_prefix` inside `band_resume` changes nothing
-    // observable, so no test can catch it -- see the note there.)
+    // observable, so no test can catch it; see the note there.)
     //
-    // Note this test always resumes from a *valid* hint, since nothing mutates
-    // the tree between its batches. The band walk is covered by the two tests
-    // below, which invalidate the hint on purpose.
+    // This test always resumes from a valid hint, since nothing mutates the
+    // tree between its batches. The two tests below invalidate the hint on
+    // purpose to cover the band walk.
     const gpa = testing.allocator;
 
     // Three corpora, each hard for a different reason: distinct keys spanning
     // several leaves and an interior level; a low-cardinality index whose bands
-    // span leaves; and *variable-length string keys in prefix relationships*
-    // ("a" < "ab" < "abc"), which is the only shape that can tell `std.mem.order`
-    // apart from `cmp_prefix` -- fixed-width integer keys never differ, so an
-    // integer-only corpus cannot catch that mistake at all.
+    // span leaves; and variable-length string keys in prefix relationships
+    // ("a" < "ab" < "abc"). Only the last can tell `std.mem.order` apart from
+    // `cmp_prefix`; fixed-width integer keys never differ, so an integer-only
+    // corpus cannot catch that mistake.
     const Shape = enum { distinct, duplicates, prefixes };
     for ([_]Shape{ .distinct, .duplicates, .prefixes }) |shape| {
         var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
@@ -5180,7 +5150,7 @@ test "a resumed walk yields exactly what an uninterrupted one does" {
 test "a resume survives a split between batches" {
     // A cursor holds no lock, so the tree it comes back to is not the tree it
     // left. Inserting mid-drain moves entries between leaves and invalidates the
-    // position hint, which is exactly what the anchor is for.
+    // position hint; the anchor handles that case.
     const gpa = testing.allocator;
     var ix = try simple_index(gpa, test_pager(), &.{"a"}, false, false);
     defer ix.deinit(gpa);
@@ -5239,8 +5209,8 @@ test "a resume survives a split between batches" {
     }
 
     // The 200 originals must each appear exactly once. Entries inserted behind
-    // the cursor may or may not show up -- that is ordinary non-snapshot cursor
-    // behaviour -- but nothing may be duplicated or lost.
+    // the cursor may or may not show up (ordinary non-snapshot cursor
+    // behaviour), but nothing may be duplicated or lost.
     var originals: u32 = 0;
     var counts = std.AutoHashMap(u64, u32).init(gpa);
     defer counts.deinit();
@@ -5255,8 +5225,8 @@ test "a resume survives a split between batches" {
 
 test "a resume whose anchor was deleted keeps the rest of its band" {
     // The failure this guards against is silent and large: with the anchor gone,
-    // resuming after the whole equal-key band drops every remaining member, and
-    // on a low-cardinality index that is most of the collection.
+    // resuming after the whole equal-key band drops every remaining member. On a
+    // low-cardinality index that is most of the collection.
     //
     // Mutation-checked: `pos == band_index + 1` in `band_resume` shifts the
     // resume by one entry and this test goes red.
@@ -5274,7 +5244,7 @@ test "a resume whose anchor was deleted keeps the rest of its band" {
         _ = try ix.add_doc(gpa, d, @intCast(i + 1), false);
     }
 
-    // Yield three, then delete the third -- the anchor itself.
+    // Yield three, then delete the third (the anchor itself).
     var it = ix.iter();
     var third: Index.Positioned = undefined;
     var band_index: u64 = 0;

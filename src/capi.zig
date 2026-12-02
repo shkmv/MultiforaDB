@@ -1,44 +1,37 @@
-//! The C export surface: the engine as a library, on the seam PLAN D1 has kept
-//! open since the first commit.
+//! The C export surface: the engine as an in-process library, on the seam
+//! PLAN D1 keeps open.
 //!
-//! The third front-end, and the last row in PLAN §3. `src/server.zig` reads
-//! bytes off TCP, `src/wasm.zig` takes them from a browser tab, and this takes
-//! them from a caller in the same process. All three call the same
-//! `commands.execute`, because a divergence would mean an embedder's answer
-//! differs from a driver's, and that is the one thing another front-end must
-//! never introduce -- `wasm.zig`'s comment says so from experience, having been
-//! two copies of the same thirty statements that had already drifted.
+//! This is the third front-end and the last row in PLAN §3. `src/server.zig`
+//! reads bytes from TCP, `src/wasm.zig` from a browser tab, and this file from
+//! a caller in the same process. All three call `commands.execute`, so a
+//! C caller gets the same answer as a driver. `wasm.zig` was once two copies of
+//! the same thirty statements, and they had drifted apart.
 //!
-//! The design is `docs/C_API_DESIGN_REVIEW.md`. Two decisions from it shape
-//! everything here and are worth repeating where the code is:
+//! The design is `docs/C_API_DESIGN_REVIEW.md`. Two of its decisions shape this
+//! file:
 //!
-//! **A command is a BSON document, not a wire frame.** `wasm.zig` takes a whole
-//! OP_MSG frame because its host was already building them for the byte-for-byte
-//! diff against TCP. A C caller has no such reason, and making one hand-roll a
-//! 21-byte header to say `{ping: 1}` is a worse API than the protocol it hides.
-//! So `mfdb_command` takes the document and `wire.Message` is built directly --
-//! it is a struct, not a parse result, so this costs one parse and no synthesized
+//! A command is a BSON document, not a wire frame. `wasm.zig` takes a whole
+//! OP_MSG frame because its host already built frames for the byte-for-byte
+//! diff against TCP. A C caller should not have to build a 21-byte header to
+//! send `{ping: 1}`. `mfdb_command` takes the document and builds `wire.Message`
+//! directly. `Message` is a struct, so this costs one parse and no synthesized
 //! header.
 //!
-//! **A handle is single-threaded and the caller serialises.** One `std.Io`, no
-//! fibers, calls on one handle are not reentrant, and the reply is borrowed until
-//! the next call on that handle. The contract is stronger than "do not call
-//! concurrently": the caller owes *happens-before* between two calls, because
-//! `Threaded.global_single_threaded` "does not support concurrency or
-//! cancelation" and its primitives are therefore not fences. Any mutex or thread
-//! join the caller already has supplies it.
+//! A handle is single-threaded and the caller serialises calls. There is one
+//! `std.Io` and no fibers. Calls on one handle are not reentrant, and the reply
+//! is borrowed until the next call on that handle. The caller must also provide
+//! happens-before between two calls, because `Threaded.global_single_threaded`
+//! "does not support concurrency or cancelation" and its primitives are not
+//! fences. Any mutex or thread join the caller already has is enough.
 //!
-//! **What is genuinely different from the other two front-ends**, and therefore
-//! what the gate has to be aimed at: the reply is rendered one step *earlier*
-//! than `wire.finish` renders it. `finish` frames the reply; this writes the same
-//! `reply.pairs` as a bare document. Same pairs, one fewer wrapper -- and a
-//! second renderer is exactly the drift this file's first paragraph forbids, so
-//! `tests/capi/diff.c` compares this reply body against a real TCP server's,
-//! byte for byte, rather than checking that it says `ok: 1`.
+//! The difference from the other two front-ends: the reply is rendered one step
+//! before `wire.finish`. `finish` frames the reply; this writes the same
+//! `reply.pairs` as a bare document. A second renderer can drift, so
+//! `tests/capi/diff.c` compares this reply body byte for byte against a real
+//! TCP server's.
 //!
-//! Not re-exported from `lib.zig`: it is a build *root*, like `wasm.zig`, and
-//! keeping it one is what stops the exports being linked into the server binary
-//! that has no use for them.
+//! Not re-exported from `lib.zig`: it is a build root, like `wasm.zig`, so the
+//! exports are not linked into the server binary.
 
 const std = @import("std");
 
@@ -49,33 +42,31 @@ const cursor = @import("cursor.zig");
 const db = @import("db.zig");
 const wire = @import("wire.zig");
 
-/// The host's allocator, reached through libc. An embedded library that brought
-/// its own arena would be a second heap the host cannot see, account for, or
-/// replace -- and the engine allocates per request and per collection, so what
-/// it needs is a general-purpose allocator rather than a scheme.
+/// The host's allocator, through libc. A private arena would be a second heap
+/// the host cannot see, account for or replace. The engine allocates per
+/// request and per collection, so it needs a general-purpose allocator.
 const gpa = std.heap.c_allocator;
 
-/// One `std.Io` for the whole library, and the reason is the threading contract
-/// above rather than a limitation: a single-threaded instance makes every
-/// concurrency primitive a no-op, which is correct for exactly one caller and
-/// wrong for two. A host that wants two opens two handles.
+/// One `std.Io` for the whole library, per the threading contract above. A
+/// single-threaded instance makes every concurrency primitive a no-op, which is
+/// correct for one caller and wrong for two. A host that wants two opens two
+/// handles.
 fn engine_io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
 /// How many databases one process may hold open at once.
 ///
-/// A number rather than a growable table: the handle is an `int32` a C caller
-/// keeps, the slots are the only thing an out-of-range handle can be checked
-/// against, and an embedder opening more than sixteen databases in one process
-/// is doing something this API should hear about before it supports it.
+/// A fixed table, not a growable one: the handle is an `int32` the C caller
+/// keeps, and an out-of-range handle is checked against the slots. More than
+/// sixteen databases in one process is a use case to discuss before supporting.
 const max_instances = 16;
 
 /// What `hello` reports as `hosts`, `me` and `primary` under `--repl-set`.
 ///
-/// There is no address to derive: the server takes its own from the socket it
-/// bound and there is no socket here. The same value `wasm.zig` advertises, and
-/// named in both so the front-ends differ visibly rather than silently.
+/// There is no address to derive: the server takes its own from the bound
+/// socket, and there is no socket here. `wasm.zig` advertises the same value
+/// and names it the same way, so the difference from the server is visible.
 const advertised = "127.0.0.1:27017";
 
 /// Everything `server.zig` keeps per connection, minus the connection.
@@ -86,15 +77,14 @@ const Instance = struct {
     /// Owned. Empty means standalone, exactly as `--repl-set ""` does.
     repl_set: []u8,
     /// Wraps like the server's. Nothing over this API reads `responseTo`, but
-    /// the counter is what `tests/capi/diff.c` compares the two front-ends'
-    /// reply bookkeeping with, so it advances on the same rule.
+    /// `tests/capi/diff.c` compares this counter between the two front-ends, so
+    /// it advances on the same rule.
     reply_request_id: u32,
     reply: wire.Reply,
     out: std.ArrayListUnmanaged(u8),
     /// The bytes of this handle's most recent reply, borrowed by the caller
-    /// until its next call. Per instance rather than global, unlike `wasm.zig`:
-    /// a C host may hold several handles, and one handle's call must not
-    /// invalidate another handle's reply.
+    /// until its next call. Per instance, unlike `wasm.zig`: a C host may hold
+    /// several handles, and a call on one must not invalidate another's reply.
     reply_bytes: []const u8,
 };
 
@@ -102,12 +92,9 @@ var instances: [max_instances]?*Instance = @splat(null);
 
 /// The most recent failure, NUL-terminated for C.
 ///
-/// A fixed buffer rather than a pointer to `@errorName`'s table: the caller gets
-/// a `const char *` and the guarantee that it stays readable, and this way that
-/// guarantee does not depend on how the compiler happens to lay error names out.
-/// Truncation is silent and bounded -- an error name longer than this does not
-/// exist in the engine, and a message the caller cannot read is still better
-/// than a pointer it cannot trust.
+/// A fixed buffer instead of a pointer into `@errorName`'s table, so the
+/// pointer stays readable regardless of how the compiler lays out error names.
+/// Truncation is silent and bounded; no engine error name is this long.
 var error_buf: [128]u8 = @splat(0);
 
 fn set_error(name: []const u8) void {
@@ -127,15 +114,13 @@ fn clear_error() void {
 /// Open a database and return its handle, or -1.
 ///
 /// `path` names the log; the data file is `<path>.data` beside it. Relative is
-/// allowed and resolved against the working directory -- `storage.Log.open_mode`
-/// and `Pager.open` both do that on a native target, and the absolute-only rule
-/// `wasm.zig` carries is WASI's (no cwd to resolve against, only preopened
-/// descriptors) rather than the engine's.
+/// allowed and resolved against the working directory, as `storage.Log.open_mode`
+/// and `Pager.open` do on a native target. The absolute-only rule in `wasm.zig`
+/// comes from WASI (no cwd, only preopened descriptors), not from the engine.
 ///
-/// `repl_set` may be null or empty for a standalone. Passing a name is what
-/// makes `hello` advertise a set, which is what turns retryable writes and
-/// transactions on in a driver -- and over this API, what makes `$clusterTime`
-/// appear on every reply.
+/// `repl_set` may be null or empty for a standalone. A name makes `hello`
+/// advertise a set, which enables retryable writes and transactions in a
+/// driver and adds `$clusterTime` to every reply.
 export fn mfdb_open(path: [*:0]const u8, repl_set: ?[*:0]const u8) i32 {
     clear_error();
     const slot = free_slot() orelse {
@@ -219,17 +204,15 @@ fn enter(handle: i32) ?*Instance {
 /// Run one command and return its reply length in bytes, or -1.
 ///
 /// `doc` is a BSON document: the command, its arguments, and `$db`. The reply is
-/// read with `mfdb_reply` and is a BSON document too -- including when the
-/// command failed, because a *MongoDB* failure is `ok: 0` with a code inside
-/// that document and not an error of this API's. `mfdb_error` reports only what
-/// has no reply at all: a bad handle, a document that will not parse, an engine
-/// that could not answer.
+/// read with `mfdb_reply` and is a BSON document too, also when the command
+/// failed: a MongoDB failure is `ok: 0` with a code inside that document, not
+/// an error of this API. `mfdb_error` reports only failures with no reply: a
+/// bad handle, a document that will not parse, an engine that could not answer.
 ///
-/// Zero is not returned. `moreToCome` is the one thing that suppresses a reply
-/// over the wire, and it is a flag on a frame this API does not accept -- so an
-/// unacknowledged write is simply acknowledged here. Nothing is lost: there is
-/// no socket to leave an unread reply in, which is the only reason the flag
-/// exists.
+/// Zero is not returned. Over the wire only `moreToCome` suppresses a reply,
+/// and it is a frame flag this API does not accept, so an unacknowledged write
+/// is acknowledged here. The flag exists so no unread reply is left in a
+/// socket, and there is no socket here.
 export fn mfdb_command(handle: i32, doc: [*]const u8, len: usize) i64 {
     const inst = enter(handle) orelse return -1;
     const bytes = run_command(inst, doc[0..len]) catch |err| {
@@ -267,14 +250,13 @@ fn run_command(inst: *Instance, request: []const u8) ![]const u8 {
         .me = advertised,
     };
 
-    // A `Message` without a frame. Everything `parse_msg` would have filled in
-    // is either fixed here (`op_code`, no flags, no kind-1 sections) or is the
-    // document itself, so building it is the honest operation and synthesizing
-    // a 21-byte header to take apart again is not.
+    // A `Message` without a frame. Everything `parse_msg` would fill in is
+    // either fixed here (`op_code`, no flags, no kind-1 sections) or is the
+    // document itself, so there is no header to synthesize and parse again.
     //
     // The arena is the message's own, as `parse` leaves it: `Message.deinit`
-    // frees the body document and then the arena, and both must be shaped the
-    // way it expects or this leaks one command's worth per call.
+    // frees the body document and then the arena. If either is shaped
+    // differently, this leaks one command's memory per call.
     var msg: wire.Message = .{
         .arena = std.heap.ArenaAllocator.init(gpa),
         .request_id = inst.reply_request_id,
@@ -287,16 +269,13 @@ fn run_command(inst: *Instance, request: []const u8) ![]const u8 {
 
     inst.reply.reset();
 
-    // The envelope, shared with the other two front-ends so none of the three
-    // can answer the same command differently. Its error is discarded for the
-    // same reason `wasm.zig` discards it: there is no connection to name, and a
-    // reply that could not be built at all is already reported through
-    // `mfdb_error`.
+    // The envelope shared with the other two front-ends. Its error is
+    // discarded, as in `wasm.zig`: there is no connection to name, and a reply
+    // that could not be built is reported through `mfdb_error`.
     _ = commands.execute(&ctx, &msg, &inst.reply);
 
-    // Where this front-end stops one step short of `wire.finish`: the same
-    // pairs, written as a document rather than framed. `tests/capi/diff.c` is
-    // what keeps the two renderings honest.
+    // One step short of `wire.finish`: the same pairs, written as a document
+    // instead of framed. `tests/capi/diff.c` checks the two renderings match.
     inst.out.clearRetainingCapacity();
     try bson.write_doc(inst.reply.pairs.items, gpa, &inst.out);
     inst.reply_request_id +%= 1;
@@ -304,23 +283,22 @@ fn run_command(inst: *Instance, request: []const u8) ![]const u8 {
 }
 
 // ---------------------------------------------------------------------------
-// What the server's fibers do, and an embedded library's host must
+// What the server's fibers do, and a C library's host must
 // ---------------------------------------------------------------------------
 
 /// Expire documents under TTL indexes, then do what `ttl_monitor` does after its
 /// own sweep. Returns how many documents were removed, or -1.
 ///
-/// **The server's two monitors are fibers, not engine state** -- `ttl_monitor`
-/// and `cursor_monitor` are spawned into the connection group (server.zig:70,
-/// :76) and nothing under `dispatch` calls either sweep. A library that only
-/// forwarded commands would therefore answer `ok: 1` to a `createIndexes` naming
-/// `expireAfterSeconds` and then never expire anything. The host drives them
-/// because the alternative is a library that starts a thread behind its host's
-/// back.
+/// The server's two monitors are fibers, not engine state: `ttl_monitor` and
+/// `cursor_monitor` are spawned into the connection group (server.zig:70, :76),
+/// and nothing under `dispatch` calls either sweep. Without this call, a
+/// `createIndexes` with `expireAfterSeconds` answers `ok: 1` and nothing ever
+/// expires. The host drives the sweep so the library does not start its own
+/// thread.
 ///
-/// The clock is read here rather than taken as an argument. A caller-supplied
-/// `now_ms` is the more testable shape and it is the one thing on this surface
-/// that could make an embedder delete documents a server would have kept.
+/// The clock is read here, not taken as an argument. A caller-supplied `now_ms`
+/// is easier to test, but it could make a host delete documents a server
+/// would have kept.
 export fn mfdb_sweep_ttl(handle: i32) i32 {
     const inst = enter(handle) orelse return -1;
     const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
@@ -333,8 +311,7 @@ export fn mfdb_sweep_ttl(handle: i32) i32 {
 }
 
 /// Reap cursors nobody has touched for the registry's idle timeout. Returns how
-/// many were reclaimed, or -1. Zero is an answer: a database with no idle cursor
-/// swept correctly.
+/// many were reclaimed, or -1. Zero is a valid result: no cursor was idle.
 export fn mfdb_sweep_cursors(handle: i32) i32 {
     const inst = enter(handle) orelse return -1;
     const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
@@ -343,15 +320,14 @@ export fn mfdb_sweep_cursors(handle: i32) i32 {
 }
 
 /// Abort transactions left open past the lifetime limit and reap idle sessions.
-/// Returns how many transactions were aborted, or -1. Zero is an answer.
+/// Returns how many transactions were aborted, or -1. Zero is a valid result.
 ///
-/// **A host that never calls this grows a file.** An open transaction pins a
-/// slab snapshot, and a pinned snapshot stops reclamation freeing anything a
-/// version it might read lives in -- so a client that opens one and goes away
-/// costs disk until something ends it. The server ends it on a timer fiber;
-/// this handle has no fibers, so it is the host's to drive, exactly as
-/// `mfdb_sweep_ttl` and `mfdb_sweep_cursors` are. Once a minute is ample: the
-/// limit itself is sixty seconds.
+/// If the host never calls this, the file grows. An open transaction pins a
+/// slab snapshot, and reclamation cannot free anything a version it might read
+/// lives in. A client that opens a transaction and goes away costs disk until
+/// something ends it. The server does that on a timer fiber; this handle has no
+/// fibers, so the host drives it, like `mfdb_sweep_ttl` and
+/// `mfdb_sweep_cursors`. Once a minute is enough: the limit is sixty seconds.
 export fn mfdb_sweep_sessions(handle: i32) i32 {
     const inst = enter(handle) orelse return -1;
     const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
@@ -362,11 +338,10 @@ export fn mfdb_sweep_sessions(handle: i32) i32 {
 
 /// Publish a checkpoint now. Returns 0, or -1.
 ///
-/// The engine arms one of its own from the log's growth and the dispatch
-/// epilogue takes it, so a host never has to call this; it is here because
-/// "make everything durable and reclaim the log before I exit" is a thing an
-/// embedder legitimately wants to say, and there is no `SIGTERM` handler in a
-/// library to say it for them.
+/// The engine arms its own checkpoint from the log's growth and the dispatch
+/// epilogue takes it, so a host never has to call this. It exists so a
+/// host can make everything durable and reclaim the log before exit; a
+/// library has no `SIGTERM` handler to do it.
 export fn mfdb_checkpoint(handle: i32) i32 {
     const inst = enter(handle) orelse return -1;
     inst.engine.checkpoint() catch |err| {
@@ -379,17 +354,15 @@ export fn mfdb_checkpoint(handle: i32) i32 {
 /// Resize the cursor registry and set its idle timeout. Returns 0, or -1.
 ///
 /// The server takes these from `--max-open-cursors` and `--cursor-timeout-ms`;
-/// an embedder has no command line, and the review left "does `mfdb_open` grow
-/// an options struct" open precisely because that is an ABI commitment. This is
-/// the narrower answer: one call for the one pair of knobs a host actually needs
-/// -- the registry is what bounds memory, and the timeout is what makes
-/// `mfdb_sweep_cursors` observable at all.
+/// a C library host has no command line. The review left an options struct for
+/// `mfdb_open` open because it is an ABI commitment. This call covers the one
+/// pair of settings a host needs: the registry size bounds memory, and the
+/// timeout is what `mfdb_sweep_cursors` acts on.
 ///
-/// **Legal only before the first cursor is opened**, which is the engine's own
-/// rule rather than this API's: `reconfigure_cursors` drops every cursor, and it
-/// asserts rather than trusting a comment. Called with cursors open, that assert
-/// fires -- so this refuses first and answers `CursorsOpen`, because a library
-/// aborting its host's process over an argument is not an acceptable answer.
+/// Legal only before the first cursor is opened. That is the engine's rule:
+/// `reconfigure_cursors` drops every cursor and asserts none are open. This
+/// checks first and answers `CursorsOpen`, so a bad call does not abort the
+/// host's process.
 export fn mfdb_configure_cursors(handle: i32, capacity: u32, idle_timeout_ms: i64) i32 {
     const inst = enter(handle) orelse return -1;
     if (inst.engine.cursors.live != 0) {
@@ -407,16 +380,16 @@ export fn mfdb_configure_cursors(handle: i32, capacity: u32, idle_timeout_ms: i6
     return 0;
 }
 
-/// What `ttl_monitor` does after its sweep, for the reason `ttl_sweep`'s own
-/// comment gives: a TTL-only workload never reaches the threshold checks in
-/// `upsert`, so without this the log grows without bound and nothing reclaims
-/// the slab the expired documents left behind. `ttl_sweep` arms both flags when
-/// it deleted anything; this takes them.
+/// What `ttl_monitor` does after its sweep, for the reason in `ttl_sweep`'s
+/// comment: a TTL-only workload never reaches the threshold checks in `upsert`,
+/// so without this the log grows without bound and the slab left by expired
+/// documents is never reclaimed. `ttl_sweep` arms both flags when it deleted
+/// anything; this takes them.
 ///
-/// A failure is recorded and not returned: the sweep already happened and
-/// `remove` logs and syncs before it evicts, so answering -1 would report the
-/// wrong event. A non-negative return with a non-empty `mfdb_error` means
-/// exactly that -- the sweep worked, the maintenance behind it did not.
+/// A failure is recorded, not returned: the sweep already happened, and
+/// `remove` logs and syncs before it evicts, so -1 would report the wrong
+/// event. A non-negative return with a non-empty `mfdb_error` means the sweep
+/// worked and the maintenance after it failed.
 fn maintain(inst: *Instance) void {
     if (inst.engine.take_checkpoint()) {
         inst.engine.checkpoint() catch |err| {
@@ -437,23 +410,21 @@ fn maintain(inst: *Instance) void {
 
 /// The library's own version, so a host can refuse one it was not built against.
 ///
-/// Not the MongoDB version this server reports -- that is 4.4.0, it is what makes
-/// a driver skip features this engine lacks, and a host that wants it asks
-/// `buildInfo` like every other client. Two different questions, and answering
-/// them with one string is how a host ends up comparing the wrong one.
+/// This is not the MongoDB version the server reports (4.4.0), which makes a
+/// driver skip features this engine lacks. A host that wants that one asks
+/// `buildInfo` like any other client.
 export fn mfdb_version() [*:0]const u8 {
     return version;
 }
 
-/// Derived, not repeated. This was a second `"0.0.1"` literal, and the release
-/// gate that checks the version sites knew nothing about it -- so `mfdb_version`
-/// would have kept answering 0.0.1 out of a 0.0.2 library, which is exactly the
-/// question a host asks it in order to refuse a mismatch.
+/// Derived from `commands.multifora_version`. It used to be a separate
+/// `"0.0.1"` literal that the release gate did not check, so a 0.0.2 library
+/// would have reported 0.0.1.
 const version: [*:0]const u8 = commands.multifora_version;
 
 comptime {
     // The handle is an `int32` in the header and an index into `instances`
-    // here; a capacity past `maxInt(i32)` would make `@intCast(slot)` a lie.
+    // here; a capacity past `maxInt(i32)` would make `@intCast(slot)` overflow.
     assert(max_instances <= std.math.maxInt(i32));
     // `cursor.default_idle_timeout_ms` is what a host gets without calling
     // `mfdb_configure_cursors`, and the doc comment there says ten minutes.

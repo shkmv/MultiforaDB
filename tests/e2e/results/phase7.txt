@@ -27,7 +27,7 @@ db on disk                                  97MB                    95MB
 # No regression from the fixes. Against phase6 (which measured a commit path
 # that mostly skipped its fsync): bulk 739 -> 753.5 MB/s, insertOne 0.20 ->
 # 0.19 ms, updateMany 1.9 -> 2.0 ms, RSS 547 -> 546 MB, disk and reopen
-# unchanged — all within run noise. The real fsync per commit does not show
+# unchanged, all within run noise. The real fsync per commit does not show
 # here because this benchmark is single-connection and writes through large
 # insertMany batches, so one commit is amortized over the whole batch.
 #
@@ -55,4 +55,4 @@ db on disk                                  97MB                    95MB
 #
 # Verification: unit suite in ReleaseFast/ReleaseSafe/Debug, the split fuzzer
 # (src/fuzz_split.zig), all six e2e suites (e2e6 72/72), and the kill -9
-# crash pair — none of which passed before these fixes.
+# crash pair, none of which passed before these fixes.

@@ -96,7 +96,7 @@ pub const Source = struct {
         try std.Io.Dir.cwd().createDir(self.io, options.directory, .default_dir);
         defer std.Io.Dir.cwd().deleteTree(self.io, options.directory) catch |err| {
             // Leave the single reserved scratch directory for explicit cleanup;
-            // a later create refuses it, rather than accumulating generations.
+            // a later create refuses it, so generations do not accumulate.
             std.log.warn("snapshot scratch cleanup failed: {s}", .{@errorName(err)});
         };
         const buffer = try gpa.alloc(u8, journal.payload_bytes_limit);

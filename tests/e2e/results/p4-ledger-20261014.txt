@@ -9,7 +9,7 @@ Implemented:
   src/repl_ledger.zig owns fixed replication.journal/replication.state names.
   Explicit create refuses existing components and the reserved temporary sibling;
     open never recreates a missing journal or voter. A failed partial initializer
-    requires recovery/inspection rather than a silent reinitialization.
+    requires recovery/inspection, not a silent reinitialization.
   Read authoritative state first. Journal recovery checks the exact committed
     index/term/checksum before any short-tail repair; missing/wrong anchor or a
     journal term ahead of persisted currentTerm is refused without shortening.

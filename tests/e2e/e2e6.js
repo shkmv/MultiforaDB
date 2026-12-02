@@ -3,8 +3,8 @@
 // Spawns its own multiforadb server on a fresh log file and drives the whole
 // feature surface through the official driver: CRUD + query operators +
 // aggregation + error codes + secondary indexes + TTL expiry + admin
-// commands, then restarts the server twice — once gracefully, once with
-// kill -9 mid-write — and verifies that everything (data, indexes, TTL
+// commands, then restarts the server twice (once gracefully, once with
+// kill -9 mid-write) and verifies that everything (data, indexes, TTL
 // state) survives both.
 //
 // Unlike the other e2e files it needs no server running beforehand:
@@ -66,7 +66,7 @@ function startServer(fresh = false) {
     server.on('error', (e) => reject(new Error(`cannot start ${BIN}: ${e.message}`)));
     server.on('exit', (code, sig) => {
       // A child that dies (e.g. address already in use) must fail the start;
-      // otherwise the ping poll below would talk to a *stale* server on the
+      // otherwise the ping poll below would talk to a stale server on the
       // same port and the whole run would go against the wrong database.
       serverDead = true;
       if (code !== null && sig === null) serverLog += `\n[child exited rc=${code}]`;
@@ -225,9 +225,9 @@ async function phase1(client, db) {
   const afterAll = await users.indexes();
   check('dropIndexes keeps only _id_', afterAll.length === 1 && afterAll[0].name === '_id_', JSON.stringify(afterAll.map((i) => i.name)));
   // Recreate the unique index: the restart phase depends on it surviving.
-  // Every doc has a distinct email (inserted above), so this is legal — a
-  // unique index over docs that *lack* the field would be E11000 (duplicate
-  // null), exactly as in MongoDB.
+  // Every doc has a distinct email (inserted above), so this is legal. A
+  // unique index over docs that lack the field would be E11000 (duplicate
+  // null), as in MongoDB.
   await users.createIndex({ email: 1 }, { unique: true });
 
   // ---- TTL -----------------------------------------------------------------
@@ -260,7 +260,7 @@ async function phase1(client, db) {
 }
 
 async function phase2(client, { users, aliceId }) {
-  // Compaction only means something when writes *discard* data: the log is
+  // Compaction only matters when writes discard data: the log is
   // append-only, so replace/delete records pile up as junk until the
   // 16 MiB threshold triggers a rewrite of just the live documents.
   //
@@ -283,31 +283,30 @@ async function phase2(client, { users, aliceId }) {
   }
   // Watch the log file while the replace junk accumulates. Compaction is
   // fast (one fsync for the whole rewrite), so a sampled drop can be tiny;
-  // the deterministic signals are that the file *peaked* well above where
-  // it ended (junk accumulated) and *ended* near the live size (compaction
+  // the deterministic signals are that the file peaked well above where
+  // it ended (junk accumulated) and ended near the live size (compaction
   // reclaimed it). ~48 MB of records are written here and ~12 MB of it
   // survives, so without compaction the file would end near 48 MB.
   //
-  // `peak > final` is the assertion with teeth, and it is worth saying why,
-  // because the intuitive alternative does not work here. The log is
-  // LZ4-compressed and this payload is one repeated character, so ~48 MB of
-  // records compress to ~3 MB whether or not anything is reclaimed -- with
-  // compaction disabled entirely the file still ends at only 3.1 MB. So no
-  // absolute size bound distinguishes a working compactor from a broken one at
-  // this scale; the 24 MB below is a sanity guard, nothing more.
+  // `peak > final` is the real assertion. An absolute size bound does not
+  // work here: the log is LZ4-compressed and this payload is one repeated
+  // character, so ~48 MB of records compress to ~3 MB whether or not anything
+  // is reclaimed. With compaction disabled the file still ends at only 3.1 MB.
+  // No absolute bound separates a working compactor from a broken one at this
+  // scale; the 24 MB below is only a sanity guard.
   //
-  // What does distinguish them is the shape: an append-only log grows
-  // monotonically, so its maximum *is* its final size. A file that was ever
-  // larger than it ended can only have been rewritten. Verified by disabling
-  // compaction: final 3.1 MB against a peak of 2.7 MB, and this check goes red.
+  // The shape separates them: an append-only log grows monotonically, so its
+  // maximum is its final size. A file that was ever larger than it ended must
+  // have been rewritten. Verified by disabling compaction: final 3.1 MB against
+  // a peak of 2.7 MB, and this check goes red.
   //
-  // The previous form required peak > final * 1.4, which measured the schedule
-  // rather than the engine: compaction also fires from the once-per-second TTL
-  // monitor, so whether one lands inside this batch moves the peak a long way
-  // while leaving the result identical. Measured by changing only the order
-  // updateMany({}) walks its matches -- hash order gave 1.65, _id order 1.28,
-  // and the final sizes differed by one byte. Any threshold between those two
-  // fails for a reason that has nothing to do with compaction.
+  // The previous form required peak > final * 1.4, which measured the schedule,
+  // not the engine: compaction also fires from the once-per-second TTL monitor,
+  // so whether one lands inside this batch moves the peak a long way while the
+  // result stays identical. Measured by changing only the order updateMany({})
+  // walks its matches: hash order gave 1.65, _id order 1.28, and the final
+  // sizes differed by one byte. Any threshold between those two fails for
+  // reasons unrelated to compaction.
   let peakSize = fs.statSync(DBFILE).size;
   const watcher = setInterval(() => {
     const s = fs.statSync(DBFILE).size;

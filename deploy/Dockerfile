@@ -3,7 +3,7 @@
 #   docker build -f deploy/Dockerfile -t multiforadb .
 #   docker run --rm -p 127.0.0.1:27017:27017 -v multifora-data:/data multiforadb
 #
-# **Note the published port is bound to 127.0.0.1.** `-p 27017:27017` would
+# The published port is bound to 127.0.0.1. `-p 27017:27017` would
 # publish on every interface, and this server has no TLS. Put a terminating
 # proxy in front, or keep the port on the host's loopback as above.
 #
@@ -38,8 +38,8 @@ RUN mkdir -p /out/data && chmod 0700 /out/data
 FROM scratch
 COPY --from=build /out/bin/multiforadb /multiforadb
 COPY --from=build --chown=65534:65534 /out/data /data
-# The database lives here; mount a volume over it or the data dies with the
-# container, which is the one mistake this image can make on your behalf.
+# The database lives here. Mount a volume over it, or the data is lost with
+# the container.
 VOLUME ["/data"]
 EXPOSE 27017
 # 65534:65534 is nobody:nogroup. The data volume must be writable by it:

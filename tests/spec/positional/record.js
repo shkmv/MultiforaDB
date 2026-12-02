@@ -1,16 +1,15 @@
 // Record a positional-update corpus by asking a real mongod what the answer is.
 //
 // The pinned crud suite tests `$[<identifier>]` in four files and does not
-// contain a single `$[]` or bare `$` case -- see PLAN amendment on M3 and
-// `docs/M3_ARRAYFILTERS_DESIGN_REVIEW.md` §3. That gap is not academic: all
-// three spellings shared one code path, and while it destroyed the array it
-// walked, only the `$[<identifier>]` third of it was externally visible.
+// contain a single `$[]` or bare `$` case (see the PLAN amendment on M3 and
+// `docs/M3_ARRAYFILTERS_DESIGN_REVIEW.md` §3). That gap mattered: all three
+// spellings shared one code path, and while it destroyed the array it walked,
+// only the `$[<identifier>]` part of it was externally visible.
 //
-// Same discipline as `tests/spec/aggregate/`: *inputs* are authored in
-// `sources/`, *expectations* are measured here. A corpus we write end to end
-// is a corpus that can encode our own bugs as expectations and then agree with
-// us forever -- and the review's own guesses about `$[]`, missing paths and
-// upserts were all wrong before mongod was asked.
+// As in `tests/spec/aggregate/`, inputs are authored in `sources/` and
+// expectations are measured here. A corpus written end to end here could
+// encode this server's bugs as expectations. The review's own guesses about
+// `$[]`, missing paths and upserts were all wrong before mongod was asked.
 //
 //   1. author `sources/<name>.json`: documents, and a list of operations
 //   2. run this against a real mongod
@@ -44,9 +43,9 @@ const COLL = 'coll';
 
 // Every construct here is 3.6 or older (`$` is ancient, `$[]` and
 // `$[<id>]` are 3.6), so nothing in this corpus depends on a server newer
-// than the 4.4 this one reports. A case that did should be left out rather
-// than annotated -- recording it from mongod 8.x and judging it against a 4.4
-// answer measures the version gap, not the engine.
+// than the 4.4 this one reports. A case that did should be left out, not
+// annotated: recording it from mongod 8.x and judging it against a 4.4 answer
+// measures the version gap, not the engine.
 const SCHEMA_VERSION = '1.4';
 
 /// Which fields of a driver result are recorded, per operation.
@@ -105,10 +104,10 @@ async function record(client, name, src) {
         await coll.drop().catch(() => {});
         if (documents.length) await coll.insertMany(structuredClone(documents));
 
-        // A case that brings its own documents reseeds through *operations*
-        // rather than `initialData`, because the unified format's
+        // A case that brings its own documents reseeds through operations
+        // instead of `initialData`, because the unified format's
         // `initialData` is per file and the runner seeds it once per test.
-        // Setup-as-operations is what the format offers for this, and it keeps
+        // Setup operations are what the format offers for this, and they keep
         // one file per operator instead of one file per document shape.
         const setup = [];
         if (c.documents !== undefined) {
@@ -129,19 +128,19 @@ async function record(client, name, src) {
         try {
             op.expectResult = await invoke(coll, c.operation, structuredClone(c.arguments));
         } catch (e) {
-            // The code, not the message: message text is mongod's to change
-            // between releases, and a corpus that pinned it would fail for the
-            // wrong reason. Several of these messages embed a shell-syntax
+            // The code, not the message: mongod may change message text between
+            // releases, and a corpus that pinned it would fail for the wrong
+            // reason. Several of these messages include a shell-syntax
             // rendering of the offending element, which no formatter here
             // produces.
             delete op.expectResult;
             op.expectError = { isError: true, errorCode: e.code };
         }
 
-        // Recorded for *every* case, including the refusals, and that is the
-        // point of the file. A refusal that left the document mangled would
-        // look identical to a clean one in `expectError` alone -- and a
-        // mangled document is exactly the bug this corpus exists to catch.
+        // Recorded for every case, including the refusals. A refusal that left
+        // the document mangled would look identical to a clean one in
+        // `expectError` alone, and a mangled document is the bug this corpus
+        // exists to catch.
         const after = await coll.find({}, { sort: { _id: 1 } }).toArray();
 
         tests.push({

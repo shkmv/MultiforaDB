@@ -1,6 +1,6 @@
 //! The simulated Io's own gate: scheduling, time, cancelation, groups, the
-//! network and the disk, each checked against what `std.Io` promises -- and
-//! determinism, the property everything in tests/sim stands on.
+//! network and the disk, each checked against what `std.Io` promises. Also
+//! determinism, which everything in tests/sim depends on.
 
 const std = @import("std");
 const Io = std.Io;

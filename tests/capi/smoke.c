@@ -2,12 +2,11 @@
  * The C API's lifecycle gate: everything a byte-for-byte diff against the TCP
  * server cannot see.
  *
- * tests/capi/diff.c is the other half and it is the one that proves the replies
- * are the server's. This one proves the things that are only true of a library:
- * that a handle is a handle, that a borrowed reply is borrowed, that an error
- * with no reply is reported out of band while a MongoDB error is not, and that
- * the two sweeps the server runs on timers actually do something when a host
- * calls them.
+ * tests/capi/diff.c is the other half: it checks that the replies match the
+ * server's. This one checks what only applies to a library: handle validity,
+ * that a borrowed reply is borrowed, that an error with no reply is reported
+ * out of band while a MongoDB error is not, and that the two sweeps the server
+ * runs on timers work when a host calls them.
  *
  * Run: zig build capi-smoke   (or `zig build test`, which depends on it)
  */
@@ -78,8 +77,8 @@ int main(void) {
     check_str("mfdb_error is empty after a success", mfdb_error(), "");
 
     /* Before any cursor exists, so the registry may still be replaced. A one
-     * millisecond idle timeout is what makes mfdb_sweep_cursors observable at
-     * all -- the default is ten minutes and a test cannot wait for it. */
+     * millisecond idle timeout makes mfdb_sweep_cursors observable; the
+     * default is ten minutes and a test cannot wait for it. */
     check("configure_cursors", mfdb_configure_cursors(h, 8, 1), 0);
 
     {
@@ -131,10 +130,10 @@ int main(void) {
         check("find matched two", br_count(batch), 2);
     }
 
-    /* A MongoDB error is a reply, not an API failure. Both halves matter: the
-     * reply carries ok: 0 and a code, and mfdb_error() stays empty -- a host
-     * that checked only mfdb_error() would call this command a success, which
-     * is why the two are separated in the first place. */
+    /* A MongoDB error is a reply, not an API failure: the reply carries ok: 0
+     * and a code, and mfdb_error() stays empty. A host that checked only
+     * mfdb_error() would treat this command as a success; that is why the two
+     * are separate. */
     {
         BSON_BUF(cmd, 128);
         size_t d = bw_open(&cmd);
@@ -147,9 +146,9 @@ int main(void) {
         check_str("...and no API-level error", mfdb_error(), "");
     }
 
-    /* The borrowed-reply contract, checked rather than documented: the pointer
-     * is the same buffer and the bytes in it are the next reply's. A host that
-     * kept the pointer across a call would be reading this. */
+    /* The borrowed-reply contract: the pointer is the same buffer and the bytes
+     * in it are the next reply's. A host that kept the pointer across a call
+     * would be reading this. */
     {
         BSON_BUF(ping, 128);
         size_t d = bw_open(&ping);
@@ -173,7 +172,7 @@ int main(void) {
         check("buildInfo answered", (long long)br_ok(second), 1);
     }
 
-    /* Failures that have no reply, which is the whole of what mfdb_error is for. */
+    /* Failures that have no reply, which is all mfdb_error is for. */
     {
         BSON_BUF(cmd, 128);
         size_t d = bw_open(&cmd);
@@ -264,8 +263,8 @@ int main(void) {
         check("the reaped cursor is gone", (long long)br_ok(gm), 0);
         check("...as CursorNotFound", br_num(gm, "code"), 43);
 
-        /* And the registry may not be reconfigured with a cursor live -- the
-         * engine asserts that, so the API has to refuse before it gets there. */
+        /* The registry may not be reconfigured with a cursor live. The engine
+         * asserts that, so the API has to refuse before it gets there. */
         BSON_BUF(again, 256);
         size_t d3 = bw_open(&again);
         bw_str(&again, "find", "users");
@@ -281,8 +280,8 @@ int main(void) {
 
     check("mfdb_checkpoint", mfdb_checkpoint(h), 0);
     mfdb_close(h);
-    /* Closing twice must not fault, and the second close has no instance to
-     * find -- which is the same lookup a command on a closed handle makes. */
+    /* Closing twice must not fault. The second close has no instance to find,
+     * the same lookup a command on a closed handle makes. */
     mfdb_close(h);
     check("a closed handle answers nothing", mfdb_sweep_ttl(h), -1);
     check_str("...as BadHandle", mfdb_error(), "BadHandle");
@@ -302,8 +301,7 @@ int main(void) {
         check("reopen recovers 3 docs", br_count(br_find(br_find(r, "cursor", NULL), "firstBatch", NULL)), 3);
 
         /* The expiry was a delete and deletes are logged, so replay must not
-         * bring it back. This is the half of the TTL story a sweep alone does
-         * not tell. */
+         * bring it back. A sweep alone does not test this. */
         BSON_BUF(sess, 256);
         size_t d2 = bw_open(&sess);
         bw_str(&sess, "find", "sessions");

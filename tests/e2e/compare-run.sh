@@ -63,7 +63,7 @@ kill -9 $MD_PID 2>/dev/null
 
 # ---- multiforadb ----------------------------------------------------------
 echo; echo "### multiforadb (recommended config: --compact-threshold 1g)"
-# Debug is ~10-200x slower (see the README's perf section) — the comparison
+# Debug is ~10-200x slower (see the README's perf section), so the comparison
 # must use the optimized build.
 zig build -Doptimize=fast || { echo "build failed"; exit 1; }
 ./zig-out/bin/multiforadb --port $MFDB_PORT --db "$MFDB_LOG" --compact-threshold 1g >"$MFDB_OUT" 2>&1 &
@@ -73,10 +73,10 @@ node tests/e2e/compare.js --url "mongodb://127.0.0.1:$MFDB_PORT" --label multifo
   > "$CMPDIR/mfdb-report.txt" 2>&1 || { echo "multiforadb bench failed:"; tail -5 "$CMPDIR/mfdb-report.txt"; }
 MFDB_RSS=$(ps -o rss= -p $MFDB_PID | awk '{printf "%.0f", $1/1024}')
 # Both files. The documents live in "$MFDB_LOG".data since the mmap foundation
-# landed, and the log is truncated at every checkpoint -- so measuring the log
+# landed, and the log is truncated at every checkpoint, so measuring the log
 # alone reported 20 MB for a 1 GB collection, against a `du` over mongod's whole
-# dbpath. `du` rather than `ls`: the data file is grown with setLength and is
-# sparse until written, and allocated blocks are what actually costs disk.
+# dbpath. `du` instead of `ls`: the data file is grown with setLength and is
+# sparse until written, and allocated blocks are what costs disk.
 MFDB_DISK=$(du -scm "$MFDB_LOG" "$MFDB_LOG.data" 2>/dev/null | tail -1 | awk '{print $1}')
 
 echo; echo "### multiforadb kill -9 + reopen (replay)"
@@ -96,7 +96,7 @@ setTimeout(poll, 300);
 kill -9 $MFDB_PID 2>/dev/null
 
 # ---- side by side ----------------------------------------------------------
-echo; echo "### side by side — ${SIZE} dataset, ~${DOC} docs"
+echo; echo "### side by side: ${SIZE} dataset, ~${DOC} docs"
 cat > "$CMPDIR/meta.json" <<EOF
 {"mfdb_rss_mb": "$MFDB_RSS", "md_rss_mb": "$MD_RSS", "mfdb_reopen": "${MFDB_REOPEN}s", "md_reopen": "${MD_REOPEN}s", "mfdb_disk_mb": "${MFDB_DISK}MB", "md_disk_mb": "${MD_DISK}MB"}
 EOF

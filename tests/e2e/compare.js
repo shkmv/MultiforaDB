@@ -16,8 +16,8 @@
 //                    write (fair vs multiforadb's fsync-per-write); 'none' =
 //                    driver default (default j)
 //
-// Every benchmark is awaited (no fire-and-forget), which is exactly how the
-// big.js harness measures multiforadb, so the numbers are directly comparable.
+// Every benchmark is awaited (no fire-and-forget), as in the big.js harness,
+// so the numbers are directly comparable.
 const { MongoClient, ObjectId } = require('mongodb');
 const fs = require('fs');
 const os = require('os');

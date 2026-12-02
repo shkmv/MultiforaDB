@@ -1,13 +1,18 @@
 # Replication snapshots and journal prefix retirement
 
-Status: implementation in progress, updated 2026-10-31. This extends the completed P4.
-The user requested implementation of the snapshot-based journal. Existing P4
-recovery and majority guarantees remain the constraints, not optional tradeoffs.
-Member recovery, live test-triggered compaction and authenticated snapshot-plus-tail
-transfer and automatic retention/configuration are implemented in the worktree.
+Status: implementation in progress, updated 2026-10-31. This extends the
+completed P4. The project owner requested the snapshot-based journal. Existing P4
+recovery and majority guarantees remain binding constraints. The worktree
+implements:
+
+- member recovery;
+- live test-triggered compaction;
+- authenticated snapshot-plus-tail transfer;
+- automatic retention and its configuration.
+
 Small policy mutation/regression gates pass; whole-member space, scale and
-performance gates remain open. Implementation sections
-below supersede the initial requirements where they report completed work.
+performance gates remain open. Where an implementation section below reports
+completed work, it supersedes the initial requirements.
 
 ## Authority and coordinates
 
@@ -28,7 +33,7 @@ The first primitive is a version-two journal header carrying B. Version-one
 genesis journals remain readable and unchanged. A new tail is written to a
 separate file; retained entries are copied without renumbering or reencoding.
 Their hash chain therefore still proves the same history, starting at B's
-checksum. The base supplies an anchor, not a fabricated entry or outcome.
+checksum. The base supplies an anchor only; it is not an entry or an outcome.
 
 This primitive alone never retires the active journal. Publication belongs to a
 snapshot generation protocol: write and fsync snapshot contents and manifest,
@@ -42,7 +47,7 @@ The representation review must compare a pinned committed COW image with a
 separate immutable snapshot generation. Persistent page pinning is new pager
 work; a copied snapshot must account for copy cost, temporary space and memory
 at tens-of-GB scale. The journal primitive supports either representation.
-No representation is selected merely because it passes a small fixture.
+Passing a small fixture is not enough to select a representation.
 
 ## Engine and peer integration requirements
 
@@ -60,7 +65,7 @@ must not install a stale generation. Snapshot retention and transfer references
 need explicit limits and cleanup ordering.
 
 Preserve exact retry replies when retained. Where snapshot migration cannot
-restore a reply, preserve incomplete history and answer 217 rather than execute
+restore a reply, preserve incomplete history and answer 217. Do not execute
 the write again. Stream history unavailable after retention or restart answers
 286; a durable stream window remains a separate feature. An open transaction's
 MVCC snapshot is not implicitly made durable or transferred to another member.
@@ -70,20 +75,21 @@ MVCC snapshot is not implicitly made durable or transferred to another member.
 - Journal anchors, chain checksums, protected truncation and torn-tail handling
   across nonzero bases, with version-one compatibility and malformed-header cases.
 - Crash and I/O-error injection at snapshot, tail, publication and retirement
-  boundaries. Mutations must prove the ordering and protection checks have teeth.
+  boundaries. Mutations must show that the ordering and protection checks fail
+  when broken.
 - Restart, losing-branch rollback, wiped/lagging-member resync, concurrent writes,
   retry/transaction results and authorization after multiple compaction cycles.
 - Sustained churn and tens-of-GB measurement: storage follows live data plus
-  retained tail and bounded temporary generations, rather than lifetime history.
+  retained tail and bounded temporary generations, not lifetime history.
   Same-harness snapshot cost, recovery time, write throughput and latency.
 - Fast/Safe units, rebuilt server, write/log/index/cursor/disk-full/cluster gates,
   upstream replica-set retryable-writes and transactions, scorecard and benchmark
   evidence required by PLAN and AGENTS.md.
 
-Implementation progress and remaining work must be recorded as such. A new
-journal format with unit tests alone does not complete this objective.
+Record implementation progress and remaining work as such, not as completion.
+A new journal format with unit tests alone does not complete this objective.
 
-## Load liveness: known-leader contact — 2026-10-31
+## Load liveness: known-leader contact, 2026-10-31
 
 The reduced load investigation records follower journal syncs of 989/1,000 ms
 against a 500-ms append RPC deadline and a 1,000-ms election timeout. The leader
@@ -108,8 +114,8 @@ from the disk path without lengthening election or network failure detection.
 A durable append whose reply times out is retried through the existing matching
 and fsync rules; no heartbeat substitutes for that reply. The extra I/O and
 connection cost of such retries must be measured before acceptance. Commit
-nomination moves to its own worker with the same
-captured-anchor validation and cancellation protection. The timer continues
+nomination moves to its own worker with the same captured-anchor validation and
+cancellation protection. The timer continues
 expiring both clients and checking quorum. Term changes still require durable
 storage and may wait during elections; stable-term contact performs no file I/O.
 
@@ -144,8 +150,8 @@ one contiguous append region (`Plan.collect/reserve` and
 `Engine.reserve_resolved_slab`). Each measured document is 65,586 bytes; a batch
 of 64 is 4,197,504 bytes, slightly more than half of the usual 8 MiB extent.
 Requiring the next whole batch to fit can abandon nearly half an extent, while
-the primary's per-document reservation can fill it more densely. This is a
-source-backed hypothesis for the difference, not yet a causal A/B result.
+the primary's per-document reservation can fill it more densely. This explanation
+comes from reading the source; no A/B has confirmed it yet.
 
 A candidate should size large prepared-batch extents to the required append
 bytes with system-page alignment/headroom, while preserving the ordinary
@@ -157,7 +163,7 @@ bound by restoring the old extent choice, then compare on the same workload.
 Do not merely reduce the batch size or discard the unused reservation guarantee.
 
 The candidate and four focused tests now pass Fast/Safe (5/5 including the
-root registration), with three distinct runtime mutations RED and a restored
+root registration), with three distinct runtime mutations red and a restored
 Safe control. Whole-batch preparation chooses the required byte span plus a
 system page of headroom for large requests, keeping ordinary growth lazy and
 unchanged for small/document requests. Real durable follower application of
@@ -175,7 +181,8 @@ replacement churn can leave holes smaller than an individual document; native
 defragmentation, lifetime bounds and the representation comparison remain owed.
 The private builder's journal-copy bytes stay zero and its WAL is the 80-byte
 marker in the pilot. Those savings do not close the live native-file bound.
-Intermediate evidence: `tests/e2e/results/snapshot-materialization-observation-20261031.txt`.
+Intermediate evidence:
+`tests/e2e/results/snapshot-materialization-observation-20261031.txt`.
 
 ### Disposable page reuse
 
@@ -186,11 +193,11 @@ stay in the ordinary pager's pending queue, whose promotion normally happens
 only at checkpoint publication. The normal two-generation delay must remain:
 current and predecessor durable roots may still reference those pages.
 
-The private reuse API reclaims dead slab windows and promotes retired pages only when the Engine is
-a disposable, restoring builder, its native committed sequence is zero, and
-its marker remains header-only. It refuses calls while an outcome is being
-applied, and the pager refuses any published/loaded root, stable prefix or held
-generation. Reconstruction calls it between complete
+The private reuse API reclaims dead slab windows and promotes retired pages
+only when the Engine is a disposable, restoring builder, its native committed
+sequence is zero, and its marker remains header-only. It refuses calls while an
+outcome is being applied, and the pager refuses any published/loaded root,
+stable prefix or held generation. Reconstruction calls it between complete
 resolved entries, after every operation and history effect has finished; no
 borrowed document/index pointers may cross that boundary. No checkpoint,
 watermark advancement, native redo, source-journal mutation or live Engine
@@ -207,13 +214,14 @@ versus 116,961,280 / 120,913,920 without reuse, while preserving portable checks
 15391595044133047651 and Engine sequence 102. It checks the final document,
 secondary index, other collection and retained retry image. The marker remains
 80 bytes, native committed sequence and watermark stay zero. Eighteen focused
-Safe checks and ten runtime mutations pass/restored; full Fast/Safe each pass
-613 tests / 1 skip, with current live/crash/upstream gates refreshed. Current
-large/default-job bounds are not yet established. This
-does not replace the live native packing/defragmentation or persistent-COW
-representation work. Evidence: `tests/e2e/results/snapshot-private-reuse-20261031.txt`.
+Safe checks pass; ten runtime mutations went red and were restored. Full
+Fast/Safe each pass 613 tests / 1 skip, with current live/crash/upstream gates
+refreshed. Current large/default-job bounds are not yet established. This does
+not replace the live native packing/defragmentation or persistent-COW
+representation work. Evidence:
+`tests/e2e/results/snapshot-private-reuse-20261031.txt`.
 
-## Implementation progress — 2026-10-29
+## Implementation progress: 2026-10-29
 
 The base-aware journal primitive is implemented in `src/repl_journal.zig`:
 
@@ -233,7 +241,7 @@ Seven new unit tests exercise the primitive. The committed-base guard and the
 checksum link to B were each removed temporarily; both focused gates went red
 and both mutations were restored. Existing cluster behavior still uses genesis
 journals. Snapshot contents, publication/retirement, recovery and peer installation
-are the next implementation work; none is claimed by this primitive's tests.
+are the next implementation work; this primitive's tests cover none of them.
 
 On 2026-10-30 `src/repl_snapshot.zig` adds the immutable archive container. Its
 128-byte checksummed header binds cluster and snapshot UUIDs, B, Engine sequence,
@@ -257,7 +265,7 @@ Those server gates exercise genesis journals; they are regression evidence, not
 snapshot integration passes. The next section records the Engine implementation;
 generation publication and automatic prefix retirement are still not enabled.
 
-## Portable Engine image and private recovery — 2026-10-30
+## Portable Engine image and private recovery: 2026-10-30
 
 `src/repl_snapshot_engine.zig` now exports an exact committed image under the
 cluster gate and exclusive catalog barrier. The owner supplies the certified
@@ -283,8 +291,8 @@ sticky multikey state, credentials and normalized grants, exact retry results,
 committed transaction replies and incomplete-history markers. It uses outcome
 frames for resolved collection/document/user state, separate index metadata frames
 for definitions and sticky flags, and bounded per-row/per-statement session frames.
-The implicit `_id_` index is validated against the target's built-in index rather
-than recreated as a secondary. No superseded document bytes or B+tree offsets are
+The implicit `_id_` index is validated against the target's built-in index; it
+is not recreated as a secondary. No superseded document bytes or B+tree offsets are
 transferred to another member.
 
 `src/repl_snapshot_history.zig` reserves each target row's total statement and
@@ -315,16 +323,17 @@ live member installing or compacting snapshots.
 Evidence: `tests/e2e/results/snapshot-engine-20261030.txt`. Fast/Safe and C API
 gates pass; rebuilt-server regressions are cluster 81/81, lifecycle 72/72 and
 the crash pair. Upstream three-member retryable writes and transactions retain
-the recorded 109/1/32 and 132/15/111 totals. No new reference, benchmark or live
-snapshot-compaction result is claimed by these regression runs.
+the recorded 109/1/32 and 132/15/111 totals. These regression runs produce no new
+reference, benchmark or live snapshot-compaction result.
 
-## Durable local publication — implemented in the worktree, 2026-10-30
+## Durable local publication: implemented in the worktree, 2026-10-30
 
 The active-generation marker is the active journal pathname itself.
 Name the immutable archive by its exact base anchor, so a checksummed journal
 header identifies the matching image without a separately mutable pointer:
 
-1. Validate and fsync the image, install its immutable name, and fsync the directory.
+1. Validate and fsync the image, install its immutable name, and fsync the
+   directory.
 2. Create and fsync a separate journal tail after B, preserving every durable
    retained entry and the nominated commit C's exact protection.
 3. Rename that tail over the active journal and fsync its directory. Only then
@@ -346,15 +355,15 @@ not invoke the Store yet. Transfer policy and representation/scale measurements
 remain required before the full objective is complete.
 
 Archive v2 preserves the base's last applied operation time separately from a
-clock advanced by client gossip. A retired prefix can no longer
-be reread to recover that time; reporting a gossiped clock as an applied write
-would make afterClusterTime wait for a write that never existed. The archive's
-clock field restores the Engine clock; the member metadata/protocol must use the
-separate applied time too. Local publication refuses legacy images with unknown
-applied time. Recovery consumes and clears its borrowed reader
-during opening, so a long-lived Context does not retain a stack-owned reader.
+clock advanced by client gossip. A retired prefix can no longer be reread to
+recover that time. Reporting a gossiped clock as an applied write would make
+afterClusterTime wait for a write that never existed. The archive's clock field
+restores the Engine clock; the member metadata/protocol must use the separate
+applied time too. Local publication refuses legacy images with unknown applied
+time. Recovery consumes and clears its borrowed reader during opening, so a
+long-lived Context does not retain a stack-owned reader.
 
-## Protected-prefix builder — implemented in the worktree, 2026-10-30
+## Protected-prefix builder: implemented in the worktree, 2026-10-30
 
 `repl_snapshot_builder.Source.capture` runs under the ledger lock, serialized
 with Store publication/pruning. It captures the exact nominated committed anchor
@@ -367,11 +376,10 @@ outstanding captures; automatic scheduling is still member integration work.
 
 `Source.build` runs outside live locks. It exclusively creates a scratch
 directory, creates a private state store with the captured authority, validates
-any pinned base image and opens a fresh private recovery Engine. Since 2026-10-31
-the journal input is a read-only view of Source's owned inode, bounded at captured
-C; the earlier builder copied that prefix into scratch. The live Engine is never
-its input. The image therefore
-cannot acquire memory-only session checkout/abort intent or a live client's
+any pinned base image and opens a fresh private recovery Engine. Since
+2026-10-31 the journal input is a read-only view of Source's owned inode, bounded
+at captured C; the earlier builder copied that prefix into scratch. The live
+Engine is never its input. The image therefore cannot acquire memory-only session checkout/abort intent or a live client's
 gossiped clock. Config comes from entry 1 or the prior image; applied time comes
 from the prior image's applied time and retained outcomes, independently of its
 possibly higher clock. Export verifies the private Engine applied exactly C.
@@ -388,8 +396,8 @@ continue on the live handle; a pathname switch cannot redirect the builder.
 
 This removes the redundant scratch journal. The disposable reconstruction below
 also removes native redo from the builder; scratch data and portable output
-remain. It does not supply a persistent committed-COW
-root or close whole-member scale bounds. Source handles still pin old inodes,
+remain. It does not supply a persistent committed-COW root or close whole-member
+scale bounds. Source handles still pin old inodes,
 which the measurement harness must include until the source closes.
 
 The output is exclusively created and remains unpublished. The builder removes
@@ -406,7 +414,7 @@ ownership, no-advance/fenced capture, separate gossiped/applied times and corrup
 pinned images. These deterministic interleavings exercise the builder primitive;
 they are not a running-member concurrent-compaction or scale measurement.
 
-### Disposable builder reconstruction — 2026-10-31
+### Disposable builder reconstruction: 2026-10-31
 
 The builder's scratch Engine is discarded after export or any failure. Its
 authoritative inputs are the independently held image at B and protected journal
@@ -444,7 +452,7 @@ The member integration below now replaces direct Ledger opening with pre-repair
 archive validation and uses the image for config and startup/rebuild. Existing
 voter history remains authoritative on every interrupted or failed snapshot install.
 
-## Member startup, local compaction and crash recovery — 2026-10-30
+## Member startup, local compaction and crash recovery: 2026-10-30
 
 `repl_member_storage.zig` opens the ledger with full base validation before torn
 tail repair. Store.open_with_archive retains the validated reader for config and
@@ -457,8 +465,8 @@ Missing files no longer enter a destructive FileNotFound fallback. Both ledger
 components must exist, or both must be absent in an identity-only directory with
 no Engine files or other artifacts. A partial ledger, missing image, orphaned
 history evidence or surviving Engine forbids creation. No existing journal or
-voter is deleted to repair such a failure. This deliberately fails closed when
-authority is missing rather than guessing that a partial ledger was never used.
+voter is deleted to repair such a failure. When authority is missing, opening
+fails closed. It does not assume that a partial ledger was never used.
 Startup failure also closes the loaded Engine, reader, ledger, config and peers.
 
 Applied time and committed time are reconstructed from the base applied time
@@ -486,11 +494,11 @@ cancellation closes source handles and prepared pins before member teardown.
 Only the serialized job removes its reserved unpublished staging names and
 scratch directory, after validating that a committed source exists.
 
-**Triggering remains test-gated.** mfSnapshotNow runs the real member path behind
+Triggering remains test-gated. mfSnapshotNow runs the real member path behind
 --enable-test-commands. Automatic thresholds and public configuration are still
 owed, after bounded authenticated snapshot transfer works for members behind B.
-It would be wrong to enable automatic retirement while a wiped member can only
-request journal entry 1. The old journal-cap write refusal remains the safety bound.
+Automatic retirement must not be enabled while a wiped member can only request
+journal entry 1. The old journal-cap write refusal remains the safety bound.
 
 The first live gate exposed that durable nomination ran only after applier work:
 a writable primary could commit client writes while its applier slept and never
@@ -508,10 +516,10 @@ restart, failover, live rollback above B, auth-required grant retention, and rea
 member SIGKILL after archive durability, active rename and directory durability.
 The SIGKILL cases verify process recovery, not power loss.
 
-Evidence: `tests/e2e/results/snapshot-member-20261030.txt`, including restored-source
-Fast/Safe 511 pass / 1 skip, existing cluster 81/81, lifecycle/crash gates and
-unchanged upstream three-member regression totals. No new reference or scale
-measurement is claimed.
+Evidence: `tests/e2e/results/snapshot-member-20261030.txt`, including
+restored-source Fast/Safe 511 pass / 1 skip, existing cluster 81/81,
+lifecycle/crash gates and unchanged upstream three-member regression totals.
+This run adds no new reference or scale measurement.
 
 Still required: authenticated bounded image transfer and interrupted installation,
 wiped/lagging-member catch-up under concurrent writes and leadership changes,
@@ -521,21 +529,21 @@ The retained tail is still copied under the publication lock; its measured pause
 may require preparing a protected tail prefix outside that lock. Durable stream
 history remains separate; unavailable tokens still owe 286.
 
-Received-image installation is not local compaction with its guards removed.
+Received-image installation cannot be local compaction with its guards removed.
 The remote B can exceed the receiver's saved C or its journal tail; an existing
 voter must retain its term/vote and never regress/replace committed history.
 Independently changing State and the active journal creates a crash interval in
 which one rejects the other. The transfer slice therefore needs a durable install
 intent and recovery reconciliation (or an equivalently atomic protocol), with
 the private validated image/tail present first. Ordinary local Store.publish
-deliberately refuses such an advance. Transfer staging names must be distinct
+refuses such an advance. Transfer staging names must be distinct
 from the serialized local builder's cleanup names, and outgoing readers must
 own bounded-lived file references across local retirement and leader changes.
 
-## Received-image atomicity decision — generation directory
+## Received-image atomicity decision: generation directory
 
-Use the equivalent atomic protocol rather than an install intent spanning two
-mutable files. A received image, an empty tail based at B, and a copy of the
+Use the equivalent atomic protocol, not an install intent spanning two mutable
+files. A received image, an empty tail based at B, and a copy of the
 receiver's voter state live in a new, exclusively created `g-<uuid>` directory.
 After validation and file/directory fsync, a version-two member.meta selects that
 directory. The pointer replacement is the installation commit point. A crash
@@ -563,7 +571,7 @@ may modify a generation after validation. Validate the whole archive and restore
 it into a private Engine before making it eligible for publication. Candidate
 directories and incoming filenames are distinct from local-compaction staging.
 Orphan cleanup, bounded leases and authenticated RPC integration remain part of
-the transfer work, not properties inferred from this local storage protocol.
+the transfer work; this local storage protocol does not provide them.
 
 ## Live receiver adoption
 
@@ -591,20 +599,20 @@ inner locks after the handle switch while retaining exclusive Engine ownership.
 The member remains in recovery during rebuilding. Peer appends/votes then use the
 new ledger and normal term checks; elections remain suppressed until recovery
 finishes. A timer nomination captured before the switch must recheck the current
-nominated index under ledger ownership and skip an already-covered point, rather
-than looking up a retired entry in the new journal.
+nominated index under ledger ownership and skip an already-covered point. It
+must not look up a retired entry in the new journal.
 
 At this owner-API slice, peer authentication, bounded sessions/leases, asynchronous
 validation/status polling and cleanup remained required. The implementation below
 now connects them; automatic retirement still requires production policy and gates.
 
-### Transfer coordinator — implemented in the worktree, 2026-10-30
+### Transfer coordinator: implemented in the worktree, 2026-10-30
 
 Code review confirms these requirements are connected through
-`repl_snapshot_transfer.zig`, `repl_snapshot_sender.zig`, `repl_snapshot_cleanup.zig`,
-`Node` and authenticated peer dispatch. The paragraphs below describe the implemented
-protocol; final completion still requires the mutation, retention and scale gates
-listed afterward.
+`repl_snapshot_transfer.zig`, `repl_snapshot_sender.zig`,
+`repl_snapshot_cleanup.zig`, `Node` and authenticated peer dispatch. The
+paragraphs below describe the implemented protocol; final completion still
+requires the mutation, retention and scale gates listed afterward.
 
 Use one bounded incoming session per member, with a receiver-generated token and
 cluster/leader/term/base/image/length binding. Repeated begin/chunk calls must be
@@ -614,8 +622,8 @@ Store buffers. A shared-key peer connection authorizes internal commands; ordina
 client authentication never authorizes these commands. New receivers choose their
 own member UUID. Existing receivers preserve their established cluster/member.
 
-Finish requests schedule private validation, rather than blocking the RPC while
-an image is restored. Status polling reports phase/offset/current term and keeps
+Finish requests schedule private validation. They do not block the RPC while an
+image is restored. Status polling reports phase/offset/current term and keeps
 authenticated leader contact fresh. The worker exclusively owns a validating
 Generation; timeout, cancellation or supersession cannot free it underneath that
 worker. Recheck leader/term/config/commit after validation using the member API
@@ -641,8 +649,8 @@ orphan candidate for active authority.
 
 One incoming session and at most one outgoing transfer per configured peer bound
 concurrency. Chunks are at most 256 KiB. Idle leases default to 30 seconds and
-absolute lifetimes to one hour; the policy below now exposes them in CLI/config. Higher-term
-contact revokes the incoming publication permit, checked again after voter staging
+absolute lifetimes to one hour; the policy below now exposes them in CLI/config.
+Higher-term contact revokes the incoming publication permit, checked again after voter staging
 and immediately before pointer rename. Busy worker state survives revocation until
 completion. Only an installed reply advances match to B; normal append applies the
 tail. Source retirement checks protect the required tail before building and at
@@ -659,22 +667,27 @@ Unused prepared archives are released without deleting active or other pinned ba
 The network gate is `tests/e2e/cluster-snapshot-transfer.js`: concurrent majority
 writes, behind-window/wiped receivers, interrupted chunks, SIGKILL after selection,
 leader supersession, retry/transaction history, forwarding by a received member,
-and auth-required grant restoration. Paused-rebuild checks also cover an important
-liveness edge: engine-free peer/hello replies borrow the clock nonblockingly, so
+and auth-required grant restoration. Paused-rebuild checks also cover a liveness
+case: engine-free peer/hello replies borrow the clock nonblockingly, so
 status polling does not wait for exclusive Engine rebuilding.
 
 Transfer verification, including 15 focused and three live mutations, is recorded
 in `tests/e2e/results/snapshot-transfer-20261030.txt`. The policy below adds
 automatic thresholds/backpressure and public retention/transfer configuration.
-Still required: whole-member native WAL/materialization accounting, sustained
-large-scale bounded-space evidence, representation
-A/B, tens-of-GB creation/recovery/resync measurements and foreground latency/throughput
-and compatibility/benchmark gates. Tail copying still holds the publication lock;
-measure its pause and prepare a protected prefix off-lock if needed. A durable
+Still required:
+
+- whole-member native WAL/materialization accounting;
+- sustained large-scale bounded-space evidence;
+- representation A/B;
+- tens-of-GB creation/recovery/resync measurements;
+- foreground latency/throughput and compatibility/benchmark gates.
+
+Tail copying still holds the publication lock. Measure its pause and prepare a
+protected prefix off-lock if needed. A durable
 change-stream window remains separate. Fresh documentation-review verification is
 in `tests/e2e/results/snapshot-transfer-review-20261030.txt`.
 
-## Automatic retention policy — implemented in the worktree, 2026-10-30
+## Automatic retention policy: implemented in the worktree, 2026-10-30
 
 Automatic compaction must use the same committed-prefix builder and publication
 path as the test trigger. One worker checks eligibility once per second, and one
@@ -682,8 +695,9 @@ job mutex continues excluding local builds from receiver validation/adoption.
 The operator's minimum byte threshold defaults to 256 MiB; zero disables automatic
 jobs. Scale the normal trigger with the current immutable image size to amortize
 rewriting live data. Clamp it to journal headroom so a small configured journal
-does not wait for an unreachable threshold. Pressure near the hard write-reservation
-bound may trigger earlier, but only when committed bytes can actually be retired.
+does not wait for an unreachable threshold. Pressure near the hard
+write-reservation bound may trigger earlier, but only when committed bytes can
+be retired.
 No new commit means no rebuild, even if the uncommitted tail fills the journal.
 
 Before scheduling, require a serving member, a nominated committed point beyond
@@ -693,8 +707,8 @@ image-plus-tail leases at both capture and publication. A stalled transfer or
 lagging applier defers compaction; it never permits discarding required history.
 The existing journal-cap write refusal remains the last backpressure boundary.
 
-Failed/deferred jobs retry with bounded backoff rather than repeatedly rebuilding
-an image under disk exhaustion or a transfer lease. Normal eligibility checks do
+Failed/deferred jobs retry with bounded backoff, so an image is not rebuilt
+repeatedly under disk exhaustion or a transfer lease. Normal eligibility checks do
 not scan archive bodies or borrow the live Engine for private reconstruction.
 Once automatic retirement is due, defer new outgoing image leases until that job
 has published (or failed for another reason); continue serving existing leases.
@@ -708,8 +722,8 @@ CLI/config, validate their ranges before opening storage, and report effective
 values through getCmdLineOpts. A tighter startup image limit refuses an existing
 larger image; it never resets the member. A sender/receiver applies its own limits.
 
-`repl_snapshot_policy.zig` and Node's worker implement these rules; no test Registry
-is needed. The CLI exposes --repl-snapshot-threshold (default 256m, zero disables),
+`repl_snapshot_policy.zig` and Node's worker implement these rules; no test
+Registry is needed. The CLI exposes --repl-snapshot-threshold (default 256m, zero disables),
 --repl-snapshot-max (default 128g), --repl-snapshot-idle-ms (default 30000) and
 --repl-snapshot-lifetime-ms (default 3600000, bounded by seven days). Sender and
 receiver use the configured limits. getCmdLineOpts reports effective values under
@@ -721,9 +735,9 @@ and retirement priority, restart/election, CLI/config overrides, disabling jobs
 and a tighter image limit preserving authority. Four focused policy cases and
 one source-priority case pass. The final gate now passes 54 checks, including
 bounded image/generation names and absence of repeated unsupported maintenance
-attempts. Seven focused and two live policy/maintenance mutations went red, then
-restored-source Fast/Safe each passed 555 tests / 1 skip plus the cluster, snapshot,
-crash, lifecycle, limits and upstream regression gates. Startup also reclaims
+attempts. Seven focused and two live policy/maintenance mutations went red. Then
+restored-source Fast/Safe each passed 555 tests / 1 skip plus the cluster,
+snapshot, crash, lifecycle, limits and upstream regression gates. Startup also reclaims
 durably named unpublished archive candidates after selected-state recovery, with
 exact journal/voter preservation. That reap currently revalidates the active
 archive; include its extra pass in large startup timings.
@@ -735,7 +749,7 @@ the checkpoint drain on secondaries and measure each file class before closing
 whole-member bounds. Tens-of-GB and same-harness representation/foreground-cost,
 scorecard and benchmark requirements remain open.
 
-## Native materialization WAL maintenance — implementation, 2026-10-30
+## Native materialization WAL maintenance: implementation, 2026-10-30
 
 Retiring the replication journal does not truncate the separate native Engine
 WAL. `Node.start` now launches an independent checkpoint worker on every member,
@@ -743,7 +757,8 @@ including secondaries and members with TTL disabled. It checks actual sealed WAL
 bytes under the log lock, claims the pending flag, and uses the existing Engine
 checkpoint protocol under the cluster gate. Failed I/O rearms the flag and uses
 bounded retry delays. Engine borrowing excludes replacement during maintenance;
-stopping and rollback defer it. This changes no voter, journal or snapshot authority.
+stopping and rollback defer it. This changes no voter, journal or snapshot
+authority.
 Eligibility uses the retained sealed end offset minus the file header, including
 WAL bytes replayed on open; the since-open byte counter starts at zero and could
 otherwise leave an already oversized WAL untouched after restart. The I/O-failure
@@ -760,8 +775,8 @@ The live gate exposed two issues which small image/recovery fixtures missed:
   allocate. A denied reservation happens before writes, with gate cleanup armed.
 - Local prefix retirement could advance B beyond the last native checkpoint while
   the remaining native WAL was below its size threshold. Restart then correctly
-  rejected importing a snapshot into that nonempty old root (`SnapshotTargetNotEmpty`)
-  and rebuilt the Engine, at avoidable recovery cost. Successful local retirement
+  rejected importing a snapshot into that nonempty old root
+  (`SnapshotTargetNotEmpty`) and rebuilt the Engine, at avoidable recovery cost. Successful local retirement
   now requests native checkpoint maintenance even below that threshold. This is
   asynchronous: a crash before maintenance may still rebuild from the committed
   image plus tail. The live native checkpoint is never promoted to committed B.
@@ -775,12 +790,12 @@ session unit checks denied reservation, ownership and budget accounting. Final
 restored-source verification passes 557 tests / 1 skip in each of Fast/Safe; the
 32-check live gate also passes on a separate Safe server. Six deliberate
 mutations went red, and the recovered-WAL counter regression was demonstrated
-before its fix. Cluster/snapshot/crash/lifecycle/limits and the upstream regression
-totals remain at their recorded baselines. Exact results and sampled file classes
-are in `tests/e2e/results/snapshot-checkpoint-20261030.txt`; no large-scale cost or
-whole-member space bound follows from these small gates.
+before its fix. Cluster/snapshot/crash/lifecycle/limits and the upstream
+regression totals remain at their recorded baselines. Exact results and sampled
+file classes are in `tests/e2e/results/snapshot-checkpoint-20261030.txt`. These
+small gates establish no large-scale cost or whole-member space bound.
 
-## Session history recovery — investigation, 2026-10-31
+## Session history recovery: investigation, 2026-10-31
 
 Private recovery previously read a session row without its leaf mutex and checked
 the transaction floor before `Table.entry` could apply that ID's recorded idle
@@ -800,8 +815,8 @@ A separate failure remains: private reconstruction restores all historic IDs but
 has no production monitor reaping them. A workload whose live session table stays
 within capacity can therefore fail reconstruction with `TooManySessions` once
 enough different identities have accumulated. The diagnostic module
-`src/repl_snapshot_history_probe.zig` is intentionally outside `lib.zig`; its RED
-is an open requirement, not a passing invariant or an accepted limit.
+`src/repl_snapshot_history_probe.zig` is outside `lib.zig` on purpose. Its red
+result is an open requirement. It is not a passing invariant or an accepted limit.
 
 The repair needs a durable history-retirement rule. A leader's explicit retirement
 decision, ordered before ID reuse, is a candidate; inferring global retirement
@@ -811,15 +826,15 @@ must account for such refreshes, bounded pending decisions, follower application
 leadership changes and source capture at committed C. A native checkpoint must
 not erase a pending retirement that the journal has not yet recorded. Restart,
 rollback and image-plus-tail restore must agree on the retired epoch and retain
-exact replies or explicit incomplete-history refusals where required. Merely
-raising the table limit moves this failure and does not bound lifetime history.
+exact replies or explicit incomplete-history refusals where required. Raising
+the table limit only moves this failure; it does not bound lifetime history.
 
 Evidence: `tests/e2e/results/snapshot-history-progress-20261031.txt`.
 
-### Durable retirement protocol — 2026-10-31
+### Durable retirement protocol: 2026-10-31
 
-The chosen direction keeps a member's canonical IDs until an explicit retirement reaches
-both the retained journal and its native redo. That avoids a pending-reap queue
+The chosen direction keeps a member's canonical IDs until an explicit retirement
+reaches both the retained journal and its native redo. That avoids a pending-reap queue
 whose removal could leak into a native checkpoint before the decision is durable.
 A leader decides expiry under the session mutex and cluster gate; admission
 must retire eligible rows before reusing an ID or granting its capacity to another
@@ -889,13 +904,13 @@ keeping gossiped clock time separate from applied operation time.
 The new producer's real-default-capacity gate accepts 4,097 lifetime identities,
 reaches the unchanged 4,096 bound and recovers the final exact reply through its
 explicit retirements. This positive gate does not turn the old no-retirement
-legacy diagnostic green: recovery/migration of that prefix remains open. The remaining
-history audit also needs a wire gate for the promised snapshot migration code 217:
+legacy diagnostic green: recovery/migration of that prefix remains open. The
+remaining history audit also needs a wire gate for the promised snapshot migration code 217:
 the current per-statement `incomplete` boolean routes to the legacy native-torn-
 history Location5637601 response. Exact-cache and boolean-round-trip checks alone
 do not prove that distinct migration boundary.
 
-## Scale measurement harness — 2026-10-31
+## Scale measurement harness: 2026-10-31
 
 Private recovery now traverses an unapplied journal suffix sequentially. It
 validates the starting `(index, term, checksum)` once, preserves every frame's
@@ -925,8 +940,8 @@ and deduplicates hardlinks. Process RSS and file/anonymous residency are recorde
 unreadable process metrics are not silently reported as zero. Three accounting
 mutations make the fixture test fail, then restored code passes.
 
-The first 128 MiB pilot passes 80 checks. This proves the harness runs, not the
-tens-of-GB completion requirement. Native data includes MVCC bytes; separate
+The first 128 MiB pilot passes 80 checks. This shows that the harness runs. It
+does not meet the tens-of-GB completion requirement. Native data includes MVCC bytes; separate
 per-version accounting remains unmeasured. Jobs in this harness are forced
 serially with automatic scheduling disabled, and one-second peaks are sampled.
 Automatic/concurrent-job peak space, controlled performance parity and the
@@ -934,8 +949,7 @@ committed-COW pinning comparison remain explicit separate measurements.
 The current harness also pairs a ten-second foreground baseline with each
 snapshot round, captures Engine slab/free-list counters and synchronous observer
 cost, and writes reports asynchronously. These additions follow the first pilots;
-their earlier timings are not silently relabelled as controlled comparisons.
-
+the earlier pilots' timings are not controlled comparisons.
 
 ### Retry-command payload reservation
 
@@ -948,14 +962,13 @@ allocation failure or a flushed partial outcome without statement provenance;
 legacy migration and the distinct 217 response remain required. See
 `tests/e2e/results/snapshot-retry-capture-reserve-20261031.txt`.
 
-
 ### Current packing/reservation verification checkpoint
 
 The combined worktree passes full Fast/Safe 619 tests / 1 skip, current
 live/crash/storage gates and unchanged upstream per-file scores. Its extended
 Safe 128 MiB lifecycle passes 89/89, including history on the promoted resync
 receiver. The clean Fast 2 GiB comparison is running under original controller
-49210; no completed result is claimed. See
+49210 and has not completed. See
 `tests/e2e/results/snapshot-packing-capture-gates-20261031.txt`.
 
 The preceding private-reuse-only 2 GiB run is terminal 89/89, reducing post-churn
@@ -964,13 +977,12 @@ foreground maximum remains 21.27 seconds. Source review identifies native
 checkpoint serialization as a possible contributor: `Engine.checkpoint` keeps
 `cluster_gate` through data publication/fsync and WAL retirement, and snapshot
 retirement requests such a checkpoint. Correlate phase/lock/I/O timings before
-attributing the measured pauses or changing that ordering. Simply dropping the
+attributing the measured pauses or changing that ordering. Dropping the
 gate would allow partial capture/apply into a checkpoint; a concurrent design
 needs an explicit COW freeze and retirement-generation protocol. Neither that
 protocol nor persistent committed-root pins is implemented by batch packing.
 
-
-## History safety closed — 2026-11-05
+## History safety closed: 2026-11-05
 
 Three paths could leave a successful retryable write without its statements in
 canonical history. Two of them ran in production code; the third only on
@@ -1007,17 +1019,17 @@ that was idle by a later use than the one recorded. Retained (v2) epochs are nev
 reaped this way. The residual is v1's own: a session refreshed only by unjournaled
 cached retries can be reaped, exactly as a v1 member's restart did. No released
 build wrote v1 outcomes (v0.1.0-beta.1 predates P4), so this is a pre-release
-migration path, not a compatibility promise. The former RED probe is in the unit
+migration path, not a compatibility promise. The former red probe is in the unit
 suite.
 
-**The 217 boundary, settled.** After these three, no migration path discards a
+**The 217 boundary.** After these three, no migration path discards a
 statement it could have kept: images carry rows whole, flushes carry their
 statements, and a capture failure journals nothing. The one incomplete history
 left is the legacy torn-commit statement, which keeps 5637601 through image
 export/import (`repl_snapshot_engine_test.zig`). A distinct 217 would need a path
 that loses history, and none remains.
 
-## Foreground pauses, automatic jobs and representation — 2026-11-06
+## Foreground pauses, automatic jobs and representation: 2026-11-06
 
 **Where the pauses come from.** Gate-hold and journal-fsync timing lines (≥500 ms,
 `db.log_gate_hold`, `log_slow_sync`) attribute the multi-second write pauses of the
@@ -1036,15 +1048,16 @@ same file system. Two changes were measured A/B on one harness
 
 What remains: ~1 s follower fsyncs during builds, and 11-12 s post-churn/resync
 maxima that coincide with the builder's scratch Engine, whose mmap write-back is
-unpaced. That is the next lever; this is single-disk evidence (three members share
-one btrfs-on-LUKS NVMe), not an acceptable-cost claim.
+unpaced. Pacing that write-back is the next change to try. This is single-disk
+evidence (three members share one btrfs-on-LUKS NVMe); it does not show that the
+cost is acceptable.
 
 **Default automatic jobs.** With the default retention policy, every member
 schedules its own jobs concurrently (`--automatic`,
 `tests/e2e/results/snapshot-automatic-2g-20261106.txt`): 89/89, 19 installs, but
 peak allocated space +35% (24.04 -> 32.36 GB) and RSS 5.81 -> 9.76 GB, because
-concurrent jobs hold their scratch Engines and images together. One leader checkpoint held the gate 24 s, all of it a
-data-file fsync waiting on other members' builds. A forced build queued behind an
+concurrent jobs hold their scratch Engines and images together. One leader
+checkpoint held the gate 24 s, all of it a data-file fsync waiting on other members' builds. A forced build queued behind an
 automatic one took 383 s. Bounding concurrent builder I/O (paced scratch
 write-back, a rate limit, or staggering jobs across members) is open.
 
@@ -1055,11 +1068,11 @@ the ~2.03 GB the pager reused during churn, about the image's 2.15 GB. Steady
 space is one copy of the live data either way. The pin would remove build time and
 image/scratch I/O. But a leader cannot take one, because its memory holds captured
 writes that are not yet committed. A wiped member still needs an exporter. And it
-is new pager machinery under ground rule 6. **The immutable image stays.** Revisit
+is new pager machinery under ground rule 6. The immutable image stays. Revisit
 the pin if scratch reconstruction becomes the dominant operating cost.
 
-**At 20 GiB the lifecycle completes** (`tests/e2e/results/snapshot-scale-20g-20261106.txt`):
-89/89 in 7.3 h, peak 238.6 GB across three members with 133.5 GB free over the
+**20 GiB.** The lifecycle completes
+(`tests/e2e/results/snapshot-scale-20g-20261106.txt`): 89/89 in 7.3 h, peak 238.6 GB across three members with 133.5 GB free over the
 reserve (the 2026-10-31 run breached it at 355.7 GB), write maxima 5.7-9.0 s
 during builds, every one a journal fsync on the shared disk. The costs above stay
 open as operating-cost work; none is a correctness gap.

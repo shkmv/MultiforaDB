@@ -1,4 +1,4 @@
-// The CFO -- continuous fuzzing orchestrator, after TigerBeetle's: run the VOPR
+// The CFO (continuous fuzzing orchestrator), after TigerBeetle's: run the VOPR
 // on fresh random seeds for as long as there is time, record every outcome
 // against the commit it ran on, and hand back each failing seed as a command
 // that reproduces it.
@@ -12,7 +12,7 @@
 // Every result is appended to the log (default zig-out/sim/seeds.jsonl), one JSON
 // object per seed: {commit, seed, exit, ok, ms, summary, command}. Failures are
 // grouped by their first line with numbers masked, so a hundred seeds hitting one
-// bug read as one bug with a hundred reproductions -- the shortest run listed
+// bug read as one bug with a hundred reproductions. The shortest run is listed
 // first, because it is the cheapest to debug.
 //
 // Exit status: 0 when every seed passed, 1 otherwise.
@@ -109,7 +109,7 @@ async function main() {
     mkdirSync(dirname(cli.out), { recursive: true });
 
     // Smoke: a fixed set, short enough for every push. The same seeds every
-    // time, so a red smoke run is a regression rather than bad luck.
+    // time, so a red smoke run is a regression, not bad luck.
     // The cluster's list also keeps seed 38, the initiator that lost its
     // majority before anyone joined (fixed by Node.seed_peer).
     const smoke_seeds = Array.from({ length: 16 }, (_, i) => BigInt(i + 1));

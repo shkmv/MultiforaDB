@@ -5,11 +5,11 @@
 //! coupling (`repl_ledger`) and the Engine's journal-bound recovery
 //! (`repl_recovery`).
 //!
-//! **Locks, in the only order they are taken:** `engine_lock` (shared by every
-//! command, exclusive to rebuild the Engine) -> `Engine.cluster_gate` (every
-//! mutation) -> the Engine's catalog and collection locks -> `snapshot_lock` -> `ledger_lock`
-//! (every journal/state operation) -> `mutex` (volatile Raft state, a leaf; no
-//! I/O is ever done while holding it).
+//! **Lock order** (locks are always taken in this order): `engine_lock` (shared
+//! by every command, exclusive to rebuild the Engine) -> `Engine.cluster_gate`
+//! (every mutation) -> the Engine's catalog and collection locks ->
+//! `snapshot_lock` -> `ledger_lock` (every journal/state operation) -> `mutex`
+//! (volatile Raft state, a leaf; no I/O is done while holding it).
 const std = @import("std");
 const bson = @import("bson.zig");
 const db = @import("db.zig");
@@ -72,7 +72,7 @@ pub const MemberConfig = struct {
     id: i32,
     host: []const u8,
     /// 0 never campaigns. Any positive priority is eligible; ordering among
-    /// positive priorities is not implemented and is said so in the review.
+    /// positive priorities is not implemented; the review records this.
     priority: f64 = 1,
 };
 
@@ -104,8 +104,8 @@ pub const Config = struct {
 
 pub const ConfigError = error{InvalidReplicaSetConfig};
 
-/// Parse and validate `replSetInitiate`'s document, refusing what this
-/// implementation does not do rather than ignoring it.
+/// Parse and validate `replSetInitiate`'s document. Refuses what this
+/// implementation does not do instead of ignoring it.
 pub fn parse_config(gpa: std.mem.Allocator, bytes: []const u8, set_name: []const u8, why: *[]const u8) !Config {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -489,9 +489,10 @@ pub const Node = struct {
     /// and an Engine materialization of its journal.
     fn load(self: *Node, loaded: ?meta_mod.Meta) !void {
         const found = loaded orelse {
-            // A member's Engine files are disposable -- rebuilt from the
-            // journal at will -- so they must never be a database this member
-            // did not create. Refuse rather than adopt (and later delete) one.
+            // A member's Engine files are disposable: they are rebuilt from
+            // the journal at will. So they must never be a database this member
+            // did not create. Refuse such a database instead of adopting (and
+            // later deleting) it.
             try self.refuse_foreign_files();
             return;
         };
@@ -1078,8 +1079,8 @@ pub const Node = struct {
     }
 
     /// Holding mutex: `index` is applied. Its outcome's cluster time (0 for a
-    /// no-op) becomes the applied time -- never the Engine clock, which a
-    /// client's gossip can move past any write this member holds.
+    /// no-op) becomes the applied time. The Engine clock is never used: a
+    /// client's gossip can move it past any write this member holds.
     fn note_applied_locked(self: *Node, index: u64, time: clock.Time) void {
         self.applied_index = index;
         if (time > self.applied_time) self.applied_time = time;
@@ -1479,8 +1480,8 @@ pub const Node = struct {
             defer self.mutex.unlock(self.io);
             if (request.term < self.term) return .{ .term = self.term, .granted = false, .reason = "stale term" };
             // A member that has heard from a live leader refuses to help
-            // depose it: the pre-vote half that keeps a partitioned member
-            // from disrupting the set when it rejoins.
+            // depose it. This is the pre-vote check that keeps a partitioned
+            // member from disrupting the set when it rejoins.
             const config = self.config orelse return .{ .term = self.term, .granted = false, .reason = "no config" };
             const leader_alive = self.role == .leader or
                 (self.leader_index != null and now - self.leader_contact_ms < config.election_timeout_ms);
@@ -2196,9 +2197,9 @@ pub const Node = struct {
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        // The same rule chunks and polls were admitted under, not a copy of it:
-        // two copies drifting would accept a whole transfer that installation
-        // then refuses, on every retry.
+        // Use the same rule that chunks and polls were admitted under. A
+        // separate copy could drift and accept a whole transfer that
+        // installation then refuses on every retry.
         try self.snapshot_contact_guard(authority);
         if (self.config) |active| {
             if (!std.mem.eql(u8, active.raw, config.raw)) return error.SnapshotConfigMismatch;
@@ -2734,7 +2735,7 @@ pub const Node = struct {
         if (self.engine.replication_fenced) self.fatal("redo record", err);
         if (!deferrable(err)) return err;
         // A transaction left open from this member's own term as primary can
-        // never commit now; ordinary checked-out owners simply finish first.
+        // never commit now; ordinary checked-out owners finish first.
         if (err == error.SessionBusy) _ = self.engine.sessions.abort_transactions(self.io, null);
         self.deferred_cause = err;
         return error.ApplyDeferred;
@@ -2757,8 +2758,8 @@ pub const Node = struct {
         };
     }
 
-    /// A new leader applies everything it holds -- entries it received but
-    /// had not applied as a follower -- then opens its term with a no-op. It
+    /// A new leader applies everything it holds (entries it received but
+    /// had not applied as a follower), then opens its term with a no-op. It
     /// becomes writable when that no-op commits (`advance_commit_locked`).
     fn open_term(self: *Node) !void {
         try self.engine_lock.lockShared(self.io);
@@ -3181,7 +3182,7 @@ pub const Node = struct {
     /// its first append lands would leave the set without a leader forever.
     /// Entry 1, the initial config, is a prefix of every history this cluster
     /// can have, so any member holding it may deliver the term-1 leader's
-    /// first append itself -- mongod spreads a config by heartbeat likewise.
+    /// first append itself. mongod also spreads a config by heartbeat.
     fn seed_peer(self: *Node, slot: usize, arena: std.mem.Allocator) !void {
         const built = try self.build_entries(arena, 1);
         // Compacted past entry 1: a majority joined and elections work.
@@ -3629,7 +3630,7 @@ test "snapshot nomination defers cancellation through the voter fsync and restor
             try testing.expectEqual(std.Io.CancelProtection.unblocked, previous);
         }
     };
-    // Run on an actual task: the main thread has no cancellation state.
+    // Run on a spawned task: the main thread has no cancellation state.
     var future = try std.Io.concurrent(io, Worker.run, .{&node});
     try future.await(io);
     try testing.expectEqual(@as(u64, 1), node.nominated_index);

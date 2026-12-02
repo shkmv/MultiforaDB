@@ -1,15 +1,16 @@
 //! Disk blocks for a range of a file, claimed ahead of the write that needs them.
 //!
-//! A write into a hole -- a page of a mapped, `ftruncate`d file, or a `write` past
-//! the end of a log -- finds out whether the volume has room *when it lands*, and
-//! by then the answer has nowhere to go: a store through a mapping is SIGBUS, and a
-//! `write` that fails after the record was published is an error for a change that
-//! is already visible. Claiming the blocks first moves the failure to a point that
-//! can still refuse the write. Both the pager and the log do it, so it lives here.
+//! A write into a hole (a page of a mapped, `ftruncate`d file, or a `write` past
+//! the end of a log) learns whether the volume has room only when it lands. By
+//! then the error cannot be reported: a store through a mapping is SIGBUS, and a
+//! `write` that fails after the record was published fails a change that is
+//! already visible. Claiming the blocks first moves the failure to a point where
+//! the write can still be refused. The pager and the log both use this.
 //!
-//! Linux only. macOS has `F_PREALLOCATE`, but it allocates from the physical end of
-//! the file and not at an offset, so it is not a drop-in and was not written blind;
-//! there the files stay as they were and a full disk is what it always was.
+//! Linux only. macOS has `F_PREALLOCATE`, but it allocates from the physical end
+//! of the file, not at an offset, so it is not a drop-in replacement, and an
+//! untested macOS version was not written. On macOS the files are not
+//! preallocated and a full disk behaves as before.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,11 +23,11 @@ var unsupported_warned: std.atomic.Value(bool) = .init(false);
 /// `NoSpaceLeft`.
 ///
 /// With `keep_size` the file's length is left alone (`FALLOC_FL_KEEP_SIZE`): the
-/// blocks are reserved past the end, and a later write there extends the file into
-/// space that is already its own. That is what a log wants, because a log's end is
-/// its length -- a preallocated, zero-filled tail would read as a corrupt block at
-/// the next open. Without it the range must lie inside the file, and a hole inside
-/// is what gets filled.
+/// blocks are reserved past the end, and a later write there extends the file
+/// into space it already owns. A log needs this because its end is its length: a
+/// preallocated, zero-filled tail would read as a corrupt block at the next open.
+/// Without `keep_size` the range must lie inside the file, and the hole there is
+/// filled.
 pub fn back_range(file: std.Io.File, offset: u64, len: u64, keep_size: bool) !void {
     switch (builtin.os.tag) {
         .linux => {
@@ -38,13 +39,13 @@ pub fn back_range(file: std.Io.File, offset: u64, len: u64, keep_size: bool) !vo
                 switch (linux.errno(rc)) {
                     .SUCCESS => return,
                     .INTR => continue,
-                    // ENOSPC, and the quota case which is the same shortage with a
-                    // different owner.
+                    // ENOSPC, and the quota case, which is the same shortage for
+                    // a different owner.
                     .NOSPC, .DQUOT => return error.NoSpaceLeft,
                     // A file system with no fallocate (some network and FUSE
-                    // mounts): the file stays as it was before this call existed.
-                    // Say so once, because on such a mount a full disk is back to
-                    // being what it was, and an operator should know why.
+                    // mounts): the file is not preallocated. Warn once, because
+                    // on such a mount a full disk is not caught early, and an
+                    // operator should know why.
                     .OPNOTSUPP, .NOSYS, .INVAL => {
                         if (!unsupported_warned.swap(true, .monotonic)) {
                             std.log.warn(
@@ -66,7 +67,7 @@ pub fn back_range(file: std.Io.File, offset: u64, len: u64, keep_size: bool) !vo
 /// A file system that writes every rewritten block somewhere new: btrfs,
 /// bcachefs, ZFS.
 ///
-/// There `fallocate` cannot keep its promise and costs the write path dearly.
+/// There `fallocate` does not guarantee space and slows the write path a lot.
 /// The pager dirties a page above the stable mark again after the kernel has
 /// written it back, and each such writeback allocates fresh space, so a full
 /// disk is still SIGBUS; only the first store into a preallocated block is

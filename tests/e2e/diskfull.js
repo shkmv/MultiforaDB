@@ -3,7 +3,7 @@
 //
 // The data file is mmap'd and grown with `ftruncate`, which leaves a hole. A hole
 // is only filled when its page is first dirtied, and a fill that finds no space
-// is SIGBUS in the middle of a memcpy -- no reply, no error, a dead process, and
+// is SIGBUS in the middle of a memcpy: no reply, no error, a dead process, and
 // one that died again at the next open for as long as the disk stayed full.
 // `Pager.grow_to` now claims the blocks with `fallocate` up front, where the
 // failure is an error return that reaches the client as OutOfDiskSpace (14031).
@@ -13,8 +13,8 @@
 // Needs an ordinary file system with a hard limit, and gets one without root:
 // `unshare -Urm` gives the process its own mount namespace, in which it may mount
 // a size-limited tmpfs. Where unprivileged user namespaces are off, or on a
-// platform with no `unshare`, it prints DISKFULL_SKIP and exits 0 rather than
-// pretending to have run. Linux only, which is also the only place the fix is:
+// platform with no `unshare`, it prints DISKFULL_SKIP and exits 0. Linux only,
+// which is also the only place the fix applies:
 // macOS has no `fallocate` and its files stay sparse (see `Pager.back_with_blocks`).
 //
 // Re-executes itself inside the namespace (`--inner`), so the volume, the server
@@ -24,7 +24,7 @@
 // DISKFULL_VERBOSE=1 prints 80 lines of each server's log on a failure instead of 6.
 //
 // Mutation check: make `back_range` in src/pager.zig return immediately and this
-// goes red -- the server dies of SIGBUS on the first write the volume cannot hold.
+// goes red: the server dies of SIGBUS on the first write the volume cannot hold.
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -160,13 +160,13 @@ function ok(label, cond, detail) {
         ok('the write made after space was freed is durable',
             (await items(client).countDocuments({ _id: 'resumed' })) === 1);
 
-        // 5. Many writers at once, one document per command, until the *log's* volume
+        // 5. Many writers at once, one document per command, until the log's volume
         //    is full. The log is written when a command commits, after its record was
-        //    applied and shown to readers, so a volume that only announced itself
-        //    there left every writer's last document visible though its insert had
-        //    failed -- and the log unusable. Now the room is claimed before the record
-        //    is appended: a refused insert is not applied, and the log is not left
-        //    unusable, so freeing space is enough.
+        //    applied and shown to readers, so a full volume detected only there left
+        //    every writer's last document visible though its insert had failed, and
+        //    the log unusable. Now the room is claimed before the record is
+        //    appended: a refused insert is not applied, and the log stays usable,
+        //    so freeing space is enough.
         //
         //    The log has to be what fills first, and on one volume it never is: the
         //    pager claims its space a megabyte ahead and the log writes what it has.

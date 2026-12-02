@@ -1,16 +1,14 @@
 // A raw OP_MSG client, shared by this corpus's recorder and its runner.
 //
 // The four recorded corpora all drive the official driver through
-// `tests/spec/run.js`. This one cannot, and the reason is not a limitation of
-// that runner: the driver *replaces* `lsid` with its own implicit session and
-// owns `txnNumber` itself, so it will not send the same key twice on request.
-// A retry is precisely the same key arriving twice, which makes the driver the
-// one thing that cannot express it.
+// `tests/spec/run.js`. This one cannot: the driver replaces `lsid` with its own
+// implicit session and owns `txnNumber`, so it will not send the same key twice
+// on request. A retry is the same key arriving twice.
 //
-// Upstream's answer is `configureFailPoint` -- make the driver produce a real
-// retry by losing a real acknowledgement -- which is why 31 of the 35 upstream
-// retryable-write files need one. Sending the duplicate by hand needs no
-// failpoint and no server support; it needs a socket.
+// Upstream uses `configureFailPoint` to make the driver produce a real retry by
+// losing a real acknowledgement; 31 of the 35 upstream retryable-write files
+// need one. Sending the duplicate by hand needs no failpoint and no server
+// support, only a socket.
 const net = require('net');
 const crypto = require('crypto');
 const path = require('path');
@@ -44,8 +42,8 @@ class Raw {
         this.pending = [];
         this.buf = Buffer.alloc(0);
         // One error listener for the socket's life, not one per command: the
-        // per-command form leaks a listener per call and Node starts warning
-        // about it at ten, which would bury a real warning under a fake one.
+        // per-command form leaks a listener per call, and Node warns about it
+        // at ten, which would hide a real warning.
         this.failed = null;
         this.sock.on('error', (e) => {
             this.failed = e;
@@ -89,14 +87,14 @@ class Raw {
 
 /// One nonce per process, mixed into every session id.
 ///
-/// Not decoration. A server remembers a session's highest transaction number
-/// for thirty minutes, so a fixed session id makes the second run of this
-/// corpus disagree with the first: `txnNumber: 1` is a fresh write the first
-/// time and TransactionTooOld the second. Recording was not reproducible until
-/// this existed, and the runner has the same problem against this server.
+/// A server remembers a session's highest transaction number for thirty
+/// minutes, so a fixed session id makes the second run of this corpus disagree
+/// with the first: `txnNumber: 1` is a fresh write the first time and
+/// TransactionTooOld the second. Recording was not reproducible until this
+/// existed, and the runner has the same problem against this server.
 ///
-/// Nothing a reply carries depends on the value -- see `strip`, which drops
-/// the one message that quoted it.
+/// Nothing a reply carries depends on the value; see `strip`, which drops the
+/// one message that quoted it.
 const NONCE = crypto.randomBytes(8);
 
 /// A session id derived from a small integer, so a source can name a session
@@ -112,14 +110,14 @@ function lsid(n) {
 }
 
 /// Fields a replica set puts on every reply and a standalone never will.
-/// Dropped from both sides rather than expected on one: they are what the
-/// deployment is, not what a retry did, and keeping them would make every case
-/// red for a reason this corpus is not about.
+/// Dropped from both sides instead of expected on one: they describe the
+/// deployment, not what a retry did, and keeping them would fail every case for
+/// an unrelated reason.
 const DEPLOYMENT_FIELDS = ['$clusterTime', 'operationTime', 'electionId', 'opTime'];
 
-/// The code, not the message -- the rule the other four recorders already
-/// follow, and here it is load-bearing rather than tidy: TransactionTooOld
-/// quotes the session's UUID, which `NONCE` deliberately varies per run.
+/// The code, not the message, as in the other four recorders. Here it is
+/// required: TransactionTooOld quotes the session's UUID, which `NONCE`
+/// varies per run.
 /// Applied inside `writeErrors` too, so one rule covers both places an error
 /// can appear.
 function strip(reply) {
@@ -140,7 +138,7 @@ function strip(reply) {
 }
 
 /// An ObjectId a server generated, and the cursor id of a batch that fits:
-/// neither is decided by the input, and the first is the point of one case.
+/// neither is decided by the input, and one case is about the first.
 function normalize(value) {
     if (value instanceof Binary) return { $binary: value.buffer.toString('hex'), $subtype: value.sub_type };
     if (value instanceof Long) return Number(value.toString());

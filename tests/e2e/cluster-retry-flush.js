@@ -1,7 +1,7 @@
 // A retryable insert large enough to be journaled in several entries, with
 // its leader killed between them. The successor holds the first entries'
 // documents; the driver's automatic retry must be answered from their
-// statements rather than run them a second time (which answered E11000).
+// statements instead of running them a second time (which answered E11000).
 'use strict';
 const { Cluster, Gate, sleep } = require('./cluster-lib');
 const { BSON } = require('mongodb');

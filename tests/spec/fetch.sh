@@ -6,9 +6,9 @@
 # without putting someone else's test corpus in this repo's history. PLAN D2
 # requires the pin; `specifications/` is gitignored.
 #
-# Bump SPEC_COMMIT deliberately, in its own commit, and re-record the
-# scorecard in the same commit -- otherwise a scorecard delta cannot be told
-# apart from an upstream change.
+# Bump SPEC_COMMIT in its own commit, and re-record the scorecard in the same
+# commit; otherwise a scorecard delta cannot be told apart from an upstream
+# change.
 set -euo pipefail
 
 SPEC_COMMIT="615e0f9ca5f554614636c098225fbbf1be55565d"
@@ -27,9 +27,8 @@ mkdir -p "$DEST"
 cd "$DEST"
 
 # Sparse + depth 1: the full history is ~100 MB and we need three directories.
-# `transactions/` joined them for M4: the lock-model review asks how many of its
-# cases this server can now even attempt, and that is a count rather than an
-# estimate only if the files are here.
+# `transactions/` was added for M4: the lock-model review asks how many of its
+# cases this server can attempt, and counting them needs the files here.
 git init -q .
 git remote add origin "$SPEC_REPO"
 git config core.sparseCheckout true

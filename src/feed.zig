@@ -1,29 +1,27 @@
 //! The change feed: what `$changeStream` reads.
 //!
-//! **It is not the log, and that is the milestone's central finding**
-//! (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §2). A log record says a document
-//! now has these bytes; it does not say whether that was an insert, an update
-//! or a replace, and it cannot say what an update *changed*. Rebuilding a feed
-//! from it would emit every update as a replace with no `updateDescription` --
-//! plausible, wrong, and undetectable by a client. So events are published by
-//! the write path, which holds the verb and both documents, at the moment the
-//! write becomes visible.
+//! The feed is not the log (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §2). A
+//! log record holds a document's new bytes. It does not say whether the write
+//! was an insert, an update or a replace, or what an update changed. A feed
+//! rebuilt from the log would emit every update as a replace with no
+//! `updateDescription`, and a client could not detect the error. So the write
+//! path publishes events: it holds the verb and both documents at the moment
+//! the write becomes visible.
 //!
-//! What that costs is stated rather than hidden: this feed lives in memory, so
-//! it does not survive a restart. mongod's window is its oplog's and answers
-//! `ChangeStreamHistoryLost` when a resume token falls outside it; this answers
-//! the same code for the same reason, with a window that is smaller and
-//! emptied by a restart.
+//! The feed lives in memory and does not survive a restart. mongod's window is
+//! its oplog, and it answers `ChangeStreamHistoryLost` when a resume token falls
+//! outside it. This feed answers the same code for the same reason. Its window
+//! is smaller and a restart empties it.
 const std = @import("std");
 const atomic = @import("atomic.zig");
 const bson = @import("bson.zig");
 const assert_mod = @import("assert.zig");
 const assert_msg = assert_mod.assert_msg;
 
-/// What happened. `invalidate` is not a write -- it is the event that tells
-/// every stream on a namespace that its namespace is gone, and it is an entry
-/// in the ring rather than a flag on a cursor so that a reader parked in
-/// `getMore` is woken by the same mechanism that wakes it for a document.
+/// The event type. `invalidate` is not a write: it tells every stream on a
+/// namespace that the namespace is gone. It is an entry in the ring instead of a
+/// flag on a cursor, so a reader parked in `getMore` wakes the same way it does
+/// for a document.
 pub const Verb = enum {
     insert,
     update,
@@ -48,18 +46,16 @@ pub const Verb = enum {
     }
 };
 
-/// How many events the ring holds, and how many bytes they may occupy between
-/// them. Both bounds matter and they bound different mistakes: a burst of tiny
-/// deletes exhausts the count, and one 16 MB document exhausts the bytes. A
-/// reader too slow for either gets `ChangeStreamHistoryLost`, which is a
-/// refusal rather than an unbounded allocation -- PLAN D5.
+/// How many events the ring holds, and how many bytes they may occupy in total.
+/// The two bounds cover different cases: a burst of small deletes exhausts the
+/// count, and one 16 MB document exhausts the bytes. A reader too slow for
+/// either gets `ChangeStreamHistoryLost`, a refusal instead of an unbounded
+/// allocation (PLAN D5).
 ///
-/// The numbers are a policy nobody has data for, which is the argument for
-/// making them a *flag* rather than picking better constants: the right window
-/// is a property of the deployment -- how fast its writers are and how far
-/// behind its watchers may fall -- and nothing in this repository can measure
-/// that for someone else. These are the defaults, and `--change-stream-events`
-/// and `--change-stream-bytes` are how a deployment disagrees.
+/// No data exists to choose these numbers, so they are flags. The right window
+/// depends on the deployment: how fast its writers are and how far behind its
+/// watchers may fall. These are the defaults; `--change-stream-events` and
+/// `--change-stream-bytes` override them.
 pub const default_capacity: usize = 1024;
 pub const default_max_bytes: usize = 4 << 20;
 
@@ -72,19 +68,17 @@ const Entry = struct {
     /// Kept beside the bytes: a search of them matched any document that
     /// merely contained the string "invalidate" and closed the stream.
     invalidate: bool,
-    /// Owned. The namespace is kept beside the event rather than parsed back
-    /// out of it, because every reader filters on it and none of them should
-    /// have to walk a document to do so.
+    /// Owned. The namespace is stored beside the event instead of parsed out of
+    /// it, because every reader filters on it.
     db: []u8,
     coll: []u8,
     /// The serialized event document, built once at publication. A `getMore`
-    /// is then a copy rather than a rebuild, which keeps the cost of a change
-    /// stream on the *writer* -- where it is bounded and visible -- rather than
-    /// on every reader of it.
+    /// copies it instead of rebuilding it, so the cost falls on the writer,
+    /// where it is bounded, instead of on every reader.
     bytes: []u8,
-    /// The allocation `bytes` sits at the front of. The event is written into
-    /// a buffer sized up front and kept at that size, because shrinking it to
-    /// fit was one more copy of the document per write.
+    /// The allocation `bytes` sits at the front of. The event is written into a
+    /// buffer sized up front and kept at that size, because shrinking it to fit
+    /// cost one more copy of the document per write.
     allocation: []u8,
 
     fn deinit(self: *Entry, gpa: std.mem.Allocator) void {
@@ -94,9 +88,8 @@ const Entry = struct {
     }
 };
 
-/// What a publisher hands over. The caller has all of it in hand at the write;
-/// nothing here can be recovered afterwards, which is why publication is not
-/// deferrable.
+/// What a publisher passes in. The caller has all of it at the write, and none
+/// of it can be recovered afterwards, so publication cannot be deferred.
 pub const Change = struct {
     verb: Verb,
     db: []const u8,
@@ -104,32 +97,32 @@ pub const Change = struct {
     /// `{_id: <value>}` as serialized BSON, or empty for a namespace event.
     document_key: []const u8 = &.{},
     /// The document after the write, for `insert` and `replace`. Empty
-    /// otherwise -- an `update` carries a description instead, and a `delete`
-    /// carries nothing at all.
+    /// otherwise: an `update` carries a description instead, and a `delete`
+    /// carries nothing.
     full_document: []const u8 = &.{},
     /// `{updatedFields: {...}, removedFields: [...], truncatedArrays: []}` as
     /// serialized BSON, for `update` only.
     update_description: []const u8 = &.{},
-    /// Where a renamed collection went. Only a `rename` carries them, and the
-    /// event is the only place a watcher of the old namespace learns it.
+    /// Where a renamed collection went. Only a `rename` sets them. The event is
+    /// the only place a watcher of the old namespace learns the new name.
     to_db: []const u8 = &.{},
     to_coll: []const u8 = &.{},
-    /// The cluster time the write took, so an event and the `operationTime` the
-    /// same write reported are the same number rather than two readings.
+    /// The cluster time the write took, so the event and the write's reported
+    /// `operationTime` are the same value instead of two clock readings.
     cluster_time: u64,
     wall_ms: i64,
 };
 
 pub const Feed = struct {
     gpa: std.mem.Allocator,
-    /// A **leaf** mutex like the clock's: nothing else is taken while it is
-    /// held. It is taken *inside* the collection lock a write already holds, so
-    /// the order is catalog -> collection -> feed and an event can never be
-    /// published before the write it describes is visible.
+    /// A leaf mutex like the clock's: no other lock is taken while it is held.
+    /// It is taken inside the collection lock the write already holds, so the
+    /// order is catalog -> collection -> feed, and an event is never published
+    /// before its write is visible.
     mutex: std.Io.Mutex = .init,
-    /// Signalled by every publication. A `getMore` waits here holding no lock
-    /// at all -- a reader parked while holding the catalog lock stops every
-    /// writer, which is the deadlock the M4 lock work exists to prevent.
+    /// Signalled by every publication. A `getMore` waits holding no lock. A
+    /// reader parked while holding the catalog lock would stop every writer,
+    /// the deadlock the M4 lock work prevents.
     ready: std.Io.Condition = .init,
     entries: std.ArrayListUnmanaged(Entry) = .empty,
     /// Index of the oldest entry in `entries`, which is used as a ring.
@@ -138,28 +131,27 @@ pub const Feed = struct {
     /// The seq the next event will get. Starts at 1: 0 is "before anything",
     /// which is what a stream opened on an empty server resumes from.
     next_seq: u64 = 1,
-    /// The oldest seq still in the ring. A resume point below this has fallen
-    /// out of the window, and that is the one case that owes
-    /// ChangeStreamHistoryLost rather than a silent restart from now.
+    /// The oldest seq still in the ring. A resume point below it has fallen out
+    /// of the window. That case answers ChangeStreamHistoryLost instead of
+    /// silently restarting from now.
     oldest_seq: u64 = 1,
-    /// Drawn once per process. It is what makes a token from a previous run
-    /// recognisably not resumable rather than accidentally valid -- the seq
-    /// space restarts at 1 on every open, so without a generation a stale token
-    /// would name a real position in a feed that never held its event.
+    /// Drawn once per process, so a token from a previous run is rejected
+    /// instead of accidentally valid. The seq space restarts at 1 on every
+    /// open; without a generation, a stale token would name a real position in
+    /// a feed that never held its event.
     generation: u32,
-    /// How many events the ring holds and how many bytes they may occupy.
-    /// Per feed rather than global: the C API and the browser front-end each
-    /// open their own engine, and a process holding two should not have to
-    /// agree with itself about a window.
+    /// How many events the ring holds and how many bytes they may occupy. Set
+    /// per feed, not globally: the C API and the browser front-end each open
+    /// their own engine, and one process may hold two with different windows.
     capacity: usize = default_capacity,
     max_bytes: usize = default_max_bytes,
-    /// **A replica set member's feed positions by the journal, not by `seq`**
-    /// (docs/P4_CLUSTER_DESIGN_REVIEW.md §5). Every member publishes the events
-    /// of an entry as it applies it, in journal order, so `(index, ordinal)`
-    /// names the same event on every member and across a failover; a token
+    /// A replica set member's feed positions by the journal, not by `seq`
+    /// (docs/P4_CLUSTER_DESIGN_REVIEW.md §5). Every member publishes an entry's
+    /// events as it applies the entry, in journal order, so `(index, ordinal)`
+    /// names the same event on every member and across a failover. A token
     /// carries it and the cluster's tag instead of a process generation. Only
-    /// entries the set has committed are visible: a stream never shows a write
-    /// a rollback could take back. Null on a standalone feed.
+    /// committed entries are visible, so a stream never shows a write a
+    /// rollback could undo. Null on a standalone feed.
     cluster_tag: ?u32 = null,
     /// The journal entry whose events are being published now, and the
     /// ordinal of the next one; set by the member under its write gate.
@@ -175,10 +167,9 @@ pub const Feed = struct {
         return .{ .gpa = gpa, .generation = generation };
     }
 
-    /// The same, with the window a deployment asked for. Zero means "the
-    /// default", not "no history": a feed with no room drops every event and
-    /// answers `ChangeStreamHistoryLost` to everything, which is a way to break
-    /// change streams rather than a way to configure them.
+    /// `init` with a configured window. Zero means the default, not "no
+    /// history": a feed with no room would drop every event and answer
+    /// `ChangeStreamHistoryLost` to every read.
     pub fn init_with_window(gpa: std.mem.Allocator, generation: u32, events: usize, bytes: usize) Feed {
         return .{
             .gpa = gpa,
@@ -194,22 +185,21 @@ pub const Feed = struct {
     }
 
     /// Append an event and wake every parked reader. Never fails the write it
-    /// describes: a feed that cannot allocate drops the *oldest* history, which
+    /// describes: a feed that cannot allocate drops the oldest history, which
     /// costs a slow reader its resume point and costs the writer nothing.
     ///
-    /// Returns the sequence the event was given, or 0 if it was dropped. **The
-    /// caller keeps it**, because that number is the write's identity for more
-    /// than the feed: the MVCC review's version index is keyed by it, and
-    /// `fullDocument: "updateLookup"` is "the document as of *this* seq". One
-    /// counter for both is not tidiness -- two would have to be proved equal at
-    /// every write, and this way there is nothing to prove.
+    /// Returns the sequence the event was given, or 0 if it was dropped. The
+    /// caller keeps it, because it identifies the write outside the feed too:
+    /// the MVCC version index is keyed by it, and `fullDocument: "updateLookup"`
+    /// means the document as of this seq. One counter serves both so the two
+    /// never need to be proved equal at each write.
     pub fn publish(self: *Feed, io: std.Io, change: Change) u64 {
         self.mutex.lock(io) catch {
-            // Cancellation on the write path. The write has happened; refusing
-            // to publish would make it invisible to every watcher forever,
-            // which is the one failure this module exists to prevent -- so the
-            // event is dropped only here, where it is recoverable by the
-            // reader's resume token falling out of the window.
+            // Cancellation on the write path. The write has already happened,
+            // and not publishing would hide it from every watcher forever, the
+            // failure this module exists to prevent. So the event is dropped only
+            // here, where the reader recovers through its resume token falling
+            // out of the window (HistoryLost).
             return 0;
         };
         defer self.mutex.unlock(io);
@@ -243,8 +233,8 @@ pub const Feed = struct {
                 return 0;
             };
         } else {
-            // The ring is full: the oldest goes, and `oldest_seq` moves with
-            // it. That subtraction is the whole of the history window.
+            // The ring is full: drop the oldest entry and move `oldest_seq`
+            // with it. This is how the history window advances.
             var victim = &self.entries.items[self.head];
             self.bytes -= victim.bytes.len;
             self.dropped_stamp = @max(self.dropped_stamp, victim.stamp);
@@ -260,14 +250,14 @@ pub const Feed = struct {
         return seq;
     }
 
-    /// Drop from the oldest end until the byte bound holds. Count and bytes are
-    /// two bounds because they bound different mistakes.
+    /// Drop from the oldest end until the byte bound holds.
     fn trim(self: *Feed) void {
         if (self.bytes <= self.max_bytes) return;
-        // Oldest first in memory before anything is removed. A wrapped ring
-        // (`head != 0`) that shrinks below capacity is appended to at its
-        // physical end, which is the middle of its logical order: readers then
-        // skipped or repeated events. Unwrapped, the end is the newest slot.
+        // Put the oldest entry first in memory before removing anything. A
+        // wrapped ring (`head != 0`) that shrinks below capacity is appended to
+        // at its physical end, which is the middle of its logical order, and
+        // readers then skipped or repeated events. Unwrapped, the end is the
+        // newest slot.
         if (self.head != 0) {
             std.mem.rotate(Entry, self.entries.items, self.head);
             self.head = 0;
@@ -287,7 +277,7 @@ pub const Feed = struct {
         return self.entries.items[self.head].seq;
     }
 
-    /// Which namespaces a stream watches. Both null is the whole deployment,
+    /// Which namespaces a stream watches. Both null means the whole deployment,
     /// which is what `client.watch()` opens.
     pub const Scope = struct {
         db: ?[]const u8 = null,
@@ -314,14 +304,13 @@ pub const Feed = struct {
     pub const Batch = struct {
         /// Serialized event documents, owned by the caller's arena.
         docs: []const []const u8,
-        /// Where the reader now is: the seq *after* the last event returned,
-        /// which is what `postBatchResumeToken` reports. It advances past
-        /// events the scope filtered out, which is the whole reason the token
-        /// is reported separately from the last event's `_id` -- a filtered
-        /// stream that resumed from its last *delivered* event would replay
-        /// everything it had already skipped.
+        /// The reader's new position, reported as `postBatchResumeToken`. It
+        /// advances past events the scope filtered out. That is why it is
+        /// reported separately from the last event's `_id`: a filtered stream
+        /// that resumed from its last delivered event would replay everything
+        /// it had skipped.
         next: u64,
-        /// Whether an `invalidate` is among them, which is the one thing that
+        /// Whether the batch contains an `invalidate`, the only event that
         /// closes a change-stream cursor.
         invalidated: bool,
     };
@@ -348,7 +337,7 @@ pub const Feed = struct {
         limit: usize,
     ) ReadError!Batch {
         if (self.cluster_tag != null) return self.read_clustered(arena, from, scope, limit);
-        // `from + 1 < oldest_seq` rather than `<`: a reader positioned exactly
+        // `from + 1 < oldest_seq`, not `from < oldest_seq`: a reader positioned
         // at the oldest event's predecessor has lost nothing.
         if (from + 1 < self.oldest_seq and self.entries.items.len > 0) return error.HistoryLost;
         var docs: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -397,8 +386,8 @@ pub const Feed = struct {
         return .{ .docs = docs.items, .next = next, .invalidated = invalidated };
     }
 
-    /// The position a stream opened *now* starts from: everything already in
-    /// the ring is in the past.
+    /// The position a stream opened now starts from. Everything already in the
+    /// ring is in the past.
     pub fn head_seq(self: *Feed, io: std.Io) u64 {
         self.mutex.lock(io) catch return 0;
         defer self.mutex.unlock(io);
@@ -420,11 +409,10 @@ pub const Feed = struct {
         self.cluster_tag = tag;
     }
 
-    /// Number the next event after `seq`. An Engine that opened from its log
-    /// has already counted that many writes into `last_write_seq`, and every
-    /// snapshot and version from then on is compared against the numbers this
-    /// feed hands out; restarting them at 1 would put new writes below old
-    /// snapshots.
+    /// Number the next event after `seq`. An Engine opened from its log has
+    /// already counted that many writes into `last_write_seq`, and later
+    /// snapshots and versions are compared against the numbers this feed hands
+    /// out. Restarting them at 1 would put new writes below old snapshots.
     pub fn continue_after(self: *Feed, io: std.Io, seq: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -445,18 +433,16 @@ pub const Feed = struct {
 
     /// Park until an event newer than `from` arrives or the budget runs out.
     ///
-    /// **Polled rather than waited on a condition**, and the reason is the
-    /// standard library rather than taste: `std.Io.Condition` in Zig 0.16 has
-    /// `wait` and `waitUncancelable` and no timed form, and a change stream's
-    /// `getMore` must come back whether or not anything is ever written -- a
-    /// plain `wait` on a quiet server parks the client's fiber until the next
-    /// write, which may be never. So this sleeps in slices and re-checks, which
-    /// costs one wakeup per slice on an idle stream and bounds the wait exactly.
+    /// Polls instead of waiting on a condition. `std.Io.Condition` in Zig 0.16
+    /// has `wait` and `waitUncancelable` but no timed form, and a change
+    /// stream's `getMore` must return even if nothing is written. A plain
+    /// `wait` on a quiet server would park the client's fiber until the next
+    /// write. So this sleeps in slices and re-checks: one wakeup per slice on an
+    /// idle stream, and the wait is bounded.
     ///
-    /// It holds **no lock at all** while sleeping: the feed's own mutex is
-    /// taken and dropped around each check. A reader parked while holding the
-    /// catalog lock stops every writer, which is the deadlock the M4 lock work
-    /// exists to prevent.
+    /// It holds no lock while sleeping; the feed's mutex is taken and released
+    /// around each check. A reader parked while holding the catalog lock would
+    /// stop every writer, the deadlock the M4 lock work prevents.
     pub fn wait(self: *Feed, io: std.Io, from: u64, timeout_ns: u64) void {
         const slice_ns: u64 = 10 * std.time.ns_per_ms;
         var waited: u64 = 0;
@@ -483,19 +469,18 @@ pub const Feed = struct {
 
     // -- the resume token ---------------------------------------------------
     //
-    // mongod's `_data` is a hex-encoded KeyString carrying a timestamp, a UUID,
-    // the operation type and the document key. This does not reproduce that and
-    // should not pretend to: a client treats the token as opaque and does
-    // exactly two things with one -- hands it back, and compares two for
-    // equality. What it must be is orderable, and recognisable as *ours*.
+    // mongod's `_data` is a hex-encoded KeyString with a timestamp, a UUID, the
+    // operation type and the document key. This token does not reproduce it. A
+    // client treats the token as opaque: it hands it back and compares two for
+    // equality. The token must be orderable and recognisable as this server's.
 
     const token_tag: u8 = 0xC5;
     /// A replica set member's token: the cluster's tag and a stamp, valid on
     /// every member of that set.
     const cluster_token_tag: u8 = 0xC6;
 
-    /// `<tag><generation><seq>` in hex. 26 characters, uppercase like mongod's,
-    /// so a token is visibly a token in a log.
+    /// `<tag><generation><seq>` in hex: 26 characters, uppercase like mongod's,
+    /// so a token is easy to recognise in a log.
     pub fn token(self: *const Feed, arena: std.mem.Allocator, seq: u64) ![]u8 {
         var raw: [13]u8 = undefined;
         raw[0] = if (self.cluster_tag != null) cluster_token_tag else token_tag;
@@ -503,16 +488,16 @@ pub const Feed = struct {
         std.mem.writeInt(u64, raw[5..13], seq, .big);
         const out = try arena.alloc(u8, raw.len * 2);
         _ = std.fmt.bufPrint(out, "{X:0>26}", .{std.mem.readInt(u104, &raw, .big)}) catch {
-            // Width is fixed and the buffer is exact; a failure here would be a
-            // programming error rather than a runtime one.
+            // The width is fixed and the buffer is exact; a failure here is a
+            // programming error.
             unreachable;
         };
         return out;
     }
 
-    /// The seq a `resumeAfter`/`startAfter` token names, or null if it is not
-    /// one of ours -- a token from another server, or from before a restart.
-    /// Both cases owe HistoryLost rather than a silent restart from now.
+    /// The seq a `resumeAfter`/`startAfter` token names, or null if this feed
+    /// did not issue it (another server, or before a restart). Both cases
+    /// answer HistoryLost instead of silently restarting from now.
     pub fn parse_token(self: *const Feed, data: []const u8) ?u64 {
         if (data.len != 26) return null;
         var raw: [13]u8 = undefined;
@@ -527,9 +512,8 @@ pub const Feed = struct {
 
     // -- building an event --------------------------------------------------
 
-    /// mongod's field order, which costs nothing to match: `_id`,
-    /// `operationType`, `clusterTime`, `wallTime`, then the payload, then `ns`
-    /// and `documentKey`.
+    /// Builds the event in mongod's field order: `_id`, `operationType`,
+    /// `clusterTime`, `wallTime`, the payload, then `ns` and `documentKey`.
     fn build(self: *Feed, seq: u64, change: Change) !std.ArrayListUnmanaged(u8) {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -545,9 +529,9 @@ pub const Feed = struct {
         try pairs.append(a, .{ .key = "wallTime", .value = .{ .datetime = change.wall_ms } });
 
         if (change.full_document.len > 0) {
-            // Embedded as the stored bytes: parsing a whole document only to
-            // write it back out was a fifth of a bulk insert's engine time. The
-            // length prefix bounds it, because a stored record may carry a
+            // Written as the stored bytes: parsing the document only to write
+            // it back out took a fifth of a bulk insert's engine time. The
+            // length prefix bounds it, because a stored record may have a
             // trailer after the document.
             if (change.full_document.len < 5) return error.InvalidBson;
             const len = std.mem.readInt(u32, change.full_document[0..4], .little);
@@ -563,15 +547,15 @@ pub const Feed = struct {
                 .value = .{ .doc = (try bson.Document.parse(a, change.update_description)).pairs },
             });
         }
-        // **`invalidate` carries no `ns` at all**, where `drop` carries one and
-        // no `documentKey`. Measured; nothing about the events suggests it.
+        // `invalidate` carries no `ns`; `drop` carries `ns` and no
+        // `documentKey`. Measured against mongod.
         if (change.verb != .invalidate) {
             const ns = try a.alloc(bson.Pair, if (change.coll.len > 0) 2 else 1);
             ns[0] = .{ .key = "db", .value = .{ .string = change.db } };
             if (change.coll.len > 0) ns[1] = .{ .key = "coll", .value = .{ .string = change.coll } };
             try pairs.append(a, .{ .key = "ns", .value = .{ .doc = ns } });
         }
-        // `to` names where the documents went, and only a rename has one.
+        // `to` names where the documents went. Only a rename has it.
         if (change.to_coll.len > 0) {
             const to = try a.alloc(bson.Pair, 2);
             to[0] = .{ .key = "db", .value = .{ .string = change.to_db } };
@@ -587,8 +571,8 @@ pub const Feed = struct {
 
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(self.gpa);
-        // The documents plus an envelope of a few hundred bytes, reserved once:
-        // grown by doubling, a 16 KiB event was copied on every step.
+        // Reserve the documents plus a few hundred bytes of envelope once.
+        // Grown by doubling, a 16 KiB event was copied at every step.
         try out.ensureTotalCapacityPrecise(self.gpa, change.full_document.len +
             change.update_description.len + change.document_key.len + 512);
         try bson.write_doc(pairs.items, self.gpa, &out);
@@ -620,8 +604,8 @@ test "the ring keeps a window and refuses what has fallen out of it" {
             .wall_ms = 0,
         });
     }
-    // The oldest events are gone, and asking for them is an error rather than a
-    // quiet restart from the middle.
+    // The oldest events are gone. Asking for them is an error, not a silent
+    // restart from the middle.
     try std.testing.expectError(error.HistoryLost, feed.read(io, arena.allocator(), 1, .{}, 10));
     const recent = try feed.read(io, arena.allocator(), feed.next_seq - 3, .{}, 10);
     try std.testing.expectEqual(@as(usize, 2), recent.docs.len);
@@ -636,8 +620,8 @@ test "the ring keeps a window and refuses what has fallen out of it" {
 
 test "the window is a flag, and a smaller one loses history sooner" {
     // The two bounds are `--change-stream-events` and `--change-stream-bytes`.
-    // What a flag has to be worth is *observable behaviour*: a four-event window
-    // must lose history after four events, where the default would not have.
+    // A four-event window must lose history after four events, where the
+    // default window does not.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -651,13 +635,13 @@ test "the window is a flag, and a smaller one loses history sooner" {
         _ = small.publish(io, .{ .verb = .insert, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
     }
     // Nine events into a window of four: the first five are gone, and asking
-    // for one is ChangeStreamHistoryLost rather than a quiet restart.
+    // for one is ChangeStreamHistoryLost, not a silent restart.
     try std.testing.expectError(error.HistoryLost, small.read(io, arena.allocator(), 1, .{}, 20));
     const tail = try small.read(io, arena.allocator(), small.next_seq - 5, .{}, 20);
     try std.testing.expectEqual(@as(usize, 4), tail.docs.len);
 
-    // The same nine events in the default window are all still there, which is
-    // what makes the assertion above about the flag and not about the ring.
+    // The same nine events in the default window are all kept, so the check
+    // above tests the flag and not the ring.
     var big = Feed.init(std.testing.allocator, 1);
     defer big.deinit();
     i = 0;
@@ -667,20 +651,19 @@ test "the window is a flag, and a smaller one loses history sooner" {
     const all = try big.read(io, arena.allocator(), 0, .{}, 20);
     try std.testing.expectEqual(@as(usize, 9), all.docs.len);
 
-    // The byte budget bounds a different mistake, so it is checked separately:
-    // one event is always kept, because a feed that can hold nothing is a
-    // broken feed rather than a configured one.
+    // The byte budget is checked separately. One event is always kept, because
+    // a feed that can hold nothing is broken.
     var tiny = Feed.init_with_window(std.testing.allocator, 1, default_capacity, 1);
     defer tiny.deinit();
     _ = tiny.publish(io, .{ .verb = .insert, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
     _ = tiny.publish(io, .{ .verb = .insert, .db = "d", .coll = "c", .cluster_time = 1, .wall_ms = 0 });
-    // The ring itself, not a read: `read` is "events after this seq", so the
-    // question "how much history survived" is asked of the entries.
+    // Inspect the ring directly: `read` returns events after a seq, so how much
+    // history survived is checked on the entries.
     try std.testing.expectEqual(@as(usize, 1), tiny.entries.items.len);
     try std.testing.expectEqual(@as(u64, 2), tiny.oldest_seq);
 
-    // Zero means the default and not "no history": a flag that could switch
-    // change streams off by looking like a small number is a footgun.
+    // Zero means the default, not "no history", so the flag cannot switch
+    // change streams off by accident.
     var zeroed = Feed.init_with_window(std.testing.allocator, 1, 0, 0);
     defer zeroed.deinit();
     try std.testing.expectEqual(default_capacity, zeroed.capacity);
@@ -702,8 +685,8 @@ test "a scope filters events but the position advances past them" {
 
     const scoped = try feed.read(io, arena.allocator(), 0, .{ .db = "a", .coll = "x" }, 10);
     try std.testing.expectEqual(@as(usize, 2), scoped.docs.len);
-    // Three events happened; the reader is past all three, not past the two it
-    // was given. A stream that resumed from its last *delivered* event would
+    // Three events happened, and the reader is past all three, not only the two
+    // it received. A stream that resumed from its last delivered event would
     // replay the one it filtered out.
     try std.testing.expectEqual(@as(u64, 3), scoped.next);
 }
@@ -738,9 +721,9 @@ test "a document containing the word invalidate does not close the stream" {
 }
 
 test "a byte trim of a wrapped ring keeps events in order" {
-    // A full ring rotates `head`; a byte trim then shrank it below capacity and
-    // the next event was appended at the physical end -- the middle of the
-    // logical order -- so a reader one event at a time skipped one.
+    // A full ring rotates `head`. A byte trim then shrank it below capacity, and
+    // the next event was appended at the physical end, the middle of the
+    // logical order, so a reader taking one event at a time skipped one.
     //
     // Mutation check: drop the rotate at the top of `trim` and the walk below
     // sees a position jump.
@@ -775,7 +758,7 @@ test "a byte trim of a wrapped ring keeps events in order" {
         try std.testing.expectEqual(from + 1, batch.next);
         from = batch.next;
     }
-    // Every event still held is reachable: out of order, `oldest_seq` was read
-    // off the wrong slot and hid the older ones.
+    // Every event still held is reachable. With the ring out of order,
+    // `oldest_seq` was read from the wrong slot and hid the older events.
     try std.testing.expectEqual(feed.entries.items.len, visited);
 }

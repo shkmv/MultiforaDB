@@ -76,7 +76,7 @@ failing-case comparison is claimed. The spec runner exits zero even when cases
 fail, so the observed counts, not its exit alone, are the compatibility evidence.
 Final line-width corrections only reflowed test code; the server was refreshed
 again before the transactions suite. A final API style correction passes
-BuildOptions by const pointer rather than copying the struct; the focused
+BuildOptions by const pointer instead of copying the struct; the focused
 ReleaseFast/ReleaseSafe builder checks cover that final signature separately.
 
 Scope still open:

@@ -1,7 +1,7 @@
 # P4 replication: the gates and the mongod reference
 
-P4 is implemented for **MultiforaDB members only** (decided 2026-10-13); mongod
-remains the behavioral reference, not a supported peer. The design is in
+P4 is implemented for **MultiforaDB members only** (decided 2026-10-13). mongod
+is the behavioral reference, not a supported peer. The design is in
 `docs/P4_REPLICATION_DESIGN_REVIEW.md`, `docs/P4_ENGINE_RECOVERY_DESIGN_REVIEW.md`
 and, for consensus, transfer, rollback and the driver surface,
 `docs/P4_CLUSTER_DESIGN_REVIEW.md`.
@@ -16,17 +16,17 @@ node tests/spec/run.js --topology replicaset \
   --suite-dir tests/spec/specifications/source/transactions/tests/unified
 ```
 
-`--topology replicaset` stands up three members with `--enable-test-commands`
-and runs the upstream suite through a replica-set URL; `--url` with the same flag
-runs it against any other set, which is how the mongod 8.0.4 side of the
-comparison in the cluster review §7 was measured. The failing-case lists are
+`--topology replicaset` starts three members with `--enable-test-commands`
+and runs the upstream suite through a replica-set URL. `--url` with the same
+flag runs it against any other set. The mongod 8.0.4 side of the comparison in
+the cluster review §7 was measured that way. The lists of failing cases are
 identical on both. `--no-csot` is for the retryable-writes suite, whose cases
 count retries that a CSOT budget would extend.
 
-The original P4 gate resynced a wiped member from the whole retained journal,
-preserving exact retry and transaction replies. The active snapshot follow-up
-adds snapshot-plus-tail resync and prefix retirement; history guarantees must be
-judged with that path too. See
+The original P4 gate resynced a wiped member from the whole retained journal
+and preserved exact retry and transaction replies. The active snapshot
+follow-up adds snapshot-plus-tail resync and prefix retirement. History
+guarantees must also be checked on that path. See
 [the snapshot design](../../../docs/REPLICATION_SNAPSHOT_DESIGN_REVIEW.md) and
 [PLAN §3](../../../PLAN.md#3-milestones-and-gates) for remaining acceptance.
 
@@ -40,11 +40,11 @@ node tests/e2e/cluster-snapshot-retention.js
 node tests/e2e/cluster-checkpoint.js
 ```
 
-The commands above own their member fixtures. Run them sequentially with the
-existing cluster gate. The
+Each command above starts and stops its own members. Run them one at a time,
+together with the existing cluster gate. The
 [combined 2026-10-31 report](../../e2e/results/snapshot-packing-capture-gates-20261031.txt)
-records local publication, transfer, retention and native-checkpoint results;
-passing those fixtures does not close the tens-of-GB, space or performance gates.
+records local publication, transfer, retention and native-checkpoint results.
+Passing those fixtures does not close the tens-of-GB, space or performance gates.
 [The e2e guide](../../e2e/README.md) describes the wider test matrix.
 
 ## Historical primitive and reference measurements
@@ -68,26 +68,26 @@ specified binary fixture, all twelve mutation kinds, separate operation clocks,
 catalog/security metadata, exact retry images/counts, empty transaction completion,
 complete validation before callbacks, malformed/unknown fields, preflight output
 atomicity, buffer aliasing and bounded scratch reuse. New invariant mutations
-remove final-statement validation or transaction-history enforcement; both gates
-must fail. This is an internal format gate, not MongoDB command parity.
+remove final-statement validation or transaction-history enforcement, and both
+gates must fail. This is an internal format gate, not MongoDB command parity.
 
 ```sh
 mise exec -- zig build repl-journal-probe repl-recovery-probe repl-apply-probe
 node tests/spec/replication/journal-crash.js
 ```
 
-The test-only fixture is outside the ordinary install/release build. The harness
-uses a unique temporary directory, no sockets and no Docker. It kills only its
-own child after a durable complete transaction or before its completion footer,
-then verifies repeated reopen. Two more cases encode a resolved replacement and
-its exact retry result in one frame, and verify that both survive or both disappear.
-All cases are in CI. This tests local framing and
-process-crash recovery; it does not simulate power loss or prove engine atomicity,
-elections, quorum, rollback or peer replication. Evidence is recorded in
+The test-only fixture is not part of the ordinary install/release build. The
+harness uses a unique temporary directory, no sockets and no Docker. It kills
+only its own child, either after a durable complete transaction or before its
+completion footer, and then verifies repeated reopen. Two more cases encode a
+resolved replacement and its exact retry result in one frame, and verify that
+both survive or both disappear. All cases run in CI. This tests local framing
+and process-crash recovery. It does not simulate power loss or prove engine
+atomicity, elections, quorum, rollback or peer replication. Evidence is in
 `tests/e2e/results/p4-journal-20261013.txt` and
-`tests/e2e/results/p4-codec-20261014.txt`. The journal payload remains generic;
-the optional codec now interprets it. Startup Engine application is described below;
-no retention API exists.
+`tests/e2e/results/p4-codec-20261014.txt`. The journal payload is still
+generic, and the optional codec interprets it. Startup Engine application is
+described below. No retention API exists.
 
 ## Persistent state storage gate
 
@@ -95,18 +95,19 @@ no retention API exists.
 anchors, immutable repeated state, identity/version/integrity checks, explicit
 non-replacing initialization, bounded 128-byte storage, generation exhaustion and
 installation failures. It installs a new snapshot via file fsync, atomic rename
-and directory fsync; an error poisons the handle and cannot publish success.
+and directory fsync. An error poisons the handle, so it cannot report success.
 The temporary sibling is never a recovery fallback.
 
 The state layer added three cases to the four journal/codec cases: state SIGKILL
 before rename, after rename and after full durability.
-Repeated reopen also attempts and refuses a second vote in the same term. Two
-mutations disable that refusal or publish before directory fsync; both go red.
+Repeated reopen also attempts a second vote in the same term and checks that it
+is refused. Two mutations disable that refusal or publish before directory
+fsync, and both make the test fail.
 Evidence: `tests/e2e/results/p4-state-20261014.txt`.
 
 The store alone persists a **nominated** commit anchor. Local journal binding is
-provided by the coupling layer below; quorum acknowledgment and candidate eligibility
-still belong to the future consensus layer.
+provided by the coupling layer below. Quorum acknowledgment and candidate
+eligibility belong to the future consensus layer.
 
 ## Journal/state coupling gate
 
@@ -114,7 +115,7 @@ still belong to the future consensus layer.
 Explicit initialization refuses existing components and the reserved temporary name;
 open never creates a missing journal or voter. It verifies the saved commit's exact
 index, term and checksum before repairing a short journal tail, and refuses a journal
-term ahead of stored current term. Commit nomination uses an actual locally fsynced
+term ahead of stored current term. Commit nomination uses a real, locally fsynced
 entry. Errors that leave storage uncertain fence the pair until reopen.
 
 Only a suffix above the saved commit may be removed. Truncation validates the retained
@@ -122,7 +123,7 @@ boundary, shortens the file, fsyncs it, then publishes the new tail. Five added 
 tests and eight ledger tests guard these rules. The derived sparse index is rebuilt
 on open and updated without allocations on append/truncate. On the same 10,000-entry
 fixture, indexed lookup reads 62,560 bytes in 2,208 reads; disabling only its boundaries
-reads 850,000 bytes in 30,000 reads and yields the same anchor. This measures read
+reads 850,000 bytes in 30,000 reads and finds the same anchor. This measures read
 volume, not throughput or latency.
 
 The combined crash harness now runs **ten cases**. Three suffix cases kill before
@@ -148,7 +149,7 @@ The same crash harness above now has **thirteen cases**: the three added cases
 kill the real Engine after WAL fsync, after checkpoint durability before WAL
 truncation, and after checkpoint/truncation. Each compares its pre-crash UUID
 against two independent reopens and checks the renamed namespace/document.
-These prove the identity slice only; full atomic outcomes/applied anchors and
+These prove the identity slice only. Full atomic outcomes/applied anchors and
 strict replicated recovery remain open. The new format is not a deployment mode.
 Evidence: `tests/e2e/results/p4-engine-identity-20261014.txt`, with five Engine
 mutations and the same corrected standalone benchmark on both versions.
@@ -158,8 +159,8 @@ mutations and the same corrected standalone benchmark on both versions.
 `Engine.open_recovery` explicitly opts into journal-bound WAL/catalog v3. It restores
 all twelve resolved action kinds, exact retry results, committed transaction replies
 and an applied anchor in the same checkpoint catalog. It returns only after the
-complete locally durable journal prefix is applied. This is a private, fallible
-startup path; ordinary live mutations are refused. No serving mode enables it.
+complete locally durable journal prefix is applied. This is a private startup
+path that can fail. Ordinary live mutations are refused. No serving mode enables it.
 
 The combined crash harness now has **sixteen cases**. The three recovery cases
 kill a partial transaction redo block, its completed WAL fsync before application,
@@ -183,8 +184,8 @@ document actions plus exact retry/transaction history before journal fsync, then
 fsyncs one whole redo record and publishes without allocation behind a reader
 barrier. It supports multiple collections and zero-change completions. Unsupported
 catalog/security actions, active sessions and capacity failures are refused before
-journaling. Uncertain I/O or an applied-anchor/branch mismatch fences the Engine;
-reopen recovers the complete durable prefix. Replicated compaction is refused.
+journaling. Uncertain I/O or an applied-anchor/branch mismatch fences the Engine.
+Reopen recovers the complete durable prefix. Replicated compaction is refused.
 
 Eleven tests cover ordered unique constraints, repeated effects and sticky multikey,
 large index splits, owned reservation cleanup, stable Session row/buffer reuse,
@@ -198,10 +199,10 @@ the complete two-collection transaction, exact history and applied anchor.
 The test-only apply probe also accepts `bench DIRECTORY CHECKPOINT_EACH`: 1,000
 resolved two-document transactions with two fsyncs per outcome, optionally including
 checkpoints every 100 outcomes. This is a small initial live-path baseline, not a
-tens-of-GB test or comparison against an older live implementation. Results,
+tens-of-GB test or a comparison against an older live implementation. Results,
 standalone A/B and limitations: `tests/e2e/results/p4-engine-live-20261015.txt`.
 The protocol is recovery review §9. General catalog/security publication, command
-capture, MVCC/feed integration, rollback, peers and consensus remain open; no wire
+capture, MVCC/feed integration, rollback, peers and consensus remain open. No wire
 compatibility score or multi-node pass is added.
 
 ## MongoDB behavioral reference
@@ -227,7 +228,7 @@ node tests/spec/replication/reference.js --inject-initialsync-reexecution
 
 They deliberately lose the majority retry identity, delete half a majority
 transaction, or seed stale losing-branch retry history before repeating it. The
-normal run must remain green. These checks validate the recorder's assertions;
+normal run must still pass. These checks validate the recorder's assertions;
 they do not test any MultiforaDB follower implementation.
 
 ```sh
@@ -239,9 +240,10 @@ The default image is `mongo:8.3.9` (already measured for P2); set `P4_MONGO_IMAG
 to select another reference. `P4_PORT_BASE` defaults to 27310 and uses three
 adjacent loopback ports. Three uniquely named containers each cap memory at
 768 MiB and CPU at one core. Their named data volumes and containers are removed
-on normal completion/failure; SIGINT/SIGTERM request bounded-loop interruption.
-SIGKILL of the harness itself cannot run cleanup; only remove resources with its
-printed/recorded invocation prefix, never other databases.
+on normal completion and on failure. SIGINT/SIGTERM interrupt the bounded loops.
+If the harness itself is killed with SIGKILL, cleanup cannot run. In that case
+remove only resources with its printed/recorded invocation prefix, never other
+databases.
 
 Test commands and unauthenticated loopback listeners are fixture-only settings.
 The recorder controls failpoints and kills only its own reference primary.
@@ -257,7 +259,7 @@ reaches SECONDARY before being stepped up and checked.
 UUID/indexes/data/grants and working SCRAM credentials survive snapshot plus tail.
 The fixture runs without authorization enforcement; credential success/failure
 and stored grants are checked, not role enforcement on the newly synced node.
-Committed transaction repeats succeed; an old retry returns 217 without changing
+Committed transaction repeats succeed. An old retry returns 217 without changing
 the live value. An old token on the freshly synced member returns 286. This differs
 from existing-member failover, where both live cursor and saved token resume with
 the same event, no duplicate seed and no losing-branch event. The new fault modes
@@ -265,8 +267,8 @@ deliberately replay the seed, remove the unique index or reexecute the old retry
 They verify the recorder; they are not MultiforaDB replication passes.
 
 The apply-pause group does **not** prove durable-before-applied semantics:
-`rsSyncApplyStop` also prevented oplog receipt in this experiment. It is retained
-as an observed limitation of the fixture, not a compatibility conclusion.
+`rsSyncApplyStop` also prevented oplog receipt in this experiment. The group is
+kept as an observed limitation of the fixture, not a compatibility result.
 Expected write concern exceptions preserve the driver's `error.result`, because
 `ok: 1` and an applied write can coexist with a write concern error.
 

@@ -5,14 +5,14 @@
 #   sudo install -d -o multiforadb -g multiforadb -m 0700 /var/lib/multiforadb
 #   sudo systemctl daemon-reload && sudo systemctl enable --now multiforadb
 #
-# **Bound to 127.0.0.1 on purpose.** This server has no TLS; the supported
-# deployment terminates it in a gateway in front. Changing ExecStart to a
-# network address without one puts every document and query on the wire in
-# clear, and the server will say so at startup.
+# Bound to 127.0.0.1 on purpose. This server has no TLS; the supported
+# deployment terminates TLS in a gateway in front. Changing ExecStart to a
+# network address without one sends every document and query in clear text,
+# and the server warns about it at startup.
 #
-# Settings can live in /etc/multiforadb.conf instead of in ExecStart -- the file
-# holds the same flags, one per line, and anything on the command line here
-# overrides it. Kept inline below so this unit reads as one thing.
+# Settings can live in /etc/multiforadb.conf instead of in ExecStart. The file
+# holds the same flags, one per line, and the command line here overrides it.
+# They are kept inline below so the unit is self-contained.
 
 [Unit]
 Description=MultiforaDB
@@ -32,10 +32,10 @@ ExecStart=/usr/local/bin/multiforadb \
     --max-connections 1024 \
     --drain-ms 10000
 
-# SIGTERM is what systemctl stop sends, and the server handles it: it stops
-# taking work, waits up to --drain-ms for open connections, checkpoints, and
-# exits. The checkpoint is why this matters -- without it every restart replays
-# the log from wherever the write path last happened to checkpoint.
+# systemctl stop sends SIGTERM, and the server handles it: it stops taking
+# work, waits up to --drain-ms for open connections, checkpoints, and exits.
+# Without that final checkpoint, every restart replays the log from the last
+# checkpoint the write path happened to take.
 #
 # TimeoutStopSec must stay comfortably above --drain-ms, or systemd SIGKILLs
 # the process mid-drain and neither the drain nor the checkpoint happens.
@@ -63,7 +63,7 @@ RestrictNamespaces=true
 LockPersonality=true
 MemoryDenyWriteExecute=false
 
-# The engine reserves a large address-space mapping (MAP_NORESERVE) rather than
+# The engine reserves a large address-space mapping (MAP_NORESERVE) instead of
 # committing memory, so an address-space limit would refuse a healthy start.
 LimitAS=infinity
 LimitNOFILE=65536

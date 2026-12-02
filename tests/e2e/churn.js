@@ -1,10 +1,10 @@
 // The churn gate: how large the data file settles at, relative to the live
 // data, under sustained rewriting.
 //
-// This is the measurement PLAN D7.4 was decided on, and until now it was the
-// only gate in `tests/e2e/results/m0-gates.txt` without a `reproduce:` line --
-// the numbers were real but the harness was not committed, so nobody could
-// re-run them against a change. That is what this file fixes.
+// PLAN D7.4 was decided on this measurement. It was the only gate in
+// `tests/e2e/results/m0-gates.txt` without a `reproduce:` line: the harness
+// was not committed, so nobody could re-run it against a change. This file is
+// that harness.
 //
 // It spawns its own server on a fresh database, so it needs nothing running:
 //
@@ -13,19 +13,18 @@
 //   node tests/e2e/churn.js --docs 40000 --doc-size 16k --index \
 //        --mode update --multiple 5
 //
-// What to read. The ratio alone does not say whether reclamation is working:
-// a file that grows and is periodically halved by a rebuild averages out to a
-// respectable number. So every round prints `reclaimed`, `allocTail` and
-// `compactions` beside it. Reclamation is carrying the workload when
-// `reclaimed` climbs while `allocTail` stays put. If instead `allocTail` grows
-// by the full write volume of each round, the free list is decorative however
-// good the ratio looks -- and that is a failure even at 1.2x.
+// How to read the output. The ratio alone does not show whether reclamation
+// works: a file that grows and is periodically halved by a rebuild averages
+// out to a reasonable number. So every round also prints `reclaimed`,
+// `allocTail` and `compactions`. Reclamation is working when `reclaimed`
+// climbs while `allocTail` stays put. If `allocTail` grows by the full write
+// volume of each round, the free list is not being used, and that is a failure
+// even at 1.2x.
 //
-// Small documents are expected not to improve on the delete-refill line, and
-// that is a pass rather than a fault. Reclamation gives back whole system
-// pages, so a 16 KiB page holds ~82 documents of 200 bytes and the chance all
-// 82 are dead at once is nil. The mechanism to check there is that the
-// counters decay correctly, not that the ratio moves.
+// Small documents are not expected to improve on the delete-refill line, and
+// that is a pass. Reclamation gives back whole system pages: a 16 KiB page
+// holds ~82 documents of 200 bytes, and the chance all 82 are dead at once is
+// nil. Check there that the counters decay correctly, not that the ratio moves.
 //
 // Options:
 //   --docs <n>          documents in the collection (default 40000)
@@ -89,7 +88,7 @@ const URL = `mongodb://127.0.0.1:${opt.port}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // A fixed seed, so two runs churn the same documents in the same order and a
-// difference between them is the code rather than the dice.
+// difference between them comes from the code.
 let seed = 0x9e3779b9;
 function rnd() {
   seed ^= seed << 13; seed >>>= 0;
@@ -102,8 +101,8 @@ const pick = (n) => Math.floor(rnd() * n);
 let server = null;
 let serverDead = false;
 // Bounded: the listeners below run for the life of the process and only the
-// last few lines are ever read, so an unbounded string would hold a rope
-// proportional to everything the server ever said.
+// last few lines are read, so an unbounded string would grow with all server
+// output.
 let serverLog = '';
 const noteServerLog = (d) => {
   serverLog = (serverLog + d).slice(-65536);
@@ -131,7 +130,7 @@ function startServer() {
     server.on('error', (e) => reject(new Error(`cannot start ${BIN}: ${e.message}`)));
     server.on('exit', (code, sig) => {
       // A child that dies must fail the start, or the poll below would find a
-      // *stale* server on the same port and measure the wrong database.
+      // stale server on the same port and measure the wrong database.
       serverDead = true;
       if (code !== null && sig === null) noteServerLog(`\n[child exited rc=${code}]`);
     });
@@ -142,10 +141,9 @@ function startServer() {
           reject(new Error(`server child exited during start (port ${opt.port} busy?)\n${serverLog}`));
           return;
         }
-        // A fresh client per attempt, deliberately: a MongoClient whose first
-        // connect fails tears its topology down and every later command on it
-        // fails the same way, so reusing one turns "not up yet" into "never
-        // comes up".
+        // A fresh client per attempt: a MongoClient whose first connect fails
+        // tears its topology down and every later command on it fails the same
+        // way, so reusing one turns "not up yet" into "never comes up".
         const c = new MongoClient(URL, { serverSelectionTimeoutMS: 1000 });
         try {
           await c.connect();
@@ -181,11 +179,11 @@ function dataFileBytes() {
 
 const MB = (n) => (n / (1 << 20)).toFixed(1);
 
-// Live bytes are computed here rather than read off the server, so the ratio
-// means the same thing whatever binary is under test. A `multifora` section is
-// a recent addition; without it the counters print as n/a and the ratio -- the
-// number the gate is actually about -- is still measured, which is what makes
-// a run against an older build comparable.
+// Live bytes are computed here, not read from the server, so the ratio means
+// the same thing whatever binary is under test. The `multifora` section is
+// recent; without it the counters print as n/a, but the ratio (the number the
+// gate checks) is still measured, so a run against an older build is still
+// comparable.
 let docBytes = 0;
 
 async function stats(client, count) {
@@ -211,10 +209,10 @@ function report(label, s) {
   const ratio = s.live > 0 ? s.file / s.live : 0;
   let line = `  ${label.padEnd(12)} ratio ${ratio.toFixed(2)}x  file ${MB(s.file)}MB  live ${MB(s.live)}MB`;
   if (s.m) {
-    // What the database is actually occupying, as opposed to what it has ever
-    // had to occupy. The file never shrinks, so `ratio` is a high-water mark
-    // and cannot come down however well reclamation works; `inUse` is the
-    // number that moves when it does.
+    // What the database occupies now, as opposed to the most it ever
+    // occupied. The file never shrinks, so `ratio` is a high-water mark and
+    // cannot come down however well reclamation works; `inUse` moves when it
+    // does.
     const inUse = s.m.allocTail - s.m.freeReady;
     line += `  inUse ${(inUse / s.live).toFixed(2)}x` +
       `  dead ${MB(s.m.dead)}MB  reclaimed ${MB(s.m.reclaimed)}MB` +
@@ -229,7 +227,7 @@ function report(label, s) {
 
 // One document of about `opt.docSize` payload bytes. `k` is the field a
 // secondary index covers and an update rewrites, so index maintenance is part
-// of the churn rather than a constant.
+// of the churn.
 const PAD = 'x'.repeat(Math.max(1, opt.docSize));
 function makeDoc(id) {
   return { _id: id, k: id % 1000, pad: PAD };
@@ -264,8 +262,8 @@ async function main() {
   const coll = db.collection('c');
 
   const t0 = Date.now();
-  // The exact serialized size of one document, so `live` is a real byte count
-  // rather than the payload size the caller asked for.
+  // The exact serialized size of one document, so `live` is a real byte count,
+  // not the payload size the caller asked for.
   docBytes = require('mongodb').BSON.serialize(makeDoc(0)).length;
   await insertRange(coll, 0, opt.docs);
   if (opt.index) await coll.createIndex({ k: 1 });
@@ -279,7 +277,7 @@ async function main() {
     // size is flat and everything the file gains is garbage that was not
     // reclaimed.
     const half = Math.floor(opt.docs / 2);
-    // The ids actually live, so a round deletes exactly `half` documents and
+    // The ids currently live, so a round deletes exactly `half` documents and
     // the collection stays the same size. Sampling blind from the id space
     // re-picks already-dead ids, which deletes fewer than it inserts and turns
     // a flat-live measurement into a growing one.
@@ -293,14 +291,13 @@ async function main() {
         live.pop();
       }
       // One delete spec per id, not one `$in` over thousands of them. The
-      // server's planner refuses to use an index for an `$in` wider than
+      // server's planner does not use an index for an `$in` wider than
       // `index.max_combos` (100), so a 5000-element one falls back to a full
-      // collection scan that re-filters every document against every member --
-      // quadratic in `--docs`, and it was the whole of this harness's runtime:
-      // the documented 40k x 16 KiB gate took 62 s and takes 11 s now, and the
-      // 150k x 200 B line went from ~480 s to 3 s. Reported ratios are
-      // unchanged, which is the point: this was the instrument's cost, not the
-      // database's.
+      // collection scan that re-filters every document against every member.
+      // That is quadratic in `--docs` and was almost all of this harness's
+      // runtime: the documented 40k x 16 KiB gate went from 62 s to 11 s, and
+      // the 150k x 200 B line from ~480 s to 3 s. Reported ratios are
+      // unchanged; the cost was in the harness, not the database.
       const bs = 5000;
       for (let i = 0; i < ids.length; i += bs) {
         await coll.bulkWrite(
@@ -334,14 +331,14 @@ async function main() {
     }
   }
 
-  // The one real count in the run, and the only one the check below needs.
+  // The one measured count in the run, and the only one the check below needs.
   const count = await coll.countDocuments({});
   const final = await stats(client, count);
   const elapsed = ((Date.now() - t0) / 1000).toFixed(0);
   console.log(`churn: ${count} documents live at the end, ${elapsed}s`);
 
   // Steady state is the second half of the rounds: the first ones are still
-  // filling the file out and say nothing about where it settles.
+  // filling the file and do not show where it settles.
   const tail = ratios.slice(Math.floor(ratios.length / 2));
   const steady = tail.reduce((a, b) => a + b, 0) / tail.length;
   const drift = tail.length > 1 ? tail[tail.length - 1] - tail[0] : 0;

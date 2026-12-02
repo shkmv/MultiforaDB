@@ -1,12 +1,11 @@
 # Continuous simulation: the CFO (tests/sim/cfo.js) on fresh random seeds.
 #
-# TigerBeetle runs its simulator around the clock on spare machines; this is the
-# same idea at the scale of one runner: every night, as many random seeds as fit
-# in the budget, against main. A seed that fails is reproducible from the log
-# alone -- `node tests/sim/vopr.js --seed N --verbose` (or `zig-out/bin/vopr-cluster
-# --seed N --verbose` for a replica-set seed) at the recorded commit --
-# so the job keeps the log as an artifact and goes red, and nothing else is
-# needed to start debugging.
+# TigerBeetle runs its simulator continuously on spare machines. This does the
+# same on one runner: every night, as many random seeds as fit in the budget,
+# against main. A failing seed is reproducible from the log alone with
+# `node tests/sim/vopr.js --seed N --verbose` (or `zig-out/bin/vopr-cluster
+# --seed N --verbose` for a replica-set seed) at the recorded commit. So the job
+# keeps the log as an artifact and fails.
 #
 # On demand too (workflow_dispatch), for a longer soak before a release.
 

@@ -37,8 +37,8 @@ Focused measurement:
     Scratch WAL stays 80 B, committed_seq and watermark generation remain zero.
   This is a fixture space/identity A/B, not a throughput benchmark or a proof of
   fragmented-churn/default-job/whole-member bounds. The unit allocation threshold
-  is 48 MiB of alloc tail for this fixture; the actual file length is measured
-  separately rather than hidden by that counter.
+  is 48 MiB of alloc tail for this fixture; the file length is measured
+  separately, not inferred from that counter.
 
 Verification so far:
   18 focused Safe tests pass: root registration, existing builder gates, three

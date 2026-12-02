@@ -1,18 +1,18 @@
 // Record an aggregation corpus by asking a real mongod what the answer is.
 //
 // `mongodb/specifications` has no aggregation suite (see PLAN amendment A6), so
-// M2.5 has to bring its own. The one thing a corpus we author must not do is
-// encode our own bugs as expectations -- so the *inputs* are authored here and
-// the *expectations* are measured, the same discipline that corrected three
-// assumptions in M1's session work and every error code in M2.
+// M2.5 brings its own. An authored corpus must not encode this server's bugs as
+// expectations, so the inputs are authored here and the expectations are
+// measured. The same practice corrected three assumptions in M1's session work
+// and every error code in M2.
 //
 //   1. author `sources/<name>.json`: documents, and a list of pipelines
 //   2. run this against a real mongod
 //   3. it writes `<name>.json` in the unified format, expectations filled in
 //   4. `node tests/spec/run.js --suite-dir tests/spec/aggregate` runs it
 //
-// Generated files are committed: they are the corpus, and regenerating them is
-// how a disagreement with mongod gets re-measured rather than argued about.
+// Generated files are committed: they are the corpus. To settle a disagreement
+// with mongod, regenerate them.
 //
 //   node tests/spec/aggregate/record.js --mongod-port 27099
 //
@@ -27,8 +27,8 @@ const DRIVER = path.join(__dirname, '..', '..', 'e2e', 'node_modules', 'mongodb'
 const { MongoClient } = require(DRIVER);
 const { EJSON } = require(path.join(DRIVER, 'lib', 'bson.js'));
 
-/// Extended JSON, decoded the way `run.js` decodes the file this writes --
-/// **`relaxed: false`**, so `{"$numberLong": "..."}` stays a long instead of
+/// Extended JSON, decoded the way `run.js` decodes the file this writes:
+/// `relaxed: false`, so `{"$numberLong": "..."}` stays a long instead of
 /// becoming a JS double. Relaxed mode silently widened every typed operand here,
 /// which made `$abs` of long-min answer instead of refusing.
 function typed(v) {
@@ -50,9 +50,9 @@ const DB_NAME = 'aggregate-corpus';
 
 // The corpus is run against a server that reports 4.4.0, so a case whose answer
 // depends on a later server would be recorded from mongod 8.x and then judged
-// against a 4.4 answer. Pinned here rather than per file: every case in this
-// corpus is expected to be version-independent, and one that is not should be
-// left out rather than annotated.
+// against a 4.4 answer. Pinned here, not per file: every case in this corpus
+// is expected to be version-independent, and one that is not should be left
+// out, not annotated.
 const SCHEMA_VERSION = '1.4';
 
 async function main() {
@@ -66,8 +66,8 @@ async function main() {
     // `promoteValues: false` keeps the BSON wrappers on the way back. Without
     // it the driver hands back a plain JS number, which carries no type, and
     // `EJSON.stringify` then guesses: an integral double past int32 range was
-    // written into the corpus as a **`$numberLong`**, and `9223372036854776000`
-    // is not a long -- it wrapped to negative when the runner replayed it. Three
+    // written into the corpus as a `$numberLong`, and `9223372036854776000` is
+    // not a long; it wrapped to negative when the runner replayed it. Three
     // recorded expectations were wrong that way before this line existed.
     const client = new MongoClient(`mongodb://127.0.0.1:${PORT}/?directConnection=true`, {
         serverSelectionTimeoutMS: 3000,
@@ -96,9 +96,9 @@ async function main() {
         const name = path.basename(file, '.json');
         const out = await record(client, name, src);
         const target = path.join(__dirname, `${name}.json`);
-        // `relaxed: false`, so a long in a result is written as a long and not as
-        // the driver's `{low, high, unsigned}` object -- which is what plain
-        // `JSON.stringify` would have made of it.
+        // `relaxed: false`, so a long in a result is written as a long, not as
+        // the driver's `{low, high, unsigned}` object that plain
+        // `JSON.stringify` would produce.
         fs.writeFileSync(target, EJSON.stringify(out, { relaxed: false, indent: 2 }) + '\n');
         const errs = out.tests.filter((t) => t.operations[0].expectError).length;
         console.log(`  ${name}: ${out.tests.length} cases, ${errs} of them errors`);
@@ -111,19 +111,19 @@ async function record(client, name, src) {
     const db = client.db(DB_NAME);
     const coll = db.collection('coll');
     const tests = [];
-    // A source may name **other collections** beside `coll`, which `$unionWith`
+    // A source may name other collections beside `coll`, which `$unionWith`
     // and `$lookup` need: `"collections": {"o": [ ... ]}`. They are seeded before
     // every case and declared in `initialData`, so a replay sees them too.
     const others = Object.entries(src.collections || {});
 
     for (const c of src.cases) {
         await coll.drop().catch(() => {});
-        // A case may bring its own documents *for the recording*, but the file it
+        // A case may bring its own documents for the recording, but the file it
         // writes carries only the file-level `initialData` the unified format
-        // defines -- so a case that needs different documents must reach them
+        // defines. So a case that needs different documents must reach them
         // through its pipeline (a leading `$match` over a discriminator), not
-        // through this. Kept because it makes a one-off measurement easy; not
-        // used by any committed source for that reason.
+        // through this. Kept for one-off measurements; no committed source uses
+        // it, for that reason.
         await coll.insertMany(typed(c.documents || src.documents));
         for (const [other, contents] of others) {
             await db.collection(other).drop().catch(() => {});
@@ -131,10 +131,10 @@ async function record(client, name, src) {
         }
 
         // The source is authored in extended JSON, so `{"$numberInt": "7"}` in a
-        // pipeline reaches mongod as an *int32* rather than as a document with a
-        // funny key. It matters here because this corpus has cases whose answer
-        // depends on the operand's width -- int32max + 1 is a long, and the same
-        // arithmetic on doubles is not.
+        // pipeline reaches mongod as an int32, not as a document with an odd
+        // key. This corpus has cases whose answer depends on the operand's
+        // width: int32max + 1 is a long, and the same arithmetic on doubles is
+        // not.
         //
         // The output keeps the source's extended JSON verbatim, so the file this
         // writes says what was authored, and `run.js` reconstructs the same
@@ -144,10 +144,9 @@ async function record(client, name, src) {
             const got = await coll.aggregate(typed(c.pipeline)).toArray();
             op.expectResult = got;
         } catch (e) {
-            // The code, not the message: message text is mongod's to change
-            // between releases, and a corpus that pins it would fail for the
-            // wrong reason. `isError` plus the code is what the unified format
-            // asserts anyway.
+            // The code, not the message: mongod may change message text between
+            // releases, and a corpus that pins it would fail for the wrong
+            // reason. The unified format asserts `isError` plus the code anyway.
             op.expectError = { isError: true, errorCode: e.code };
         }
         tests.push({ description: c.description, operations: [op] });

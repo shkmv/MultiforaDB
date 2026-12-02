@@ -4,9 +4,9 @@ const log = mongo.log;
 
 /// Route every `std.log` line through this project's logger.
 ///
-/// `log_level` stays wide open at compile time and the real filter is
-/// `log.min_level`, a runtime value -- `--log-level` has to work on a binary
-/// somebody installed, not on one they rebuilt.
+/// `log_level` allows everything at compile time; the real filter is
+/// `log.min_level`, a runtime value, so `--log-level` works on an installed
+/// binary without a rebuild.
 pub const std_options: std.Options = .{
     .log_level = .debug,
     .logFn = log.log_fn,
@@ -108,24 +108,15 @@ const usage =
 ;
 
 /// `--version`'s entire output. Comptime, because the version is a comptime
-/// constant and this way there is no buffer to size and no format call to fail.
+/// constant: no buffer to size and no format call to fail.
 ///
-/// One line, on stdout, and the shape is a contract: install.sh reads the
-/// version out of field 2 to decide whether an upgrade is needed. Nothing may be
-/// appended before it -- no build date, no target triple.
+/// One line on stdout. The shape is a contract: install.sh reads the version
+/// from field 2 to decide whether to upgrade. Add nothing before it (no build
+/// date, no target triple).
 const version_line = "multiforadb " ++ mongo.commands.multifora_version ++ "\n";
 
-/// `Engine.open`'s failures reached the user as a bare error name, and the one
-/// they actually hit said nothing usable: `--db ~/multifora/data.log` with no
-/// `~/multifora` answered `error: FileNotFound` -- naming neither the path nor
-/// the missing directory, on the very command install.sh prints.
-///
-/// The server does not create the parent directory, and that is deliberate:
-/// mongod does not create its `dbpath` either, and silently creating a tree for
-/// a mistyped path is how a database ends up somewhere nobody meant. So the
-/// answer has to carry the remedy instead.
-/// Take `<db>.lock` exclusively or refuse to start. A sidecar rather than the
-/// log itself, because compaction renames the log and a lock on the renamed
+/// Take `<db>.lock` exclusively or refuse to start. A sidecar file instead of
+/// the log itself, because compaction renames the log and a lock on the renamed
 /// inode would no longer guard the path.
 fn lock_database(io: std.Io, db_path: []const u8) void {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -145,17 +136,25 @@ fn lock_database(io: std.Io, db_path: []const u8) void {
     }
 }
 
+/// `Engine.open` failures used to reach the user as a bare error name. The
+/// common one, `--db ~/multifora/data.log` without `~/multifora` (the command
+/// install.sh prints), answered `error: FileNotFound` without naming the path or
+/// the missing directory.
+///
+/// The server does not create the parent directory, on purpose: mongod does not
+/// create its `dbpath` either, and creating a tree for a mistyped path puts the
+/// database in the wrong place. So the message states the remedy.
 fn open_failed(err: anyerror, db_path: []const u8) noreturn {
     std.debug.print("multiforadb: cannot open database '{s}': {s}\n", .{
         db_path,
         @errorName(err),
     });
-    // **A format mismatch and a corrupt file answer the same error**, and only
-    // one of them has a remedy. `pager.zig` checks its version byte for strict
-    // equality and returns `InvalidDataFile` either way, so without this the
-    // person who upgraded is told exactly what the person with a damaged disk
-    // is told. There is no migration tool -- see the compatibility statement in
-    // README -- so the remedy is the honest one: keep the old binary.
+    // A format mismatch and a corrupt file return the same error, and only the
+    // mismatch has a remedy. `pager.zig` checks its version byte for strict
+    // equality and returns `InvalidDataFile` either way, so without this check
+    // an upgrade looks like a damaged disk. There is no migration tool (see the
+    // compatibility statement in README), so the remedy is to keep the old
+    // binary.
     if (err == error.InvalidDataFile) {
         std.debug.print(
             "  the data file is not one this build can read. Either it is damaged,\n" ++
@@ -167,10 +166,9 @@ fn open_failed(err: anyerror, db_path: []const u8) noreturn {
         );
     }
     if (err == error.DatabaseMismatch) {
-        // **Not "move the .data aside and replay".** A checkpoint truncates the
-        // log (`db.zig:7`), so below the watermark the data file is the only
-        // copy and discarding it discards the database. The only safe remedy is
-        // to find the matching file.
+        // Do not suggest moving the .data aside and replaying. A checkpoint
+        // truncates the log (`db.zig:7`), so below the watermark the data file
+        // is the only copy. The only safe remedy is to find the matching file.
         std.debug.print(
             "  '{s}' and '{s}.data' are from different databases: the data file records\n" ++
                 "  the uuid of the log it belongs to, and these two disagree. Find the\n" ++
@@ -191,13 +189,13 @@ fn open_failed(err: anyerror, db_path: []const u8) noreturn {
 
 /// Whether a bind address only reachable from this machine.
 ///
-/// Deliberately narrow: anything this cannot prove is loopback is treated as a
-/// network address. `0.0.0.0` and `::` are the cases that matter and both are
-/// correctly *not* loopback -- they bind every interface, loopback included.
+/// Narrow on purpose: anything not provably loopback counts as a network
+/// address. `0.0.0.0` and `::` are not loopback: they bind every interface,
+/// loopback included.
 fn is_loopback_bind(ip: []const u8) bool {
     if (std.mem.eql(u8, ip, "::1")) return true;
-    // The whole of 127.0.0.0/8, which is what the kernel treats as loopback,
-    // not just 127.0.0.1.
+    // All of 127.0.0.0/8, which the kernel treats as loopback, not only
+    // 127.0.0.1.
     if (std.mem.startsWith(u8, ip, "127.")) return true;
     return false;
 }
@@ -227,8 +225,8 @@ fn parse_size_suffix(v: []const u8) ?u64 {
     return std.math.mul(u64, n, mult) catch null;
 }
 
-/// Everything the CLI can set. Parsed apart from `main` so the option table has
-/// room to grow without main outgrowing the 70-line limit.
+/// Everything the CLI can set. Parsed outside `main` so the option table can
+/// grow without `main` passing the 70-line limit.
 const Options = struct {
     port: u16 = 27017,
     bind_ip: []const u8 = "127.0.0.1",
@@ -261,14 +259,13 @@ const Options = struct {
     /// Set when --help was given: print usage and exit without opening anything.
     help: bool = false,
     /// `--version`: print the version and exit. Answered before the engine opens,
-    /// so asking an installed binary what it is never creates a database file --
-    /// which is the whole reason install.sh can ask.
+    /// so it never creates a database file. install.sh depends on that.
     version: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
-    // Before anything that might log: a line written before the clock arrives
-    // is written without a timestamp, which is honest but not useful.
+    // Before anything that might log: a line written before the clock is set
+    // has no timestamp.
     log.set_clock(init.io);
     const opts = try parse_args(init) orelse {
         try std.Io.File.writeStreamingAll(.stdout(), init.io, usage);
@@ -276,8 +273,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     // Before Engine.open: a version query must not create, touch or lock a
-    // database file. `multiforadb --version` in a directory is otherwise a
-    // command that leaves two files behind.
+    // database file. Otherwise `multiforadb --version` leaves two files behind.
     if (opts.version) {
         try std.Io.File.writeStreamingAll(.stdout(), init.io, version_line);
         return;
@@ -286,9 +282,9 @@ pub fn main(init: std.process.Init) !void {
     log.set_level(opts.log_level);
     if (opts.log_file) |path| {
         log.set_file(init.io, path) catch |err| {
-            // Refused rather than silently kept on stderr: an operator who
-            // asked for a log file and got stderr finds out when they go
-            // looking for the file after an incident.
+            // Refuse instead of falling back to stderr: an operator who asked
+            // for a log file would only notice the fallback when looking for
+            // the file after an incident.
             std.debug.print("multiforadb: cannot open log file '{s}': {s}\n", .{
                 path,
                 @errorName(err),
@@ -298,13 +294,13 @@ pub fn main(init: std.process.Init) !void {
     }
     defer log.close_file(init.io);
 
-    // Held until exit, which is what releases it: a second process on the same
-    // files would interleave two writers into one log and one mmap'd data file.
+    // Held until exit, which releases it. A second process on the same files
+    // would interleave two writers in one log and one mmap'd data file.
     lock_database(init.io, opts.db_path);
 
     const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
-    // Cluster mode opens its Engine itself -- once it has a config, and again
-    // after a rollback -- so it owns this storage; otherwise it is opened here.
+    // Cluster mode opens its Engine itself (once it has a config, and again
+    // after a rollback), so it owns this storage. Otherwise it is opened here.
     var engine: mongo.db.Engine = undefined;
     const node = try open_cluster_member(init, &opts, &engine);
     defer if (node) |n| n.deinit() else engine.deinit();
@@ -313,8 +309,8 @@ pub fn main(init: std.process.Init) !void {
             open_failed(err, opts.db_path);
         };
         engine.compact_threshold = opts.compact_threshold;
-        // The engine builds its registry with the defaults so an embedded caller
-        // needs no configuration; the CLI replaces it when asked for something else.
+        // The engine builds its registry with the defaults so a C library
+        // caller needs no configuration; the CLI replaces it when configured.
         try engine.reconfigure_cursors(opts.max_open_cursors, opts.cursor_timeout_ms);
         engine.reconfigure_feed(opts.change_stream_events, opts.change_stream_bytes);
     }
@@ -326,17 +322,15 @@ pub fn main(init: std.process.Init) !void {
 
     const bootstrap = bootstrap_first_user(init, &opts, node, &engine);
 
-    // **Bound to a network address, everything crosses in clear.** There is no
-    // transport encryption in this server (PLAN P1): the supported deployment
-    // is a TLS-terminating gateway in front of it, with this process on
-    // loopback or a private network. That is the shape TigerBeetle documents
-    // for the same reason, and it is only a supported deployment if the person
-    // running it knows they are in it -- so a network bind says so once, at the
-    // moment the decision is being made, rather than in a document.
+    // On a network address all traffic is in clear text. This server has no
+    // transport encryption (PLAN P1). The supported deployment is a
+    // TLS-terminating gateway in front, with this process on loopback or a
+    // private network; TigerBeetle documents the same setup for the same
+    // reason. The operator must know this, so a network bind warns once at
+    // startup.
     //
-    // A warning and not a refusal: a private network behind a gateway is the
-    // *recommended* configuration and it needs a network bind. Refusing it
-    // would be refusing the thing being recommended.
+    // A warning, not a refusal: the recommended setup (a private network
+    // behind a gateway) needs a network bind.
     if (!is_loopback_bind(opts.bind_ip)) {
         std.log.warn(
             "bound to {s}, and this server has no TLS. Every document and query " ++
@@ -347,9 +341,9 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    // Collected once, from the same iterator `parse_args` read, so what
-    // `getCmdLineOpts` reports is what this process was actually given rather
-    // than a reconstruction from the parsed options.
+    // Collected once, from the same iterator `parse_args` read, so
+    // `getCmdLineOpts` reports the arguments this process received, not a
+    // reconstruction from the parsed options.
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(init.gpa);
     {
@@ -397,22 +391,22 @@ pub fn main(init: std.process.Init) !void {
     try server.run();
 }
 
-/// `--key-file` makes this process a replica set member; null otherwise.
-/// Where `--bootstrap-user` reads its password: never argv, which `ps` and
-/// `getCmdLineOpts` show to anyone who can ask.
+/// Where `--bootstrap-user` reads its password. Never argv, which `ps` and
+/// `getCmdLineOpts` show to anyone.
 const bootstrap_password_env = "MULTIFORADB_BOOTSTRAP_PASSWORD";
 
-/// **The first account, without a window.** `--auth` with no users used to let
-/// a loopback client create the first account without credentials -- and behind
-/// a TLS gateway on the same host, the deployment SECURITY.md recommends, every
-/// client is loopback. The wire protocol carries no forwarded-for, so no address
-/// can be trusted for this; the operator names the first user instead.
+/// Creates the first account with no unauthenticated window. `--auth` with no
+/// users used to let a loopback client create the first account without
+/// credentials. Behind a TLS gateway on the same host (the deployment
+/// SECURITY.md recommends), every client is loopback. The wire protocol carries
+/// no forwarded-for, so no address can be trusted for this; the operator names
+/// the first user instead.
 ///
 /// A standalone server creates that user before it listens. A replica set
-/// member cannot -- it has no Engine before `replSetInitiate`, and its users are
-/// replicated writes -- so it returns a credential that logs in as root for as
-/// long as the set has no users (`commands.Bootstrap`), which is what initiates
-/// the set and creates the first real user.
+/// member cannot: it has no Engine before `replSetInitiate`, and its users are
+/// replicated writes. So it returns a credential that logs in as root while the
+/// set has no users (`commands.Bootstrap`). That login initiates the set and
+/// creates the first real user.
 fn bootstrap_first_user(
     init: std.process.Init,
     opts: *const Options,
@@ -429,9 +423,9 @@ fn bootstrap_first_user(
         !engine.users.is_empty(init.io);
     const name = opts.bootstrap_user orelse {
         if (users_exist) return null;
-        // A member that joins a set, or lags it, has no users until they
-        // replicate here -- and with no unauthenticated path there is nothing to
-        // guard -- so it starts; it only cannot be where the set's first login is.
+        // A member that joins or lags a set has no users until they replicate
+        // here. There is no unauthenticated path to guard, so it starts; it
+        // just cannot take the set's first login.
         if (node != null) {
             std.log.info("no users here yet and no --bootstrap-user: logins wait for " ++
                 "users to replicate to this member", .{});
@@ -470,6 +464,7 @@ fn bootstrap_refused(comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 
+/// `--key-file` makes this process a replica set member; null otherwise.
 fn open_cluster_member(
     init: std.process.Init,
     opts: *const Options,
@@ -515,11 +510,10 @@ fn open_cluster_member(
 /// Options in the order they are applied: the config file first, the command
 /// line over the top.
 ///
-/// **The config file is parsed by the argument parser, not by a second one.**
-/// Its lines are the flags exactly as they would be typed, so there is no
-/// mapping table between two spellings of the same option and no way for the
-/// two to drift -- adding a flag adds a config key for free. `#` starts a
-/// comment; tokens are whitespace-separated.
+/// The argument parser also parses the config file. Its lines are the flags as
+/// they would be typed, so there is no mapping between two spellings of an
+/// option, and each new flag is a config key too. `#` starts a comment; tokens
+/// are whitespace-separated.
 const Tokens = struct {
     items: []const []const u8,
     at: usize = 0,
@@ -554,16 +548,13 @@ fn parse_args(init: std.process.Init) !?Options {
         while (raw.next()) |a| try argv.append(init.gpa, a);
     }
 
-    // The config file is found by a pre-scan rather than in the main loop,
-    // because its contents must come *before* the command line for the command
-    // line to win -- and the main loop cannot go back and re-order itself.
-    // **Deliberately not freed.** Every option parsed out of this file is a
-    // slice *into* it -- `--db`'s path, `--bind`'s address -- so freeing it at
-    // the end of this function leaves `Options` pointing at reused memory. The
-    // first version did exactly that and the server tried to open a database
-    // named by a hundred and forty spaces. It is one small allocation that
-    // lives as long as the process, which is precisely the lifetime the things
-    // pointing into it have.
+    // A pre-scan finds the config file, because its contents must be applied
+    // before the command line so the command line wins.
+    // Not freed on purpose. Every option parsed from this file is a slice into
+    // it (`--db`'s path, `--bind`'s address), so freeing it here would leave
+    // `Options` pointing at reused memory. The first version did that and the
+    // server tried to open a database named by 140 spaces. It is one small
+    // allocation with the same lifetime as the slices into it: the process.
     var config_text: ?[]u8 = null;
     for (argv.items, 0..) |a, i| {
         if (!std.mem.eql(u8, a, "--config")) continue;
@@ -581,8 +572,8 @@ fn parse_args(init: std.process.Init) !?Options {
     var o = Options{};
     var it = Tokens{ .items = tokens.items };
     while (it.next()) |arg| {
-        // Consumed by the pre-scan above; skipped here so it is not an unknown
-        // option, and skipped *with* its value so the value is not either.
+        // Consumed by the pre-scan above. Skip it and its value here so neither
+        // is reported as an unknown option.
         if (std.mem.eql(u8, arg, "--config")) {
             _ = it.next();
             continue;
@@ -629,8 +620,8 @@ fn parse_args(init: std.process.Init) !?Options {
         } else if (std.mem.eql(u8, arg, "--ttl-sweep-secs")) {
             const v = it.next() orelse return error.MissingValue;
             // i64 is the width std.Io.Duration.fromSeconds takes, so the value
-            // reaches the sweeper without a cast; negatives are the only thing
-            // parseInt would otherwise let through.
+            // needs no cast. Negatives are refused here, since parseInt
+            // accepts them.
             o.ttl_sweep_secs = std.fmt.parseInt(i64, v, 10) catch -1;
             if (o.ttl_sweep_secs < 0) {
                 std.debug.print("multiforadb: invalid ttl sweep interval '{s}'\n", .{v});
@@ -650,8 +641,8 @@ fn parse_args(init: std.process.Init) !?Options {
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             return null;
         } else if (std.mem.eql(u8, arg, "--version")) {
-            // No value, and it wins over everything else on the line: main
-            // answers it and returns before it opens anything.
+            // No value. It overrides everything else on the line: main answers
+            // it and returns before opening anything.
             o.version = true;
         } else if (try parse_snapshot_flag(arg, &it, &o)) {
             // The shared CLI/config parser handles snapshot policy too.
@@ -733,9 +724,9 @@ fn parse_cursor_flag(arg: []const u8, it: *Tokens, o: *Options) !bool {
     } else if (std.mem.eql(u8, arg, "--max-connections")) {
         const v = it.next() orelse return error.MissingValue;
         o.max_connections = std.fmt.parseInt(u32, v, 10) catch 0;
-        // Zero is refused rather than read as "no limit". A server told to
-        // serve nobody is a typo every time, and "0 means unlimited" is the
-        // convention that puts an unbounded server one keystroke away.
+        // Zero is refused, not read as "no limit". A limit of zero is always a
+        // typo, and "0 means unlimited" makes an unbounded server one
+        // keystroke away.
         if (o.max_connections == 0) {
             std.debug.print("multiforadb: invalid max connections '{s}'\n", .{v});
             return error.InvalidMaxConnections;
@@ -758,9 +749,9 @@ fn parse_cursor_flag(arg: []const u8, it: *Tokens, o: *Options) !bool {
         o.log_file = it.next() orelse return error.MissingValue;
     } else if (std.mem.eql(u8, arg, "--handshake-timeout-ms")) {
         const v = it.next() orelse return error.MissingValue;
-        // Zero *is* meaningful here, unlike --max-connections: it turns the
-        // reaper off, which is what a test harness pausing under a debugger
-        // wants and what nothing else should.
+        // Zero is meaningful here, unlike --max-connections: it turns the
+        // reaper off. Only a test harness pausing under a debugger should use
+        // it.
         o.handshake_timeout_ms = std.fmt.parseInt(i64, v, 10) catch -1;
         if (o.handshake_timeout_ms < 0) {
             std.debug.print("multiforadb: invalid handshake timeout '{s}'\n", .{v});

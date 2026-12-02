@@ -6,9 +6,8 @@
 # mongod:  8.3.7, for the parity rows.
 #
 # Read this alongside PLAN.md §5. Every number here is reproducible with the
-# command printed under it; where a gate was not met, the number is recorded as
-# measured and the reason is stated rather than the workload being tuned until
-# it passed.
+# command printed under it. Where a gate was not met, the measured number and
+# the reason are recorded. The workload was not tuned to pass.
 
 [D7.1] unit tests, ReleaseFast and ReleaseSafe
   zig build test -Doptimize=ReleaseFast    122/122 pass
@@ -43,20 +42,19 @@
   count after restart             1,310,720 OK     262,144 OK
   last doc intact after restart   payload 16254B   OK
   kill -9 after 200 acked writes  200/200          200/200
-  This is the milestone's central claim, measured: an open costs the working
-  set, not the size of the database, and it no longer replays the whole log.
-  Reopen is flat at 0.5 s from 4 GB to 21.5 GB, and RSS after reopen falls as a
-  *share* of the data as the database grows — which is what "RSS = working set"
-  has to mean to be worth anything.
+  This measures the milestone's main claim: an open costs the working set, not
+  the size of the database, and it no longer replays the whole log. Reopen is
+  flat at 0.5 s from 4 GB to 21.5 GB. RSS after reopen falls as a *share* of
+  the data as the database grows, which is what "RSS = working set" means.
   Before M0 the same shape of run reported 523 MB resident after reopen for a
   512 MB database, because recovering each document's `_id` meant reading every
   document at open. That scan is what the mmap foundation deleted.
-  Two other things the 20g run shows, honestly. Peak RSS during the *load* is
-  18.5 GB: writing 21 GB touches 21 GB of pages and the kernel keeps them until
-  it needs the memory, so a bulk load is not where the mmap win shows up. And a
-  cold full scan of 21 GB costs ~55 s — countDocuments, the range scan and the
-  unindexed updateMany all land there, ~390 MB/s off the disk — which is correct
-  and is the reason M1's cursors and index-only paths matter.
+  The 20g run also shows two costs. Peak RSS during the *load* is 18.5 GB:
+  writing 21 GB touches 21 GB of pages, and the kernel keeps them until it needs
+  the memory. A bulk load does not benefit from mmap. A cold full scan of 21 GB
+  costs ~55 s (~390 MB/s off the disk). countDocuments, the range scan and the
+  unindexed updateMany all take that long. This is expected, and it is why M1's
+  cursors and index-only paths matter.
 
 [D7.4] churn gate — doc/slab garbage (PLAN amendment A2 retargets D6.2 here)
   40,000 x 16 KiB documents (655 MB live), one secondary index, steady state
@@ -64,14 +62,13 @@
                                         before the fixes   after
   delete half and refill, 6 rounds      4.10x, climbing    1.65x, flat
   random $set over 5x the collection    3.58x, climbing    2.47x, flat
-  "Climbing" is the whole finding: nothing was being reclaimed at all. Three
-  bugs, all fixed in `db/pager: reclaim what churn abandons` — a compaction
-  trigger that had read `log.data_bytes` since before the log was truncated at
+  "Climbing" means nothing was reclaimed. Three bugs caused it, all fixed in
+  `db/pager: reclaim what churn abandons`: a compaction trigger that had read `log.data_bytes` since before the log was truncated at
   every checkpoint, a numeric stable mark that made recycled pages look
   published, and a first-fit free list that let one-page requests dismantle
   the extents. A fourth fix (a rebuild publishes twice, so the space it frees
   is reusable immediately) took the interleaved case from 3.58x to 2.47x.
-  The gate hoped for ~1.3x and this is above it, structurally: a rebuild needs
+  The gate targeted ~1.3x. The result is above it by design: a rebuild needs
   a whole second copy of the live data before the first can be freed, and
   two-generation retention holds the old copy through two more publishes. The
   gate's purpose was to decide whether doc-level free lists are needed after
@@ -106,12 +103,12 @@
   clients 16                              31,079    27,794..29,594        -5%
   clients 32                              34,041    32,235..32,817        -4%
   One reproducible regression: bulk insert, -24%, steady across all three runs.
-  This is PLAN risk 1 exactly as written -- document bytes now reach the disk
-  uncompressed in the data file on top of the LZ4 log, and that writeback
+  This is PLAN risk 1 as written: document bytes now reach the disk
+  uncompressed in the data file in addition to the LZ4 log, and that writeback
   bandwidth is new. Every other row is inside the run-to-run spread. The gate
-  as stated was "no phase8 row regressed"; it is met for the read and latency
-  rows and not for bulk load, which is the trade the milestone makes and which
-  risk 1 anticipated. Untried mitigations, in the order worth trying:
+  was "no phase8 row regressed". It is met for the read and latency rows and
+  not for bulk load. Risk 1 anticipated this trade. Untried mitigations, in
+  order of priority:
   MADV_HUGEPAGE / a larger growth chunk, and not writing doc bytes twice
   (log and slab) for a bulk path that could log an extent reference instead.
   createIndex at -62% is the other reproducible number, and it comes from the
@@ -121,11 +118,10 @@
 [D7.6] MongoDB spec-test scorecard
   reproduce: bash tests/spec/fetch.sh && node tests/spec/run.js --scorecard
   total   131 pass   161 fail   195 skip   175 files   0 errored
-  Byte-identical to the scorecard recorded before the storage rewrite. That is
-  the intended result and it is worth stating plainly: M0 replaced the document
-  store, the node arena and the overflow slab, added copy-on-write, a watermark
-  and a checkpoint, and moved every index leaf's payload -- and changed no
-  observable CRUD or aggregate semantics.
+  Byte-identical to the scorecard recorded before the storage rewrite, as
+  intended. M0 replaced the document store, the node arena and the overflow
+  slab, added copy-on-write, a watermark and a checkpoint, and moved every index
+  leaf's payload. It changed no observable CRUD or aggregate semantics.
 
 # WHAT THE GATES FOUND
 # Five bugs, none of which any unit test or e2e suite had reached:
@@ -140,18 +136,17 @@
 #      reusable, so the next rebuild grew the file instead of reusing it.
 #   5. `reserve_pages`' promise was a single counter on the pager. Two upserts
 #      on different collections release it independently, so the first to
-#      finish revoked the second's promise mid-write -- aborting the server at
-#      four concurrent clients, on the first concurrent benchmark since the
+#      finish revoked the second's promise mid-write. This aborted the server
+#      at four concurrent clients, on the first concurrent benchmark since the
 #      data file landed. PLAN risk 3, whose mitigation was never built.
 # Four of the five are invisible without a workload that runs long enough to
-# reach a steady state, or wide enough to have two writers. That is the
-# argument for keeping both the churn gate and the concurrent benchmark in the
-# gate list rather than treating them as optional.
+# reach a steady state, or wide enough to have two writers. For this reason the
+# churn gate and the concurrent benchmark stay in the required gate list.
 #
 # ONE COMPATIBILITY GAP FOUND HERE, FIXED AFTER THE GATE
 # `update.apply` rejected any update document whose first key was not `$`, so
-# replacement-style writes -- replaceOne, findOneAndReplace, bulkWrite's
-# replaceOne -- failed with "bad update". Found while building the churn
+# replacement-style writes (replaceOne, findOneAndReplace, bulkWrite's
+# replaceOne) failed with "bad update". Found while building the churn
 # workload, out of scope for a storage milestone, and fixed immediately after in
 # `update: replacement-style writes` and `db: a write that changes nothing is
 # not a write`. The scorecard above is the M0 figure and is left as measured;
@@ -174,9 +169,8 @@
   baseline:  the same harness against the end-of-Stage-2 binary (803e5fd),
              which has no reclamation and no `multifora` section.
 
-  The harness is committed this time (`tests/e2e/churn.js`), which is half the
-  point of the block: D7.4's numbers were real and unrepeatable. Each line
-  above runs in 6-10 s.
+  The harness is now committed (`tests/e2e/churn.js`). D7.4's numbers were
+  real but could not be repeated. Each line above runs in 6-10 s.
 
                                   Stage 2      M1        target
   delete half and refill, 6x      1.94x        1.94x     <= 1.45x   NOT MET
@@ -190,8 +184,7 @@
   measures a collection that is quietly growing. The update line reproduces
   D7.4 exactly (2.46 vs 2.47).
 
-  THE RATIO DID NOT MOVE AND THE MECHANISM WORKS. Both are true, and the
-  counters are what separate them:
+  THE RATIO DID NOT MOVE, BUT THE MECHANISM WORKS. The counters show both:
 
     round 6, update line:  reclaimed 934.0MB   dead 83.9MB
                            allocTail 1523.5MB  freeReady 797.0MB
@@ -207,11 +200,10 @@
 
   So the floor for a rebuild-based design is ~2x, and no threshold reaches it.
   Rebuilding earlier lowers the garbage term and raises nothing; rebuilding
-  later raises it. The plan anticipated this exact outcome and said what to do
-  about it, which is to write it down rather than tune: the remaining lever is
-  incremental compaction -- a doc-id-to-offset indirection layer, so a rebuild
-  moves documents without a second copy of everything. That is amendment A5's
-  successor and it is a milestone of its own, not a knob.
+  later raises it. The plan anticipated this outcome and said to record it, not
+  tune it. The remaining lever is incremental compaction: a doc-id-to-offset
+  indirection layer, so a rebuild moves documents without a second copy of
+  everything. That is amendment A5's successor and a separate milestone.
 
   A second lever, cheaper and not attempted: give free space back to the
   filesystem. `freeReady` stands at 797 MB with `allocTail` flat, so 52% of the
@@ -219,7 +211,7 @@
   part of it needs the file never to shrink below what the fallback generation
   references, which is a crash-safety argument and its own design pass.
 
-  What did change, and is the reason the mechanism is worth keeping:
+  What did change, and why the mechanism stays:
 
     delete-refill, 12k x 16 KiB   reclaimed 1 MB  ->  256 MB  (six rounds)
 
@@ -228,27 +220,25 @@
   is armed by log volume; a delete logs only an `_id`, so deleting half a
   collection moved the log by a couple of megabytes, no checkpoint ran, and the
   rebuild got there first every time and reset the window map it would have
-  used. The harness found that on its first serious run, which is the argument
-  for committing it.
+  used. The harness found that on its first full run.
 
 [M1.2] churn gate — 200-byte documents
   reproduce: node tests/e2e/churn.js --docs 150000 --doc-size 200 --index \
                --mode delete-refill --rounds 4        (3 s)
-  Predicted in advance, in the plan, as a pass rather than a fault:
+  The plan predicted this result in advance as a pass:
 
     reclaimed 0.0 MB over four rounds, exactly as forecast.
-    ratio 3.93x on both the Stage 2 binary and M1 -- identical, flat.
+    ratio 3.93x on both the Stage 2 binary and M1: identical, flat.
 
   Reclamation hands back whole system pages. A 16 KiB page on this machine
   holds ~70 documents of 200 bytes and the chance that all 70 are dead at once
   under uniform deletion is nil, so nothing is ever handed back. The forecast
   said the ratio would not improve and the counters would show a mechanism
-  that correctly does nothing, rather than one that silently misfires; that is
-  what they show.
+  that correctly does nothing. That is what they show.
 
   Read the ratio on this line with care. `live` counts document bytes, and at
   200 bytes the two index trees are comparable in size to the documents
-  themselves -- the file is already 2.18x at load, before any churn. That
+  themselves. The file is already 2.18x at load, before any churn. That
   overhead is index structure, not slab garbage, and it is not what this gate
   is about.
 

@@ -1,42 +1,40 @@
 //! Server-side cursor state: what a `find`/`aggregate` leaves behind so a later
 //! `getMore` can carry on, and the fixed-capacity registry that holds it.
 //!
-//! This module is deliberately *pure*: it owns state and policy, never
-//! execution. It does not import `db.zig` or `commands.zig`, so `db.Engine` can
-//! own a `Store` with no import cycle, and the batch policy below is testable
-//! with no engine, no socket and no allocator. Filling a batch stays in
-//! `commands.zig`, which already owns orchestration the way `index.zig` owns
-//! planning.
+//! This module holds state and policy only, no execution. It does not import
+//! `db.zig` or `commands.zig`, so `db.Engine` can own a `Store` without an
+//! import cycle, and the batch policy can be tested without an engine, a socket
+//! or an allocator. Filling a batch is done in `commands.zig`, which owns
+//! orchestration the way `index.zig` owns planning.
 //!
-//! **The one rule the whole batching protocol follows: never look ahead.** A
-//! batch ends either because it reached its target -- and the cursor stays open
-//! -- or because the source reported EOF, and then the cursor closes with
-//! `id: 0` in that same reply. A batch that reached its target leaves the cursor
-//! open *even when the source happens to be exhausted*. So four documents at
-//! `batchSize: 2` need a third command answering `nextBatch: []` with `id: 0`;
-//! that empty terminal batch is correct, not a bug, and the pinned spec suites
-//! assert exactly that command count.
+//! **Batching rule: never look ahead.** A batch ends for one of two reasons. It
+//! reached its target: the cursor stays open. Or the source reported EOF: the
+//! cursor closes with `id: 0` in the same reply. A batch that reached its target
+//! leaves the cursor open even when the source is exhausted. So four documents
+//! at `batchSize: 2` take a third command that answers `nextBatch: []` with
+//! `id: 0`. That empty last batch is correct, and the pinned spec suites assert
+//! that command count.
 //!
-//! ## What a cursor is allowed to remember
+//! ## What a cursor may remember
 //!
 //! A cursor holds no lock between requests, so everything it saves must survive
-//! arbitrary concurrent mutation. Nothing here is a pointer, and the two things
-//! that look like stable addresses are not:
+//! concurrent mutation. Nothing here is a pointer. Two values look like stable
+//! addresses but are not:
 //!
 //!   - A tree position `(leaf, slot)` is invalidated by `Index.reset_tree`,
-//!     which clears the node table so ids 0 and 1 become a live but *unrelated*
+//!     which clears the node table, so ids 0 and 1 become a live but unrelated
 //!     root and leaf. Guarded by `Stream.index_epoch`.
 //!   - A slab offset is invalidated by `rebuild_collection`, which moves every
 //!     document. Guarded by `layout_epoch`.
 //!
-//! Both are checked as error returns rather than assertions, because a client
-//! can reach either one by keeping a cursor open across maintenance.
+//! Both are checked as error returns, not assertions, because a client can hit
+//! either one by keeping a cursor open across maintenance.
 
 const std = @import("std");
 const authz_command = @import("authz_command.zig");
 const bson = @import("bson.zig");
 const index = @import("index.zig");
-// Always active, including in the default ReleaseFast build -- see assert.zig.
+// Always active, including in the default ReleaseFast build. See assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
 
@@ -44,21 +42,19 @@ const assert_msg = @import("assert.zig").assert_msg;
 // Bounds
 // ---------------------------------------------------------------------------
 
-/// Longest index key a `.stream` cursor will anchor on. Tied to the B+tree's
-/// own "this record is normal" threshold rather than picked: a key past it has
-/// already spilled to the overflow slab, so the tree itself considers it
-/// exceptional. Also what makes the anchor a fixed inline array instead of an
+/// Longest index key kept inline in a `.stream` cursor's anchor. Equal to the
+/// B+tree's inline limit: a longer key has already spilled to the overflow
+/// slab. The bound lets the anchor be a fixed inline array instead of an
 /// allocation.
 ///
-/// Unbounded, this is a memory denial of service and not a subtle one:
-/// `bson.encode_key` escapes NULs, so a 16 MB string doubles, and a compound
-/// index may carry 32 of them.
+/// Without a bound this is a memory denial of service: `bson.encode_key`
+/// escapes NULs, so a 16 MB string doubles, and a compound index may carry 32
+/// of them.
 pub const anchor_key_max: usize = 1024;
 
 comptime {
-    // The bound is only defensible if it really is the tree's spill threshold.
-    // If the page size or the spill fraction ever changes, this fails to
-    // compile rather than silently becoming an arbitrary number.
+    // The bound must equal the tree's spill threshold. If the page size or the
+    // spill fraction changes, this fails to compile.
     std.debug.assert(anchor_key_max == index.inline_limit);
 }
 
@@ -66,12 +62,12 @@ pub const ns_db_max: usize = 64;
 pub const ns_coll_max: usize = 192;
 pub const index_name_max: usize = 128;
 
-/// Documents in a first batch when the client named no `batchSize`. MongoDB's
-/// own default (`internalQueryFindCommandBatchSize`).
+/// Documents in a first batch when the client names no `batchSize`. MongoDB's
+/// default (`internalQueryFindCommandBatchSize`).
 pub const default_first_batch: u32 = 101;
 
-/// Cap on a batch's document payload: `maxBsonObjectSize`, which is also what
-/// leaves room for the reply envelope inside the 48 MiB message limit.
+/// Cap on a batch's document payload: `maxBsonObjectSize`. It leaves room for
+/// the reply envelope inside the 48 MiB message limit.
 pub const batch_bytes_max: u64 = 16 * 1024 * 1024;
 
 /// Idle milliseconds before the sweep reaps a cursor. MongoDB's
@@ -94,8 +90,8 @@ pub const max_capacity: u32 = @intCast(slot_mask);
 // ---------------------------------------------------------------------------
 
 /// A namespace, by value. A cursor cannot hold a `*Collection`: `drop` frees
-/// it, and the pointer would dangle exactly the way the M0 notes on
-/// heap-allocating collections describe.
+/// it and the pointer would dangle, as the M0 notes on heap-allocating
+/// collections describe.
 pub const Ns = struct {
     db: []const u8,
     coll: []const u8,
@@ -103,34 +99,34 @@ pub const Ns = struct {
 
 /// Where the remaining documents come from.
 pub const Source = union(enum) {
-    /// An index-ordered scan, resumed from a value-typed anchor. O(key)
-    /// memory, so this is the shape that lets a cursor walk a collection far
-    /// larger than memory -- the reason M0 made whole-index scans stream.
+    /// An index-ordered scan, resumed from a value-typed anchor. Uses O(key)
+    /// memory, so a cursor can walk a collection much larger than memory. This
+    /// is why M0 made whole-index scans stream.
     stream: Stream,
-    /// Matched slab offsets, 8 bytes each, which `scan_sorted` has already
+    /// Matched slab offsets, 8 bytes each, that `scan_sorted` has already
     /// materialized for a narrowed plan.
     ///
-    /// Safe against an offset the coming document free list has recycled,
-    /// because every batch re-applies the full filter -- the index invariant.
-    /// A recycled offset is therefore either rejected or resolves to a
-    /// document that genuinely matches. It needs one guarantee from the free
-    /// list, recorded in PLAN: an offset that was ever a record start must
-    /// stay a record start, since `doc_bytes` reads a length prefix in place.
+    /// Safe against an offset recycled by the planned document free list,
+    /// because every batch re-applies the full filter (the index invariant).
+    /// A recycled offset is either rejected or resolves to a document that
+    /// matches. This needs one guarantee from the free list, recorded in PLAN:
+    /// an offset that was ever a record start must stay a record start, since
+    /// `doc_bytes` reads a length prefix in place.
     offsets: struct { items: []u64, next: u32 = 0 },
     /// Canonical BSON bytes owned by the cursor's arena, for results with no
     /// stable backing store to point at: a sort no index provides, and
     /// aggregate/listCollections/listIndexes output.
     buffered: struct { docs: []const []const u8, next: u32 = 0 },
-    /// A position in the change feed, plus the scope it watches. The fourth
-    /// source, and the only one that is **never exhausted**: a change stream's
-    /// cursor id survives an empty batch, where every other cursor here closes
-    /// the moment it runs dry. That difference is the whole of "tailable" on
-    /// the wire (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §1).
+    /// A position in the change feed, plus the scope it watches. The only
+    /// source that is never exhausted: a change stream's cursor id survives an
+    /// empty batch, while every other cursor closes when it runs dry. On the
+    /// wire, that is all "tailable" means
+    /// (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §1).
     ///
-    /// `db`/`coll` empty mean "everything": a `client.watch()` watches the
-    /// deployment, a `db.watch()` one database. They are kept here rather than
-    /// read from the cursor's namespace because that namespace is what the
-    /// *reply* names, and for a whole-deployment stream the two differ.
+    /// Empty `db`/`coll` mean "everything": `client.watch()` watches the
+    /// deployment, `db.watch()` one database. They are stored here instead of
+    /// read from the cursor's namespace, because that namespace is what the
+    /// reply names, and for a whole-deployment stream the two differ.
     change: struct {
         at: u64,
         /// Whether this stream asked for `fullDocument: "updateLookup"`.
@@ -156,30 +152,30 @@ pub const Stream = struct {
     /// `getMore`, so a `dropIndexes` cannot leave a dangling `*Index`.
     index_name_buf: [index_name_max]u8 = undefined,
     index_name_len: u8 = 0,
-    /// Bumped by `reset_tree`/`replace_root_with_leaf`; if it moved, the hint
-    /// below addresses a different tree and must not be trusted.
+    /// Bumped by `reset_tree`/`replace_root_with_leaf`. If it changed, the hint
+    /// below addresses a different tree and must not be used.
     index_epoch: u64 = 0,
     backward: bool = false,
     anchor_buf: [anchor_key_max]u8 = undefined,
     anchor_len: u16 = 0,
-    /// The whole anchor when it is longer than `anchor_key_max` -- a long string
-    /// `_id`, say. During a request it borrows the index's own bytes, which the
-    /// collection lock keeps still; `Store.keep_source` copies it into memory
-    /// the cursor owns before the request ends.
+    /// The whole anchor when it is longer than `anchor_key_max`, for example a
+    /// long string `_id`. During a request it borrows the index's own bytes,
+    /// which the collection lock keeps stable. `Store.keep_source` copies it
+    /// into memory the cursor owns before the request ends.
     anchor_long: []const u8 = &.{},
-    /// A long anchor could not be kept (no memory), so the cursor cannot say
-    /// where to resume: the next `getMore` is refused rather than guessed at.
+    /// A long anchor could not be kept (out of memory), so the resume point is
+    /// unknown. The next `getMore` is refused instead of guessing.
     anchor_truncated: bool = false,
     anchor_off: u64 = 0,
-    /// Entries sharing the anchor's key that this cursor has already yielded.
+    /// Entries with the anchor's key that this cursor has already yielded.
     /// Without it, an anchor whose document was deleted between batches would
-    /// resume past the entire equal-key band -- on a three-value index that is
-    /// millions of documents silently missing.
+    /// resume past the whole equal-key band. On a three-value index that can
+    /// silently skip millions of documents.
     band_index: u64 = 0,
-    /// Last known position of the anchor. A hint, never trusted without
-    /// re-reading the entry there: it turns resume from a walk down the
-    /// equal-key band into O(1), which is what keeps a low-cardinality
-    /// `sort({status: 1})` from costing O(band) per batch.
+    /// Last known position of the anchor. A hint, always verified by
+    /// re-reading the entry there. It makes resume O(1) instead of a walk down
+    /// the equal-key band, so a low-cardinality `sort({status: 1})` does not
+    /// cost O(band) per batch.
     hint_leaf: u32 = 0,
     hint_slot: u32 = 0,
 
@@ -192,31 +188,30 @@ pub const Stream = struct {
         return self.anchor_buf[0..self.anchor_len];
     }
 
-    /// Whether anything has been yielded yet. Derived rather than stored: an
-    /// encoded index key always begins with `bson.encode_key`'s rank byte, so it
-    /// is never empty, and a separate `started` flag would be a second field that
-    /// has to agree with this one.
+    /// Whether anything has been yielded yet. Derived, not stored: an encoded
+    /// index key always begins with `bson.encode_key`'s rank byte, so it is
+    /// never empty. A separate `started` flag would have to be kept in sync.
     ///
-    /// It can legitimately be false on a live cursor: `batchSize: 0` returns an
-    /// empty first batch without consuming anything, and such a cursor starts at
-    /// `iter()`/`iter_reverse()` rather than resuming.
+    /// It can be false on a live cursor: `batchSize: 0` returns an empty first
+    /// batch without consuming anything, and such a cursor starts at
+    /// `iter()`/`iter_reverse()` instead of resuming.
     pub fn started(self: *const Stream) bool {
         return self.anchor_len > 0;
     }
 
     /// Record the entry just yielded as the point to resume after.
     ///
-    /// Asserts the anchor advances in scan order. This is the single check most
-    /// likely to catch a resume bug: going backwards duplicates documents,
-    /// standing still makes `getMore` loop forever, and both are far easier to
-    /// see here than in a client's result set. Equal keys are legal (a
-    /// duplicate band), which is exactly why `band_index` also has to move.
+    /// Asserts the anchor advances in scan order. This check catches resume
+    /// bugs: moving backwards duplicates documents, and standing still makes
+    /// `getMore` loop forever. Both are easier to see here than in a client's
+    /// result set. Equal keys are legal (a duplicate band), which is why
+    /// `band_index` also has to move.
     ///
-    /// A key past `anchor_key_max` -- a 2 KB string `_id` is one -- is held by
-    /// reference in `anchor_long` (see there). It used to be an assert: one long
+    /// A key longer than `anchor_key_max` (for example a 2 KB string `_id`) is
+    /// held by reference in `anchor_long`. This was an assert before: one long
     /// `_id` and a `find({})` aborted the server.
     pub fn advance(self: *Stream, key: []const u8, off: u64, leaf: u32, slot: u32) void {
-        // What makes `started()` derivable, so pin it here rather than trust it.
+        // `started()` depends on this, so assert it here.
         assert_msg(key.len > 0, "an encoded index key is never empty");
         if (self.started()) {
             const order = std.mem.order(u8, key, self.anchor_key());
@@ -230,8 +225,8 @@ pub const Stream = struct {
                     off != self.anchor_off or self.band_index > 0,
                     "a cursor re-anchored on the entry it just yielded",
                 );
-                // Still inside the anchor's band, so the position within it has
-                // to move or a resume could not tell the two entries apart.
+                // Still inside the anchor's band. The position within it must
+                // move, or a resume could not tell the two entries apart.
                 self.band_index += 1;
             } else {
                 self.band_index = 0;
@@ -266,23 +261,23 @@ pub const Cursor = struct {
     filter_bytes: []const u8 = &.{},
     proj_bytes: []const u8 = &.{},
     /// Documents still owed across all remaining batches; null is unbounded.
-    /// Reaching 0 is an EOF *source*, which is what closes the cursor in the
-    /// very batch that exhausts the limit rather than one round trip later.
-    /// Optional rather than "0 means unbounded" precisely because 0 has to keep
-    /// its literal meaning here.
+    /// Reaching 0 acts as an EOF source, so the cursor closes in the batch
+    /// that exhausts the limit, not one round trip later. Optional, not
+    /// "0 means unbounded", because 0 keeps its literal meaning here.
     remaining_limit: ?u64 = null,
     /// The client's `batchSize`, reused when a `getMore` names none.
     batch_size: ?u32 = null,
-    /// Exempt from the idle sweep. Still killable by `killCursors` and by
-    /// eviction -- a fixed-capacity registry cannot promise "never expires".
+    /// Exempt from the idle sweep. Can still be killed by `killCursors` and by
+    /// eviction, because a fixed-capacity registry cannot promise "never
+    /// expires".
     no_timeout: bool = false,
     /// The instant this cursor reads as of, or 0 for "whatever is current".
     /// A `readConcern: "snapshot"` cursor keeps it so every batch comes from
-    /// one point in time -- which is the only place a single-command read could
-    /// have differed, since one command scans under the collection lock.
+    /// one point in time. Only `getMore` batches need it: one command already
+    /// scans under the collection lock.
     snapshot: u64 = 0,
-    /// A request is using this cursor right now. Concurrent use is rejected
-    /// rather than queued: queueing lets one client turn a single cursor into a
+    /// A request is using this cursor now. Concurrent use is rejected, not
+    /// queued: queueing would let one client turn a single cursor into a
     /// connection-count denial of service.
     pinned: bool = false,
     /// `killCursors` arrived while pinned; the in-flight request frees it.
@@ -290,8 +285,8 @@ pub const Cursor = struct {
     last_use_ms: i64 = 0,
     arena: std.heap.ArenaAllocator,
     source: Source,
-    /// A stream's long anchor (`Stream.anchor_long`), owned by the store's gpa
-    /// and replaced batch by batch rather than accumulated in the arena.
+    /// A stream's long anchor (`Stream.anchor_long`), owned by the store's gpa.
+    /// Replaced on each batch instead of accumulating in the arena.
     long_anchor: []u8 = &.{},
 
     pub fn ns(self: *const Cursor) Ns {
@@ -308,7 +303,7 @@ pub const Cursor = struct {
 };
 
 /// Everything a caller must decide before a cursor can exist. Grouped so
-/// `open` cannot be called with an argument silently in the wrong position.
+/// `open` cannot be called with arguments in the wrong order.
 pub const OpenSpec = struct {
     ns: Ns,
     owner: [32]u8 = @splat(0),
@@ -325,8 +320,8 @@ pub const OpenSpec = struct {
 };
 
 pub const OpenError = error{
-    /// The namespace does not fit the fixed buffers. Callers degrade to a
-    /// single batch rather than failing the query.
+    /// The namespace does not fit the fixed buffers. Callers fall back to a
+    /// single batch instead of failing the query.
     NameTooLong,
     /// Every slot is pinned by an in-flight request.
     TooManyCursors,
@@ -338,10 +333,9 @@ pub const OpenError = error{
 pub const PinError = error{
     CursorNotFound,
     CursorOwnerMismatch,
-    /// The id exists but belongs to another namespace. Distinct from
+    /// The id exists but belongs to another namespace. Separate from
     /// `CursorNotFound` because mongod answers this with `Unauthorized` (13),
-    /// not 43, and leaves the cursor alive -- the request is wrong, not the
-    /// cursor.
+    /// not 43, and leaves the cursor alive.
     CursorNamespaceMismatch,
     CursorInUse,
     Canceled,
@@ -375,22 +369,22 @@ pub const KillOutcome = enum { killed, not_found };
 // ---------------------------------------------------------------------------
 
 pub const Store = struct {
-    /// Guards every field below. A **leaf** lock: no other lock -- catalog,
-    /// collection, log -- is ever acquired while it is held, so it cannot
-    /// participate in a cycle. In particular a `getMore` copies what it needs
-    /// out, releases this, and only then iterates under the collection lock;
-    /// otherwise the reaper would block behind a full scan.
+    /// Guards every field below. A leaf lock: no other lock (catalog,
+    /// collection, log) is acquired while it is held, so it cannot be part of
+    /// a cycle. A `getMore` copies what it needs, releases this lock, and then
+    /// iterates under the collection lock. Otherwise the reaper would wait
+    /// behind a full scan.
     mutex: std.Io.Mutex = .init,
-    /// Boxed, not inline. A `Cursor` inlines its anchor and namespace buffers and
-    /// so is ~1.5 KiB; at the default capacity an inline table would be 6.2 MiB
-    /// allocated and zeroed at *every* `Engine.open` -- paid by every embedded
-    /// user and by all ~47 engine opens in the unit suite, to hold zero cursors.
-    /// A pointer table is 32 KiB and the cursor itself is allocated when one
-    /// actually exists, which is also when its arena is created anyway.
+    /// Boxed, not inline. A `Cursor` inlines its anchor and namespace buffers,
+    /// so it is ~1.5 KiB. At the default capacity an inline table would be
+    /// 6.2 MiB, allocated and zeroed on every `Engine.open` (server, C library, wasm,
+    /// and all ~47 engine opens in the unit suite), to hold zero
+    /// cursors. A pointer table is 32 KiB, and a cursor is allocated when it is
+    /// opened, which is when its arena is created anyway.
     slots: []?*Cursor,
-    /// Mixed into every id so ids are not guessable across processes, and so a
-    /// reused slot rejects the previous id exactly. Without this a stale
-    /// `getMore` can address a recycled slot and read another client's cursor.
+    /// Mixed into every id so ids cannot be guessed across processes, and so a
+    /// reused slot rejects the previous id. Without it, a stale `getMore` could
+    /// address a recycled slot and read another client's cursor.
     nonce: u64,
     live: u32 = 0,
     idle_timeout_ms: i64 = default_idle_timeout_ms,
@@ -410,7 +404,7 @@ pub const Store = struct {
         return .{
             .slots = slots,
             // A zero nonce would make the first slot's id equal to its index,
-            // and slot 0's id would be 0 -- which means "no cursor".
+            // so slot 0's id would be 0, which means "no cursor".
             .nonce = std.mem.readInt(u64, &seed, .little) | 1,
             .idle_timeout_ms = idle_timeout_ms,
             .gpa = gpa,
@@ -443,7 +437,7 @@ pub const Store = struct {
         self.nonce +%= 1;
         const raw = (n << slot_bits) | @as(u64, @intCast(slot));
         const id: i64 = @intCast(raw & ~(@as(u64, 1) << 63));
-        // Both properties are load-bearing on the wire and in lookup.
+        // The wire and the slot lookup both depend on these.
         assert_msg(id > 0, "a cursor id must be a positive int64");
         assert_msg(slot_of(id) == slot, "a cursor id must address its own slot");
         return id;
@@ -468,9 +462,8 @@ pub const Store = struct {
         st.anchor_long = copy;
     }
 
-    /// Register a cursor and return its id, or null when the caller should
-    /// answer in a single batch instead (`NameTooLong` is not worth failing a
-    /// query over -- the degradation is exactly today's behaviour).
+    /// Register a cursor and return its id. On `NameTooLong` the caller answers
+    /// in a single batch instead of failing the query.
     ///
     /// Takes ownership of `spec.source` and of the arena backing it.
     pub fn open(
@@ -517,18 +510,17 @@ pub const Store = struct {
         return c.id;
     }
 
-    /// An empty slot: a genuinely free one, else the least-recently-used
-    /// unpinned cursor. Evicting is legal and cheap to reason about, because
-    /// the victim's client gets `CursorNotFound` on its next `getMore` -- the
-    /// same answer an idle timeout gives, which every driver already handles.
-    /// Caller holds the mutex.
+    /// An empty slot: a free one, else the least recently used unpinned
+    /// cursor's. Eviction is safe: the victim's client gets `CursorNotFound`
+    /// on its next `getMore`, the same answer as an idle timeout, which every
+    /// driver handles. Caller holds the mutex.
     fn free_slot(self: *Store, now_ms: i64) ?usize {
         var lru: ?usize = null;
         var lru_ms: i64 = std.math.maxInt(i64);
         for (self.slots, 0..) |maybe, i| {
             const c = maybe orelse return i;
-            // Reap on the way past, so a store that has gone quiet does not
-            // wait for the sweep tick to reclaim what already expired.
+            // Reap expired cursors here too, so an idle store does not wait
+            // for the sweep tick to reclaim them.
             if (self.expired(c, now_ms)) {
                 self.destroy(i);
                 return i;
@@ -564,11 +556,11 @@ pub const Store = struct {
     /// Claim a cursor for one request. The returned pointer is stable only
     /// until `release`, and only the pinning request may touch it.
     ///
-    /// The namespace check is not cosmetic: `dispatch` locks the collection
-    /// named in the *message*, so a `getMore` quoting one cursor's id and
-    /// another collection's name would otherwise iterate the first collection's
-    /// index while holding the second collection's lock. A mismatch leaves the
-    /// cursor alive -- it is the request that is wrong, not the cursor.
+    /// The namespace check is required: `dispatch` locks the collection named
+    /// in the message. Without the check, a `getMore` with one cursor's id and
+    /// another collection's name would iterate the first collection's index
+    /// while holding the second collection's lock. A mismatch leaves the
+    /// cursor alive.
     pub fn pin(self: *Store, io: std.Io, id: i64, ns: Ns, now_ms: i64) PinError!*Cursor {
         return self.pin_owned(io, id, ns, now_ms, null);
     }
@@ -587,8 +579,8 @@ pub const Store = struct {
         const slot = slot_of(id);
         if (slot >= self.slots.len) return error.CursorNotFound;
         const c = self.slots[slot] orelse return error.CursorNotFound;
-        // Compare the whole id, not just the slot: this is what makes a
-        // recycled slot reject its predecessor's id.
+        // Compare the whole id, not only the slot, so a recycled slot rejects
+        // its predecessor's id.
         if (c.id != id) return error.CursorNotFound;
         if (owner) |uid| {
             if (!std.mem.eql(u8, &uid, &c.owner)) return error.CursorOwnerMismatch;
@@ -604,10 +596,9 @@ pub const Store = struct {
         return c;
     }
 
-    /// The namespace a live cursor belongs to, copied out. Only used to build
-    /// the namespace-mismatch error message, so a second lock acquisition on an
-    /// error path is the right trade for not threading an out-parameter through
-    /// the success path.
+    /// The namespace of a live cursor, copied out. Used only to build the
+    /// namespace-mismatch error message. Taking the lock a second time on the
+    /// error path avoids an out-parameter on the success path.
     pub fn ns_of(self: *Store, io: std.Io, id: i64, out: *NsBuf) bool {
         self.mutex.lock(io) catch return false;
         defer self.mutex.unlock(io);
@@ -624,10 +615,9 @@ pub const Store = struct {
     /// `killCursors` that arrived while it was pinned.
     pub fn release(self: *Store, io: std.Io, c: *Cursor, now_ms: i64, exhausted: bool) void {
         self.mutex.lock(io) catch {
-            // Cancellation while returning a cursor would otherwise leave it
-            // pinned forever, unreachable and un-reapable. Unpinning without
-            // the lock is the lesser evil: the field is only ever written by
-            // the one request that owns the pin.
+            // Without this, cancellation here would leave the cursor pinned
+            // forever and never reaped. Unpinning without the lock is safe
+            // enough: only the request that owns the pin writes the field.
             c.pinned = false;
             return;
         };
@@ -642,9 +632,9 @@ pub const Store = struct {
         }
     }
 
-    /// `killCursors` for one id. A pinned cursor is marked and reported killed:
-    /// the client's intent is satisfied, and the in-flight request frees it on
-    /// release. Storage is never freed under a running request.
+    /// `killCursors` for one id. A pinned cursor is marked and reported killed.
+    /// The in-flight request frees it on release. Storage is never freed under
+    /// a running request.
     pub fn kill(self: *Store, io: std.Io, id: i64, ns: Ns) KillOutcome {
         return self.kill_owned(io, id, ns, null);
     }
@@ -737,9 +727,9 @@ pub const Store = struct {
     }
 
     /// Kill every cursor on a namespace. Called when the collection or its
-    /// database is dropped: a later `getMore` would fail anyway, since the
-    /// cursor holds names rather than a pointer, but reaping here frees the
-    /// slots at once and keeps the open-cursor metric honest.
+    /// database is dropped. A later `getMore` would fail anyway, since the
+    /// cursor holds names, not a pointer. Reaping here frees the slots at once
+    /// and keeps the open-cursor metric correct.
     pub fn kill_namespace(
         self: *Store,
         io: std.Io,
@@ -789,25 +779,24 @@ pub const Store = struct {
 /// What `offer` decided about one document.
 pub const Offered = enum {
     appended,
-    /// The batch is full. **Not** EOF: the cursor stays open, and this document
-    /// has not been consumed -- the caller must hand it to the next batch.
+    /// The batch is full. Not EOF: the cursor stays open, and this document was
+    /// not consumed. The caller must pass it to the next batch.
     batch_full,
 };
 
 /// Accumulates one batch and owns the two limits that end it.
 ///
-/// Split out from the emit path so the whole policy is a pure function of
-/// `(target, emitted, bytes, size)` and can be unit-tested without an engine,
-/// a socket or an allocator. The subtle parts are all here: a target of 0 is
-/// unbounded (a `getMore` naming no `batchSize`), a `batchSize: 0` first batch
-/// is a target that is *reached immediately*, and the byte cap must still let
-/// the first document through or an oversized document would wedge the cursor
-/// forever, returning empty batches with no progress.
+/// Separate from the emit path so the policy is a pure function of
+/// `(target, emitted, bytes, size)`, unit-tested without an engine, a socket
+/// or an allocator. The edge cases: a null target is unbounded (a `getMore`
+/// with no `batchSize`); a `batchSize: 0` first batch is a target reached
+/// immediately; and the byte cap must let the first document through, or an
+/// oversized document would stall the cursor, returning empty batches forever.
 pub const BatchBuilder = struct {
     /// Documents wanted; null means no document target, fill to the byte cap.
-    /// Optional rather than "0 means unbounded" because `batchSize: 0` is a real
-    /// request for an empty batch, and conflating the two returned the whole
-    /// collection where mongod returns nothing.
+    /// Optional, not "0 means unbounded", because `batchSize: 0` is a real
+    /// request for an empty batch. Treating the two the same returned the
+    /// whole collection where mongod returns nothing.
     target: ?u32,
     bytes_max: u64 = batch_bytes_max,
     emitted: u32 = 0,
@@ -817,9 +806,9 @@ pub const BatchBuilder = struct {
         return .{ .target = target };
     }
 
-    /// Whether the batch has already met its document target, checked before
-    /// pulling from the source so a full batch never consumes a document it
-    /// cannot carry.
+    /// Whether the batch has met its document target. Checked before pulling
+    /// from the source, so a full batch never consumes a document it cannot
+    /// carry.
     pub fn full(self: *const BatchBuilder) bool {
         const t = self.target orelse return false;
         return self.emitted >= t;
@@ -828,9 +817,9 @@ pub const BatchBuilder = struct {
     /// Account for a document of `size` serialized bytes.
     pub fn offer(self: *BatchBuilder, size: u64) Offered {
         assert_msg(!self.full(), "offered a document to a batch that was already full");
-        // The at-least-one rule: an empty batch takes the document whatever it
-        // measures. Stored documents cannot exceed the cap (inserts enforce
-        // 16 MiB), so this only arises for a generated one.
+        // An empty batch takes the document whatever its size. Stored
+        // documents cannot exceed the cap (inserts enforce 16 MiB), so this
+        // only happens for a generated one.
         if (self.emitted > 0 and self.bytes + size > self.bytes_max) return .batch_full;
         self.emitted += 1;
         self.bytes += size;
@@ -839,12 +828,12 @@ pub const BatchBuilder = struct {
 };
 
 /// The document target for a batch: the client's `batchSize` if it named one,
-/// otherwise 101 for a first batch and *no* document target for a `getMore`.
+/// otherwise 101 for a first batch and no document target for a `getMore`.
 ///
-/// Both defaults are measured against mongod 8.3.7 rather than assumed.
-/// `internalQueryFindCommandBatchSize` reports 101, and a `getMore` carrying no
+/// Both defaults were measured against mongod 8.3.7.
+/// `internalQueryFindCommandBatchSize` reports 101. A `getMore` with no
 /// `batchSize` after a `find` with `batchSize: 2` returns 4998 of 5000
-/// documents -- so a bare `getMore` is bounded by bytes alone and does *not*
+/// documents. So a bare `getMore` is bounded by bytes only and does not
 /// inherit the `batchSize` the cursor was created with.
 pub fn batch_target(batch_size: ?u32, first: bool) ?u32 {
     if (batch_size) |n| return n;
@@ -901,8 +890,8 @@ test "cursor ids are positive, address their slot, and never repeat" {
     for (0..16) |i| {
         const id = try ts.open_one("c", 0);
         try testing.expect(id > 0);
-        // Freeing the slot immediately means the next open reuses it, which is
-        // exactly the case the nonce has to survive.
+        // Freeing the slot at once makes the next open reuse it, the case the
+        // nonce must handle.
         const killed = ts.store.kill(ts.io(), id, .{ .db = "t", .coll = "c" });
         try testing.expectEqual(KillOutcome.killed, killed);
         seen[i] = id;
@@ -939,9 +928,9 @@ test "cursor ownership rejects another user without extending or consuming it" {
 }
 
 test "a recycled slot rejects the id it used to hold" {
-    // The guard that keeps one client from reading another's cursor. Without
-    // the nonce in the id, `slot_of(stale) == slot_of(fresh)` and the stale
-    // getMore would be served the new cursor's documents.
+    // This keeps one client from reading another's cursor. Without the nonce
+    // in the id, `slot_of(stale) == slot_of(fresh)` and the stale getMore
+    // would get the new cursor's documents.
     var ts = try TestStore.init(1, default_idle_timeout_ms);
     defer ts.deinit();
     const ns = Ns{ .db = "t", .coll = "c" };
@@ -962,9 +951,9 @@ test "pin rejects a wrong namespace and a second holder, and leaves the cursor a
     const ns = Ns{ .db = "t", .coll = "c" };
     const id = try ts.open_one("c", 0);
 
-    // A wrong namespace must not kill the cursor: the request is wrong, not
-    // the cursor, and the client is allowed to retry correctly. Reported apart
-    // from CursorNotFound because mongod answers it with Unauthorized (13).
+    // A wrong namespace must not kill the cursor: the client may retry with
+    // the right one. Reported separately from CursorNotFound because mongod
+    // answers it with Unauthorized (13).
     const wrong_coll = Ns{ .db = "t", .coll = "other" };
     const wrong_db = Ns{ .db = "other", .coll = "c" };
     const mismatch = error.CursorNamespaceMismatch;
@@ -1035,7 +1024,7 @@ test "the sweep reaps idle cursors and spares noCursorTimeout" {
     try testing.expectEqual(@as(u32, 1), ts.store.sweep(ts.io(), 1000));
     try testing.expectError(error.CursorNotFound, ts.store.pin(ts.io(), perishable, ns, 1000));
 
-    // The exempt one survives an interval it would otherwise have died in...
+    // The exempt cursor survives past the timeout...
     try testing.expectEqual(@as(u32, 0), ts.store.sweep(ts.io(), 100_000));
     const live = try ts.store.pin(ts.io(), immortal, ns, 100_000);
     ts.store.release(ts.io(), live, 100_000, false);
@@ -1090,10 +1079,10 @@ test "batch_target: 101 for a first batch, unbounded for a getMore, honoured whe
     try testing.expectEqual(@as(?u32, null), batch_target(null, false));
     try testing.expectEqual(@as(?u32, 7), batch_target(7, true));
 
-    // batchSize: 0 is a real target of zero -- an empty first batch with a live
-    // cursor, which drivers use to obtain a cursor cheaply. It must NOT read as
-    // "unbounded": conflating the two returns the whole collection where mongod
-    // returns nothing, which is exactly the bug this optional prevents.
+    // batchSize: 0 is a target of zero: an empty first batch with a live
+    // cursor, which drivers use to get a cursor cheaply. It must not mean
+    // "unbounded", or the whole collection is returned where mongod returns
+    // nothing. The optional target prevents that bug.
     try testing.expectEqual(@as(?u32, 0), batch_target(0, true));
     var zero = BatchBuilder.init(batch_target(0, true));
     try testing.expect(zero.full());
@@ -1121,8 +1110,8 @@ test "BatchBuilder: a null target is unbounded by documents" {
 }
 
 test "BatchBuilder stops on bytes, but always takes at least one document" {
-    // Hitting the byte cap must not read as EOF, or the cursor would close and
-    // silently drop the rest of the result.
+    // Hitting the byte cap is not EOF. Otherwise the cursor would close and
+    // drop the rest of the result.
     var b = BatchBuilder.init(null);
     b.bytes_max = 100;
     try testing.expectEqual(Offered.appended, b.offer(60));
@@ -1132,8 +1121,8 @@ test "BatchBuilder stops on bytes, but always takes at least one document" {
     try testing.expectEqual(@as(u32, 1), b.emitted);
     try testing.expectEqual(@as(u64, 60), b.bytes);
 
-    // An oversized document on an empty batch goes through anyway: refusing it
-    // would wedge the cursor, returning empty batches and never progressing.
+    // An oversized document on an empty batch is accepted. Refusing it would
+    // stall the cursor, returning empty batches forever.
     var solo = BatchBuilder.init(null);
     solo.bytes_max = 100;
     try testing.expectEqual(Offered.appended, solo.offer(1_000_000));
@@ -1153,8 +1142,8 @@ test "Stream.advance records the anchor and counts an equal-key band" {
     try testing.expectEqual(@as(u32, 4), s.hint_slot);
     try testing.expectEqual(@as(u64, 0), s.band_index);
 
-    // Same key, different document: still inside the band, so the position
-    // within it has to advance or a resume could not tell them apart.
+    // Same key, different document: still inside the band. The position in it
+    // must advance, or a resume could not tell the entries apart.
     s.advance("aaa", 11, 3, 5);
     try testing.expectEqual(@as(u64, 1), s.band_index);
     s.advance("aaa", 12, 3, 6);
@@ -1175,7 +1164,8 @@ test "Stream.advance accepts a reverse cursor moving down" {
 }
 
 test "a key past the anchor bound is anchored whole" {
-    // Was an assert: one 2 KB string `_id` and a `find({})` aborted the server.
+    // This was an assert: one 2 KB string `_id` and a `find({})` aborted the
+    // server.
     var s: Stream = .{};
     var long: [anchor_key_max * 2]u8 = @splat('k');
     s.advance(&long, 1, 0, 0);

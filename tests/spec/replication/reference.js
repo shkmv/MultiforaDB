@@ -94,7 +94,7 @@ async function primary(exclude = -1) {
 }
 
 // The driver throws writeConcernError even when the command applied its write.
-// Keep the server's actual reply, rather than losing the successful n/ok fields.
+// Keep the server's actual reply instead of losing the successful n/ok fields.
 async function command_reply(client, db, command) {
     try { return await client.db(db).command(command); }
     catch (error) {

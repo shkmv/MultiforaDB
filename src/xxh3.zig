@@ -5,7 +5,7 @@
 //! vectors, which LLVM lowers to a three-multiply emulation per lane: measured
 //! at 0.65 GB/s on a 16 KiB record, against 31 GB/s when this repo picked the
 //! hash. Every on-disk hash in the repo is this function, so the output must
-//! not change -- the test below holds it against std at every length class.
+//! not change. The test below compares it with std at every length class.
 const std = @import("std");
 
 const block_bytes = 64;

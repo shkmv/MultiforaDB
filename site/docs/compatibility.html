@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Compatibility, MultiforaDB docs</title>
-<meta name="description" content="What a driver gets, measured against a real server, and what is refused.">
+<meta name="description" content="What is supported, measured against mongod, and what is refused.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Onest:wght@500;600&family=IBM+Plex+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -31,18 +31,18 @@
       <li><a href="./deploy.html">Deployment</a></li>
       <li><a href="./backup.html">Backups and files</a></li>
       <li><a href="./compatibility.html" aria-current="page">Compatibility</a></li>
-      <li><a href="./embedded.html">Embedded C library</a></li>
+      <li><a href="./library.html">C library</a></li>
       <li><a href="./replication.html">Replica sets</a></li>
     </ol>
   </nav>
   <main id="main" class="prose">
     <h1>Compatibility</h1>
-    <p class="lead">What a driver gets, measured against a real server, and what is refused.</p>
+    <p class="lead">What is supported, measured against mongod, and what is refused.</p>
 <h2 id="rule">The rule</h2>
-<p class="note">A construct this server does not implement is refused with an error, never answered with an empty result. &ldquo;No documents match&rdquo; from a missing feature looks exactly like a query that matched nothing, and a client cannot detect it.</p>
+<p class="note">A construct this server does not implement is refused with an error, never answered with an empty result. An empty result from a missing feature looks the same as a query that matched nothing, and a client cannot tell them apart.</p>
 
 <h2 id="wire">Wire protocol</h2>
-<p>OP_MSG, plus legacy OP_QUERY for the driver handshake, and OP_COMPRESSED with zlib negotiated in <code>hello</code>. <code>maxWireVersion</code> is 9 and the reported server version is 4.4.0, which makes drivers skip what is not here. mongosh, the Node.js driver and PyMongo are exercised in the test suites; the Go driver v2 connects as well.</p>
+<p>OP_MSG, plus legacy OP_QUERY for the driver handshake, and OP_COMPRESSED with zlib negotiated in <code>hello</code>. <code>maxWireVersion</code> is 9 and the reported server version is 4.4.0, so drivers do not use features it does not implement. mongosh, the Node.js driver and PyMongo are exercised in the test suites; the Go driver v2 connects as well.</p>
 
 <h2 id="supported">Supported</h2>
 <table>
@@ -62,7 +62,7 @@
 <ul>
 <li>Transactions are optimistic. A write-write conflict is answered at the write, as mongod does; a read-write conflict is judged at commit and is stricter than mongod. Drivers retry both on the transient label.</li>
 <li>The change-stream history is in memory: 1024 events or 4 MiB. An older resume token, or one from before a restart, answers <code>ChangeStreamHistoryLost</code> (286).</li>
-<li>Documents nest at most 178 levels, the boundary mongod 8.3.7 actually enforces. One update names at most 512 distinct paths.</li>
+<li>Documents nest at most 178 levels, the limit mongod 8.3.7 enforces. One update names at most 512 distinct paths.</li>
 </ul>
 
 <h2 id="refused">Refused</h2>
@@ -74,7 +74,7 @@
 <li>Tailable cursors and capped collections, <code>collMod</code></li>
 <li>snappy and zstd compression; a client offering only those talks plain OP_MSG</li>
 </ul>
-    <nav class="pager" aria-label="Documentation pages"><a href="./backup.html"><small>Previous</small>Backups and files</a><a href="./embedded.html"><small>Next</small>Embedded C library</a></nav>
+    <nav class="pager" aria-label="Documentation pages"><a href="./backup.html"><small>Previous</small>Backups and files</a><a href="./library.html"><small>Next</small>C library</a></nav>
   </main>
 </div>
 

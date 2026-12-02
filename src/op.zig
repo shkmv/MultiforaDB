@@ -1,30 +1,26 @@
 //! In-flight operations, so `currentOp` can name one and `killOp` can end it.
 //!
-//! The shape is two existing registries taken apart and recombined, because
-//! neither of them alone is right for this:
+//! The design combines parts of two existing registries:
 //!
-//! - **From `cursor.Store`**: a fixed slot array, a leaf `std.Io.Mutex`, and an
-//!   id whose low bits address the slot while the high bits are a random nonce.
-//!   The whole id is compared on lookup, so a recycled slot rejects its
-//!   predecessor's id -- which is what stops a `killOp` arriving late and
-//!   killing whatever took the slot since.
-//! - **From `session.Table`**: no eviction. A cursor may be evicted because its
-//!   client gets `CursorNotFound` and every driver handles that; an *operation*
-//!   may not, because evicting a row would leave `killOp` addressing the wrong
-//!   operation, which is the silent-wrong-answer class amendment A6 exists for.
+//! - From `cursor.Store`: a fixed slot array, a leaf `std.Io.Mutex`, and an id
+//!   whose low bits address the slot and whose high bits are a random nonce.
+//!   Lookup compares the whole id, so a recycled slot rejects its predecessor's
+//!   id. A late `killOp` cannot kill whatever took the slot since.
+//! - From `session.Table`: no eviction. A cursor may be evicted because its
+//!   client gets `CursorNotFound` and every driver handles that. An operation
+//!   may not: evicting a row would leave `killOp` addressing the wrong
+//!   operation, a silent wrong answer of the kind amendment A6 forbids.
 //!
-//! And one thing from neither: **a full registry does not fail the command.**
-//! `claim` answers null and the command runs untracked. This registry exists to
-//! observe work, and an observability structure that can refuse to let work
-//! happen has its priorities inverted -- a server that stops serving because it
-//! ran out of room to describe what it is serving is worse than one you cannot
-//! see into. The untracked case is counted so it is visible rather than silent.
+//! A full registry does not fail the command. `claim` answers null and the
+//! command runs untracked. The registry only observes work, and must never
+//! stop the server from serving. The untracked case is counted so it is
+//! visible.
 //!
-//! **Killing is cooperative and nothing is freed under a running request.**
-//! `kill` sets a flag; the operation notices at its next deadline check and
-//! unwinds normally, releasing its own slot. This is exactly what
-//! `cursor.Store.kill` does with a pinned cursor, and for the same reason:
-//! storage freed under the thread using it is a use-after-free, not a kill.
+//! Killing is cooperative and nothing is freed under a running request.
+//! `kill` sets a flag; the operation notices it at its next deadline check and
+//! unwinds normally, releasing its own slot. `cursor.Store.kill` does the same
+//! with a pinned cursor, for the same reason: freeing storage under the thread
+//! using it is a use-after-free.
 //!
 //! Pure, like `cursor.zig` and `session.zig`: `std`, `assert`, and nothing of
 //! `db.zig` or `commands.zig`, so an `Engine` can own one with no import cycle.
@@ -35,31 +31,29 @@ const assert = assert_mod.assert;
 const assert_msg = assert_mod.assert_msg;
 
 /// How many operations may be described at once. One connection runs one
-/// command at a time, so this is a connection ceiling by another name; the
-/// server's own default is the same number.
+/// command at a time, so this is in effect a connection ceiling; the server's
+/// default is the same number.
 pub const default_capacity: u32 = 1024;
 
 /// The slot index occupies the low bits of an id, the nonce the rest.
 ///
-/// **The id is an `i32`, and that is a compatibility requirement rather than a
-/// size preference.** mongod's `opid` is an int32 and tools handle it as one --
-/// including every JavaScript tool, where an int64 opid above 2^53 stops being
-/// representable and starts being silently rounded. A first cut of this used a
-/// 51-bit nonce and produced `6594783825523425280`, which `mongosh` can print
-/// and cannot round-trip.
+/// The id is an `i32` for compatibility. mongod's `opid` is an int32 and tools
+/// handle it as one, including every JavaScript tool, where an int64 opid above
+/// 2^53 is silently rounded. A first version used a 51-bit nonce and produced
+/// `6594783825523425280`, which `mongosh` can print but not round-trip.
 ///
 /// Nineteen bits of nonce wrap after half a million operations, so a `killOp`
 /// held that long could in principle reach a recycled slot. mongod's opid is a
-/// bare incrementing counter with no nonce at all, so this is strictly the
-/// safer of the two and the ceiling is the reference's.
+/// plain incrementing counter with no nonce, so this is strictly safer, with
+/// the same ceiling.
 const slot_bits: u5 = 12;
 const slot_mask: i32 = (@as(i32, 1) << slot_bits) - 1;
 const nonce_mask: i32 = std.math.maxInt(i32) >> slot_bits;
 
 pub const max_capacity: u32 = @intCast(slot_mask);
 
-/// The longest namespace an entry records. Past this the name is truncated,
-/// which is a display concern and never a correctness one.
+/// The longest namespace an entry records. Longer names are truncated; this
+/// affects only display.
 pub const max_ns = 120;
 /// The longest client description an entry records.
 pub const max_client = 64;
@@ -93,15 +87,15 @@ pub const Op = struct {
     owner: [32]u8 = @splat(0),
     /// Which connection is running it, for `currentOp`'s `connectionId`.
     connection_id: u32 = 0,
-    /// The command's name. A slice rather than a copy because every one of
-    /// these comes from the comptime command table and outlives any process.
+    /// The command's name. A slice, not a copy, because every name comes from
+    /// the comptime command table and lives as long as the process.
     command: []const u8 = "",
     kind: Kind = .command,
-    /// `db.collection`, copied because the message it came from belongs to
-    /// another connection's stack as far as a reader is concerned.
+    /// `db.collection`, copied because the message it came from lives on
+    /// another connection's stack, from a reader's point of view.
     ns_buf: [max_ns]u8 = undefined,
     ns_len: u8 = 0,
-    /// The peer, same copy-not-alias reasoning.
+    /// The peer, copied for the same reason.
     client_buf: [max_client]u8 = undefined,
     client_len: u8 = 0,
     started_ms: i64 = 0,
@@ -154,8 +148,8 @@ pub const Registry = struct {
     slots: []Op,
     nonce: i32,
     live: u32 = 0,
-    /// Operations that ran with no slot to describe them. A gauge rather than a
-    /// failure, and reported by `serverStatus` so a full registry is visible.
+    /// Operations that ran without a slot. A gauge, not a failure, reported by
+    /// `serverStatus` so a full registry is visible.
     untracked: u64 = 0,
     gpa: std.mem.Allocator,
 
@@ -179,7 +173,7 @@ pub const Registry = struct {
     /// Take a slot for an operation about to run, or null if there is none.
     ///
     /// Null is not an error and the caller must not treat it as one: the
-    /// command runs, it is simply not describable while it does.
+    /// command runs, but `currentOp` does not show it.
     pub fn claim(
         self: *Registry,
         io: std.Io,
@@ -208,7 +202,7 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         for (self.slots, 0..) |*s, i| {
             if (s.id != 0) continue;
-            // Wraps back into the nonce field rather than into the sign bit.
+            // Wraps within the nonce field, not into the sign bit.
             self.nonce = (self.nonce +% 1) & nonce_mask;
             if (self.nonce == 0) self.nonce = 1;
             const id = (self.nonce << slot_bits) | @as(i32, @intCast(i));
@@ -234,11 +228,11 @@ pub const Registry = struct {
     pub fn release(self: *Registry, io: std.Io, id: i32) void {
         if (id == 0) return;
         const slot = slot_of(id);
-        // Releasing without the lock is not an option the way it is for a
-        // cursor: the slot is about to be handed to another operation, so a
-        // half-written free would be seen by `claim`. Losing the mutex here can
-        // only happen under cancellation, and leaking one slot for the life of
-        // the process is the lesser harm.
+        // Unlike for a cursor, releasing without the lock is not possible: the
+        // slot is about to go to another operation, and `claim` would see a
+        // half-written free. Failing to get the mutex can only happen under
+        // cancellation, and leaking one slot for the process lifetime is the
+        // lesser harm.
         self.mutex.lock(io) catch return;
         defer self.mutex.unlock(io);
         if (slot >= self.slots.len) return;
@@ -250,8 +244,8 @@ pub const Registry = struct {
 
     /// Ask the operation with this id to stop. True if one was found.
     ///
-    /// Nothing is torn down here -- see the module comment. The flag is read by
-    /// the operation itself at its next check.
+    /// Nothing is torn down here (see the module comment). The operation reads
+    /// the flag at its next check.
     pub fn kill(self: *Registry, io: std.Io, id: i32) bool {
         if (id <= 0) return false;
         const slot = slot_of(id);
@@ -274,9 +268,9 @@ pub const Registry = struct {
         return self.slots[slot].kill_requested;
     }
 
-    /// Copy every live operation into `out`. The copy is the point: a reply is
-    /// rendered without the mutex, and a row that aliased a slot would be read
-    /// while another connection reused it.
+    /// Copy every live operation into `out`. The reply is rendered without the
+    /// mutex, so a row that aliased a slot could be read while another
+    /// connection reused it.
     pub fn snapshot(
         self: *Registry,
         io: std.Io,
@@ -354,7 +348,7 @@ test "a kill marks and does not free, and a stale id kills nothing" {
 
     r.release(t.io(), id);
 
-    // **The reason the id carries a nonce.** The next operation takes the same
+    // This is why the id carries a nonce. The next operation takes the same
     // slot; a `killOp` still in flight for the old id must not reach it.
     const next = r.claim(t.io(), 2, "find", .query, "t.c", "c", 0).?;
     try testing.expect(next != id);
@@ -366,8 +360,7 @@ test "a kill marks and does not free, and a stale id kills nothing" {
 }
 
 test "a full registry lets the work happen anyway" {
-    // The priority this encodes: a server that stops serving because it ran out
-    // of room to *describe* what it is serving has them inverted.
+    // A full registry must not stop the server from serving.
     var t: std.Io.Threaded = .init_single_threaded;
     defer t.deinit();
     var r = try Registry.init(testing.allocator, t.io(), 2);

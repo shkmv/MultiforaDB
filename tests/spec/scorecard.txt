@@ -1,4 +1,4 @@
-# MongoDB spec-test scorecard (PLAN D2) -- crud + aggregate, unified format
+# MongoDB spec-test scorecard (PLAN D2): crud + aggregate, unified format
 # specs: mongodb/specifications @ 615e0f9 (pinned in tests/spec/fetch.sh)
 # driver: mongodb@7.5.0 (pinned in tests/e2e/package-lock.json)
 # server: MultiforaDB reporting version 4.4.0, maxWireVersion 9

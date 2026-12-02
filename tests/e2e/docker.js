@@ -65,7 +65,7 @@ async function verify_data(label, count) {
 async function verify_auth(label) {
     // The container runs without --auth, but a client supplying credentials
     // still performs SCRAM. A fresh connection proves the checkpoint retained
-    // the credential, rather than reusing an already authenticated socket.
+    // the credential instead of reusing an already authenticated socket.
     const authenticated = new MongoClient(
         `mongodb://docker_gate:local_password@127.0.0.1:${port}/` +
         '?authSource=admin&directConnection=true&retryWrites=false',

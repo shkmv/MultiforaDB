@@ -4,24 +4,23 @@
 //
 // Prints CRASH_RETRY_OK / CRASH_RETRY_FAIL, the same contract `run.js` uses.
 //
-// `run.js` next door cannot see this. It sends the same key twice to a server
-// that stayed up, which is the whole wire-level fact and none of the durability
-// one: whether the record reached disk with the write it describes. That is
-// what this asserts, and it asserts it the way `tests/fuzz/crash-fuzz.js`
-// asserts durability -- SIGKILL, not a clean shutdown, because a clean shutdown
-// is the case that cannot fail.
+// `run.js` next door cannot test this. It sends the same key twice to a server
+// that stayed up, which covers the wire behaviour but not durability: whether
+// the record reached disk with the write it describes. This file asserts that,
+// the way `tests/fuzz/crash-fuzz.js` asserts durability: SIGKILL, not a clean
+// shutdown, which cannot fail.
 //
-// Two rounds, because there are two places the record can live and only one of
-// them is exercised by a short test:
+// Two rounds, because the record can live in two places and a short test
+// exercises only one of them:
 //
 //   log      write, kill, reopen. The record is replayed out of the log.
 //   catalog  write, force a checkpoint, kill, reopen. The log has been
-//            truncated past the record and the catalog section is the only
-//            thing that still knows.
+//            truncated past the record and only the catalog section still
+//            holds it.
 //
-// The second is the one the design review was actually about: a table living
-// only in the log would forget a session at a checkpoint boundary rather than
-// at thirty minutes.
+// The design review was about the second: a table living only in the log
+// would forget a session at a checkpoint boundary instead of at thirty
+// minutes.
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -70,7 +69,7 @@ async function connect() {
 async function kill() {
     expectingDeath = true;
     server.kill('SIGKILL');
-    // Wait for the port to actually be free, or the next start races it.
+    // Wait for the port to be free, or the next start races it.
     for (let i = 0; i < 200; i++) {
         if (server.exitCode !== null || server.signalCode !== null) break;
         await sleep(10);
@@ -103,18 +102,18 @@ async function round(name, dbfile, checkpoint) {
     };
     const first = normalize(strip(await raw.cmd(cmd)));
     check(`${name}: the first write`, first.ok === 1 && first.n === 1, JSON.stringify(first));
-    // No `_id` in the document on purpose: the server minted one, and a retry
+    // No `_id` in the document on purpose: the server mints one, and a retry
     // that re-executes mints a second. With an explicit `_id` a double-apply
-    // would surface as a duplicate-key error, which is a *visible* failure --
-    // this way it surfaces as two documents, which is the silent one.
+    // would show as a duplicate-key error; this way it shows as two documents,
+    // the silent failure this test must catch.
     check(`${name}: the write landed`, (await count(raw)) === 1, 'expected one document');
 
     if (checkpoint) {
-        // Write until the log is *observed* to have been truncated, rather than
-        // guessing at a byte count. Guessing is how this round came to pass
-        // vacuously the first time it was written: eight rounds of filler left
-        // the log un-truncated, the record was still in it, and disabling the
-        // catalog section entirely did not turn the test red.
+        // Write until the log is observed to have been truncated, instead of
+        // guessing a byte count. The first version guessed and passed
+        // vacuously: eight rounds of filler left the log un-truncated, the
+        // record was still in it, and disabling the catalog section did not
+        // turn the test red.
         const before = fs.statSync(dbfile).size;
         // Incompressible: the log is LZ4 blocks, and a run of one byte
         // compresses to almost nothing, so it never reached a checkpoint.
@@ -140,11 +139,11 @@ async function round(name, dbfile, checkpoint) {
         retry.ok === 1 && retry.n === 1 && JSON.stringify(retry.retriedStmtIds) === '[0]',
         JSON.stringify(retry),
     );
-    // The assertion the whole file is for.
+    // The main assertion.
     const after = await count(raw);
     check(`${name}: the write is not applied twice`, after === 1, `${after} documents`);
 
-    // And the transaction-number floor came back with it.
+    // The transaction-number floor came back with it.
     const older = normalize(strip(await raw.cmd({
         insert: COLL,
         documents: [{ tag: 'older' }],

@@ -1,10 +1,10 @@
 //! `std.atomic.Value`, or a plain cell where atomics cannot exist.
 //!
 //! wasm32 has no 64-bit atomic instructions, so a `std.atomic.Value(u64)` does
-//! not compile for `zig build sim`'s wasm module -- and the wasm build is single-threaded,
-//! where there is nothing to order. Only `load` and `store` are provided: they
-//! are all the 64-bit fields use, and a read-modify-write added later should
-//! fail to compile here rather than silently lose its atomicity.
+//! not compile for `zig build sim`'s wasm module. The wasm build is
+//! single-threaded, so there is nothing to order. Only `load` and `store` are
+//! provided, since the 64-bit fields use nothing else. A read-modify-write added
+//! later fails to compile here instead of silently losing its atomicity.
 
 const std = @import("std");
 const builtin = @import("builtin");

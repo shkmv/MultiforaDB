@@ -1,14 +1,14 @@
 // E2E part 5: SDAM monitoring stability, official driver.
 // Every other e2e file issues its commands and exits, so all of them pass
-// against a server whose *monitoring* is broken. This one just sits on an
-// idle connection and watches the driver's heartbeats.
+// against a server whose monitoring is broken. This one sits on an idle
+// connection and watches the driver's heartbeats.
 //
 // The failure it guards against: advertising `topologyVersion` in the hello
 // reply makes the driver monitor with an exhaust hello and expect a stream of
 // moreToCome replies. A server that answers once and goes back to reading
 // fails the heartbeat ("Server ended moreToCome unexpectedly"), the driver
-// drops the connection and clears the pool, and the client — MongoDB Compass,
-// say — shows a connect/disconnect loop once per heartbeat.
+// drops the connection and clears the pool, and the client (MongoDB Compass,
+// for example) shows a connect/disconnect loop once per heartbeat.
 const { MongoClient } = require('mongodb');
 
 const URL = 'mongodb://127.0.0.1:27020';
@@ -47,8 +47,8 @@ async function main() {
   check('heartbeats actually ran', succeeded >= 5, `${succeeded} succeeded`);
   check('no heartbeat failed', failures.length === 0, failures.join(', '));
 
-  // A reset pool still recovers, so liveness alone would not catch the loop —
-  // check it anyway, since a dead connection here means something worse.
+  // A reset pool still recovers, so liveness alone would not catch the loop.
+  // Check it anyway, since a dead connection here means something worse.
   let usable = true;
   try {
     await client.db('e2e5').command({ ping: 1 });

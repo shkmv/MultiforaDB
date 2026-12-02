@@ -12,7 +12,7 @@ Scope:
 
 Code findings:
   P4 is already implemented for MultiforaDB members. Commits cd311ec (Raft
-  member) and 7102b8e (prepared member apply) both have Claude co-author trailers.
+  member) and 7102b8e (prepared member apply) are present.
   The current worktree additionally integrates committed snapshot bases, local
   prefix retirement, snapshot-aware recovery/rollback, authenticated bounded
   snapshot transfer, received-generation adoption, cleanup, leases and automatic

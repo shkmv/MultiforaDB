@@ -23,21 +23,21 @@ const clock = @import("clock.zig");
 const repl_node = @import("repl_node.zig");
 const repl_commands = @import("repl_commands.zig");
 const failpoint = @import("failpoint.zig");
-// Always active, including in the default ReleaseFast build -- see assert.zig.
+// Always active, including in the default ReleaseFast build. See assert.zig.
 const assert = @import("assert.zig").assert;
 const assert_msg = @import("assert.zig").assert_msg;
 
 /// How often the deadline check reads the clock, in documents.
 ///
-/// **A clock read per document is not free**, and the scan loop this sits in is
-/// the one every read command shares -- `range-scan` is a benchmark row. Once
-/// per 1024 documents bounds the overshoot at 1024 documents' work, which at
-/// the measured scan rate is well under a millisecond, and costs one masked
-/// increment per document instead of a syscall.
+/// A clock read per document is too expensive: every read command shares this
+/// scan loop, and `range-scan` is a benchmark row. Checking once per 1024
+/// documents bounds the overshoot at 1024 documents' work, well under a
+/// millisecond at the measured scan rate, and costs one masked increment per
+/// document instead of a syscall.
 const deadline_check_stride: u32 = 1024;
 
-/// The two ways an operation is told to stop from outside itself: its own
-/// `maxTimeMS` budget, and somebody else's `killOp`.
+/// The two external reasons an operation stops: its own `maxTimeMS` budget,
+/// and another client's `killOp`.
 pub const Interrupt = error{ MaxTimeMSExpired, Interrupted };
 
 pub const Context = struct {
@@ -48,79 +48,68 @@ pub const Context = struct {
     client_desc: []const u8,
     /// Whether the peer reached this server over the loopback interface.
     ///
-    /// Separate from parsing `client_desc`, deliberately: that string is a
-    /// display value (`whatsmyuri` answers it, and the C API and the wasm build
-    /// set it to something that is not an address at all), and a security
-    /// decision must not depend on re-parsing a field whose job is to be shown
-    /// to a human. Whoever builds the Context decides, once, from what it
-    /// actually knows.
+    /// Kept separate from `client_desc` on purpose. That string is a display
+    /// value (`whatsmyuri` returns it, and the C API and the wasm build set it to
+    /// something that is not an address), and a security decision must not
+    /// depend on re-parsing it. The code that builds the Context decides once,
+    /// from what it knows.
     ///
-    /// **Defaults to true, and that is the safe default here rather than the
-    /// dangerous one**: the two in-process front-ends (`capi.zig`, `wasm.zig`)
-    /// have no socket and no remote peer, so a caller that already holds the
-    /// database file is as local as it is possible to be. `server.zig` is the
-    /// only front-end with a peer to ask about, and it always sets this
-    /// explicitly from `getpeername`.
+    /// Defaults to true, which is safe here: the two in-process front-ends
+    /// (`capi.zig`, `wasm.zig`) have no socket and no remote peer, and a caller
+    /// that already holds the database file is local. `server.zig` is the only
+    /// front-end with a peer, and it always sets this from `getpeername`.
     client_is_loopback: bool = true,
     /// Live connection count and its ceiling, for `serverStatus`. A pointer
-    /// because the count changes under the connection this Context belongs to,
-    /// so a copy taken when the Context was built would be stale by the time
-    /// anything asked.
+    /// because the count changes while this connection is open, so a copy taken
+    /// when the Context was built would be stale.
     ///
     /// Null for the in-process front-ends (`capi.zig`, `wasm.zig`), which have
-    /// no listener and no connections to count -- they report the one caller
-    /// they have rather than inventing a number.
+    /// no listener. They report their one caller instead of inventing a number.
     connections: ?*const std.atomic.Value(u32) = null,
     max_connections: u32 = 0,
     engine: *db.Engine,
     server_start: std.Io.Timestamp,
-    /// The point in time a read is being served as of, and the namespace it is
-    /// reading. Set by a command carrying `readConcern: {level: "snapshot"}`
-    /// and by a `getMore` on a cursor that was opened with one, so a cursor's
-    /// batches all come from the same instant -- which is the only place a
-    /// single-command read could have differed anyway, since one command scans
-    /// under the collection lock.
+    /// The point in time a read is served as of, and the namespace it reads.
+    /// Set by a command carrying `readConcern: {level: "snapshot"}` and by a
+    /// `getMore` on a cursor opened with one, so all of a cursor's batches come
+    /// from the same instant. A single command cannot differ otherwise, since it
+    /// scans under the collection lock.
     /// Whether this deployment requires authentication, and whether this
-    /// connection has provided it. Per connection, because that is what
-    /// authentication is scoped to.
+    /// connection has provided it. Per connection, because authentication is
+    /// scoped to the connection.
     auth_required: bool = false,
     authenticated: bool = false,
     principal: ?authz.Principal = null,
     grants: authz.Grants = .{},
     permission_msg: ?*const wire.Message = null,
-    /// What this connection agreed to compress with in the handshake, if
-    /// anything. Per connection, because that is what the negotiation is scoped
-    /// to.
+    /// The compressor this connection negotiated in the handshake, if any. Per
+    /// connection, because the negotiation is scoped to the connection.
     compressor: ?wire.Compressor = null,
     /// The in-flight SCRAM exchange, if one has started.
     conversation: auth_mod.Conversation = .{},
-    /// When this command must be finished by, from `maxTimeMS`. Null means no
-    /// limit, which is both the default and what `maxTimeMS: 0` asks for.
+    /// When this command must finish, from `maxTimeMS`. Null means no limit,
+    /// which is the default and what `maxTimeMS: 0` asks for.
     ///
-    /// An absolute instant rather than a duration, because the check is on a
-    /// per-document path and reading a clock is the expensive half: a deadline
-    /// is one comparison against a timestamp, where a budget would be a
-    /// subtraction against a start that also has to be carried.
+    /// An absolute instant instead of a duration: the check is on a
+    /// per-document path, and a deadline is one comparison against a timestamp,
+    /// where a budget would also need a start time to subtract.
     ///
-    /// Set by `dispatch` for every command, cleared by it too -- one Context
-    /// serves a whole connection, so a limit left behind would silently apply
-    /// to the next command on it.
+    /// `dispatch` sets and clears it for every command. One Context serves a
+    /// whole connection, so a leftover limit would apply to the next command.
     deadline_ms: ?i64 = null,
-    /// This command's row in the operation registry, or 0 when it has none --
-    /// either because the registry was full or because dispatch has not reached
-    /// the registration point yet.
+    /// This command's row in the operation registry, or 0 when it has none:
+    /// the registry was full, or dispatch has not reached registration yet.
     op_id: i32 = 0,
     /// How the server was started, or null in-process. `capi.zig` and
-    /// `wasm.zig` leave it null because there was no command line -- and
-    /// `getCmdLineOpts` then answers an empty one rather than inventing the
-    /// flags an embedder never passed.
+    /// `wasm.zig` leave it null because there is no command line, and
+    /// `getCmdLineOpts` then returns an empty one.
     cmd_line: ?*const CmdLine = null,
     read_snapshot: ?struct {
         seq: u64,
-        /// The cluster time the snapshot was taken at, which is what the reply
-        /// reports as `atClusterTime`. Two counters, deliberately: the write
-        /// sequence is what the version index is keyed by, and the cluster time
-        /// is what a client can compare with the `operationTime` it was given.
+        /// The cluster time the snapshot was taken at, reported as
+        /// `atClusterTime`. Two counters: the version index is keyed by the
+        /// write sequence, and a client compares the cluster time with the
+        /// `operationTime` it was given.
         at: u64,
         db: []const u8,
         coll: []const u8,
@@ -128,87 +117,81 @@ pub const Context = struct {
     /// What an aggregation's last stage asked to be written, and where.
     ///
     /// `$out` and `$merge` write to a collection the pipeline is not reading,
-    /// and three things in this file stand against doing that inside the
-    /// handler: `aggregate` is a `.read` command, dispatch takes locks from a
-    /// static table before the handler runs, and `Collection.lock` allows only
-    /// one collection lock at a time. So the handler computes the documents
-    /// under the locks it has and leaves them here; the epilogue applies them
-    /// once every lock is released, next to the commit and the checkpoint that
-    /// already live there.
+    /// and the handler cannot do that itself: `aggregate` is a `.read` command,
+    /// dispatch takes locks from a static table before the handler runs, and
+    /// `Collection.lock` allows only one collection lock at a time. So the
+    /// handler computes the documents under its locks and leaves them here. The
+    /// epilogue applies them after every lock is released, next to the commit
+    /// and the checkpoint.
     ///
-    /// Cleared at the top of every dispatch, so a request can never inherit the
-    /// one before it.
+    /// Cleared at the top of every dispatch, so a request never inherits the
+    /// previous one's.
     pending_write: ?PendingWrite = null,
-    /// The session this command's `txnNumber` claimed, when it carried one.
+    /// The session this command's `txnNumber` claimed, if it carried one.
     ///
-    /// On the context rather than passed down because its lifetime is the whole
-    /// of dispatch and not the handler's: the checkout happens before any lock
-    /// is taken, and the check-in only after the commit. Handing the session
-    /// back earlier would let a concurrent retry replay a result whose write had
-    /// not been synced yet, and answer `ok` for a document that a crash one
-    /// moment later would not have.
+    /// Lives on the context because its lifetime is all of dispatch: checkout
+    /// happens before any lock is taken, and check-in only after the commit.
+    /// Returning the session earlier would let a concurrent retry replay a
+    /// result whose write was not synced yet, and answer `ok` for a document a
+    /// crash could still lose.
     ///
     /// Cleared at the top of every dispatch, like `pending_write`.
     retry: ?Retry = null,
     /// The session a command carrying `autocommit` claimed, and the transaction
     /// number it named.
     ///
-    /// A slot of its own rather than `retry`'s: a retryable write records what
-    /// each statement answered so a duplicate can replay it, and an operation
-    /// inside a transaction records nothing -- the transaction is the unit that
-    /// succeeds or fails, not the statement. Sharing the slot would have every
-    /// transaction op growing the session's statement list for a replay that
-    /// can never happen.
+    /// Separate from `retry`: a retryable write records each statement's reply
+    /// so a duplicate can replay it, but an operation inside a transaction
+    /// records nothing, because the transaction succeeds or fails as a unit.
+    /// Sharing the slot would grow the session's statement list on every
+    /// transaction op for replays that never happen.
     txn: ?TxnClaim = null,
-    /// A write concern this deployment cannot honour, to be reported *beside*
-    /// the write rather than instead of it.
+    /// A write concern this deployment cannot honour, reported next to the
+    /// write instead of replacing it.
     ///
-    /// Measured, and the reason this is deferred state rather than an early
-    /// refusal: mongod performs the write and answers `ok: 1` with a
-    /// `writeConcernError` next to it. Refusing up front, which this server did
-    /// until now, is a different promise -- it tells the client nothing was
-    /// written, and on a replica set that is false.
+    /// Measured: mongod performs the write and answers `ok: 1` with a
+    /// `writeConcernError`. This server used to refuse up front, which tells the
+    /// client nothing was written; on a replica set that is false.
     ///
     /// Cleared at the top of every dispatch, like `pending_write` and `retry`.
-    /// The `$expr` clauses of the filter this command is running, compiled once
-    /// and applied to every candidate document.
+    /// The `$expr` clauses of the filter this command runs, compiled once and
+    /// applied to every candidate document.
     ///
-    /// On the context for the reason `pending_write` is: the filter is validated
-    /// in one place (`refuse_filter`, which every command that takes one calls)
-    /// and applied in six, and a command that had to remember to carry them
-    /// between the two would eventually not. Cleared at the top of dispatch.
+    /// On the context for the same reason as `pending_write`: the filter is
+    /// validated in one place (`refuse_filter`, which every command that takes a
+    /// filter calls) and applied in six, and carrying them by hand between the
+    /// two is easy to get wrong. Cleared at the top of dispatch.
     ///
-    /// A `$expr` is *removed* from the filter it was compiled out of rather than
-    /// left for the matcher to ignore. Ignoring is one line cheaper and it is the
-    /// shape that answers "matched everything" when a later reader forgets --
-    /// which is the class of wrong answer amendment A6 is about.
+    /// A `$expr` is removed from the filter it was compiled from, not left for
+    /// the matcher to ignore. Ignoring it would answer "matched everything" if a
+    /// later reader forgot it, which is the wrong-answer class amendment A6
+    /// covers.
     exprs: []const Expr = &.{},
-    /// Where an expression operator writes the sentence it refused with, for
-    /// `report_eval_error` to render after the error has travelled out of the
-    /// evaluator. On the context because the two are often in different
-    /// functions -- the evaluator is called from seven places and reported from
-    /// five, and threading a local through the ones that only propagate would
-    /// put a parameter on the paths that never look at it.
+    /// Where an expression operator writes its refusal message, for
+    /// `report_eval_error` to render after the error leaves the evaluator. On
+    /// the context because the evaluator is called from seven places and errors
+    /// are reported from five; a local would add a parameter to every function
+    /// that only propagates.
     expr_diag: ExprDiag = .{},
     write_concern_error: ?WriteConcernError = null,
-    /// The replica set this server calls itself a member of, or null to keep
-    /// calling itself a standalone.
+    /// The replica set this server calls itself a member of, or null for a
+    /// standalone.
     ///
-    /// Null by default so a Context built without one -- every unit test, and
-    /// any embedded caller -- advertises exactly what it did before. The server
-    /// sets it from `--repl-set`.
+    /// Null by default, so a Context built without one (every unit test, and
+    /// any in-process caller) advertises a standalone. The server sets it from
+    /// `--repl-set`.
     repl_set: ?[]const u8 = null,
-    /// The address this server tells clients to reach it at: `hosts`, `me` and
-    /// `primary` are all this one string. It must be the address the client
-    /// actually connected to, or a driver rediscovers the server under a second
-    /// name and monitors it twice.
+    /// The address this server tells clients to use: `hosts`, `me` and
+    /// `primary` are all this string. It must be the address the client
+    /// connected to, or a driver discovers the server under a second name and
+    /// monitors it twice.
     me: []const u8 = "127.0.0.1:27017",
     /// Documents seen since the deadline was last checked. See
     /// `deadline_check_stride`.
     deadline_tick: u32 = 0,
     /// A replica set member (`--key-file`): every write is journaled and
     /// replicated through it, and every command holds its Engine shared.
-    /// Null keeps the single-node advertisement exactly as it was.
+    /// Null keeps the single-node advertisement.
     node: ?*repl_node.Node = null,
     /// A replica set member's `--bootstrap-user`: how its first login happens.
     bootstrap: ?*const Bootstrap = null,
@@ -230,12 +213,12 @@ pub const Context = struct {
     /// Set when a fail point asks for this connection to be closed with no
     /// reply; the front-end does it.
     close_connection: bool = false,
-    /// Whether the command in flight executed a retryable statement rather
-    /// than replaying recorded ones only; `onPrimaryTransactionalWrite` fires
-    /// on executed statements, as mongod's does.
+    /// Whether the command in flight executed a retryable statement instead of
+    /// only replaying recorded ones. `onPrimaryTransactionalWrite` fires on
+    /// executed statements, as in mongod.
     executed_statements: bool = false,
     /// The handler started and awaited this command's commit itself
-    /// (`insert_two_phase`), so the epilogue's own would only wait on writes
+    /// (`insert_two_phase`), so the epilogue's commit would only wait on writes
     /// other connections appended since.
     committed_early: bool = false,
     /// `createIndexes`' `commitQuorum` on a replica set member: how many
@@ -250,34 +233,31 @@ pub const Context = struct {
     app_name_buf: [128]u8 = undefined,
     app_name_len: usize = 0,
 
-    /// Should this operation stop? Called from inside the loops that can run
-    /// long.
+    /// Whether this operation should stop. Called from inside loops that can
+    /// run long.
     ///
-    /// **Two reasons to stop, one set of call sites.** `maxTimeMS` and `killOp`
-    /// are the same question asked by different people, so they are checked
-    /// together -- which is what lets `killOp` reach every loop `maxTimeMS`
-    /// reaches without a second set of insertion points to keep in step.
+    /// `maxTimeMS` and `killOp` are checked together at the same call sites, so
+    /// `killOp` reaches every loop `maxTimeMS` reaches without a second set of
+    /// checks to keep in sync.
     ///
-    /// Does no work at all when neither applies, which is the common case and
-    /// has to stay free.
+    /// Does no work when neither applies, which is the common case.
     pub fn check_deadline(self: *Context) Interrupt!void {
         if (self.deadline_ms == null and self.op_id == 0) return;
         self.deadline_tick +%= 1;
-        // The *first* call checks, then every `deadline_check_stride` after it.
-        // Firing only on exact multiples would mean a loop of fewer than a
-        // stride's iterations never checked at all -- so a budget already spent
-        // before the loop began would go unnoticed, and 1023 arbitrarily
-        // expensive iterations would run unchecked.
+        // The first call checks, then every `deadline_check_stride` after it.
+        // Checking only on exact multiples would skip loops shorter than a
+        // stride: a budget already spent before the loop would go unnoticed,
+        // and 1023 expensive iterations would run unchecked.
         if ((self.deadline_tick -% 1) % deadline_check_stride != 0) return;
         return self.check_deadline_now();
     }
 
-    /// The same two questions without the stride, for a loop whose every
-    /// iteration is expensive enough that the checks beside it are noise -- a
-    /// `$lookup` scanning a whole foreign collection per document, say.
+    /// The same check without the stride, for loops whose every iteration is
+    /// expensive enough that the check is noise, such as a `$lookup` scanning a
+    /// whole foreign collection per document.
     pub fn check_deadline_now(self: *Context) Interrupt!void {
-        // Killed is asked first: a client that explicitly ended this operation
-        // should be told that, not told it ran out of time.
+        // Check killed first: a client that ended this operation should be told
+        // so, not told it ran out of time.
         if (self.op_id != 0 and self.engine.ops.killed(self.io, self.op_id)) {
             return error.Interrupted;
         }
@@ -293,13 +273,11 @@ pub const Context = struct {
     }
 };
 
-/// How this server was actually started, for `getCmdLineOpts`.
+/// How this server was started, for `getCmdLineOpts`.
 ///
-/// **It exists because that command used to lie.** It answered a hardcoded
-/// `dbpath: "multiforadb.log"` and `port: 27017` whatever was passed, which is
-/// the amendment-A6 failure applied to the one command a person runs when they
-/// want to know how a server was started -- and a fresh install is exactly when
-/// they first ask.
+/// `getCmdLineOpts` used to return a hardcoded `dbpath: "multiforadb.log"` and
+/// `port: 27017` whatever was passed. That is the amendment-A6 failure, in the
+/// command people run on a fresh install to check how the server started.
 pub const CmdLine = struct {
     /// The process's own argv, reported verbatim as mongod reports it.
     argv: []const []const u8,
@@ -327,8 +305,8 @@ pub const PendingWrite = struct {
         /// `$out`: the target holds the pipeline's output and nothing else.
         replace,
         /// `$merge`: each document replaces the one with its `_id`, or is
-        /// inserted. The default `whenMatched`/`whenNotMatched` pair, which is
-        /// the only one this server implements.
+        /// inserted. The default `whenMatched`/`whenNotMatched` pair, the only
+        /// one this server implements.
         merge,
     },
 };
@@ -345,43 +323,41 @@ pub const WriteConcernError = struct {
 
 /// One command's claim on a session, and the statement ids it answers for.
 ///
-/// The whole of the retryable-write protocol a handler has to know about is the
-/// three calls below: `reserve` once before the batch runs, `replay` at the top
-/// of each statement, `record` at the bottom. Everything else -- the check-out,
-/// the transaction-number floor, the reap, the two bounds -- is `session.zig`'s
-/// and dispatch's.
+/// A handler needs only the three calls below: `reserve` once before the batch
+/// runs, `replay` at the top of each statement, `record` at the bottom. The
+/// checkout, the transaction-number floor, the reap and the two bounds belong
+/// to `session.zig` and dispatch.
 pub const Retry = struct {
     table: *session.Table,
     session: *session.Session,
     /// Statement ids for this command's statements, in order. The client's
     /// `stmtIds` when it supplied one, else `0..n`.
     ids: []const i32,
-    /// Statements answered from the record rather than executed. Reported as
-    /// `retriedStmtIds`, which is the only part of this feature a client can
-    /// observe without losing an acknowledgement first -- so omitting it would
-    /// make the whole row unmeasurable from outside.
+    /// Statements answered from the record instead of executed. Reported as
+    /// `retriedStmtIds`, the only part of this feature a client can observe
+    /// without first losing an acknowledgement, so it is what makes the feature
+    /// testable from outside.
     replayed: std.ArrayListUnmanaged(i32) = .empty,
     arena: std.mem.Allocator,
-    /// One statement, named by `stmtId` rather than `stmtIds` and reported as
+    /// One statement, named by `stmtId` instead of `stmtIds` and reported as
     /// `retriedStmtId`. Only `findAndModify`.
     singular: bool = false,
-    /// What *this command* recorded, kept a second time so dispatch can append
-    /// it to the log. Not read back out of the table: the table holds the whole
-    /// session, and the log record wants only what this command added to it.
+    /// What this command recorded, kept separately so dispatch can append it
+    /// to the log. Not read back from the table: the table holds the whole
+    /// session, and the log record wants only what this command added.
     fresh: std.ArrayListUnmanaged(session.Session.Recorded) = .empty,
 
     fn id_of(self: *const Retry, i: usize) i32 {
         return if (i < self.ids.len) self.ids[i] else @intCast(i);
     }
 
-    /// Settle the statement ids for a batch of `count` and take room to record
-    /// all of them, both before any statement runs. Answers whether an error
+    /// Settle the statement ids for a batch of `count` and reserve room to
+    /// record all of them, before any statement runs. Returns whether an error
     /// reply was written, in which case the handler is done.
     ///
-    /// The room is taken up front on purpose: see `session.Table.reserve`. A
-    /// statement that executes and then cannot be remembered is exactly the
-    /// double-apply this feature exists to prevent, and it would arrive as an
-    /// out-of-memory at the worst possible moment.
+    /// The room is reserved up front (see `session.Table.reserve`). A statement
+    /// that executes and then cannot be recorded is the double-apply this
+    /// feature prevents, and it would surface as an out-of-memory error.
     fn begin(
         self: *Retry,
         ctx: *Context,
@@ -392,9 +368,9 @@ pub const Retry = struct {
         doc_bytes: usize,
     ) !bool {
         // `findAndModify` carries one statement, so its field is the singular
-        // `stmtId` -- and the plural is not merely unused there, it is an
-        // unknown field. Measured: `{findAndModify: ..., stmtIds: [9]}` is
-        // IDLUnknownField, where `stmtId: 9` is accepted.
+        // `stmtId`, and the plural is an unknown field there. Measured:
+        // `{findAndModify: ..., stmtIds: [9]}` is IDLUnknownField, and
+        // `stmtId: 9` is accepted.
         if (self.singular) {
             assert(count == 1);
             if (msg.body.get("stmtIds") != null) {
@@ -443,9 +419,9 @@ pub const Retry = struct {
                 },
             };
             if (given.len != count) {
-                // Measured, and refused before anything runs: a batch whose ids
-                // do not line up with its entries has no key for at least one
-                // statement, so half of it could not be deduplicated at all.
+                // Measured, and refused before anything runs: when the ids do
+                // not line up with the entries, at least one statement has no
+                // key, so part of the batch could not be deduplicated.
                 const text = try std.fmt.allocPrint(
                     reply.arena_alloc(),
                     "Number of statement ids must match the number of batch entries. " ++
@@ -489,7 +465,7 @@ pub const Retry = struct {
     fn take_room(self: *Retry, ctx: *Context, reply: *wire.Reply, count: u32, bytes: usize) !bool {
         // The command's journal payload needs the same upfront guarantee as the
         // session table. Losing this list after a write would lose its history
-        // on restart even though the in-memory retry still answers correctly.
+        // on restart, even though the in-memory retry still answers correctly.
         try self.fresh.ensureUnusedCapacity(self.arena, count);
         self.table.reserve(ctx.io, self.session, count, bytes) catch |err| switch (err) {
             error.TooManySessions => {
@@ -509,24 +485,24 @@ pub const Retry = struct {
     /// transaction number. Records the replay for the reply as it goes.
     fn replay(self: *Retry, i: usize) !?session.Outcome {
         const seen = self.session.recorded(self.id_of(i)) orelse return null;
-        // The statement ran and nothing knows what it answered: a torn commit
-        // took the session record and left the write, and the key on the write
-        // record is what says so. Neither of the two available lies is on offer
-        // -- running it again duplicates a write the client was never told
-        // about, and inventing an `n` reports a number nobody measured -- so the
-        // client is told the history is incomplete, which is what it is.
+        // The statement ran but its reply is unknown: a torn commit lost the
+        // session record and kept the write, and the key on the write record
+        // shows it. Running it again would duplicate a write the client never
+        // heard about, and inventing an `n` would report an unmeasured number.
+        // So the client is told the history is incomplete.
         if (seen.incomplete) return error.IncompleteTransactionHistory;
         try self.replayed.append(self.arena, self.id_of(i));
         return seen;
     }
 
     /// Publish the statement the next write belongs to, so its log record
-    /// carries the key that makes the two inseparable.
+    /// carries the key that ties the two together.
     ///
-    /// Called at the top of each statement rather than beside each `log_append`:
-    /// one statement can produce several write records (a `multi` update writes
-    /// one per document it changes) and they all belong to it, which is exactly
-    /// what makes replay's rule "the first key for a statement wins" right.
+    /// Called at the top of each statement instead of beside each
+    /// `log_append`: one statement can produce several write records (a
+    /// `multi` update writes one per changed document) and they all belong to
+    /// it. That is why replay's rule "the first key for a statement wins" is
+    /// correct.
     fn claim_stmt(self: *Retry, ctx: *Context, i: usize) void {
         ctx.engine.stmt_key = .{
             .lsid = self.session.id,
@@ -566,36 +542,32 @@ pub const ErrorCode = enum(i32) {
     /// `distinct`'s answer past 16 MB. A Location code, so its name is its
     /// number; measured against mongod 8.3.7 with 20 MB of distinct values.
     distinct_too_big = 17217,
-    /// A retryable write this server can see happened and cannot reproduce the
-    /// answer to.
+    /// A retryable write this server can see happened but cannot reproduce the
+    /// reply to.
     ///
-    /// **This was 89 for a day, and 89 is `NetworkTimeout`.** The number was
-    /// taken from memory as `IncompleteTransactionHistory`; measured against
-    /// mongod 8.3.7 and against the Node driver's own table, 89 is NetworkTimeout
-    /// and it is in `MONGODB_ERROR_CODES`' retryable set -- so answering it would
-    /// have told every driver to *retry the write again*, which is precisely the
-    /// duplicate the statement key exists to prevent. A guessed code did not
-    /// merely fail to match mongod, it inverted the fix.
+    /// This was 89 for a day, and 89 is `NetworkTimeout`. The number was taken
+    /// from memory as `IncompleteTransactionHistory`. Measured against mongod
+    /// 8.3.7 and the Node driver's own table, 89 is NetworkTimeout and is in
+    /// `MONGODB_ERROR_CODES`' retryable set, so every driver would have retried
+    /// the write: the duplicate the statement key exists to prevent.
     ///
-    /// 5637601 is mongod's own answer for the nearest thing it can suffer: a
-    /// retryable `findAndModify` whose stored pre-image is gone answers
-    /// `Location5637601`, "image collection no longer contains the complete write
-    /// history of this transaction". Measured by deleting
-    /// `config.image_collection` under a recorded write and retrying it. A
-    /// Location code is a site marker rather than a name, which is what makes
-    /// borrowing one defensible: it is the same class of loss, it is not in any
-    /// driver's retry list, and the sentence this server sends says what *it*
-    /// lost rather than repeating mongod's.
+    /// 5637601 is mongod's answer for the closest case: a retryable
+    /// `findAndModify` whose stored pre-image is gone answers `Location5637601`,
+    /// "image collection no longer contains the complete write history of this
+    /// transaction". Measured by deleting `config.image_collection` under a
+    /// recorded write and retrying it. A Location code marks a site, not a name,
+    /// so borrowing it is reasonable: it is the same class of loss, it is in no
+    /// driver's retry list, and this server's message describes its own loss
+    /// instead of repeating mongod's.
     incomplete_retry_history = 5637601,
     bad_value = 2,
-    /// 72 is MongoDB's `InvalidOptions`. There is no `InvalidArgument` in its
-    /// table at all, so that is the name this used to send.
+    /// 72 is MongoDB's `InvalidOptions`. MongoDB has no `InvalidArgument`, the
+    /// name this used to send.
     invalid_options = 72,
     namespace_not_found = 26,
-    /// The namespace is not merely absent but unusable: the collection name is
-    /// not a string, or it is empty. Measured across every collection-targeting
-    /// command -- one code for all of them, where this server used to answer a
-    /// generic BadValue.
+    /// The namespace is unusable: the collection name is not a string, or it is
+    /// empty. Measured across every collection-targeting command: one code for
+    /// all of them. This server used to answer a generic BadValue.
     invalid_namespace = 73,
     index_not_found = 27,
     duplicate_key = 11000,
@@ -608,18 +580,18 @@ pub const ErrorCode = enum(i32) {
     internal_error = 1,
     /// `OutOfDiskSpace`. The code and name are taken from mongod's published
     /// error list, not measured: no mongod was at hand to provoke it, and what
-    /// it says in its own sentence is unrecorded.
+    /// its own message says is unrecorded.
     out_of_disk_space = 14031,
     /// `DataCorruptionDetected`, read from mongod 8.3.7 through a `failCommand`
     /// fail point's codeName. A document whose slab trailer does not match it.
     data_corruption_detected = 301,
     /// "Unrecognized pipeline stage name". A `Location` code, so mongod names it
-    /// `Location40324` rather than after any symbol.
+    /// `Location40324`.
     location_unrecognized_stage = 40324,
     /// `Location40323`, measured on mongod 8.3.7: an array element that packs
     /// two stages into one document, where a pipeline stage is one field.
     location_stage_needs_one_field = 40323,
-    /// What a resume point outside the change feed's window owes. mongod's
+    /// The answer for a resume point outside the change feed's window. mongod's
     /// window is its oplog's; this one is memory, so a restart empties it.
     change_stream_history_lost = 286,
     /// A snapshot older than the retained version history. mongod answers this
@@ -627,7 +599,7 @@ pub const ErrorCode = enum(i32) {
     /// index's.
     snapshot_too_old = 239,
     /// An event that cannot carry its resume token past a pipeline. Fatal to
-    /// the stream, and raised when an event flows rather than when the stage is
+    /// the stream, and raised when an event flows, not when the stage is
     /// parsed.
     change_stream_fatal_error = 280,
     authentication_failed = 18,
@@ -651,9 +623,8 @@ pub const ErrorCode = enum(i32) {
     immutable_field = 66,
     index_options_conflict = 85,
     /// `IndexKeySpecsConflict`, measured on mongod 8.3.7: the same index name
-    /// over a different *set of documents*, which is what a differing
-    /// `partialFilterExpression` is -- as against a differing option, which is
-    /// 85 next door.
+    /// over a different set of documents, which is what a differing
+    /// `partialFilterExpression` means. A differing option is 85, above.
     index_key_specs_conflict = 86,
     cannot_create_index = 67,
     /// The transaction state machine's codes, measured on a single-node
@@ -662,68 +633,63 @@ pub const ErrorCode = enum(i32) {
     /// second `startTransaction` on the same number (117).
     no_such_transaction = 251,
     /// What `commitTransaction`/`abortTransaction` answer with no transaction
-    /// number at all -- measured, and *not* NoSuchTransaction: 251 says the
-    /// number named no transaction, 125 says no number was named.
+    /// number. Measured, and not NoSuchTransaction: 251 says the number named
+    /// no transaction, 125 says no number was named.
     command_failed = 125,
     transaction_committed = 256,
     conflicting_operation_in_progress = 117,
-    /// What mongod answers for a command that may not run inside a transaction
-    /// at all. Measured on the legacy `count`, which a transaction refuses
-    /// where `aggregate` -- what a driver's `countDocuments` actually sends --
-    /// is allowed.
+    /// What mongod answers for a command that may not run inside a
+    /// transaction. Measured on the legacy `count`, which a transaction refuses,
+    /// while `aggregate` (what a driver's `countDocuments` sends) is allowed.
     operation_not_supported_in_transaction = 263,
-    /// What a transaction gets when something it read moved underneath it.
-    /// mongod raises this **at the write**, because it holds a snapshot and can
-    /// see the document change; this server has no snapshot and raises it at
-    /// the commit, from the read set. Same code, later moment -- recorded in
-    /// PLAN §6 rather than papered over.
+    /// What a transaction gets when something it read changed underneath it.
+    /// mongod raises this at the write, because it holds a snapshot and can see
+    /// the document change. This server has no snapshot and raises it at the
+    /// commit, from the read set. Same code, later moment; recorded in PLAN §6.
     write_conflict = 112,
     /// `QueryFeatureNotAllowed`, measured: what `$expr` inside `arrayFilters`
-    /// answers, where `$where` and `$text` in the same position answer 2.
+    /// answers. `$where` and `$text` in the same position answer 2.
     query_feature_not_allowed = 224,
     invalid_index_specification_option = 197,
     /// The three hashed-index codes, measured on mongod 8.3.7. They are bare
     /// location numbers with no name in `error_codes.yml`, so the reply's
-    /// `codeName` is the generic one -- which is what mongod itself sends.
+    /// `codeName` is the generic one, as in mongod.
     hashed_unique = 16764,
     hashed_array_value = 16766,
     hashed_two_components = 31303,
-    // Cursor codes. Taken from MongoDB's own error_codes.js rather than
-    // recalled -- CursorInUse in particular is 143, not the 12051 that turns up
-    // in older notes.
+    // Cursor codes, taken from MongoDB's error_codes.js. CursorInUse is 143,
+    // not the 12051 that appears in older notes.
     cursor_not_found = 43,
     cursor_in_use = 143,
     query_plan_killed = 175,
     unauthorized = 13,
     type_mismatch = 14,
     /// An operation that ran past its `maxTimeMS`. Measured against mongod
-    /// 8.3.7: code 50, `MaxTimeMSExpired`, "operation exceeded time limit" --
-    /// the same three for `find`, `count` and `aggregate`.
+    /// 8.3.7: code 50, `MaxTimeMSExpired`, "operation exceeded time limit",
+    /// the same for `find`, `count` and `aggregate`.
     max_time_ms_expired = 50,
-    /// An operation somebody ended with `killOp`. Measured against mongod
-    /// 8.3.7: 11601, `Interrupted`, "operation was interrupted". mongod wraps
-    /// that sentence in a per-command one for an aggregate ("Executor error
-    /// during aggregate command on namespace: t.c :: caused by :: ..."); this
-    /// server sends the core sentence for every command, which is a divergence
-    /// in the prose and not in the code.
+    /// An operation ended with `killOp`. Measured against mongod 8.3.7: 11601,
+    /// `Interrupted`, "operation was interrupted". mongod wraps that message in
+    /// a per-command one for an aggregate ("Executor error during aggregate
+    /// command on namespace: t.c :: caused by :: ..."). This server sends the
+    /// core message for every command: the text differs, the code does not.
     interrupted = 11601,
     /// `killOp` with no `op` field. Measured: 4, `NoSuchKey`.
     no_such_key = 4,
     /// `PathNotViable`, measured on mongod 8.3.7: what an update answers when
-    /// a path segment names a field inside something that cannot hold one --
-    /// in practice, a non-numeric segment applied to an array.
+    /// a path segment names a field inside a value that cannot hold one; in
+    /// practice, a non-numeric segment applied to an array.
     path_not_viable = 28,
     operation_failed = 96,
     // Session and transaction codes, measured against mongod 8.3.7 with a raw
-    // OP_MSG probe -- the driver rewrites `lsid` with its own session, so a
-    // malformed one cannot be sent through it and none of this could have been
-    // checked the usual way. The two five-digit ones are IDL parser codes: they
-    // are what mongod's generated command parsers answer, not hand-written
-    // checks, which is why they look unlike the rest of the table.
+    // OP_MSG probe. The driver replaces `lsid` with its own session, so a
+    // malformed one cannot be sent through it. The two five-digit codes come
+    // from mongod's generated IDL command parsers, not hand-written checks,
+    // which is why they look unlike the rest of the table.
     illegal_operation = 20,
-    /// What a standalone answers a read concern it could only honour with
-    /// replication. Not "unknown" and not "unsupported": the level is real and
-    /// this deployment is the wrong shape for it.
+    /// What a standalone answers for a read concern it could only honour with
+    /// replication. Not "unknown" and not "unsupported": the level is valid and
+    /// this deployment cannot provide it.
     not_a_replica_set = 123,
     invalid_uuid = 207,
     idl_failed_to_parse = 40414,
@@ -734,40 +700,38 @@ pub const ErrorCode = enum(i32) {
     unknown_repl_write_concern = 79,
     /// A gossiped `$clusterTime` further ahead than the drift bound allows.
     cluster_time_fails_rate_limiter = 205,
-    // Retryable-write codes, measured the same way. The two four-digit-and-up
-    // ones look unlike the rest for the usual reason: they are what mongod's
-    // generated parsers answer rather than hand-written checks.
+    // Retryable-write codes, measured the same way. The two longer codes come
+    // from mongod's generated parsers, not hand-written checks.
     //
-    /// A `txnNumber` on a command that is not one of the four writes that may
-    /// be retried. Five digits and unnamed in older tables, but mongod does
-    /// send `NotARetryableWriteCommand` as the `codeName`.
+    /// A `txnNumber` on a command that is not one of the four retryable writes.
+    /// Five digits and unnamed in older tables, but mongod sends
+    /// `NotARetryableWriteCommand` as the `codeName`.
     not_a_retryable_write_command = 50768,
     /// `stmtIds` that does not have one entry per batch entry.
     invalid_length = 16,
     /// A transaction number below the highest this session has been seen at.
     transaction_too_old = 225,
     /// The session table is full. See `session.zig` for why this is a refusal
-    /// rather than an eviction, and why that is measured rather than chosen.
+    /// instead of an eviction, and the measurement behind it.
     too_many_logical_sessions = 261,
-    // Aggregation codes, measured against mongod 8.3.7 rather than recalled --
-    // the four-and-five-digit ones are `Location` codes, which mongod names
-    // after the number rather than after a symbol.
+    // Aggregation codes, measured against mongod 8.3.7. The four- and
+    // five-digit ones are `Location` codes, which mongod names after the
+    // number.
     //
-    // These are what an unimplemented construct answers with, which is the same
-    // choice `location_unrecognized_stage` already made for `$addFields`: this
-    // server reports what it does not implement using MongoDB's own code for
-    // "no such thing", because a code MongoDB never emits would break the
-    // error-code parity every milestone is held to. The message names the
-    // construct, so the answer is a bug report rather than a wrong number.
+    // An unimplemented construct answers with these, as
+    // `location_unrecognized_stage` does for `$addFields`: this server reports
+    // what it does not implement with MongoDB's own "no such thing" code,
+    // because a code MongoDB never emits would break error-code parity. The
+    // message names the construct, so the reply reads as a bug report.
     invalid_pipeline_operator = 168,
     location_project_empty = 51272,
     location_project_mixed = 31254,
     location_project_unknown_expression = 31325,
     location_write_stage_not_last = 40601,
     // Expression codes, measured with the corpus recorder against mongod
-    // 8.3.7. Note 15983 rather than $group's 40238 for "two operators in one
-    // document": mongod distinguishes an expression from an accumulator there,
-    // and a client switching on the code would notice if we did not.
+    // 8.3.7. "Two operators in one document" is 15983 here, not $group's
+    // 40238: mongod distinguishes an expression from an accumulator, and a
+    // client switching on the code would see the difference.
     location_two_expression_operators = 15983,
     location_wrong_operand_count = 16020,
     location_switch_no_default = 40069,
@@ -787,44 +751,43 @@ pub const ErrorCode = enum(i32) {
 /// only read (`get_collection`, `database_names`, `collection_names`);
 /// `.none` commands must not touch the engine at all.
 ///
-/// This describes engine *data* only. The cursor store is a separate resource
+/// This covers engine data only. The cursor store is a separate resource
 /// with its own leaf mutex, and any kind may mutate it: `getMore` is `.read`
-/// because it only reads documents, even though it advances cursor state, and
-/// `killCursors` is `.none` because the store is all it touches.
+/// because it only reads documents, though it advances cursor state, and
+/// `killCursors` is `.none` because it touches only the store.
 const CommandKind = enum { none, read, write };
 
 /// Lock shape for one command, acquired by dispatch: the catalog lock mode
 /// and whether the command's target collection is locked (shared for reads,
 /// exclusive for writes/DDL). The target collection is the message field
 /// named after the command (find/count/insert/...), which every
-/// collection-targeting command uses except `getMore` -- see `Command.coll_field`.
+/// collection-targeting command uses except `getMore`. See `Command.coll_field`.
 const LockShape = struct {
     catalog: enum { none, shared, exclusive } = .none,
     coll: enum { none, shared, exclusive } = .none,
 };
 
-/// Which read-concern levels a command supports *at all*, before the question
-/// of whether this deployment can honour one. mongod keeps such a table per
-/// command and consults it first, which is why `count` refuses `snapshot` with
-/// InvalidOptions where `find` refuses it with NotAReplicaSet -- a difference
-/// no amount of reasoning about replica sets would predict.
+/// Which read-concern levels a command supports, before checking whether this
+/// deployment can honour one. mongod keeps such a table per command and checks
+/// it first. That is why `count` refuses `snapshot` with InvalidOptions while
+/// `find` refuses it with NotAReplicaSet.
 ///
 /// Measured across every command in this table: only the four that read
-/// support anything past `local`, and `count` is alone in supporting
-/// `linearizable` without supporting `snapshot`.
+/// support anything past `local`, and `count` alone supports `linearizable`
+/// without `snapshot`.
 const ReadConcerns = enum {
     /// `local` and nothing else. Every write, every DDL, every handshake.
     local_only,
-    /// Everything but `snapshot` -- `count` alone.
+    /// Everything but `snapshot`. `count` only.
     no_snapshot,
     /// All five: `find`, `distinct`, `aggregate`, `getMore`.
     all,
-    /// The three a transaction may *start* with -- `local`, `majority`,
-    /// `snapshot` -- and neither `linearizable` nor `available`.
-    /// `abortTransaction` alone, measured: it accepts what a transaction could
-    /// have been opened with and refuses the two that a transaction never is.
-    /// `commitTransaction` is `local_only`, which is a difference between the
-    /// two that nothing but measuring them side by side would suggest.
+    /// The three a transaction may start with (`local`, `majority`,
+    /// `snapshot`), without `linearizable` or `available`.
+    /// `abortTransaction` only, measured: it accepts what a transaction could
+    /// have been opened with and refuses the two a transaction never uses.
+    /// `commitTransaction` is `local_only`; only measuring them side by side
+    /// shows the difference.
     transaction_levels,
 };
 
@@ -832,78 +795,74 @@ const Command = struct {
     name: []const u8,
     kind: CommandKind,
     locks: LockShape = .{},
-    /// See `ReadConcerns`. Defaulted to the answer that is right for all but
-    /// five commands, so a new command is conservative by omission.
+    /// See `ReadConcerns`. The default is correct for all but five commands, so
+    /// a new command is conservative by default.
     read_concerns: ReadConcerns = .local_only,
-    /// Whether a `writeConcern` may be named at all. A command that takes one
-    /// and cannot honour it is a different (and worse) answer from a command
-    /// that says it takes none, so this is per command rather than derived
-    /// from `kind`: `aggregate` is a `.read` that accepts one, because `$out`
-    /// and `$merge` write.
+    /// Whether a `writeConcern` may be named at all. A command that accepts one
+    /// and cannot honour it answers differently from a command that accepts
+    /// none, so this is per command instead of derived from `kind`: `aggregate`
+    /// is a `.read` that accepts one, because `$out` and `$merge` write.
     write_concern: bool = false,
-    /// The command refuses for a reason of its own, whatever it carries, so
-    /// the envelope's *verdicts* are moot -- but its *shapes* are not. Only
-    /// `commitTransaction` and `abortTransaction`, and the split is measured,
-    /// not chosen: `{commitTransaction: 1, readConcern: {level: "bogus"}}` is
-    /// BadValue, `{..., readConcern: {level: "majority"}}` is IllegalOperation,
-    /// and `{..., writeConcern: {bogus: 1}}` is IDLUnknownField while
-    /// `{..., writeConcern: {w: 2}}` is IllegalOperation again. Malformed is
-    /// still malformed; unhonourable stops mattering.
+    /// The command refuses for its own reason whatever it carries, so the
+    /// envelope's verdicts do not matter, but its shapes still do. Only
+    /// `commitTransaction` and `abortTransaction`. Measured:
+    /// `{commitTransaction: 1, readConcern: {level: "bogus"}}` is BadValue,
+    /// `{..., readConcern: {level: "majority"}}` is IllegalOperation,
+    /// `{..., writeConcern: {bogus: 1}}` is IDLUnknownField, and
+    /// `{..., writeConcern: {w: 2}}` is IllegalOperation. A malformed field is
+    /// still refused; one that cannot be honoured is ignored.
     ///
-    /// The session fields are the exception, and measured as one:
-    /// `{commitTransaction: 1, txnNumber: "nope"}` is IllegalOperation where
+    /// The session fields are the exception, also measured:
+    /// `{commitTransaction: 1, txnNumber: "nope"}` is IllegalOperation, while
     /// the same field on an `insert` is TypeMismatch, so `reject_txn_fields`
-    /// skips its *shape* check too. Three consult sites, two policies.
+    /// skips its shape check too. Three call sites, two policies.
     refuses_regardless: bool = false,
-    /// Whether this command *is* a transaction control command -- `commit` and
+    /// Whether this command is a transaction control command: `commit` and
     /// `abort`, which carry `autocommit` but are not operations inside the
     /// transaction they end.
     transactional: bool = false,
     /// Whether this command may carry a `txnNumber` and be deduplicated by it.
     ///
-    /// Closed and small, and measured rather than derived from `kind`: the four
-    /// below and nothing else, with every other command -- reads, DDL, even
-    /// `drop` -- answering NotARetryableWriteCommand (50768). A retryable write
-    /// must be idempotent by construction, which is also why two of the four
-    /// refuse *per statement* when the statement they were handed is not (see
-    /// `retry_refusal`).
+    /// A small closed set, measured instead of derived from `kind`: the four
+    /// below and nothing else. Every other command (reads, DDL, even `drop`)
+    /// answers NotARetryableWriteCommand (50768). A retryable write must be
+    /// idempotent, which is also why two of the four refuse per statement when
+    /// the statement is not (see `retry_refusal`).
     retryable: bool = false,
     /// Body field naming the target collection, when it is not the command's
     /// own field. Only `getMore` needs it: its own value is an int64 cursor id.
     coll_field: ?[]const u8 = null,
     /// Whether this command answers before a connection has authenticated.
-    /// **False by default, which is the point**: a command added later requires
-    /// authentication by omission, and the three exceptions are named because a
-    /// driver has to send them before it can authenticate at all.
+    /// False by default, so a command added later requires authentication.
+    /// The three exceptions are commands a driver must send before it can
+    /// authenticate.
     no_auth: bool = false,
     /// Whether the handler takes its own collection locks. Only `aggregate`: a
-    /// pipeline with `$lookup` reads collections the command's own name does not
-    /// mention, and they have to be acquired **together, in order**, or two
-    /// concurrent lookups (`a -> b` and `b -> a`) deadlock. Dispatch cannot do
-    /// that -- it knows one namespace -- so it resolves and validates the name
-    /// and leaves the locking to `Engine.LockSet`, which exists for exactly this
-    /// and is what a transaction's commit already uses.
+    /// pipeline with `$lookup` reads collections the command name does not
+    /// mention, and they must be acquired together and in order, or two
+    /// concurrent lookups (`a -> b` and `b -> a`) deadlock. Dispatch knows only
+    /// one namespace, so it resolves and validates the name and leaves locking
+    /// to `Engine.LockSet`, which a transaction's commit also uses.
     own_coll_locks: bool = false,
-    /// Whether this command's value may legally *not* be a collection name.
-    /// Only `aggregate`: `db.aggregate([...])` sends `{aggregate: 1}`, which is
-    /// a database-level pipeline rather than a malformed namespace. Dispatch
-    /// therefore takes no collection lock and lets the handler answer, because
-    /// the sentence mongod sends names the *stage* that needed a collection --
-    /// "Collection name has invalid type int" would be a true statement about
-    /// the BSON and a false one about the mistake.
+    /// Whether this command's value may legally not be a collection name. Only
+    /// `aggregate`: `db.aggregate([...])` sends `{aggregate: 1}`, a
+    /// database-level pipeline, not a malformed namespace. Dispatch takes no
+    /// collection lock and lets the handler answer, because mongod's message
+    /// names the stage that needed a collection. "Collection name has invalid
+    /// type int" would describe the BSON correctly and the mistake wrongly.
     db_level: bool = false,
     handler: *const fn (*Context, *wire.Message, *wire.Reply) anyerror!void,
 };
 
-/// The one place a command exists: name, lock class, and handler declared
-/// together so a new command cannot be given a handler but no lock.
+/// The single declaration of each command: name, lock class and handler
+/// together, so a new command cannot get a handler without a lock.
 const command_table = [_]Command{
     // Handshake, admin info, no-ops: never touch the engine.
     .{ .name = "hello", .kind = .none, .no_auth = true, .handler = cmd_hello },
     .{ .name = "isMaster", .kind = .none, .no_auth = true, .handler = cmd_is_master },
     .{ .name = "ismaster", .kind = .none, .no_auth = true, .handler = cmd_is_master },
-    // The three a driver must be able to send *before* it can authenticate, and
-    // the only three. Measured: `buildInfo` looks like one and is not.
+    // The three commands a driver must send before it can authenticate, and
+    // only those. Measured: `buildInfo` looks like one and is not.
     .{ .name = "ping", .kind = .none, .no_auth = true, .handler = cmd_ping },
     .{ .name = "replSetGetStatus", .kind = .none, .handler = cmd_repl_set_status },
     .{ .name = "replSetGetConfig", .kind = .none, .handler = cmd_repl_set_config },
@@ -920,10 +879,10 @@ const command_table = [_]Command{
     .{ .name = "hostInfo", .kind = .none, .handler = cmd_host_info },
     .{ .name = "getCmdLineOpts", .kind = .none, .handler = cmd_get_cmd_line_opts },
     .{ .name = "serverStatus", .kind = .none, .handler = cmd_server_status },
-    // `.none` like `killCursors`, and for the same reason: the operation
-    // registry is a separate resource with its own leaf mutex, and no engine
-    // data is read or written. The admin-database restriction is inside the
-    // handler, where `listDatabases` and `renameCollection` keep theirs.
+    // `.none` like `killCursors`, for the same reason: the operation registry
+    // is a separate resource with its own leaf mutex, and no engine data is
+    // read or written. The admin-database restriction is in the handler, as
+    // for `listDatabases` and `renameCollection`.
     .{ .name = "currentOp", .kind = .none, .handler = cmd_current_op },
     .{ .name = "killOp", .kind = .none, .handler = cmd_kill_op },
     .{ .name = "endSessions", .kind = .none, .handler = cmd_end_sessions },
@@ -986,8 +945,8 @@ const command_table = [_]Command{
         .no_auth = true,
         .handler = cmd_cluster_only,
     },
-    // killCursors touches only the cursor store, so it needs no lock -- and its
-    // own field really is the collection name, unlike getMore's.
+    // killCursors touches only the cursor store, so it needs no lock. Its own
+    // field is the collection name, unlike getMore's.
     .{ .name = "killCursors", .kind = .none, .handler = cmd_kill_cursors },
     // Read-only: scan the engine without mutating it.
     .{
@@ -1032,12 +991,11 @@ const command_table = [_]Command{
         .handler = cmd_aggregate,
     },
     // `dbStats` declares no locks: `database_stats` takes the catalog shared and
-    // each collection's in turn, because a database spans collections and two of
-    // their locks may never be held at once.
+    // each collection's lock in turn, because a database spans collections and
+    // two collection locks may never be held at once.
     .{ .name = "dbStats", .kind = .read, .handler = cmd_db_stats },
-    // `collStats` targets one namespace, so dispatch judges the name and holds
-    // the collection lock -- the opposite arrangement from `dbStats`, for the
-    // opposite reason.
+    // `collStats` targets one namespace, so dispatch validates the name and
+    // holds the collection lock, unlike `dbStats`.
     .{
         .name = "collStats",
         .kind = .read,
@@ -1055,18 +1013,16 @@ const command_table = [_]Command{
         .write_concern = true,
         .handler = cmd_create,
     },
-    // `drop` takes the catalog exclusively and **no collection lock**: it frees
-    // the very Collection a lock would live in, and dispatch then unlocked the
-    // freed memory. That was a use-after-free on an `Io.RwLock`, and under
-    // testing.allocator it is a hard SIGSEGV on the first insert-then-drop.
+    // `drop` takes the catalog exclusively and no collection lock: it frees the
+    // Collection the lock lives in, and dispatch used to unlock that freed
+    // memory. That was a use-after-free on an `Io.RwLock`, a hard SIGSEGV under
+    // testing.allocator on the first insert-then-drop.
     //
-    // Nothing is lost by dropping the lock, because the catalog lock is what
-    // actually excludes here: every collection lock in this engine -- dispatch,
-    // the TTL sweep, `compact`'s rebuild, `write_catalog`, `slab_stats`,
-    // reclamation -- is taken while holding the catalog at least shared, so
-    // holding it exclusively already keeps every one of them out. The
-    // collection lock was buying exclusion that was already there, and paying
-    // for it by locking an object about to cease existing.
+    // The catalog lock already provides the exclusion. Every collection lock in
+    // this engine (dispatch, the TTL sweep, `compact`'s rebuild,
+    // `write_catalog`, `slab_stats`, reclamation) is taken while holding the
+    // catalog at least shared, so holding the catalog exclusively keeps all of
+    // them out.
     .{
         .name = "drop",
         .kind = .write,
@@ -1076,7 +1032,7 @@ const command_table = [_]Command{
     },
     .{
         // The catalog exclusively and no collection lock: this moves the maps,
-        // which is the same shape `drop` has and for the same reason.
+        // the same shape as `drop`, for the same reason.
         .name = "renameCollection",
         .kind = .write,
         .locks = .{ .catalog = .exclusive },
@@ -1139,28 +1095,26 @@ const command_table = [_]Command{
     .{ .name = "listIndexes", .kind = .read, .locks = .{ .catalog = .shared, .coll = .shared }, .handler = cmd_list_indexes },
 };
 
-/// Command name to its index in `command_table`, resolved at comptime so a
-/// request costs one hash instead of a walk down the whole table comparing
-/// strings.
+/// Command name to its index in `command_table`, resolved at comptime, so a
+/// request costs one hash instead of a string comparison per table entry.
 const command_index = blk: {
     var kvs: [command_table.len]struct { []const u8, usize } = undefined;
     for (&command_table, 0..) |c, i| kvs[i] = .{ c.name, i };
     break :blk std.StaticStringMap(usize).initComptime(kvs);
 };
 
-/// The table entry for a name known at comptime to be in it. For a handler
-/// that needs its own entry: the alternative is passing the name as a literal,
-/// which drifts silently when the table is edited.
+/// The table entry for a name known at comptime to be in it, for a handler
+/// that needs its own entry. Passing the name as a literal would drift
+/// silently when the table is edited.
 fn command_for(comptime name: []const u8) *const Command {
     return &command_table[comptime command_index.get(name).?];
 }
 
 /// Which of mongod's `currentOp` operation types this command counts as.
 ///
-/// mongod's `op` field is one of a small closed set and tools filter on it, so
-/// this maps rather than inventing names. Everything that is not one of the
-/// four write shapes, a plain read or a `getMore` is `command`, which is what
-/// mongod calls the rest too.
+/// mongod's `op` field is a small closed set and tools filter on it, so this
+/// maps to it instead of inventing names. Anything other than the four write
+/// shapes, a plain read or a `getMore` is `command`, as in mongod.
 fn op_kind_of(cmd: *const Command) op_mod.Kind {
     if (std.mem.eql(u8, cmd.name, "insert")) return .insert;
     if (std.mem.eql(u8, cmd.name, "update")) return .update;
@@ -1322,10 +1276,10 @@ fn record_transaction_permissions(
 
 /// A replica set member's `--bootstrap-user`. A member has no Engine before
 /// `replSetInitiate` and its users are replicated writes, so its first user
-/// cannot be made at startup the way a standalone server's is. Instead this
-/// credential logs in as root on `admin` for as long as the set has no users --
-/// enough to initiate it and create the first real one -- and is held by the
-/// server, not the Engine, so it works before there is one.
+/// cannot be created at startup like a standalone server's. Instead this
+/// credential logs in as root on `admin` while the set has no users (enough to
+/// initiate it and create the first real one). The server holds it, not the
+/// Engine, so it works before there is an Engine.
 pub const Bootstrap = struct {
     name: []const u8,
     cred: scram_mod.Credential,
@@ -1386,11 +1340,11 @@ fn transaction_permission_limit(ctx: *Context, reply: *wire.Reply) !bool {
     return true;
 }
 
-/// A credential nothing can prove, for a user that does not exist, answered the
-/// way a real one is: the same salt every time it is asked for (keyed per name
-/// by a secret drawn at open, so no outsider can compute it) and no PBKDF2. It
-/// used to be a fresh random salt per call -- two calls told a missing user from
-/// a real one -- through 15,000 PBKDF2 rounds anyone could ask for unauthenticated.
+/// A credential nothing can prove, for a user that does not exist, answered
+/// like a real one: the same salt on every request (keyed per name by a secret
+/// drawn at open, so no outsider can compute it) and no PBKDF2. It used to be
+/// a fresh random salt per call, so two calls told a missing user from a real
+/// one, and it ran 15,000 PBKDF2 rounds for any unauthenticated caller.
 fn decoy_credential(ctx: *Context, db_name: []const u8, user: []const u8) scram_mod.Credential {
     const mechanism = scram_mod.Mechanism.sha256;
     var cred: scram_mod.Credential = .{
@@ -1429,31 +1383,28 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         return reply.put_error(@backingInt(ErrorCode.command_not_found), "CommandNotFound", errmsg);
     };
 
-    // The envelope, in mongod's order, and all of it before any lock is taken:
-    // a command that is refused for the shape of its envelope must not have
-    // touched the engine, and must not have held anything while deciding not
-    // to.
+    // The envelope, in mongod's order, all before any lock is taken: a command
+    // refused for its envelope's shape must not touch the engine or hold
+    // anything while deciding.
     //
-    // The order is measured rather than reasoned. The command is looked up
-    // first -- mongod answers CommandNotFound to an unknown command carrying a
-    // malformed lsid. Then `readConcern`, which beats both `lsid` and
-    // `txnNumber`: an insert carrying a bad level and a bad transaction number
-    // is answered for the level. Then the session fields. Then `writeConcern`.
+    // The order is measured. The command is looked up first: mongod answers
+    // CommandNotFound to an unknown command carrying a malformed lsid. Then
+    // `readConcern`, which beats both `lsid` and `txnNumber`: an insert with a
+    // bad level and a bad transaction number is answered for the level. Then the
+    // session fields. Then `writeConcern`.
     //
-    // That last placement is the one deliberate divergence, and it is here
-    // rather than in a comment further away because it is a choice. mongod
-    // answers a `w: 2` beside a malformed `lsid` for the `w`, and a `w: 2`
-    // beside a bad `txnNumber` for the number -- write-concern parsing sits
-    // between the two session checks, which are one check here. A client sends
-    // one malformed field at a time, so both orders answer every realistic
-    // request identically; PLAN §6 records it.
-    // The gossiped clock, before everything: it is an envelope field rather
-    // than a command argument, and mongod refuses one that is too far ahead
-    // whatever command carried it.
-    // Cleared before the envelope, not after it: the write-concern check below
-    // is what *sets* this, and clearing it further down -- where
-    // `pending_write` is cleared, after the checks -- threw away the very flag
-    // it had just raised.
+    // That last placement is a deliberate divergence. mongod answers a `w: 2`
+    // beside a malformed `lsid` for the `w`, and a `w: 2` beside a bad
+    // `txnNumber` for the number: its write-concern parsing sits between the two
+    // session checks, which are one check here. A client sends one malformed
+    // field at a time, so both orders answer every realistic request the same
+    // way. PLAN §6 records it.
+    // The gossiped clock first: it is an envelope field, not a command
+    // argument, and mongod refuses one too far ahead whatever command carried
+    // it.
+    // Cleared before the envelope checks, not after: the write-concern check
+    // below sets this flag, and clearing it later (where `pending_write` is
+    // cleared) discarded the flag it had just set.
     const user_command = std.mem.eql(u8, cmd.name, "createUser") or
         std.mem.eql(u8, cmd.name, "updateUser") or std.mem.eql(u8, cmd.name, "dropUser");
     if (user_command) try ctx.engine.user_command_lock.lock(ctx.io);
@@ -1462,33 +1413,31 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     ctx.write_concern_label = false;
     ctx.linearizable = false;
     ctx.commit_quorum = null;
-    // Cleared here and not further down, for the same reason the write-concern
-    // error is: the read-concern check below is what *sets* it, and clearing it
-    // after that check threw away the snapshot it had just taken.
+    // Cleared here, not further down, for the same reason as the write-concern
+    // error: the read-concern check below sets it, and clearing it after that
+    // check discarded the snapshot it had just taken.
     ctx.read_snapshot = null;
-    // **Authentication, before anything else looks at the request.** Dispatch is
-    // the only place that sees every command, which is the property this check
-    // needs above all others: a command that forgets to ask is a command that
-    // answers without credentials.
+    // Authentication, before anything else reads the request. Dispatch is the
+    // only place that sees every command, so a command cannot forget to check
+    // and answer without credentials.
     //
-    // The empty-table exception is mongod's localhost one: with `--auth` and no
-    // users at all, `createUser` is allowed, or there would be no way to create
-    // the first user and the server would be a brick.
+    // The empty-table exception is mongod's localhost exception: with `--auth`
+    // and no users, `createUser` is allowed, otherwise there is no way to
+    // create the first user.
     //
-    // **It has to be `and ctx.client_is_loopback`, and for a while it was not.**
-    // This comment used to claim the exception was mongod's "narrowed", and the
-    // narrowing was by *command* -- only `createUser` -- with no test on where
-    // the caller was. mongod's exception is named for the half that was missing:
-    // it applies to connections from the loopback interface and to nothing else.
-    // Without it, a server started `--auth --bind 0.0.0.0` with an empty user
-    // table hands its first admin account to whichever client on the network
-    // connects first, which is the opposite of what `--auth` was asked for. The
-    // address itself was unavailable until `server.zig` learned to call
-    // `getpeername`; both halves landed together.
+    // It must also require `ctx.client_is_loopback`, and for a while it did
+    // not. The exception was narrowed only by command (`createUser`), with no
+    // check on where the caller was. mongod's exception applies only to
+    // connections from the loopback interface. Without that check, a server
+    // started `--auth --bind 0.0.0.0` with an empty user table gave its first
+    // admin account to the first client on the network. The address was not
+    // available until `server.zig` called `getpeername`; both halves landed
+    // together.
     //
-    // And then it went altogether: behind a TLS gateway on the same host every
-    // client is loopback. The first user comes from `--bootstrap-user` instead --
-    // created at startup on a standalone server, a login on a member (`Bootstrap`).
+    // Then the exception was removed: behind a TLS gateway on the same host,
+    // every client is loopback. The first user now comes from
+    // `--bootstrap-user`: created at startup on a standalone server, a login on
+    // a member (`Bootstrap`).
     if (ctx.auth_required and !ctx.authenticated and !cmd.no_auth) {
         const text = try std.fmt.allocPrint(
             reply.arena_alloc(),
@@ -1507,21 +1456,20 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         );
     }
     ctx.permission_msg = if (ctx.auth_required) msg else null;
-    // **Collation, refused unless it asks for what this server already does.**
+    // Collation is refused unless it asks for what this server already does.
     // It used to be accepted and ignored on every command: `{locale: "en_US",
     // strength: 2}` answered `ok` and compared bytes, so a client asking for
-    // case-insensitive matching got case-sensitive results and was told nothing.
-    // That is the exact shape amendment A6 exists for, and it is refused here --
-    // in the one place that sees every command -- rather than in the eight
-    // handlers that take the option.
+    // case-insensitive matching got case-sensitive results with no warning.
+    // Amendment A6 covers exactly this. It is refused here, in the one place
+    // that sees every command, instead of in the eight handlers that take the
+    // option.
     //
-    // `{locale: "simple"}` *is* byte comparison, which is what every comparison
-    // in this server does, so it is accepted and changes nothing. Anything else
-    // is a promise the comparator, the sort and the index key encoder would all
-    // have to keep.
+    // `{locale: "simple"}` is byte comparison, which every comparison in this
+    // server does, so it is accepted and changes nothing. Anything else would
+    // need support in the comparator, the sort and the index key encoder.
     if (try refuse_collation(msg, reply)) return;
     // Cleared and re-read per command: one Context serves a whole connection,
-    // so a limit left behind would quietly apply to everything after it.
+    // so a leftover limit would apply to every later command.
     ctx.deadline_ms = null;
     ctx.deadline_tick = 0;
     if (try take_max_time_ms(ctx, msg, reply)) return;
@@ -1532,32 +1480,31 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     // Lock the catalog (shared for most commands, exclusive for DDL), then
     // the target collection, then run the handler. The collection lock is
-    // taken while the catalog lock is held, so a concurrent drop can never
-    // free the collection out from under us.
-    // Resolve the namespace *before* taking any lock. It used to happen after
-    // the catalog lock, with `orelse return` on both parts -- and a plain
-    // `return` is not an error return, so it ran neither the errdefer below nor
-    // the explicit unlocks after the handler. The catalog lock was simply
-    // leaked, shared, forever.
+    // taken while the catalog lock is held, so a concurrent drop cannot free
+    // the collection underneath.
+    // Resolve the namespace before taking any lock. It used to happen after
+    // the catalog lock, with `orelse return` on both parts, and a plain
+    // `return` is not an error return: it ran neither the errdefer below nor
+    // the explicit unlocks after the handler, so the shared catalog lock
+    // leaked forever.
     //
-    // A database-level command reaches it: `db.aggregate(...)` sends
+    // A database-level command triggers it: `db.aggregate(...)` sends
     // `{aggregate: 1}`, whose value is not a string, so str_arg returns null.
-    // The symptom was baffling because a leaked *shared* lock is invisible to
-    // readers -- ping and listDatabases kept answering in microseconds -- while
-    // the next write that needs the catalog exclusive to create a collection
-    // blocks forever. It presented as an unrelated client-side timeout one
-    // command later.
+    // A leaked shared lock is invisible to readers (ping and listDatabases kept
+    // answering in microseconds), but the next write that needs the catalog
+    // exclusive to create a collection blocks forever. It showed up as an
+    // unrelated client-side timeout one command later.
     // Nothing carries over: a handler that errors before it sets one must not
     // leave the previous command's write to be applied below.
     ctx.pending_write = null;
     ctx.exprs = &.{};
 
-    // A retryable write claims its session here, before any lock: the descent
-    // is session -> catalog -> collection -> log. The claim is also what makes
-    // two commands carrying one key serialize instead of both finding the
+    // A retryable write claims its session here, before any lock: the lock
+    // order is session -> catalog -> collection -> log. The claim also makes
+    // two commands with one key serialize, instead of both finding the
     // statement unrecorded and both executing it.
     // A cluster member that is not the primary refuses a write before it
-    // claims a session, and a read that did not ask for a secondary.
+    // claims a session, and refuses a read that did not ask for a secondary.
     if (ctx.node) |node| {
         if (try cluster_refusal(node, msg, reply, cmd)) return;
     }
@@ -1591,16 +1538,16 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (cmd.locks.coll != .none) {
         const db_name = msg.db_name() orelse
             return bad_value(reply, "command requires a $db");
-        // **Two shapes, and mongod answers them differently because they are
-        // validated in different places.** When the collection name *is* the
-        // command's value it goes through namespace parsing: a non-string is
-        // InvalidNamespace "Collection name has invalid type <t>" and an empty
-        // one is "Invalid namespace specified: <db>". When it is a named field
-        // -- only `getMore` -- it goes through the IDL first, so a missing field
-        // is IDLFailedToParse, a non-string is *TypeMismatch* rather than
-        // InvalidNamespace, and only the empty string reaches the namespace
-        // check, with a third sentence again. Measured across thirteen
-        // commands; every one of them answered a generic BadValue here.
+        // Two shapes, validated in different places, so mongod answers them
+        // differently. When the collection name is the command's value it goes
+        // through namespace parsing: a non-string is InvalidNamespace
+        // "Collection name has invalid type <t>" and an empty one is "Invalid
+        // namespace specified: <db>". When it is a named field (only `getMore`)
+        // it goes through the IDL first: a missing field is IDLFailedToParse, a
+        // non-string is TypeMismatch instead of InvalidNamespace, and only the
+        // empty string reaches the namespace check, with a third message.
+        // Measured across thirteen commands; this server used to answer a
+        // generic BadValue for all of them.
         if (cmd.coll_field) |field| {
             const v = msg.body.get(field) orelse
                 return missing_required_field(reply, name, field);
@@ -1616,11 +1563,11 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (cmd.db_level and str_arg(msg.body.get(name).?) == null) {
                 // Leaves `ns` null.
             } else {
-                // An empty collection name used to be *served*: `{insert: "",
-                // documents: [...]}` created a collection whose name was the
-                // empty string, `listCollections` reported it, and no driver
-                // call could address it again. A wrong code would have been the
-                // smaller half of that bug.
+                // An empty collection name used to be served: `{insert: "",
+                // documents: [...]}` created a collection named by the empty
+                // string, `listCollections` reported it, and no driver call
+                // could address it again. The wrong code was the smaller part
+                // of that bug.
                 const coll_name = try own_collection_name(reply, msg, name, db_name) orelse return;
                 ns = .{ .db = db_name, .coll = coll_name };
                 // The read-concern check ran before the namespace was resolved,
@@ -1631,20 +1578,20 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         }
     }
 
-    // **The oplog, which this server advertises and does not have.**
+    // The oplog, which this server advertises and does not have.
     //
-    // Before this, `local.oplog.rs` behaved like any namespace nobody created: a
-    // read answered *zero documents* and a write was accepted. Both are wrong in
-    // the way P0's decision is about. A monitoring tool measuring replication lag
-    // from the last oplog entry reads an empty collection as "no lag"; a client
-    // tailing it waits forever for operations that will never appear; and a write
-    // lands in a namespace whose name means something specific.
+    // Before this, `local.oplog.rs` behaved like any uncreated namespace: a
+    // read returned zero documents and a write was accepted. Both are wrong in
+    // the way P0's decision covers. A monitoring tool reading replication lag
+    // from the last oplog entry sees an empty collection as "no lag", a client
+    // tailing it waits forever, and a write lands in a namespace whose name
+    // has a specific meaning.
     //
-    // mongod cannot be in this state -- a set always has an oplog and a
-    // standalone does not advertise a set -- so there is no answer to copy for
-    // the read. Amendment A6 decides it: refuse, and say which kind of gap it is.
-    // The *write* refusal is mongod's exactly, code 73 and its sentence,
-    // measured against the single-node reference.
+    // mongod cannot be in this state (a set always has an oplog, and a
+    // standalone does not advertise a set), so there is no read answer to copy.
+    // Amendment A6 decides it: refuse, and say which kind of gap it is. The
+    // write refusal matches mongod exactly, code 73 and its message, measured
+    // against the single-node reference.
     if (ns) |n| {
         if (ctx.repl_set != null and std.mem.eql(u8, n.db, "local") and std.mem.eql(u8, n.coll, "oplog.rs")) {
             if (cmd.kind == .write) {
@@ -1664,21 +1611,19 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         }
     }
 
-    // **Registered here: after the namespace is known, before any lock is
-    // taken.** After, so `currentOp` can name what the operation is working on
-    // rather than showing a blank; before, so an operation *blocked acquiring*
-    // a lock is visible -- which is the state an operator most wants to see and
-    // the one a registration inside the handler would miss entirely.
+    // Registered here: after the namespace is known, before any lock is taken.
+    // After, so `currentOp` can name what the operation works on. Before, so an
+    // operation blocked acquiring a lock is visible; an operator most wants to
+    // see that state, and registering inside the handler would miss it.
     //
     // `defer`, never `errdefer`. Between the top of this function and here
-    // there are around ten plain `return reply.put_error(...)` paths, and a
-    // plain return runs neither an `errdefer` nor any explicit unwind -- that
-    // exact shape leaked the catalog lock for the life of the process once
-    // already, and the comment above records it. A `defer` fires on all of
-    // them.
+    // there are about ten plain `return reply.put_error(...)` paths, and a
+    // plain return runs neither an `errdefer` nor an explicit unwind. That
+    // shape once leaked the catalog lock for the life of the process (see the
+    // comment above). A `defer` runs on all of them.
     //
-    // A null id means the registry was full: the command runs untracked rather
-    // than failing, and `release` ignores a zero id.
+    // A null id means the registry was full: the command runs untracked
+    // instead of failing, and `release` ignores a zero id.
     var op_ns_buf: [op_mod.max_ns]u8 = undefined;
     const op_ns: []const u8 = if (ns) |n|
         std.fmt.bufPrint(&op_ns_buf, "{s}.{s}", .{ n.db, n.coll }) catch &op_ns_buf
@@ -1716,17 +1661,17 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // Write commands may create the collection on first use; the catalog
         // lock stays exclusive until this command releases its collection lock.
         //
-        // **Never inside a transaction.** A namespace created here exists
-        // whether or not the transaction commits: an aborted transaction that
-        // inserted into a new collection left the collection behind, and
-        // `createIndexes` saw its own target as pre-existing and refused. The
-        // transaction creates what it touches in `apply_transaction`, under the
-        // catalog lock the commit already takes.
+        // Never inside a transaction. A namespace created here exists whether
+        // or not the transaction commits: an aborted transaction that inserted
+        // into a new collection left the collection behind, and `createIndexes`
+        // then saw its own target as pre-existing and refused. The transaction
+        // creates what it touches in `apply_transaction`, under the catalog
+        // lock the commit already takes.
         const create = cmd.kind == .write and cmd.locks.catalog == .shared and ctx.txn == null;
-        // `own_coll_locks` keeps the *resolution* -- the namespace was judged
-        // above -- and skips the acquisition, because this command's pipeline may
-        // name collections dispatch has never heard of and they must be taken as
-        // one ordered set. See `Command.own_coll_locks`.
+        // `own_coll_locks` keeps the name resolution done above and skips the
+        // acquisition: this command's pipeline may name collections dispatch
+        // does not know, and they must be taken as one ordered set. See
+        // `Command.own_coll_locks`.
         if (!cmd.own_coll_locks) {
             if (try ctx.engine.lock_collection(
                 n.db,
@@ -1741,27 +1686,26 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     }
 
     const result = cmd.handler(ctx, msg, reply);
-    // The statement key belongs to the handler's writes and to nothing after
-    // them. The `$out`/`$merge` epilogue below writes with no statement of its
-    // own, and a stale key there would file its records under the last
-    // statement of an unrelated batch.
+    // The statement key belongs to the handler's writes only. The
+    // `$out`/`$merge` epilogue below writes without a statement of its own,
+    // and a stale key there would file its records under the last statement
+    // of an unrelated batch.
     ctx.engine.stmt_key = null;
 
-    // **An error inside a transaction aborts it**, which is measured and is not
-    // a courtesy: mongod answers the *next* operation NoSuchTransaction with a
-    // TransientTransactionError label, so a driver retries the whole
-    // transaction. Without it a client that hit a duplicate key writes three
-    // more statements against a transaction that can never commit, and is told
-    // `ok` for each.
+    // An error inside a transaction aborts it. Measured: mongod answers the
+    // next operation NoSuchTransaction with a TransientTransactionError label,
+    // so a driver retries the whole transaction. Without this, a client that
+    // hit a duplicate key writes three more statements into a transaction
+    // that can never commit, and is told `ok` for each.
     //
-    // A failed *statement* counts, not only a failed command: an insert reports
-    // a duplicate key as a `writeErrors` entry beside `ok: 1`, and that is
-    // exactly the case the rule exists for.
+    // A failed statement counts, not only a failed command: an insert reports
+    // a duplicate key as a `writeErrors` entry beside `ok: 1`, which is the
+    // main case this rule covers.
     if (ctx.txn) |claim| {
-        // A write conflict travels as an *error* rather than a reply, so it is
-        // caught here where the claim is still held: `end_retry` runs from the
+        // A write conflict arrives as an error, not a reply, so it is caught
+        // here while the claim is still held. `end_retry` runs from the
         // errdefer below and clears `ctx.txn`, so by the time `execute` renders
-        // the conflict there is no session left to mark. This is what makes the
+        // the conflict there is no session left to mark. This makes the
         // conflicted transaction's next command NoSuchTransaction.
         const conflicted = if (result) |_| false else |err| err == error.WriteConflict;
         if (!cmd.transactional and claim.session.txn_state == .open and
@@ -1773,7 +1717,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     }
 
     // Release the collection and catalog locks before the commit: the
-    // commit may block on other writers' appends, and must never do so
+    // commit may block on other writers' appends, and must never block
     // while holding a collection lock.
     if (coll) |c| ctx.engine.unlock_collection(c, cmd.locks.coll == .exclusive);
     coll = null;
@@ -1793,8 +1737,8 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
         }
     }
-    // Here, and only here: no lock is held, so taking the target's is not a
-    // second one. See `Context.pending_write`.
+    // Only here: no lock is held, so taking the target's lock is not a second
+    // one. See `Context.pending_write`.
     if (ctx.pending_write) |pending| {
         ctx.pending_write = null;
         // `$out`/`$merge` is the one write a `.read` command makes, so it
@@ -1814,11 +1758,10 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             out_gated = true;
         }
         apply_pending_write(ctx, pending) catch |err| {
-            // The pipeline's own answer is already in `reply`; replace it with
+            // The pipeline's own answer is already in `reply`. Replace it with
             // the failure, because a client told `ok: 1` would believe the
-            // collection had been written. The pairs go, the arena stays --
-            // resetting it would free the very strings this message is built
-            // from.
+            // collection had been written. Discard the pairs and keep the
+            // arena: resetting it would free the strings this message uses.
             const detail = try std.fmt.allocPrint(
                 reply.arena_alloc(),
                 "the pipeline's output could not be written to {s}.{s}: {s}",
@@ -1834,49 +1777,47 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         try ctx.engine.commit();
         if (ctx.cluster_index) |at| try cluster_wait(ctx, msg, at);
     }
-    // Keyed on what the command *is*, not on which lock it happened to take.
-    // These two agreed for every command until `drop` gave up its collection
-    // lock, at which point the old `locks.coll == .exclusive` would have
-    // silently stopped committing and checkpointing after a drop. It was
-    // already wrong for `dropDatabase`, the one write that never held a
-    // collection lock: it has been skipping this epilogue all along, so a
-    // dropped database waited for some later write to trigger a checkpoint
-    // before the catalog recording it was written.
+    // Keyed on what the command is, not on which lock it took. The two agreed
+    // for every command until `drop` gave up its collection lock; after that,
+    // the old `locks.coll == .exclusive` test would have stopped committing and
+    // checkpointing after a drop. It was already wrong for `dropDatabase`, the
+    // one write that never held a collection lock: it always skipped this
+    // epilogue, so the catalog recording a dropped database waited for a later
+    // write to trigger a checkpoint.
     if (cmd.kind == .write) {
         // After the writes and before the commit, so the record reaches disk in
-        // the same fsync they do. `storage.Log.append_session` records why it
-        // goes after them rather than before, and what that costs.
+        // the same fsync. `storage.Log.append_session` explains why it goes
+        // after them instead of before, and what that costs.
         try log_fresh_session(ctx);
-        // Cluster mode: journal the outcome -- operations and the retry
-        // history just captured with them -- and release the gate before the
-        // commit and any checkpoint, which take the gate themselves.
+        // Cluster mode: journal the outcome (operations and the retry history
+        // captured with them) and release the gate before the commit and any
+        // checkpoint, which take the gate themselves.
         if (gated) {
             gated = false;
             try cluster_close_checked(ctx);
         }
         // Durability (seal + fsync) coalesces across concurrent writers. A
-        // commit error deliberately wins over the handler's captured `result`:
+        // commit error takes precedence over the handler's captured `result`:
         // whether the write reached disk matters more to the client than why
-        // the write itself was unhappy.
+        // the write itself failed.
         // commit() asserts its own postcondition (committed_seq >= this
-        // command's seq) internally. Re-checking it here is not possible
-        // without the log lock, and taking it just to assert would add a real
-        // race in exchange for a weaker check than the one already made.
+        // command's seq). Re-checking it here needs the log lock, and taking
+        // that just to assert would add a race for a weaker check.
         if (ctx.committed_early) {
             ctx.committed_early = false;
         } else try ctx.engine.commit();
         // The write is durable by now, so a compaction failure is a maintenance
-        // problem and not the client's. Report it and hand the request back
-        // rather than turning an applied write into an error the client retries.
-        // A checkpoint reclaims the log, so an open stops paying for every write
-        // ever made. Runs here, with no lock held, for the same reason
-        // compaction does: it takes the log lock and must not do that while
-        // holding a collection lock.
+        // problem, not the client's. Report it and return the reply instead of
+        // turning an applied write into an error the client retries.
+        // A checkpoint reclaims the log, so an open does not replay every write
+        // ever made. Runs here, with no lock held, for the same reason as
+        // compaction: it takes the log lock and must not do so while holding a
+        // collection lock.
         if (ctx.engine.take_checkpoint()) {
             ctx.engine.checkpoint() catch |err| {
-                // Durability is unaffected -- the log still holds everything.
+                // Durability is unaffected: the log still holds everything.
                 // The cost is a slower next open, which is not the client's
-                // problem, so report and carry on.
+                // problem, so report and continue.
                 std.log.warn("checkpoint failed: {s}", .{@errorName(err)});
             };
         }
@@ -1897,32 +1838,29 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // is reported beside the write, never instead of it: the write stays.
         if (ctx.cluster_index) |at| try cluster_wait(ctx, msg, at);
     }
-    // After the commit, never before it: a second command carrying the same key
-    // is waiting on this session, and letting it replay a result whose write was
-    // not yet synced would answer `ok` for a document a crash a moment later
-    // would not have.
+    // After the commit, never before: a second command with the same key may
+    // be waiting on this session, and replaying a result whose write is not
+    // yet synced would answer `ok` for a document a crash could still lose.
     end_retry(ctx);
     return result;
 }
 
 /// Run one command and complete its reply's envelope.
 ///
-/// Everything a front-end must do around `dispatch` and must not get wrong: the
-/// partial-reply discard when dispatch fails, and the two envelope fields that
-/// belong on *every* reply including error ones.
+/// Handles what every front-end must do around `dispatch`: discard the partial
+/// reply when dispatch fails, and add the two envelope fields that belong on
+/// every reply, including error replies.
 ///
-/// It lives here rather than in either front-end because there are two of them --
-/// `src/server.zig` over TCP and `src/wasm.zig` in a browser -- and PLAN D1 has a
-/// third coming in the C API. Written once per front-end, the sequence had already
-/// drifted: the wasm copy reported `@errorName(err)` where the server reports
-/// `"internal error"`. A divergence here means the same command answered
-/// differently depending on how the bytes arrived, which is the one thing a second
-/// front-end must never introduce.
+/// It lives here instead of in the front-ends because there are several:
+/// `src/server.zig` over TCP, `src/wasm.zig` in a browser, and the C API
+/// (PLAN D1). When each front-end had its own copy, they had already drifted:
+/// the wasm copy reported `@errorName(err)` where the server reported
+/// `"internal error"`. The same command must get the same answer however the
+/// bytes arrive.
 ///
-/// Returns the error dispatch failed with -- already turned into an error reply --
-/// rather than logging it, because that is the part the front-ends legitimately do
-/// differently: the server names the connection, the browser has no connection to
-/// name.
+/// Returns the error dispatch failed with (already turned into an error reply)
+/// instead of logging it, because the front-ends log differently: the server
+/// names the connection, and the browser has no connection to name.
 pub fn execute(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
     var forced_wce: ?[]const bson.Pair = null;
     var forced_labels: ?[]const bson.Value = null;
@@ -2107,10 +2045,10 @@ fn resumable_change_stream_code(code: i32) bool {
 }
 
 /// mongod's `ErrorLabelBuilder`: a retryable write (or a transaction's commit
-/// or abort) failing with a retriable code -- top level or write concern -- is
-/// `RetryableWriteError`; a transaction statement failing with one, or with a
-/// conflict, is `TransientTransactionError`. A reply that already carries
-/// labels keeps exactly those.
+/// or abort) failing with a retriable code, at top level or in the write
+/// concern, gets `RetryableWriteError`; a transaction statement failing with
+/// one, or with a conflict, gets `TransientTransactionError`. A reply that
+/// already carries labels keeps exactly those.
 fn add_error_labels(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (ctx.repl_set == null) return;
     if (bson.get_pair(reply.pairs.items, "errorLabels") != null) return;
@@ -2332,10 +2270,10 @@ fn execute_engine_free(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?a
                 const refused = authorize_command(ctx, msg, reply, cmd) catch |err| return err;
                 if (refused) return null;
             } else |_| {
-                // The Engine is closed (a rollback or a snapshot install), so the
-                // user table cannot be read. Judge by the grants this connection
-                // last proved -- skipping the check let any user, a read-only
-                // one included, run root's commands for the whole window.
+                // The Engine is closed (a rollback or a snapshot install), so
+                // the user table cannot be read. Use the grants this connection
+                // last proved. Skipping the check let any user, including a
+                // read-only one, run root's commands for the whole window.
                 if (!authz_command.allowed(&ctx.grants, msg, cmd.name)) {
                     unauthorized(reply) catch {};
                     return null;
@@ -2360,19 +2298,19 @@ fn execute_engine_free(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?a
 fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerror {
     var failed: ?anyerror = null;
     dispatch(ctx, msg, reply) catch |err| {
-        // Discard any partial reply -- the client would read the first `ok`
-        // field, which may already say 1 -- and answer one clean error.
+        // Discard any partial reply (the client would read the first `ok`
+        // field, which may already say 1) and answer one clean error.
         reply.pairs.clearRetainingCapacity();
-        // **A write conflict is an answer, not a failure.** It travels as an
-        // error because it can be raised from any of the seven places a
-        // transaction buffers a write, and rendering it in each of them is how
-        // one of them ends up not rendering it. mongod's sentence here names
-        // WiredTiger internals, so this one says the thing rather than copying
-        // it -- codes and labels are what a driver reads, and both are exact.
+        // A write conflict is an answer, not a failure. It travels as an error
+        // because it can be raised from any of the seven places a transaction
+        // buffers a write, and rendering it in each of them invites one to
+        // miss it. mongod's message here names WiredTiger internals, so this
+        // one describes the conflict instead; codes and labels, which a driver
+        // reads, match exactly.
         //
-        // The transaction is left aborted by the same rule every other error
-        // inside one follows, which is what makes the client's next command
-        // NoSuchTransaction rather than a second conflict.
+        // The transaction is left aborted, as for every other error inside
+        // one, so the client's next command gets NoSuchTransaction instead of
+        // a second conflict.
         if (err == error.Interrupted) {
             reply.put_error(
                 @backingInt(ErrorCode.interrupted),
@@ -2380,10 +2318,10 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
                 "operation was interrupted",
             ) catch {};
         } else if (err == error.LogSyncFailed) {
-            // An fsync of the log failed; the kernel may have dropped its pages, so
-            // nothing more is accepted until a restart rebuilds the state from disk.
-            // Not transient and not labelled: retrying cannot help, and the first
-            // failure was reported to its own client when it happened.
+            // An fsync of the log failed and the kernel may have dropped its
+            // pages, so nothing more is accepted until a restart rebuilds state
+            // from disk. Not transient and not labelled: retrying cannot help,
+            // and the first failure was reported to its own client.
             reply.put_error(
                 @backingInt(ErrorCode.internal_error),
                 "InternalError",
@@ -2392,10 +2330,10 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
             ) catch {};
         } else if (err == error.NoSpaceLeft) {
             // The volume cannot back the pages this write needs. Not transient
-            // and not labelled: a driver retrying into a full disk only fails
-            // again, and the operator has to free space. The server stays up and
-            // reads keep working, which is the point of reporting it here -- the
-            // same shortage used to surface as SIGBUS inside a memcpy.
+            // and not labelled: a driver retrying into a full disk fails again,
+            // and the operator must free space. The server stays up and reads
+            // keep working. The same shortage used to surface as SIGBUS inside
+            // a memcpy.
             reply.put_error(
                 @backingInt(ErrorCode.out_of_disk_space),
                 "OutOfDiskSpace",
@@ -2430,17 +2368,17 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
         } else if (err == error.MaxTimeMSExpired) {
             // Not transient and not labelled: a driver must not retry it on its
             // own, because a retry would spend the same time again. Measured
-            // against mongod 8.3.7 -- code 50, `MaxTimeMSExpired`, and this
-            // sentence exactly, the same three for find, count and aggregate.
+            // against mongod 8.3.7: code 50, `MaxTimeMSExpired`, and this exact
+            // message, the same for find, count and aggregate.
             reply.put_error(
                 @backingInt(ErrorCode.max_time_ms_expired),
                 "MaxTimeMSExpired",
                 "operation exceeded time limit",
             ) catch {};
         } else if (err == error.SnapshotTooOld) {
-            // The transaction cannot be served the world it began in, so it
-            // cannot be served at all. Transient, because retrying it takes a
-            // fresh snapshot and that one is inside the window.
+            // The transaction's starting snapshot is no longer available, so it
+            // cannot be served. Transient, because a retry takes a fresh
+            // snapshot inside the window.
             put_transient_error(
                 reply,
                 .snapshot_too_old,
@@ -2467,9 +2405,9 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
                 }
             }
         } else if (err == error.IncompleteTransactionHistory) {
-            // Not transient and deliberately not labelled: a driver must not
-            // retry this, because retrying is the thing that cannot be done
-            // safely. The write happened; only its reply is gone.
+            // Not transient and not labelled: a driver must not retry this,
+            // because a retry is exactly what cannot be done safely. The write
+            // happened; only its reply is lost.
             reply.put_error(
                 @backingInt(ErrorCode.incomplete_retry_history),
                 "Location5637601",
@@ -2494,19 +2432,17 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
                     " steps for one value; refused rather than left to run",
             ) catch {};
         } else if (is_eval_error(err)) {
-            // **An expression refusal that escaped its stage.** The aggregate
-            // walk reports these itself, but a `$match` carrying `$expr` runs the
-            // evaluator from inside the *read* paths -- `find`, `delete`,
-            // `update`, `count` -- and none of them had a reply to report to, so
-            // every one of them answered code 1, "internal error".
+            // An expression refusal that escaped its stage. The aggregate walk
+            // reports these itself, but a `$match` carrying `$expr` runs the
+            // evaluator from inside the read paths (`find`, `delete`, `update`,
+            // `count`), which had no reply to report to, so all of them answered
+            // code 1, "internal error".
             //
-            // Measured: eight refusals inside `$match: {$expr: ...}`, and all
-            // eight said "internal error" where mongod says 2, 14, 17124, 28714,
-            // 241, 28765, 28651 and 16006. The whole `$expr` surface reported one
-            // useless sentence, and every family added to the evaluator since
-            // widened it. One catch here rather than a report at each of six call
-            // sites, because the set of paths that can reach the evaluator is the
-            // thing that keeps growing.
+            // Measured: eight refusals inside `$match: {$expr: ...}` all said
+            // "internal error" where mongod says 2, 14, 17124, 28714, 241, 28765,
+            // 28651 and 16006. Every family added to the evaluator widened the
+            // gap. One catch here instead of a report at each of six call sites,
+            // because the set of paths that reach the evaluator keeps growing.
             report_eval_error_diag(reply, @errorCast(err), &ctx.expr_diag) catch {};
         } else {
             failed = err;
@@ -2517,27 +2453,27 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
             ) catch {};
         }
     };
-    // After every path through dispatch including the ones that wrote an error:
-    // measured, a replica set puts these on an error reply too, so they belong to
-    // the envelope rather than to any result.
+    // After every path through dispatch, including those that wrote an error.
+    // Measured: a replica set puts these on error replies too, so they belong
+    // to the envelope, not to a result.
     add_write_concern_error(ctx, reply) catch {};
     add_at_cluster_time(ctx, reply) catch {};
     add_cluster_time(ctx, reply) catch {};
     return failed;
 }
 
-/// Claim the session a `txnNumber` names, or write the refusal. Answers whether
-/// dispatch is done.
+/// Claim the session a `txnNumber` names, or write the refusal. Returns
+/// whether dispatch is done.
 ///
-/// Runs before any lock is taken. `reject_txn_fields` has already established
-/// that a `txnNumber` here is well formed, is accompanied by an `lsid`, and is
-/// on a command that may carry one, so the only judgements left are the two the
-/// table makes: the transaction-number floor, and its own bounds.
+/// Runs before any lock is taken. `reject_txn_fields` has already checked that
+/// the `txnNumber` is well formed, comes with an `lsid`, and is on a command
+/// that may carry one. What is left are the table's two checks: the
+/// transaction-number floor and the table's bounds.
 fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
-    // A command carrying `autocommit` is part of a transaction whatever else it
-    // is, and every command may carry one -- `find` and `create` included --
-    // where a retryable write is one of four. So the session is claimed for
-    // either reason, and which of the two it was decides what happens next.
+    // A command carrying `autocommit` is part of a transaction, and any command
+    // may carry one (`find` and `create` included), while only four commands
+    // are retryable writes. The session is claimed for either reason, and which
+    // reason it was decides what happens next.
     const in_txn = msg.body.get("autocommit") != null or cmd.transactional;
     if (!cmd.retryable and !in_txn) return false;
     const txn = switch (msg.body.get("txnNumber") orelse return false) {
@@ -2546,13 +2482,13 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
     };
     const external_id = (try msg.lsid()) orelse return false;
     const id = scoped_session_id(ctx, external_id);
-    // **A server that does not call itself a set refuses the whole transaction
-    // surface**, which is what a standalone mongod does -- measured, code 20 for
-    // a retryable write and for `startTransaction` alike. This sentence has been
-    // in the file since M4 and unused since M4.5 removed the gate with it: the
-    // flag changed `hello` and nothing else, so a client could use set-only
-    // features against a server that had just told it there was no set. P0's
-    // decision is that the advertisement means something in both directions.
+    // A server that does not advertise a set refuses the whole transaction
+    // surface, as a standalone mongod does. Measured: code 20 for a retryable
+    // write and for `startTransaction` alike. This message has been in the file
+    // since M4 and was unused after M4.5 removed the check: the flag changed
+    // only `hello`, so a client could use set-only features on a server that
+    // had just said there was no set. P0 decided the advertisement applies in
+    // both directions.
     if (ctx.repl_set == null) {
         try reply.put_error(@backingInt(ErrorCode.illegal_operation), "IllegalOperation", not_a_replica_set_txn);
         return true;
@@ -2565,16 +2501,15 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         error.TransactionTooOld => {
             var uuid: [36]u8 = undefined;
             write_uuid(&uuid, external_id);
-            // mongod's sentence, with one thing left out on purpose. It names
-            // the session as `<uuid> - <uid> -  - `, where the uid is a base64
-            // SHA-256 of the credentials that own the session; on a server with
-            // no authentication that is the hash of the empty string, and
-            // printing a constant hash of nothing would be reproducing the
-            // shape of the answer rather than its meaning.
+            // mongod's message, with one part left out on purpose. It names the
+            // session as `<uuid> - <uid> -  - `, where the uid is a base64
+            // SHA-256 of the credentials that own the session. Without
+            // authentication that is the hash of the empty string, a constant
+            // that carries no information.
             const newer = ctx.engine.sessions.floor(ctx.io, id) orelse txn;
-            // mongod has two sentences for one code, and which it sends depends
-            // on what the command was: a transaction names the transaction, a
-            // retryable write names the write. Measured on both.
+            // mongod has two messages for one code, chosen by the command: a
+            // transaction names the transaction, a retryable write names the
+            // write. Measured on both.
             const text = if (msg.body.get("autocommit") != null or cmd.transactional)
                 try std.fmt.allocPrint(
                     reply.arena_alloc(),
@@ -2613,9 +2548,9 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
             if (!try record_transaction_permissions(ctx, msg, reply, cmd)) return false;
         }
         // Dispatch's early `return` is not an error return, so its `errdefer
-        // end_retry` does not run -- the same trap the namespace resolution
-        // above this carries a paragraph about. A session left claimed is
-        // worse than a leaked lock: every later command on it waits forever.
+        // end_retry` does not run; the namespace resolution above has the same
+        // trap. A session left claimed is worse than a leaked lock: every later
+        // command on it waits forever.
         end_retry(ctx);
         return true;
     }
@@ -2624,8 +2559,8 @@ fn begin_retry(ctx: *Context, msg: *wire.Message, reply: *wire.Reply, cmd: *cons
         .session = claimed,
         .ids = &.{},
         .arena = reply.arena_alloc(),
-        // Compared against the table entry rather than against the name, so it
-        // cannot drift from the command it is about.
+        // Compared against the table entry instead of the name, so it cannot
+        // drift from the command it is about.
         .singular = cmd == command_for("findAndModify"),
     };
     return false;
@@ -2643,22 +2578,22 @@ fn checkout_session(ctx: *Context, id: session.Id, txn: i64) !*session.Session {
 /// Where a command carrying `autocommit` leaves the session's transaction.
 ///
 /// Every code here was measured on a single-node replica set running mongod
-/// 8.3.7, over raw wire -- the driver owns `lsid` and `txnNumber` and will not
-/// send the ones a state machine needs to be asked about. The transitions the
-/// review had are in `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §2b; three more came
-/// out of measuring it again here, and they are the ones worth naming:
+/// 8.3.7, over raw wire: the driver owns `lsid` and `txnNumber` and will not
+/// send the values needed to probe the state machine. The reviewed transitions
+/// are in `docs/M4_LOCK_MODEL_DESIGN_REVIEW.md` §2b. Measuring again found
+/// three more:
 ///
-/// - **`abort` is not idempotent, and `commit` is.** Committing twice answers
-///   ok both times; aborting twice is NoSuchTransaction, and its sentence says
-///   "has been aborted", which is how a client tells that apart from a
-///   transaction that never existed.
-/// - **A commit after an abort is NoSuchTransaction**, with the same sentence.
-/// - **`commitTransaction` and `abortTransaction` only run against `admin`**,
-///   which this file already enforced for a different reason.
+/// - `abort` is not idempotent, and `commit` is. Committing twice answers ok
+///   both times; aborting twice is NoSuchTransaction, with a message saying
+///   "has been aborted", which tells it apart from a transaction that never
+///   existed.
+/// - A commit after an abort is NoSuchTransaction, with the same message.
+/// - `commitTransaction` and `abortTransaction` only run against `admin`,
+///   which this file already enforced for another reason.
 ///
 /// Returns true when it has written the reply and dispatch should stop.
-/// Whether a reply reports a failure -- as a command error, or as a per-statement
-/// `writeErrors` entry beside `ok: 1`, which is how a write batch reports one.
+/// Whether a reply reports a failure: as a command error, or as a
+/// per-statement `writeErrors` entry beside `ok: 1`, as a write batch does.
 fn reply_failed(reply: *const wire.Reply) bool {
     if (bson.get_pair(reply.pairs.items, "ok")) |ok| {
         if (ok == .double and ok.double == 0) return true;
@@ -2670,18 +2605,17 @@ fn reply_failed(reply: *const wire.Reply) bool {
 }
 
 /// Whether a `collation` was refused. Absent, or `{locale: "simple"}` with
-/// nothing else, is fine; everything else is a construct this server does not
-/// implement and says so.
+/// nothing else, is fine; anything else is a construct this server does not
+/// implement, and the reply says so.
 /// Read `maxTimeMS` and turn it into a deadline, or answer the way mongod
 /// answers a bad one. Returns true when it has answered.
 ///
-/// **This used to be accepted and thrown away** -- the field appeared in `src/`
-/// exactly once, in an unrelated comment -- so a client asking for a one-second
-/// bound got no bound, which is the class of silent wrong answer amendment A6
-/// exists to remove. It sits in `dispatch` for the reason the collation refusal
-/// does: this is the one place that sees every command.
+/// This used to be accepted and discarded (the field appeared in `src/` once,
+/// in an unrelated comment), so a client asking for a one-second bound got no
+/// bound: the silent wrong answer amendment A6 removes. It is in `dispatch`
+/// for the same reason as the collation refusal: dispatch sees every command.
 ///
-/// Every rule below was measured against mongod 8.3.7 rather than recalled:
+/// Every rule below was measured against mongod 8.3.7:
 ///
 /// | sent | mongod |
 /// |---|---|
@@ -2692,15 +2626,15 @@ fn reply_failed(reply: *const wire.Reply) bool {
 /// | `null` | accepted, and means no limit |
 /// | `2147483648` | BadValue (2), "value must be <= 2147483647" |
 ///
-/// One deliberate divergence: mongod's TypeMismatch sentence names the command's
+/// One deliberate divergence: mongod's TypeMismatch message names the command's
 /// IDL request type (`FindCommandRequest.maxTimeMS`), which would need a
-/// per-command name this server does not carry. The code matches; the sentence
+/// per-command name this server does not carry. The code matches; the message
 /// is this server's own.
 fn take_max_time_ms(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool {
     const v = msg.body.get("maxTimeMS") orelse return false;
     const ms: i64 = switch (v) {
-        // Accepted and ignored, which is mongod's answer and is not the A6
-        // failure it resembles: an absent limit is exactly what was asked for.
+        // Accepted and ignored, as in mongod. This is not the A6 failure: an
+        // absent limit is what was asked for.
         .null => return false,
         .int32 => |n| n,
         .int64 => |n| n,
@@ -2714,8 +2648,8 @@ fn take_max_time_ms(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool
                 try reply.put_error(@backingInt(ErrorCode.failed_to_parse), "FailedToParse", text);
                 return true;
             }
-            // Past i64 the conversion itself is undefined, and such a value is
-            // over the int32 ceiling anyway -- so it takes the same refusal.
+            // Past i64 the conversion is undefined, and such a value is over
+            // the int32 ceiling anyway, so it gets the same refusal.
             if (d < @as(f64, @floatFromInt(std.math.minInt(i64))) or
                 d > @as(f64, @floatFromInt(std.math.maxInt(i64))))
             {
@@ -2761,10 +2695,10 @@ fn refuse_collation(msg: *wire.Message, reply: *wire.Reply) !bool {
     if (msg.body.get("collation")) |v| {
         if (try refuse_collation_spec(v, reply)) return true;
     }
-    // **Three commands carry it per statement rather than per command**, and a
-    // check that only read the top level would refuse `find` while `update` went
-    // on quietly ignoring the same option -- a half-refusal, which is worse than
-    // either whole, because a client cannot learn the rule from it.
+    // Three commands carry it per statement instead of per command. A check
+    // that read only the top level would refuse `find` while `update` kept
+    // ignoring the same option. A partial refusal is worse than either full
+    // behaviour, because a client cannot infer the rule from it.
     for ([_][]const u8{ "updates", "deletes", "indexes" }) |field| {
         const stmts = switch (msg.body.get(field) orelse continue) {
             .array => |a| a,
@@ -2813,7 +2747,7 @@ fn refuse_collation_spec(value: bson.Value, reply: *wire.Reply) !bool {
             continue;
         }
         // `strength`, `caseLevel`, `numericOrdering` and the rest all change the
-        // ordering, so none of them can ride along with `simple` unremarked.
+        // ordering, so none of them is accepted alongside `simple`.
         const text = try std.fmt.allocPrint(
             reply.arena_alloc(),
             "collation field '{s}' is not implemented by this server; it is refused rather " ++
@@ -2844,12 +2778,12 @@ fn transaction_step(
     const starting = query.truthy(msg.body.get("startTransaction") orelse .null);
 
     if (cmd.transactional) {
-        // The database check comes first and is not a transaction matter at
-        // all: `commitTransaction` and `abortTransaction` may only be run
-        // against `admin`, Unauthorized (13) otherwise, on a replica set where
-        // no deployment check fires. It lived in the handler until the state
-        // machine started answering before the handler runs -- which turned it
-        // into a commit that answered `ok` on the wrong database.
+        // The database check comes first and is not about transactions:
+        // `commitTransaction` and `abortTransaction` may only run against
+        // `admin`, Unauthorized (13) otherwise, on a replica set where no
+        // deployment check fires. It was in the handler until the state machine
+        // started answering before the handler ran, which made a commit on the
+        // wrong database answer `ok`.
         if (try wrong_transaction_db(msg, reply)) return true;
         const committing = std.mem.eql(u8, cmd.name, "commitTransaction");
         switch (s.txn_state) {
@@ -2862,7 +2796,7 @@ fn transaction_step(
                         return true;
                     }
                     // Cluster mode: one gated outcome carries every write the
-                    // transaction applies and the reply a repeated commit owes.
+                    // transaction applies and the reply a repeated commit returns.
                     var gated = false;
                     if (ctx.node) |node| {
                         node.begin_write() catch |err| switch (err) {
@@ -2878,9 +2812,9 @@ fn transaction_step(
                     if (gated) try ctx.engine.sessions.reserve(ctx.io, s, 0, commit_ok_reply.len);
                     apply_transaction(ctx, s) catch |err| {
                         if (err == error.WriteConflict) {
-                            // The transaction is dead, which is mongod's answer
-                            // too: after a conflict, a later commit on the same
-                            // number is NoSuchTransaction "has been aborted".
+                            // The transaction is dead, as in mongod: after a
+                            // conflict, a later commit on the same number is
+                            // NoSuchTransaction "has been aborted".
                             s.txn_state = .aborted;
                             ctx.engine.sessions.txn_clear(ctx.io, s);
                             try put_transient_error(
@@ -2893,9 +2827,9 @@ fn transaction_step(
                             return true;
                         }
                         // The transaction is over either way: what it buffered
-                        // is either in the engine or gone, and neither leaves
-                        // it open. Reported rather than swallowed -- a client
-                        // told `ok` would believe its writes had landed.
+                        // is either in the engine or gone. Reported, not
+                        // swallowed: a client told `ok` would believe its
+                        // writes had landed.
                         s.txn_state = .aborted;
                         ctx.engine.sessions.txn_clear(ctx.io, s);
                         const text = try std.fmt.allocPrint(
@@ -2918,8 +2852,8 @@ fn transaction_step(
                         gated = false;
                         try cluster_close_checked(ctx);
                     }
-                    // Durable before the client is told: the same rule every
-                    // other acknowledged write here follows.
+                    // Durable before the client is told, like every other
+                    // acknowledged write here.
                     try ctx.engine.commit();
                 }
                 s.txn_state = if (committing) .committed else .aborted;
@@ -2929,8 +2863,8 @@ fn transaction_step(
                 if (ctx.cluster_index) |at| try cluster_wait(ctx, msg, at);
             },
             .committed => if (committing) {
-                // Idempotent on purpose: a retried commit is the shape the
-                // whole retryable-write row is built on.
+                // Idempotent on purpose: retryable writes depend on a retried
+                // commit succeeding.
                 try reply.put_ok();
             } else try txn_committed(reply, claim.number),
             .aborted => try txn_aborted(reply, claim.number),
@@ -2950,8 +2884,8 @@ fn transaction_step(
             return true;
         },
         .open => if (starting) {
-            // mongod's sentence names sharding, which is not the reason here
-            // and is the reason there; the code is what a driver reads.
+            // mongod's message names sharding, which is its reason and not this
+            // server's; the code is what a driver reads.
             try reply.put_error(
                 @backingInt(ErrorCode.conflicting_operation_in_progress),
                 "ConflictingOperationInProgress",
@@ -2965,11 +2899,11 @@ fn transaction_step(
         } else {
             s.txn_state = .open;
             s.txn_started_ms = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
-            // **The snapshot is taken here, when the transaction opens.** Taking
-            // it at the first read would be closer to mongod, which defers it,
-            // but it would also mean two reads in one transaction could straddle
-            // a commit -- and the transaction's *own* first write already fixes
-            // what it must not see. Recorded in PLAN §6 as the narrower choice.
+            // The snapshot is taken here, when the transaction opens. Taking it
+            // at the first read, as mongod does, would let two reads in one
+            // transaction straddle a commit, and the transaction's own first
+            // write already fixes what it must not see. Recorded in PLAN §6 as
+            // the narrower choice.
             s.txn_snapshot = ctx.engine.last_write_seq;
         },
     }
@@ -2977,40 +2911,37 @@ fn transaction_step(
     // What runs inside a transaction, and what does not.
     //
     // `insert` buffers: the documents are held on the session and applied
-    // together at commit, which is the only shape this engine can offer --
-    // there is no undo, so a write that reached the slab could not be taken
-    // back by `abortTransaction` (§3 of the review).
+    // together at commit. This engine has no undo, so a write that reached the
+    // slab could not be taken back by `abortTransaction` (§3 of the review).
     //
-    // Everything else is **refused**, and each refusal says what is missing
-    // rather than pretending. A read inside a transaction owes a stable
-    // snapshot this engine has no version chain to build; an update or a
-    // delete owes the same snapshot to decide *which* documents it touches.
-    // Answering either from committed state would be a transaction that reads
-    // outside itself, which is not a weaker transaction but a different thing
-    // wearing its name.
-    // Adding a name here is a claim that the command's writes go through the
-    // transaction's buffer. `findAndModify` was on this list once *without*
-    // that being true -- it has its own write path, so inside a transaction it
-    // wrote straight to the engine, answered `ok` and survived the abort. It is
-    // back because its three write points now buffer; the list and the code
-    // have to move together.
+    // Everything else is refused, and each refusal says what is missing. A
+    // read inside a transaction needs a stable snapshot, and this engine has no
+    // version chain to build one; an update or a delete needs the same snapshot
+    // to decide which documents it touches. Answering from committed state
+    // would make the transaction read outside itself, which is not a
+    // transaction at all.
+    // Adding a name here means the command's writes go through the
+    // transaction's buffer. `findAndModify` was once on this list without that
+    // being true: it has its own write path, so inside a transaction it wrote
+    // directly to the engine, answered `ok` and survived the abort. It is back
+    // because its three write points now buffer. The list and the code must
+    // change together.
     const runs_in_txn = [_][]const u8{
         "insert",        "find",      "update",        "delete",
         "distinct",      "aggregate", "findAndModify", "create",
         "createIndexes",
-        // A cursor opened inside a transaction is continued inside it --
-        // measured, mongod allows this. It works here for a reason worth
-        // naming: a transaction's `find` answers from a *snapshot* source
-        // holding serialized documents, so the cursor is self-contained and
-        // resuming it needs neither the buffer nor the slab.
+        // A cursor opened inside a transaction is continued inside it
+        // (measured, mongod allows this). It works here because a transaction's
+        // `find` answers from a snapshot source holding serialized documents,
+        // so the cursor is self-contained and resuming it needs neither the
+        // buffer nor the slab.
         "getMore",
     };
-    // **`count` is not on that list, and not because of anything missing
-    // here.** mongod refuses it inside a transaction outright --
-    // OperationNotSupportedInTransaction (263) -- and it is the *legacy* count:
-    // a driver's `countDocuments` sends an aggregate, which is allowed. So the
-    // compatible answer and the easy one point the same way for once, and the
-    // view code written for it came back out.
+    // `count` is not on that list, and not because of a gap here. mongod
+    // refuses it inside a transaction with OperationNotSupportedInTransaction
+    // (263), and it is the legacy count: a driver's `countDocuments` sends an
+    // aggregate, which is allowed. The compatible answer is also the easy one,
+    // and the view code written for it was removed.
     if (std.mem.eql(u8, cmd.name, "count")) {
         try reply.put_error(
             @backingInt(ErrorCode.operation_not_supported_in_transaction),
@@ -3021,19 +2952,18 @@ fn transaction_step(
         return true;
     }
     for (runs_in_txn) |name| if (std.mem.eql(u8, cmd.name, name)) return false;
-    // Everything else is refused with **mongod's own code for this class**,
-    // 263, rather than the IllegalOperation this used to send. Measured: a
+    // Everything else is refused with mongod's code for this class, 263,
+    // instead of the IllegalOperation this used to send. Measured: a
     // transaction refuses `ping`, `hello`, `listCollections`, `killCursors`,
-    // `dropIndexes` and `collStats` with 263 too, so the code is not about DDL
-    // -- it is "this command does not run in a transaction", and a client that
-    // handles the class handles ours.
+    // `dropIndexes` and `collStats` with 263 too, so the code is not about DDL.
+    // It means "this command does not run in a transaction", and a client that
+    // handles the class handles this server's refusals.
     //
-    // One deliberate divergence inside it: mongod **allows `create`**. Here it
-    // would take the catalog lock exclusively and apply at once, which is the
-    // one lock a design built on deferring writes cannot defer (§2b called it a
-    // divergence waiting to happen). Refusing is the honest answer; answering
-    // `ok` for a namespace that exists whether or not the transaction commits
-    // is not.
+    // One deliberate divergence: mongod allows `create`. Here it would take
+    // the catalog lock exclusively and apply at once, the one lock a design
+    // built on deferred writes cannot defer (§2b flagged it as a divergence).
+    // Answering `ok` for a namespace that exists whether or not the transaction
+    // commits would be wrong, so it is refused.
     return try not_in_transaction(reply, cmd.name);
 }
 
@@ -3060,17 +2990,16 @@ fn not_in_transaction(reply: *wire.Reply, name: []const u8) !bool {
 /// Apply everything an open transaction buffered, under the collection locks
 /// `Engine.LockSet` orders, or refuse the whole transaction.
 ///
-/// This is where the all-or-nothing lives: the locks are taken together, every
-/// buffered write is applied, and only then are they released. A failure part
-/// way through is the one case this cannot make atomic yet -- the writes
-/// already applied stay -- so it is reported as it is rather than as a clean
-/// abort, and `tests/spec/transactions/` has the case.
+/// This is the all-or-nothing step: the locks are taken together, every
+/// buffered write is applied, and only then are they released. A failure
+/// partway through is the one case this cannot make atomic yet (the writes
+/// already applied stay), so it is reported as such instead of as a clean
+/// abort. `tests/spec/transactions/` has the case.
 fn apply_transaction(ctx: *Context, s: *session.Session) !void {
-    // A transaction that wrote nothing has nothing to validate *for*: there is
-    // no write whose correctness depended on what it read, so a document that
-    // moved underneath changes no outcome. mongod commits these too -- it does
-    // not validate reads at all -- so the cheap answer and the compatible one
-    // agree here.
+    // A transaction that wrote nothing has nothing to validate: no write
+    // depended on what it read, so a document that changed underneath changes
+    // no outcome. mongod commits these too (it does not validate reads at
+    // all), so the cheap answer and the compatible one agree.
     if (s.txn_write_count == 0) return;
     var set = db.Engine.LockSet.init(ctx.engine, true);
     var it = s.txn_iter();
@@ -3078,19 +3007,18 @@ fn apply_transaction(ctx: *Context, s: *session.Session) !void {
 
     try ctx.engine.lock_catalog(true);
     defer ctx.engine.unlock_catalog(true);
-    // Create anything the transaction writes to before the set is acquired:
-    // `acquire` skips a namespace that does not exist, and a buffered insert
-    // into a new collection has to have one.
+    // Create every namespace the transaction writes to before acquiring the
+    // set: `acquire` skips a namespace that does not exist, and a buffered
+    // insert into a new collection needs one.
     var mk = s.txn_iter();
     while (mk.next()) |e| _ = try ctx.engine.get_or_create_collection(e.db, e.coll);
 
     try set.acquire();
     defer set.release();
-    // Validate before applying anything, and under the locks: between the
-    // check and the write nothing else may commit, which is what makes the
-    // answer still true when the write lands. This is §5's optimistic half --
-    // the transaction took no lock while it ran, so the proof that its
-    // reasoning survived is here.
+    // Validate before applying anything, under the locks: nothing else may
+    // commit between the check and the write, so the answer still holds when
+    // the write lands. This is the optimistic half from §5: the transaction
+    // took no lock while it ran, so its reads are validated here.
     var reads = s.read_iter();
     while (reads.next()) |e| {
         const now = ctx.engine.get_doc(e.db, e.coll, e.id);
@@ -3111,9 +3039,9 @@ fn apply_transaction(ctx: *Context, s: *session.Session) !void {
                 _ = try ctx.engine.replace(e.db, e.coll, &doc, ctx.oid_gen);
             },
             .remove => _ = try ctx.engine.remove_by_id_key(e.db, e.coll, e.id),
-            // Already created by the loop above, which makes every namespace
-            // the transaction touched exist before the locks are taken. This
-            // arm is what makes a `create` with no writes still create.
+            // Already created by the loop above, which creates every namespace
+            // the transaction touched before the locks are taken. This arm lets
+            // a `create` with no writes still create.
             .create => {},
             .create_index => {
                 var spec = try bson.Document.parse(ctx.gpa, e.doc);
@@ -3140,13 +3068,13 @@ fn txn_committed(reply: *wire.Reply, number: i64) !void {
 /// A transaction error the driver is expected to retry the whole transaction
 /// for. Measured: mongod attaches `errorLabels: ["TransientTransactionError"]`
 /// to both WriteConflict and NoSuchTransaction, and that label is the whole
-/// retry protocol -- without it a driver hands the error to the application
+/// retry protocol. Without it a driver hands the error to the application
 /// instead of running the transaction again.
 ///
-/// It matters more here than there, because this server's conflict detection is
-/// *stricter* than mongod's: it validates what a transaction read, where
-/// mongod holds a snapshot and only conflicts write-against-write. A refusal
-/// mongod would not have made is safe exactly as long as the driver retries it.
+/// It matters more here than in mongod, because this server's conflict
+/// detection is stricter: it validates what a transaction read, while mongod
+/// holds a snapshot and only conflicts write against write. A refusal mongod
+/// would not make is safe only if the driver retries it.
 fn put_transient_error(
     reply: *wire.Reply,
     code: ErrorCode,
@@ -3214,8 +3142,8 @@ fn write_uuid(out: *[36]u8, id: session.Id) void {
 
 /// What mongod answers on a set that has never held an election past its
 /// first: `ObjectId("7fffffff0000000000000001")`, measured. A driver pairs it
-/// with `setVersion` to spot a primary that has been deposed and is still
-/// answering, so a server that cannot be deposed answers the same one forever.
+/// with `setVersion` to detect a deposed primary that still answers, so a
+/// server that cannot be deposed answers the same value forever.
 const election_id: [12]u8 = .{ 0x7f, 0xff, 0xff, 0xff } ++ @as([7]u8, @splat(0)) ++ .{0x01};
 
 fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
@@ -3228,11 +3156,10 @@ fn add_server_info(ctx: *Context, reply: *wire.Reply) !void {
 fn add_single_node_info(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("isWritablePrimary", .{ .bool = true });
     // The replica-set advertisement. Everything in this block is measured
-    // against a single-node `rs0` on mongod 8.3.7, and what is *absent* from it
-    // is the part worth reading: no `topologyVersion` (see the note at the
-    // bottom of this function, which predates this and still decides it), no
+    // against a single-node `rs0` on mongod 8.3.7. What is absent matters:
+    // no `topologyVersion` (see the note at the end of `add_limits`), no
     // `$clusterTime`/`operationTime` (the cluster clock is its own row, and
-    // without them causal consistency stays off rather than being faked), and
+    // without them causal consistency stays off instead of being faked), and
     // no `lastWrite` (drivers use it for `maxStalenessSeconds`, which needs a
     // secondary to be stale against).
     if (ctx.repl_set) |name| {
@@ -3254,18 +3181,17 @@ fn add_limits(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("maxWriteBatchSize", .{ .int32 = 100000 });
     const now = std.Io.Timestamp.now(ctx.io, .real);
     try reply.put("localTime", .{ .datetime = now.toMilliseconds() });
-    // The number the session table actually reaps at, not a second copy of it:
-    // this is a promise about how long a retryable write stays deduplicated,
-    // and a promise that outlived the behaviour would be worse than none.
+    // The value the session table reaps at, not a separate copy: this promises
+    // how long a retryable write stays deduplicated, and the promise must
+    // track the behaviour.
     try reply.put("logicalSessionTimeoutMinutes", .{ .int32 = session.timeout_minutes });
     try reply.put("connectionId", .{ .int32 = @intCast(ctx.connection_id) });
     try reply.put("minWireVersion", .{ .int32 = 0 });
-    // 9, because this server calls itself 4.4.0 in `buildInfo` and 4.4 is
-    // wire 9. Reporting 8 was reporting 4.2, and a driver believes the wire
-    // version over the string: it refused client-side to send `hint` on an
-    // unacknowledged delete or findAndModify (ten spec cases), and withheld
-    // `comment` from getMore, listCollections and listDatabases. Both are
-    // things this engine handles.
+    // 9, because this server reports 4.4.0 in `buildInfo` and 4.4 is wire 9.
+    // Reporting 8 meant 4.2, and a driver trusts the wire version over the
+    // string: it refused client-side to send `hint` on an unacknowledged
+    // delete or findAndModify (ten spec cases), and withheld `comment` from
+    // getMore, listCollections and listDatabases. This engine handles both.
     try reply.put("maxWireVersion", .{ .int32 = 9 });
     try reply.put("readOnly", .{ .bool = false });
 
@@ -3276,15 +3202,14 @@ fn add_limits(ctx: *Context, reply: *wire.Reply) !void {
     // stream of unsolicited replies each carrying moreToCome. We answer
     // once with moreToCome clear and go back to reading, so the driver
     // fails the heartbeat ("Server ended moreToCome unexpectedly"), drops
-    // the connection and resets its pool — a connect/disconnect loop once
-    // per heartbeat, which is what MongoDB Compass showed. Omitting the
-    // field keeps monitoring on the polling path, which we do implement.
+    // the connection and resets its pool: a connect/disconnect loop once
+    // per heartbeat, as MongoDB Compass showed. Omitting the field keeps
+    // monitoring on the polling path, which we implement.
     //
-    // This is the whole of the mechanism, and it does not depend on the wire
-    // version: `useStreamingProtocol` (driver lib/sdam/monitor.js:154) polls
-    // whenever `topologyVersion` is absent, whatever else the handshake said.
-    // Checked when maxWireVersion went to 9 above, since the old comment here
-    // leaned on 8 as a second line of defence that never existed.
+    // This does not depend on the wire version: `useStreamingProtocol`
+    // (driver lib/sdam/monitor.js:154) polls whenever `topologyVersion` is
+    // absent. Checked when maxWireVersion went to 9 above; the old comment
+    // here wrongly relied on 8 as a second safeguard.
 }
 
 /// Remember the handshake's `client.application.name`.
@@ -3313,14 +3238,14 @@ fn cmd_hello(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// The handshake's compression half. A client offers a list; the reply names the
-/// intersection with what this server can actually *produce*, and the connection
+/// The handshake's compression half. A client offers a list; the reply names
+/// the intersection with what this server can produce, and the connection
 /// remembers it.
 ///
-/// Answering with something this server cannot compress a reply in would be the
-/// worst kind of agreement: the client would send OP_COMPRESSED and get an error
-/// per command. So the intersection is computed against `Compressor.from_name`,
-/// which is the same function the framing uses -- one list, not two that drift.
+/// Agreeing to a compressor this server cannot produce would make the client
+/// send OP_COMPRESSED and get an error per command. So the intersection is
+/// computed with `Compressor.from_name`, the same function the framing uses:
+/// one list, not two that drift.
 fn negotiate_compression(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const offered = switch (msg.body.get("compression") orelse return) {
         .array => |a| a,
@@ -3331,15 +3256,15 @@ fn negotiate_compression(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) 
         const name = str_arg(v) orelse continue;
         const codec = wire.Compressor.from_name(name) orelse continue;
         // `noop` is a real MongoDB compressor and a useless one: agreeing to it
-        // would wrap every message for nothing. It is recognised so a client that
-        // offers only it gets an honest empty list rather than a mismatch.
+        // would wrap every message for nothing. It is recognised so a client
+        // that offers only `noop` gets an empty list instead of a mismatch.
         if (codec == .noop) continue;
         if (ctx.compressor == null) ctx.compressor = codec;
         try agreed.append(reply.arena_alloc(), .{ .string = try reply.arena_alloc().dupe(u8, name) });
     }
-    // Always present when the client asked, even empty: an absent field and an
-    // empty list mean the same thing to a driver, and the empty one says the
-    // negotiation happened.
+    // Always present when the client asked, even empty: to a driver an absent
+    // field and an empty list mean the same thing, and the empty list shows
+    // the negotiation happened.
     try reply.put("compression", .{ .array = agreed.items });
 }
 
@@ -3355,25 +3280,24 @@ fn cmd_is_master(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
 /// `replSetGetStatus` and `replSetGetConfig`.
 ///
-/// **These answer truthfully for a set of one**, which is P0's decision made
-/// concrete: everything the advertisement implies and this server *can* deliver
-/// is delivered rather than qualified in a README a driver never reads. A
-/// single-node set has one member, that member is the primary, and its state is
-/// 1 -- there is nothing approximate about any of it, and mongod on the same
+/// These answer truthfully for a set of one, following P0's decision: what the
+/// advertisement implies and this server can deliver is delivered, not
+/// qualified in a README a driver never reads. A single-node set has one
+/// member, that member is the primary, and its state is 1. mongod on the same
 /// configuration answers the same three facts.
 ///
-/// What is deliberately *not* here is anything that would need an oplog:
-/// `optimes`, `lastHeartbeat`, `syncSourceHost`, `electionCandidateMetrics`. A
-/// monitoring tool reading a zero from a fabricated `optime` would report no
-/// replication lag, which is the silent wrong answer A6 forbids -- so the fields
-/// are absent and a client that needs them sees they are missing.
+/// Anything that would need an oplog is left out: `optimes`, `lastHeartbeat`,
+/// `syncSourceHost`, `electionCandidateMetrics`. A monitoring tool reading a
+/// zero from a fabricated `optime` would report no replication lag, the silent
+/// wrong answer A6 forbids. So the fields are absent, and a client that needs
+/// them sees they are missing.
 fn cmd_repl_set_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     const name = ctx.repl_set orelse return not_running_with_repl_set(reply);
     const arena = reply.arena_alloc();
     try reply.put("set", .{ .string = name });
     const now = std.Io.Timestamp.now(ctx.io, .real);
     try reply.put("date", .{ .datetime = now.toMilliseconds() });
-    // 1 is PRIMARY. The one member of a one-member set is always it.
+    // 1 is PRIMARY. The one member of a one-member set is always primary.
     try reply.put("myState", .{ .int32 = 1 });
     try reply.put("term", .{ .int64 = 1 });
     const member = try arena.alloc(bson.Pair, 6);
@@ -3395,9 +3319,9 @@ fn cmd_repl_set_config(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !voi
     try reply.put_ok();
 }
 
-/// The configuration document, which is also what `local.system.replset` holds.
-/// One place, because a client may read it either way and the two disagreeing
-/// would be worse than either being wrong.
+/// The configuration document, which is also what `local.system.replset`
+/// holds. Built in one place, because a client may read it either way and the
+/// two must agree.
 fn repl_set_config(arena: std.mem.Allocator, name: []const u8, me: []const u8) ![]const bson.Pair {
     const member = try arena.alloc(bson.Pair, 2);
     member[0] = .{ .key = "_id", .value = .{ .int32 = 0 } };
@@ -3411,7 +3335,7 @@ fn repl_set_config(arena: std.mem.Allocator, name: []const u8, me: []const u8) !
     return config;
 }
 
-/// Measured from a standalone mongod: code 76, and the sentence names the flag.
+/// Measured from a standalone mongod: code 76, and the message names the flag.
 fn not_running_with_repl_set(reply: *wire.Reply) !void {
     try reply.put_error(76, "NotYetInitialized", "not running with --replSet");
 }
@@ -3424,25 +3348,24 @@ fn cmd_ping(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
 const not_a_replica_set_txn = "Transaction numbers are only allowed on a replica set member or mongos";
 
 /// `commitTransaction` and `abortTransaction`, which a standalone has but
-/// cannot run. Both answered CommandNotFound here until now, which is a
-/// different claim: that this server has never heard of transactions, rather
-/// than that this deployment cannot hold one. A driver's retry logic reads the
-/// two differently, and mongod says the second.
+/// cannot run. Both answered CommandNotFound here before, which claims this
+/// server has never heard of transactions, not that this deployment cannot
+/// hold one. A driver's retry logic treats the two differently, and mongod
+/// says the second.
 ///
-/// The answer is *uniform*, which is the part worth measuring rather than
-/// assuming. Against mongod 8.3.7 it is IllegalOperation for every combination
-/// of database (`admin` or not), `txnNumber` (absent, long, int, double, even
-/// a string, where `insert` would answer TypeMismatch), `autocommit`,
-/// `startTransaction` and `writeConcern`. Everything past the session id is
-/// short-circuited, so `reject_txn_fields` steps aside for these two and lets
-/// this handler answer -- see the note there.
+/// The answer is uniform, which was measured. Against mongod 8.3.7 it is
+/// IllegalOperation for every combination of database (`admin` or not),
+/// `txnNumber` (absent, long, int, double, even a string, where `insert` would
+/// answer TypeMismatch), `autocommit`, `startTransaction` and `writeConcern`.
+/// Everything past the session id is short-circuited, so `reject_txn_fields`
+/// steps aside for these two and lets this handler answer (see the note
+/// there).
 /// `commitTransaction` and `abortTransaction`.
 ///
 /// The state transition happens in `transaction_step`, before any lock and
-/// while the session is claimed; by the time this runs the reply is written
-/// and this is only reached when the command carried no transaction at all --
-/// which is the database check below, and then the same NoSuchTransaction a
-/// commit for an unknown number gets.
+/// while the session is claimed, and that writes the reply. This is reached
+/// only when the command carried no transaction: the database check below,
+/// then the same NoSuchTransaction a commit for an unknown number gets.
 /// `commitTransaction` and `abortTransaction` are admin-database commands.
 /// Measured on a replica set: Unauthorized (13) anywhere else, whatever
 /// transaction state the session is in.
@@ -3459,19 +3382,17 @@ fn wrong_transaction_db(msg: *wire.Message, reply: *wire.Reply) !bool {
 }
 
 fn cmd_transaction_control(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    // The database check comes first, and it is not a deployment matter at all.
-    // A standalone answered these with the not-a-replica-set refusal whatever
-    // database they arrived on, which hid the fact that mongod refuses them for
-    // the *database* as well -- Unauthorized (13), on a replica set, where the
-    // deployment check no longer fires. Found by re-recording the concerns
-    // corpus against a replica set, which is exactly what re-recording is for.
+    // The database check comes first, and it is not about the deployment. A
+    // standalone answered these with the not-a-replica-set refusal on any
+    // database, which hid that mongod also refuses them for the database:
+    // Unauthorized (13), on a replica set, where the deployment check no longer
+    // fires. Found by re-recording the concerns corpus against a replica set.
     if (try wrong_transaction_db(msg, reply)) return;
-    // `transaction_step` never ran, which means no `txnNumber` reached it --
-    // and that is its own answer. Measured: a commit carrying a number that
-    // names no transaction is NoSuchTransaction (251), and a commit carrying
-    // no number at all is CommandFailed (125). The two are worth keeping
-    // apart: the first says the transaction is gone, the second says the
-    // client never named one.
+    // `transaction_step` never ran, so no `txnNumber` reached it. Measured: a
+    // commit carrying a number that names no transaction is NoSuchTransaction
+    // (251), and a commit carrying no number is CommandFailed (125). The first
+    // says the transaction is gone, the second says the client never named
+    // one.
     _ = ctx;
     return reply.put_error(
         @backingInt(ErrorCode.command_failed),
@@ -3486,11 +3407,10 @@ fn cmd_transaction_control(ctx: *Context, msg: *wire.Message, reply: *wire.Reply
 
 /// This server's own version, beside the MongoDB one it reports.
 ///
-/// `version` has to stay MongoDB's: drivers gate features on it, and 4.4.0 is
+/// `version` must stay MongoDB's: drivers gate features on it, and 4.4.0 is
 /// the wire behaviour this server implements. That leaves nothing in a
-/// `buildInfo` reply saying *which build of this database* answered, which a
-/// bug report needs and a release needs more. Kept in step with
-/// `build.zig.zon` by hand -- there is one caller and one place to change.
+/// `buildInfo` reply saying which build of this database answered, which bug
+/// reports and releases need. Kept in step with `build.zig.zon` by hand.
 pub const multifora_version = "0.1.0-beta.1";
 
 fn cmd_build_info(_: *Context, _: *wire.Message, reply: *wire.Reply) !void {
@@ -3558,21 +3478,19 @@ fn cmd_host_info(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// `getCmdLineOpts`: how this server was actually started.
+/// `getCmdLineOpts`: how this server was started.
 ///
-/// **This answered a hardcoded `dbpath` and `port` whatever was passed** --
-/// amendment A6's failure told to whoever is trying to find out how a running
-/// server was configured, which is the question a fresh install prompts first.
+/// This used to answer a hardcoded `dbpath` and `port` whatever was passed:
+/// amendment A6's failure, in the command people use to find out how a running
+/// server was configured.
 ///
 /// The nested `parsed` shape is mongod's, measured: `net.bindIp`, `net.port`,
-/// `storage.dbPath`, and `security.authorization` when `--auth` was given. The
-/// keys this server has no mongod equivalent for -- `--repl-set` maps onto
-/// `replication.replSetName`, which does exist -- are reported under the names
-/// mongod uses so a tool reading either finds the same thing.
+/// `storage.dbPath`, and `security.authorization` when `--auth` was given.
+/// Options are reported under mongod's names (`--repl-set` maps onto
+/// `replication.replSetName`), so a tool finds the same thing on either server.
 ///
-/// With no command line at all (the C API, wasm) the answer is an empty `argv`
-/// and an empty `parsed`. That is the honest answer to "how were you started"
-/// from something that was not started: absent, rather than invented.
+/// With no command line (the C API, wasm) the answer is an empty `argv` and an
+/// empty `parsed`: absent, not invented.
 fn cmd_get_cmd_line_opts(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     const arena = reply.arena_alloc();
     const cl = ctx.cmd_line orelse {
@@ -3636,18 +3554,17 @@ fn snapshot_options_doc(arena: std.mem.Allocator, node: *const repl_node.Node) !
 
 /// `currentOp`: what is running right now.
 ///
-/// **A deliberately short row.** mongod's is about thirty-five fields, and most
-/// describe machinery this engine does not have -- `numYields` on an engine
-/// that does not yield, `lockStats`/`waitingForLock`/`queues` for a lock model
-/// that is not mongod's, `planSummary` for a planner that reports differently.
-/// Sending those as zeros would be amendment A6's failure exactly: a monitoring
-/// tool reading `numYields: 0` concludes the operation is not yielding, which
-/// is true here and means something else entirely. So the fields sent are the
-/// ones that are true, and the rest are absent rather than fabricated.
+/// A deliberately short row. mongod's has about thirty-five fields, and most
+/// describe machinery this engine does not have: `numYields` on an engine that
+/// does not yield, `lockStats`/`waitingForLock`/`queues` for a different lock
+/// model, `planSummary` for a planner that reports differently. Sending those
+/// as zeros would be amendment A6's failure: a tool reading `numYields: 0`
+/// concludes the operation is not yielding, which is true here but means
+/// something else. So only fields that are true are sent.
 ///
-/// `command` carries the command's name and its namespace, not the whole
-/// request: retaining every request would mean copying it into the registry,
-/// and the name plus the namespace is what somebody killing something needs.
+/// `command` carries the command's name and namespace, not the whole request:
+/// keeping every request would mean copying it into the registry, and the name
+/// plus the namespace is what someone killing an operation needs.
 fn cmd_current_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (try refuse_outside_admin(msg, reply, "currentOp")) return;
     const arena = reply.arena_alloc();
@@ -3688,13 +3605,12 @@ fn cmd_current_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
 /// `killOp`: ask an operation to stop.
 ///
-/// **Answers ok whether or not the id matched anything**, which is mongod's
-/// behaviour measured rather than assumed: `{killOp: 1, op: 999999999}` against
-/// a fresh server answers `{info: "attempting to kill op", ok: 1}`. The word
-/// *attempting* is the whole of it -- a kill is a request, the operation
-/// notices at its next check, and by the time this replies it may already have
-/// finished on its own. Reporting "not found" would invite a caller to retry
-/// something that had already worked.
+/// Answers ok whether or not the id matched anything, as mongod does
+/// (measured): `{killOp: 1, op: 999999999}` against a fresh server answers
+/// `{info: "attempting to kill op", ok: 1}`. A kill is a request: the
+/// operation notices at its next check, and it may already have finished by
+/// the time this replies. Reporting "not found" would invite a caller to retry
+/// something that already worked.
 fn cmd_kill_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (try refuse_outside_admin(msg, reply, "killOp")) return;
     const v = msg.body.get("op") orelse {
@@ -3707,7 +3623,7 @@ fn cmd_kill_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const id: i32 = switch (v) {
         .int32 => |n| n,
         // Anything outside int32 cannot name a live operation, and saturating
-        // is what makes that a miss rather than a wrapped hit on a real one.
+        // makes it a miss instead of a wrapped hit on a real one.
         .int64 => |n| std.math.lossyCast(i32, n),
         .double => |d| std.math.lossyCast(i32, d),
         else => {
@@ -3725,7 +3641,7 @@ fn cmd_kill_op(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 }
 
 /// Both of the above are admin-only, and mongod says so with Unauthorized (13)
-/// even when authentication is off entirely -- measured. The sentence is its.
+/// even when authentication is off (measured). The message is mongod's.
 fn refuse_outside_admin(msg: *wire.Message, reply: *wire.Reply, name: []const u8) !bool {
     const db_name = msg.db_name() orelse "";
     if (std.mem.eql(u8, db_name, "admin")) return false;
@@ -3747,20 +3663,18 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     try reply.put("process", .{ .string = "mongod" });
     try reply.put("uptime", .{ .double = @floatFromInt(uptime) });
     try reply.put("localTime", .{ .datetime = now.toMilliseconds() });
-    // **`current` used to be `ctx.connection_id`**, which is the monotonic
-    // count of connections ever accepted -- a number that only ever rises. A
-    // tool watching it for a connection leak found one on every healthy server,
-    // and a tool watching for saturation never saw the server recover. The
-    // three fields mongod reports are three different questions, so they are
-    // three different counters here rather than one answering all of them.
+    // `current` used to be `ctx.connection_id`, the monotonic count of
+    // connections ever accepted, which only rises. A tool watching it for a
+    // connection leak found one on every healthy server, and a tool watching
+    // for saturation never saw the server recover. mongod's three fields
+    // answer three different questions, so they are three counters here.
     const live: i32 = if (ctx.connections) |c| @intCast(c.load(.monotonic)) else 1;
     const connections = try reply.arena_alloc().alloc(bson.Pair, 3);
     connections[0] = .{ .key = "current", .value = .{ .int32 = live } };
     // Saturating, because the accept loop claims a slot before it judges it:
-    // a connection that is about to be refused is counted for the moment
-    // between the `fetchAdd` and the `fetchSub`, so `live` can read one over
-    // the ceiling. mongod never reports a negative `available`, and neither
-    // should a gauge whose whole job this release is to make trustworthy.
+    // a connection about to be refused is counted between the `fetchAdd` and
+    // the `fetchSub`, so `live` can read one over the ceiling. mongod never
+    // reports a negative `available`, and neither does this gauge.
     connections[1] = .{
         .key = "available",
         .value = .{ .int32 = if (ctx.max_connections > 0)
@@ -3771,12 +3685,12 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     connections[2] = .{ .key = "totalCreated", .value = .{ .int32 = @intCast(ctx.connection_id) } };
     try reply.put("connections", .{ .doc = connections });
 
-    // Not a MongoDB section, and named so nobody mistakes it for one. It is
-    // what the churn gate reads: a steady-state size ratio can look healthy
-    // while reclamation does nothing at all -- the file grows, a rebuild
-    // periodically halves it, and the average comes out respectable.
-    // `reclaimedBytes` rising while `allocTail` stays put is the shape that
-    // says the free list is carrying the workload, and no ratio shows that.
+    // Not a MongoDB section, and named so nobody mistakes it for one. The
+    // churn gate reads it: a steady-state size ratio can look healthy while
+    // reclamation does nothing (the file grows, a rebuild periodically halves
+    // it, and the average looks fine). `reclaimedBytes` rising while
+    // `allocTail` stays put shows the free list carrying the workload, and no
+    // ratio shows that.
     const s = ctx.engine.slab_stats();
     const mf = try reply.arena_alloc().alloc(bson.Pair, 11);
     mf[0] = .{ .key = "liveBytes", .value = .{ .int64 = @intCast(s.live_bytes) } };
@@ -3787,21 +3701,20 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     mf[5] = .{ .key = "freeReadyBytes", .value = .{ .int64 = @intCast(s.free_ready_bytes) } };
     mf[6] = .{ .key = "allocTailBytes", .value = .{ .int64 = @intCast(s.alloc_tail_bytes) } };
     mf[7] = .{ .key = "compactions", .value = .{ .int64 = @intCast(s.compactions) } };
-    // **Who is holding reclamation still.** A snapshot pins the slab windows a
-    // version it may read lives in, so a transaction nobody commits makes every
-    // other write cost file: measured at 2000 documents rewritten eight times,
-    // +66.9 MB with one open against +9.6 MB with none. That is the failure a
-    // benchmark never sees and an operator always does, so it is a number here
-    // rather than a paragraph in a document nobody reads at 3am.
+    // What is holding up reclamation. A snapshot pins the slab windows that
+    // hold versions it may read, so an uncommitted transaction makes every
+    // other write cost file space: measured at 2000 documents rewritten eight
+    // times, +66.9 MB with one open against +9.6 MB with none. Benchmarks miss
+    // this and operators hit it, so it is reported as a number.
     const oldest = ctx.engine.sessions.oldest_snapshot(ctx.io);
     mf[8] = .{ .key = "reclamationHeld", .value = .{ .bool = oldest != null } };
     mf[9] = .{
         .key = "oldestSnapshotWritesBehind",
         .value = .{ .int64 = if (oldest) |at| @intCast(ctx.engine.last_write_seq -| at) else 0 },
     };
-    // **A full operation registry is a gauge, not a failure**, so it has to be
-    // visible somewhere or the one consequence -- a `currentOp` that cannot see
-    // everything and a `killOp` that cannot reach it -- is silent.
+    // A full operation registry is a gauge, not a failure, so it must be
+    // visible somewhere. Otherwise its consequence (a `currentOp` that cannot
+    // see everything and a `killOp` that cannot reach it) is silent.
     mf[10] = .{ .key = "untrackedOps", .value = .{ .int64 = @intCast(ctx.engine.ops.untracked) } };
     try reply.put("multifora", .{ .doc = mf });
     try reply.put_ok();
@@ -3810,20 +3723,20 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
 // ---------------------------------------------------------------------------
 // Sessions
 //
-// This server keeps no session registry, and that is a decision rather than an
-// omission: a session here would own nothing. There are no transactions to
-// scope, no cursors that outlive their connection differently because of one,
-// and no retryable writes -- a driver disables those for a standalone. A
-// registry would be a mutex on the dispatch path guarding state nothing reads.
-// M4 gets to design it, when the transaction state machine says what it needs.
+// This server keeps no session registry, by decision: a session here would
+// own nothing. There are no transactions to scope, no cursors that outlive
+// their connection differently because of one, and no retryable writes (a
+// driver disables those for a standalone). A registry would be a mutex on the
+// dispatch path guarding state nothing reads. M4 designs it, once the
+// transaction state machine says what it needs.
 //
-// What is *not* optional is telling the truth about the fields a driver sends
-// anyway. `lsid` rides on every acknowledged command already, because
-// `add_server_info` advertises `logicalSessionTimeoutMinutes`. Accepting it and
-// doing nothing is honest -- there is nothing to do. Accepting `txnNumber` and
-// doing nothing is not: it would run a transactional write non-transactionally
-// and answer ok, and the client would only find out at `commitTransaction`,
-// long after the data was on disk.
+// The fields a driver sends anyway must still be handled correctly. `lsid`
+// arrives on every acknowledged command, because `add_server_info` advertises
+// `logicalSessionTimeoutMinutes`. Accepting it and doing nothing is correct,
+// since there is nothing to do. Accepting `txnNumber` and doing nothing is
+// not: it would run a transactional write non-transactionally and answer ok,
+// and the client would only find out at `commitTransaction`, long after the
+// data was on disk.
 // ---------------------------------------------------------------------------
 
 /// mongod's name for a binary subtype, for the one message that quotes it.
@@ -3840,9 +3753,9 @@ fn subtype_name(subtype: u8) []const u8 {
     };
 }
 
-/// The first `lsid` field this server does not know, for the message that has
-/// to name it. Walked again on the error path only, so that `Message.lsid`
-/// stays a yes-or-no answer.
+/// The first `lsid` field this server does not know, for the message that
+/// names it. Walked again on the error path only, so `Message.lsid` stays a
+/// yes-or-no answer.
 fn unknown_lsid_field(msg: *wire.Message) []const u8 {
     const doc = switch (msg.body.get("lsid") orelse return "?") {
         .doc => |d| d,
@@ -3856,7 +3769,7 @@ fn unknown_lsid_field(msg: *wire.Message) []const u8 {
     return "?";
 }
 
-/// Writes the reply for a malformed `lsid` and answers whether it did.
+/// Writes the reply for a malformed `lsid` and returns whether it did.
 fn reject_bad_lsid(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !bool {
     _ = msg.lsid() catch |err| {
         const arena = reply.arena_alloc();
@@ -3924,29 +3837,28 @@ fn reject_bad_lsid(msg: *wire.Message, reply: *wire.Reply, cmd: []const u8) !boo
 }
 
 /// Writes the reply for a transaction field this server cannot honour, and
-/// answers whether it did.
+/// returns whether it did.
 ///
-/// Refusing rather than ignoring is the whole point. A driver that is told
-/// `ok` for a write carrying a `txnNumber` has been told the write is part of
-/// a transaction; it is not, it is already durable, and the first the client
-/// hears of it is a failing `commitTransaction`. The order of the checks and
-/// every message below are mongod 8.3.7's, measured.
+/// Refusing instead of ignoring is what matters. A driver told `ok` for a
+/// write carrying a `txnNumber` believes the write is part of a transaction;
+/// it is not, it is already durable, and the client first hears of it from a
+/// failing `commitTransaction`. The order of the checks and every message
+/// below are mongod 8.3.7's, measured.
 fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
-    // The two transaction commands answer IllegalOperation whatever they carry,
-    // and their handler is where that lives. Measured: a `txnNumber: "7"` on
-    // `commitTransaction` is IllegalOperation, where the same field on `insert`
-    // is TypeMismatch -- so these checks are not merely redundant here, they
-    // would give the wrong answer. The `lsid` checks above still apply, also
-    // measured: a malformed session id on `commitTransaction` is answered as a
-    // malformed session id, not as a missing replica set.
+    // The two transaction commands answer IllegalOperation whatever they
+    // carry, and their handler produces that answer. Measured: a
+    // `txnNumber: "7"` on `commitTransaction` is IllegalOperation, while the
+    // same field on `insert` is TypeMismatch, so these checks would give the
+    // wrong answer here. The `lsid` checks above still apply, also measured: a
+    // malformed session id on `commitTransaction` is answered as a malformed
+    // session id, not as a missing replica set.
     // This used to return early for `commitTransaction`/`abortTransaction`,
-    // on the grounds that their answer was uniform whatever they carried.
-    // That was measured against a *standalone*, where the not-a-replica-set
-    // refusal fired before any shape check could matter. Re-measured against a
-    // replica set now that this server has transactions, the shape checks
-    // below are exactly what these two answer with: a `txnNumber` of the wrong
-    // type is TypeMismatch (14) here as on `insert`, and `autocommit` without
-    // a number is InvalidOptions (72).
+    // because their answer looked uniform whatever they carried. That was
+    // measured against a standalone, where the not-a-replica-set refusal fired
+    // before any shape check. Re-measured against a replica set now that this
+    // server has transactions, these two answer with the shape checks below:
+    // a `txnNumber` of the wrong type is TypeMismatch (14), as on `insert`,
+    // and `autocommit` without a number is InvalidOptions (72).
     const txn_number = msg.body.get("txnNumber");
     if (msg.body.get("startTransaction") != null and msg.body.get("autocommit") == null) {
         try invalid_arg(reply, "'startTransaction' field requires 'autocommit' field to also be specified");
@@ -3957,13 +3869,12 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command
         return true;
     }
     const n = txn_number orelse return false;
-    // A long, and only a long. This accepted `.int32` as well until the
-    // concerns corpus sent one by accident -- plain JSON has no syntax for a
-    // long, so `txnNumber: 5` reached the driver as an int32 and mongod
-    // answered TypeMismatch where this answered IllegalOperation. Measured
-    // since: int32, double and non-integral double are all TypeMismatch, and
-    // only an int64 gets as far as the standalone refusal. M1 checked this
-    // with a long and never with anything else.
+    // A long, and only a long. This also accepted `.int32` until the concerns
+    // corpus sent one by accident: plain JSON has no syntax for a long, so
+    // `txnNumber: 5` reached the driver as an int32, and mongod answered
+    // TypeMismatch where this answered IllegalOperation. Measured since: int32,
+    // double and non-integral double are all TypeMismatch, and only an int64
+    // reaches the standalone refusal. M1 only tested a long.
     if (n != .int64) {
         const text = try std.fmt.allocPrint(
             reply.arena_alloc(),
@@ -3977,18 +3888,18 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command
         try invalid_arg(reply, "Transaction number requires a session ID to also be specified");
         return true;
     }
-    // `autocommit` beside a transaction number is a multi-document transaction,
-    // and this server now has a state machine for one: `begin_retry` claims the
-    // session and `transaction_step` decides what the command means. The
-    // refusal that used to live here -- the standalone's "transaction numbers
-    // are only allowed on a replica set member" -- outlived the advertisement
-    // that made it false by a milestone.
+    // `autocommit` beside a transaction number is a multi-document
+    // transaction, and this server has a state machine for one: `begin_retry`
+    // claims the session and `transaction_step` decides what the command
+    // means. The refusal that used to be here (the standalone's "transaction
+    // numbers are only allowed on a replica set member") stayed one milestone
+    // after the advertisement made it false.
     if (msg.body.get("autocommit") != null) return false;
     // A transaction number on one of the four writes is a retryable write, and
-    // this server now honours it -- dispatch checks the session out and the
-    // handler replays or records. Everything else keeps a refusal, and it is
-    // mongod's own rather than the standalone one: a `find` carrying a
-    // transaction number is wrong on every deployment, not just this one.
+    // this server honours it: dispatch checks the session out and the handler
+    // replays or records. Every other command is refused with mongod's own
+    // refusal, not the standalone one: a `find` carrying a transaction number
+    // is wrong on every deployment.
     if (cmd.retryable) return false;
     const text = try std.fmt.allocPrint(
         reply.arena_alloc(),
@@ -4009,33 +3920,15 @@ fn reject_txn_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command
 /// spelling is the wire spelling; nothing here is stored.
 const ReadLevel = enum { local, majority, available, linearizable, snapshot };
 
-/// Judges `readConcern` and answers whether it wrote an error reply.
-///
-/// This server honours exactly one level, `local`, because it is one node with
-/// one copy of the data and no oplog -- every other level is a promise about
-/// replication. Until now all five were accepted and discarded, so a client
-/// asking for `snapshot` was told it got a snapshot. That is the M2 class of
-/// lie rather than a missing feature, and it is removed the same way: answer
-/// what the real server answers.
-///
-/// The order below is mongod's and was measured, because it is not the order
-/// the rules suggest. *Shape* first (is it a document, are the fields known,
-/// is the level one of the five), then the *per-command support table*, then
-/// the *deployment*. That is why `count` refuses `snapshot` with
-/// InvalidOptions and `find` refuses it with NotAReplicaSet: `count` never
-/// supported the level, so the second question answers before the third is
-/// asked.
 /// Fold a client's `$clusterTime` into this server's, or refuse it.
 ///
-/// Accepted from any client and unsigned, which is what mongod does without a
-/// key server -- and measured: gossiping +1 s, +10 s, +60 s, +600 s and
-/// +3600 s all moved the clock, and only +400 days was refused. So the bound is
-/// not an authorization check, and this is not the place a signature would be
-/// verified if there were one.
+/// Accepted from any client and unsigned, as mongod does without a key server.
+/// Measured: gossiping +1 s, +10 s, +60 s, +600 s and +3600 s all moved the
+/// clock, and only +400 days was refused. So the bound is not an authorization
+/// check, and a signature would not be verified here if there were one.
 ///
-/// A malformed `$clusterTime` is ignored rather than refused: it is an envelope
-/// a proxy or an older client may attach, and mongod does not fail a command
-/// over one.
+/// A malformed `$clusterTime` is ignored, not refused: a proxy or an older
+/// client may attach one, and mongod does not fail a command over it.
 fn take_gossiped_time(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !bool {
     const gossip = switch (msg.body.get("$clusterTime") orelse return false) {
         .doc => |d| d,
@@ -4062,22 +3955,22 @@ fn wall_secs(ctx: *Context) u32 {
 }
 
 /// The two fields every reply carries on a replica set and none carries on a
-/// standalone, measured -- including on error replies, which is why this is
-/// called from one place at the end of dispatch rather than from each handler.
+/// standalone, measured, including on error replies. That is why this is
+/// called once at the end of dispatch instead of from each handler.
 ///
-/// The signature is the unauthenticated one mongod itself sends: twenty zero
-/// bytes and `keyId: 0`. Reproducing it is not faking a signature; it becomes
-/// real only with a key server, which this project does not have.
-/// `atClusterTime`: the instant a `readConcern: "snapshot"` read was served as
-/// of. From the envelope rather than the handlers, like the cluster time beside
-/// it -- and in two places, because mongod puts it *inside* the cursor for
-/// `find` and `aggregate` and at the top level for `distinct`. Measured; there
-/// is no reading of the documentation that produces that split.
+/// The signature is the unauthenticated one mongod sends: twenty zero bytes
+/// and `keyId: 0`. It becomes a real signature only with a key server, which
+/// this project does not have.
+/// `atClusterTime`: the instant a `readConcern: "snapshot"` read was served
+/// as of. Set from the envelope, not the handlers, like the cluster time
+/// beside it. It goes in two places, because mongod puts it inside the cursor
+/// for `find` and `aggregate` and at the top level for `distinct`. Measured;
+/// the documentation does not describe that split.
 fn add_at_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
     const snap = ctx.read_snapshot orelse return;
     if (snap.at == 0) return;
     // Never beside a refusal: a command that failed for its own reasons served
-    // no read, so there is no instant it was served as of.
+    // no read, so there is no instant to report.
     if (bson.get_pair(reply.pairs.items, "code") != null) return;
     if (bson.get_pair(reply.pairs.items, "cursor")) |cur| {
         if (cur != .doc) return;
@@ -4100,8 +3993,8 @@ pub fn add_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
     const now = ctx.engine.clock.read(ctx.io);
     if (now == 0) return;
     // A member's operationTime is the last write it holds, not its clock: a
-    // client gossips the clock forward, and a secondary asked to read after
-    // a gossiped time it has no write for would wait for nothing.
+    // client gossips the clock forward, and a secondary asked to read after a
+    // gossiped time it has no write for would wait for a write that never comes.
     const op_time = if (ctx.node) |n| n.applied_time_now() else now;
     if (op_time != 0) try reply.put("operationTime", .{ .timestamp = op_time });
     const sig = try reply.arena_alloc().alloc(bson.Pair, 2);
@@ -4116,19 +4009,18 @@ pub fn add_cluster_time(ctx: *Context, reply: *wire.Reply) !void {
     try reply.put("$clusterTime", .{ .doc = ct });
 }
 
-/// Judge an `afterClusterTime`, which is the whole of causal consistency on a
-/// single node.
+/// Judge an `afterClusterTime`, which is all of causal consistency on a single
+/// node.
 ///
-/// **Nothing waits here, and that is measured rather than simplified.** mongod
-/// on a primary refuses a timestamp it has not reached, at 0 ms and one second
-/// ahead, before it so much as looks at `maxTimeMS`. There is nothing for a
-/// primary to catch up to -- the primary is the clock -- and waiting is a
-/// secondary's problem that a single-node set does not have.
+/// Nothing waits here, and that was measured. mongod on a primary refuses a
+/// timestamp it has not reached, at 0 ms and one second ahead, before it looks
+/// at `maxTimeMS`. A primary has nothing to catch up to (it is the clock), and
+/// waiting only matters on a secondary, which a single-node set does not have.
 ///
-/// This engine satisfies the *guarantee* without any of it: a write is
-/// published before it is acknowledged (`db.zig:5`) and there is one node, so a
-/// read that begins after an acknowledged write already sees it. What is left
-/// is the comparison.
+/// This engine meets the guarantee without waiting: a write is published
+/// before it is acknowledged (`db.zig:5`) and there is one node, so a read that
+/// begins after an acknowledged write already sees it. Only the comparison is
+/// left.
 fn judge_after_cluster_time(
     ctx: *Context,
     reply: *wire.Reply,
@@ -4138,7 +4030,7 @@ fn judge_after_cluster_time(
     const want = after orelse return false;
     // A deployment with no clock of its own has nothing to compare against.
     // Measured: a standalone refuses this outright, while still accepting a
-    // gossiped `$clusterTime` -- the two halves are independent.
+    // gossiped `$clusterTime`. The two are independent.
     if (ctx.repl_set == null) {
         try reply.put_error(
             @backingInt(ErrorCode.illegal_operation),
@@ -4157,8 +4049,8 @@ fn judge_after_cluster_time(
             return true;
         }
     }
-    // A secondary waits until it has applied a write at that time, which is
-    // the whole of causal consistency across members.
+    // A secondary waits until it has applied a write at that time: that is
+    // causal consistency across members.
     if (ctx.node) |node| if (!node.is_writable()) {
         const deadline = ctx.deadline_ms orelse std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() + 60_000;
         if (!node.wait_applied_time(want, deadline)) return error.MaxTimeMSExpired;
@@ -4179,6 +4071,23 @@ fn judge_after_cluster_time(
     return false;
 }
 
+/// Judges `readConcern` and returns whether it wrote an error reply.
+///
+/// Accepted levels: an empty document and `local` on every command;
+/// `majority`, `available`, `linearizable` and `snapshot` on the commands whose
+/// `read_concerns` row supports them. Any other level a command does not
+/// support is refused with InvalidOptions (72). `snapshot` reads from a
+/// snapshot taken here and served by the version index. On a replica set
+/// member `majority` and `linearizable` are then judged against the commit
+/// point (`judge_cluster_read_concern`).
+///
+/// The order is mongod's, measured: shape first (a document, known fields, one
+/// of the five levels, `afterClusterTime`), then the per-command support table,
+/// then the deployment. So `count` refuses `snapshot` with InvalidOptions while
+/// `find` accepts it.
+///
+/// Before this check existed all five levels were accepted and discarded, so a
+/// client asking for `snapshot` was told it got one.
 fn reject_bad_read_concern(
     ctx: *Context,
     msg: *wire.Message,
@@ -4191,9 +4100,9 @@ fn reject_bad_read_concern(
         .doc => |d| d,
         else => {
             // `find` names an IDL request type here and every other command
-            // names itself. Reproduced rather than tidied, for the reason the
-            // `endSessionsFromClient` comment gives: a field path that differs
-            // from the real server's is worse than an odd one.
+            // names itself. Reproduced as is, for the reason given at
+            // `endSessionsFromClient`: a field path that differs from the real
+            // server's is worse than an odd one.
             const owner = if (std.mem.eql(u8, cmd.name, "find")) "FindCommandRequest" else cmd.name;
             const field = try std.fmt.allocPrint(reply.arena_alloc(), "{s}.readConcern", .{owner});
             try wrong_type_dynamic(reply, field, rc, "object");
@@ -4207,15 +4116,13 @@ fn reject_bad_read_concern(
     if (try judge_after_cluster_time(ctx, reply, level, after)) return true;
 
     // An empty `readConcern` names no level, so it claims nothing and is
-    // accepted everywhere -- measured, including on commands that support no
-    // level but `local`.
+    // accepted everywhere (measured, including on commands that support only
+    // `local`).
     const want = level orelse return false;
-    // The verdict used to be skipped for `commitTransaction`/`abortTransaction`
-    // -- they refused whatever they carried, so what the concern said could not
-    // matter. It matters now: measured against a replica set, `commit` accepts
-    // only `local` and `abort` accepts the three a transaction can be opened
-    // with, which is a difference between the two that only measuring them side
-    // by side would produce.
+    // The verdict used to be skipped for `commitTransaction`/`abortTransaction`,
+    // because they refused whatever they carried. It matters now. Measured
+    // against a replica set: `commit` accepts only `local`, and `abort`
+    // accepts the three a transaction can be opened with.
     if (want == .local) return false;
 
     const supported = switch (cmd.read_concerns) {
@@ -4236,28 +4143,19 @@ fn reject_bad_read_concern(
         return true;
     }
 
-    // Supported by the command, and unavailable here.
+    // Supported by the command: every level is accepted from here on.
     //
-    // `linearizable` left this branch when the advertisement landed: on a set
-    // whose primary cannot be deposed it is trivially satisfiable, and a server
-    // calling itself a replica set has no business answering NotAReplicaSet to
-    // it. Measured -- a real single-node set accepts it.
+    // `linearizable` is accepted since the replica-set advertisement: on a set
+    // whose primary cannot be deposed it is trivially satisfied, and a real
+    // single-node set accepts it (measured). `majority` and `available` mean
+    // what `local` means on one node, and mongod accepts both.
     //
-    // `snapshot` stays, and stays as a **refusal to fix** rather than a gap: it
-    // needs MVCC, which this engine does not have, and accepting it would serve
-    // a non-snapshot read under a name that promises one. That is the lie M4's
-    // review would not ship for transactions, and it is the same lie here.
-    // `majority` and `available` are in neither branch: on one node they mean
-    // what `local` means, and mongod accepts both rather than pretending.
-    // `snapshot` used to be refused here, and the refusal was right for as long
-    // as it was true: accepting it would have served an ordinary read under a
-    // name that promises a point in time. There is a point in time now -- the
-    // version index (`docs/M4_5_MVCC_DESIGN_REVIEW.md`) -- so the level is
-    // accepted, and what it promises is kept: the snapshot is taken here and
-    // carried on the cursor, so every batch of a `getMore` comes from the same
-    // instant. What it does *not* promise is a point in time of the client's
-    // choosing: `atClusterTime` is still refused above, and a snapshot older
-    // than the retained history answers SnapshotTooOld rather than the present.
+    // `snapshot` was refused here until the version index
+    // (`docs/M4_5_MVCC_DESIGN_REVIEW.md`) gave it a point in time to read from.
+    // The snapshot is taken here and carried on the cursor, so every `getMore`
+    // batch comes from the same instant. A point in time chosen by the client
+    // is not supported: `atClusterTime` is refused above, and a snapshot older
+    // than the retained history answers SnapshotTooOld.
     if (want == .snapshot) {
         ctx.read_snapshot = .{
             .seq = ctx.engine.last_write_seq,
@@ -4271,7 +4169,7 @@ fn reject_bad_read_concern(
 }
 
 /// `majority` and `linearizable` on a replica set member, judged against the
-/// commit point rather than against a set of one.
+/// commit point instead of a set of one.
 fn judge_cluster_read_concern(
     ctx: *Context,
     node: *repl_node.Node,
@@ -4308,8 +4206,8 @@ fn judge_cluster_read_concern(
 }
 
 /// The first of `reject_bad_read_concern`'s three phases: what the document
-/// says, before anyone asks whether it can be honoured. Hands back the level
-/// it found, if it found one.
+/// says, before checking whether it can be honoured. Returns the level it
+/// found, if any.
 fn reject_bad_read_concern_shape(
     pairs: []const bson.Pair,
     reply: *wire.Reply,
@@ -4319,9 +4217,9 @@ fn reject_bad_read_concern_shape(
     const arena = reply.arena_alloc();
     for (pairs) |pair| {
         // `provenance` is how mongod labels where a concern came from, and it
-        // accepts one on the way in. `atClusterTime` and `afterClusterTime`
-        // are the causal-consistency fields; both are refused here, but as
-        // themselves rather than as unknown fields.
+        // accepts one on input. `afterClusterTime` must be a timestamp and is
+        // judged later by `judge_after_cluster_time`. `atClusterTime` is
+        // refused here by name, not as an unknown field.
         if (std.mem.eql(u8, pair.key, "provenance")) continue;
         if (std.mem.eql(u8, pair.key, "afterClusterTime")) {
             after.* = switch (pair.value) {
@@ -4369,13 +4267,13 @@ fn reject_bad_read_concern_shape(
     return false;
 }
 
-/// Judges `writeConcern` and answers whether it wrote an error reply.
+/// Judges `writeConcern` and returns whether it wrote an error reply.
 ///
-/// Same shape as the read side and for the same reason: `{w: 2}` was accepted
-/// and discarded, so a client asking for two acknowledgements was told it got
-/// them by a server that is one node. The order is again shape, then the
-/// command's support, then the deployment -- measured, since a `find` carrying
-/// `{w: 51}` answers FailedToParse while a `find` carrying `{w: 2}` answers
+/// Same structure as the read side, for the same reason: `{w: 2}` was accepted
+/// and discarded, so a one-node server told a client asking for two
+/// acknowledgements that it got them. The order is again shape, then the
+/// command's support, then the deployment. Measured: a `find` carrying
+/// `{w: 51}` answers FailedToParse, while a `find` carrying `{w: 2}` answers
 /// "Command does not support writeConcern".
 fn reject_bad_write_concern(
     ctx: *Context,
@@ -4405,23 +4303,22 @@ fn reject_bad_write_concern(
         if (try reject_bad_w(v, reply, &acknowledgements)) return true;
     }
 
-    // `refuses_regardless` says the command refuses for a reason of its own, so
-    // "this command takes no write concern" is moot for it -- but the *deferred*
-    // verdicts below are not. The flag was set when `commitTransaction` refused
-    // every transaction; it now commits one, and a commit that cannot meet the
-    // concern it was given owes the client that answer beside the commit.
+    // `refuses_regardless` means the command refuses for its own reason, so
+    // "this command takes no write concern" does not apply, but the deferred
+    // verdicts below still do. The flag was set when `commitTransaction`
+    // refused every transaction; it now commits one, and a commit that cannot
+    // meet its write concern must report that next to the commit.
     if (!cmd.refuses_regardless and !cmd.write_concern) {
         try invalid_arg(reply, "Command does not support writeConcern");
         return true;
     }
     if (ctx.node != null) return judge_cluster_write_concern(ctx, reply, pairs, w, acknowledgements);
 
-    // Neither of the two below refuses the command any more, and that is the
-    // whole change: a write concern this deployment cannot meet is reported
-    // *beside* the write, not instead of it. Measured on a single-node replica
-    // set -- `{w: 2}` inserts the document and answers `ok: 1` with a
-    // writeConcernError. The old behaviour said nothing had been written, which
-    // on a replica set is simply untrue.
+    // Neither check below refuses the command any more: a write concern this
+    // deployment cannot meet is reported next to the write, not instead of it.
+    // Measured on a single-node replica set: `{w: 2}` inserts the document
+    // and answers `ok: 1` with a writeConcernError. The old behaviour said
+    // nothing had been written, which on a replica set is false.
     if (acknowledgements) |n| {
         if (n > 1) ctx.write_concern_error = .{
             .code = @backingInt(ErrorCode.unsatisfiable_write_concern),
@@ -4430,9 +4327,9 @@ fn reject_bad_write_concern(
         };
         return false;
     }
-    // A mode rather than a count. `majority` of one node is that node, so it
-    // is honoured by arriving; every other mode names a tag set this
-    // deployment has no members for.
+    // A mode, not a count. `majority` of one node is that node, so it is met
+    // on arrival; every other mode names a tag set this deployment has no
+    // members for.
     const mode: []const u8 = switch (w orelse return false) {
         .string => |s| s,
         .null => "",
@@ -4498,14 +4395,14 @@ fn judge_cluster_write_concern(
 
 /// Attach a deferred write-concern failure to whatever the command answered.
 ///
-/// From one place at the end of the request, like the cluster time next to it:
-/// it belongs to the reply rather than to any handler, and the handler that
-/// produced the reply does not know the concern was unmeetable.
+/// Called once at the end of the request, like the cluster time: it belongs to
+/// the reply, not to a handler, and the handler that produced the reply does
+/// not know the concern could not be met.
 pub fn add_write_concern_error(ctx: *Context, reply: *wire.Reply) !void {
     const wce = ctx.write_concern_error orelse return;
     ctx.write_concern_error = null;
-    // Only beside a reply the command actually produced. A command that failed
-    // for its own reasons never reached the write, so there is no write for the
+    // Only beside a reply the command produced. A command that failed for its
+    // own reasons never reached the write, so there is no write for the
     // concern to have failed on.
     if (bson.get_pair(reply.pairs.items, "code") != null) return;
     const arena = reply.arena_alloc();
@@ -4526,7 +4423,7 @@ pub fn add_write_concern_error(ctx: *Context, reply: *wire.Reply) !void {
 }
 
 /// The field grammar: which keys may appear and what types they may hold.
-/// Hands back `w`, which is judged separately because its rule is its own.
+/// Returns `w`, which is judged separately because it has its own rule.
 fn reject_bad_write_concern_fields(
     pairs: []const bson.Pair,
     reply: *wire.Reply,
@@ -4537,9 +4434,9 @@ fn reject_bad_write_concern_fields(
             w.* = pair.value;
             continue;
         }
-        // `wtimeout` is not type-checked at all -- measured with a string, a
-        // bool, a double and a null, all accepted. It is a duration this
-        // server never waits out, so there is nothing to check it against.
+        // `wtimeout` is not type-checked. Measured with a string, a bool, a
+        // double and a null, all accepted. It is a duration this server never
+        // waits out, so there is nothing to check it against.
         if (std.mem.eql(u8, pair.key, "wtimeout")) continue;
         if (std.mem.eql(u8, pair.key, "fsync")) continue;
         if (std.mem.eql(u8, pair.key, "provenance")) continue;
@@ -4572,16 +4469,16 @@ fn reject_bad_write_concern_fields(
     return false;
 }
 
-/// `w` alone: a count, a mode, or a tag set. Hands back the count when it is
-/// one, so the caller can ask whether this deployment can reach it.
+/// `w` alone: a count, a mode, or a tag set. Returns the count when it is
+/// one, so the caller can check whether this deployment can reach it.
 fn reject_bad_w(v: bson.Value, reply: *wire.Reply, acknowledgements: *?i64) !bool {
     switch (v) {
         .int32, .int64, .double => {
-            // Truncated toward zero before anything is judged, and measured
-            // that way rather than assumed: `w: 1.9` is accepted, `w: 2.0` is
-            // not, `w: -0.5` is accepted, and the out-of-range message quotes
-            // the *truncated* value ("found: 51" for 51.5). A count of
-            // acknowledgements is an integer, and mongod makes one first.
+            // Truncated toward zero before anything is judged (measured):
+            // `w: 1.9` is accepted, `w: 2.0` is not, `w: -0.5` is accepted, and
+            // the out-of-range message quotes the truncated value ("found: 51"
+            // for 51.5). A count of acknowledgements is an integer, and mongod
+            // converts to one first.
             const raw: f64 = switch (v) {
                 .int32 => |x| @floatFromInt(x),
                 .int64 => |x| @floatFromInt(x),
@@ -4589,7 +4486,7 @@ fn reject_bad_w(v: bson.Value, reply: *wire.Reply, acknowledgements: *?i64) !boo
                 else => unreachable,
             };
             // NaN fails every comparison, so it is caught by the negated test
-            // rather than by a range it could pass.
+            // instead of by a range it could pass.
             const n: i64 = if (raw >= -9e18 and raw <= 9e18) @intFromFloat(@trunc(raw)) else 51;
             if (n < 0 or n > 50) {
                 const text = try std.fmt.allocPrint(
@@ -4604,8 +4501,8 @@ fn reject_bad_w(v: bson.Value, reply: *wire.Reply, acknowledgements: *?i64) !boo
         },
         .string, .null => {},
         // A document is a tagged write concern. Measured: a standalone accepts
-        // one with tags in it and refuses an empty one, which reads as odd
-        // until you notice it is a parse rule rather than a deployment one.
+        // one with tags and refuses an empty one, because this is a parse rule,
+        // not a deployment rule.
         .doc => |d| if (d.len == 0) {
             try failed_to_parse(reply, "tagged write concern requires tags");
             return true;
@@ -4623,29 +4520,29 @@ fn reject_bad_w(v: bson.Value, reply: *wire.Reply, acknowledgements: *?i64) !boo
     return false;
 }
 
-/// Answers whether an error reply was written, in which case dispatch is done.
+/// Returns whether an error reply was written, in which case dispatch is done.
 fn reject_bad_session_fields(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !bool {
     if (try reject_bad_lsid(msg, reply, cmd.name)) return true;
     return reject_txn_fields(msg, reply, cmd);
 }
 
-/// Still a no-op -- there is nothing to end -- but no longer a blind `ok`.
+/// Still a no-op (there is nothing to end), but no longer a blind `ok`.
 ///
 /// A driver sends this on close for every session it handed out, so it is the
 /// one session command that arrives in normal operation. Validating an array
-/// we then discard looks like ceremony; it is not. `ok: 1` to a malformed
+/// that is then discarded is still needed: `ok: 1` to a malformed
 /// `endSessions` is the same class of answer as `ok: 1` to a transactional
-/// write: the client is told the server understood, and it did not. mongod's
-/// field path is `endSessions.endSessionsFromClient`, an IDL artefact -- the
-/// command's own field is `endSessions` and the parsed argument has a
-/// different name -- and it is reproduced rather than tidied, because a name
-/// that differs from the real server's is worse than an odd one.
+/// write, telling the client the server understood when it did not. mongod's
+/// field path is `endSessions.endSessionsFromClient`, an IDL artefact (the
+/// command's own field is `endSessions` and the parsed argument has a different
+/// name). It is reproduced as is, because a name that differs from the real
+/// server's is worse than an odd one.
 fn cmd_end_sessions(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try judge_session_list(msg, reply, command_for("endSessions"));
     if (bson.get_pair(reply.pairs.items, "code") != null) return;
-    // An ended session's open transaction is aborted, as mongod's is: its
-    // buffered writes would otherwise hold their documents against every
-    // other transaction until the lifetime limit reaped them.
+    // An ended session's open transaction is aborted, as in mongod. Otherwise
+    // its buffered writes would hold their documents against every other
+    // transaction until the lifetime limit reaped them.
     var ids: std.ArrayListUnmanaged(session.Id) = .empty;
     for (msg.body.get("endSessions").?.array) |entry| {
         const bin = (bson.get_pair(entry.doc, "id") orelse continue).binary;
@@ -4668,13 +4565,13 @@ fn cmd_kill_all_sessions(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) 
 }
 
 /// `refreshSessions` keeps a session alive past its idle timeout. There is no
-/// registry to keep anything alive in -- PLAN §6 records why, and M4.5's
-/// transaction state machine is what gets to say what shape one needs -- so
-/// this is the same no-op `endSessions` is, and validates for the same reason.
+/// registry to keep anything alive in (PLAN §6 records why, and M4.5's
+/// transaction state machine decides what shape one needs), so this is the
+/// same no-op as `endSessions` and validates for the same reason.
 ///
-/// It is here at all because the design review found the M1 reasoning was
-/// about the wrong server: CommandNotFound was called honest because no driver
-/// calls this, which is true of us and not of mongod, where it answers.
+/// It exists because the design review found the M1 reasoning was about the
+/// wrong server: CommandNotFound was considered correct because no driver
+/// calls this, which is true here but not on mongod, where it answers.
 fn cmd_refresh_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     return judge_session_list(msg, reply, command_for("refreshSessions"));
 }
@@ -4682,11 +4579,11 @@ fn cmd_refresh_sessions(_: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
 /// The shared body of `endSessions` and `refreshSessions`, which differ only
 /// in the name mongod's IDL gives the parsed argument: `<cmd>FromClient` for a
 /// member and the bare command name for the array itself. Both are reproduced
-/// rather than tidied -- a field path that differs from the real server's is
-/// worse than an odd one.
+/// as is: a field path that differs from the real server's is worse than an
+/// odd one.
 fn judge_session_list(msg: *wire.Message, reply: *wire.Reply, cmd: *const Command) !void {
     const arena = reply.arena_alloc();
-    // The command's own name, from the table dispatch already matched, so the
+    // The command's own name, from the table entry dispatch matched, so the
     // two derived field paths cannot drift from the entry that routed here.
     const name = cmd.name;
     const sessions = switch (msg.body.get(name).?) {
@@ -4705,24 +4602,23 @@ fn judge_session_list(msg: *wire.Message, reply: *wire.Reply, cmd: *const Comman
     try reply.put_ok();
 }
 
-/// Hands out a session id the client is free to use and this server does not
-/// record. That is not a shortcut: a driver generates its own id locally and
-/// never calls this, and a session here would own nothing -- no transaction to
-/// scope, no retryable write, and cursors that outlive their connection for
-/// reasons of their own (PLAN §6).
+/// Hands out a session id the client may use and this server does not record.
+/// A driver generates its own id locally and never calls this, and a session
+/// here would own nothing: no transaction to scope, no retryable write, and
+/// cursors that outlive their connection for their own reasons (PLAN §6).
 ///
-/// What it buys is that the answer is mongod's. Measured: `{id: {id: <UUID>},
+/// The answer matches mongod's. Measured: `{id: {id: <UUID>},
 /// timeoutMinutes: 30, ok: 1}`, from any database, and unknown fields beside
-/// the command are ignored rather than refused.
+/// the command are ignored, not refused.
 fn cmd_start_session(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     var uuid: [16]u8 = undefined;
     ctx.io.random(&uuid);
-    // Version 4, variant 1: a client is entitled to parse what it is handed as
-    // the UUID the field is typed as, and 16 random bytes are not one.
+    // Version 4, variant 1: a client may parse the value as the UUID the field
+    // is typed as, and 16 random bytes are not one.
     uuid[6] = (uuid[6] & 0x0f) | 0x40;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    // `copy_pairs` deep-copies into the arena, which is what makes handing it
-    // a stack array safe: the reply outlives this frame and the bytes move.
+    // `copy_pairs` deep-copies into the arena, so passing it a stack array is
+    // safe: the reply outlives this frame and the bytes are copied.
     try reply.put("id", .{ .doc = try bson.copy_pairs(reply.arena_alloc(), &.{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     }) });
@@ -4730,7 +4626,7 @@ fn cmd_start_session(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     try reply.put_ok();
 }
 
-/// One element of `endSessions`. Answers whether an error reply was written.
+/// One element of `endSessions`. Returns whether an error reply was written.
 fn reject_bad_session_entry(entry: bson.Value, i: usize, prefix: []const u8, reply: *wire.Reply) !bool {
     const arena = reply.arena_alloc();
     const doc = switch (entry) {
@@ -4834,7 +4730,7 @@ fn cmd_connection_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !v
 }
 
 fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    // **Only on `admin`.** Measured, and it used to answer from anywhere.
+    // Only on `admin`. Measured; it used to answer from any database.
     const db_name = msg.db_name() orelse return invalid_arg(reply, "listDatabases requires $db");
     if (!std.mem.eql(u8, db_name, "admin")) {
         return reply.put_error(
@@ -4844,9 +4740,8 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         );
     }
 
-    // Every one of these used to be accepted and ignored. `filter` is the one
-    // that mattered: a `{filter: {name: "x"}}` answered with *every* database is
-    // not a lenient parse, it is a wrong answer to the question asked -- and one
+    // All of these used to be accepted and ignored. `filter` mattered most:
+    // answering `{filter: {name: "x"}}` with every database is a wrong answer
     // the client cannot detect, because a list is a plausible answer to any
     // filter.
     const name_only = switch (msg.body.get("nameOnly") orelse bson.Value{ .bool = false }) {
@@ -4865,10 +4760,10 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         },
     };
     if (msg.body.get("authorizedDatabases")) |v| switch (v) {
-        // Accepted and does nothing, which is the whole truth: this server has
-        // no authentication, so every database is an authorized one. Its
-        // *shape* is still judged, because a client that sends the wrong type
-        // has made a mistake either way.
+        // Accepted and does nothing: this server has no authentication, so
+        // every database is an authorized one. Its type is still checked,
+        // because a client that sends the wrong type has made a mistake either
+        // way.
         .bool, .null => {},
         else => return wrong_type_dynamic(reply, "listDatabases.authorizedDatabases", v, "bool"),
     };
@@ -4877,8 +4772,8 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         .null => null,
         else => |v| return wrong_type_dynamic(reply, "listDatabases.filter", v, "object"),
     };
-    // Judged by the same rules a `find` filter is, so `{$nosuch: 1}` in it is
-    // refused with the same sentence rather than quietly matching nothing.
+    // Judged by the same rules as a `find` filter, so `{$nosuch: 1}` in it is
+    // refused with the same message instead of matching nothing.
     if (filter) |f| {
         var pairs = f;
         if (try refuse_filter_ctx(ctx, reply, &pairs)) return;
@@ -4893,11 +4788,11 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     var total: u64 = 0;
     for (names.items) |n| {
         if (ctx.auth_required and !ctx.grants.database(n)) continue;
-        // **`nameOnly` does not merely trim the output -- it changes what the
-        // filter can see.** Measured: `{nameOnly: true, filter: {empty: false}}`
-        // answers an empty list on mongod, because the entry being matched has
-        // only a `name`. So the entry is built first and matched second, which
-        // is the only arrangement that reproduces it.
+        // `nameOnly` also changes what the filter can see, not just the
+        // output. Measured: `{nameOnly: true, filter: {empty: false}}` answers
+        // an empty list on mongod, because the entry being matched has only a
+        // `name`. So the entry is built first and matched second, which
+        // reproduces that.
         const pairs = if (name_only) blk: {
             const p = try arena.alloc(bson.Pair, 1);
             p[0] = .{ .key = "name", .value = .{ .string = try arena.dupe(u8, n) } };
@@ -4922,8 +4817,8 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     }
 
     try reply.put("databases", .{ .array = entries.items });
-    // Absent under `nameOnly`, which is measured and is the one place the reply
-    // loses a field rather than a value.
+    // Absent under `nameOnly` (measured): the one place the reply loses a
+    // field, not just a value.
     if (!name_only) {
         try reply.put("totalSize", .{ .int64 = @intCast(total) });
         try reply.put("totalSizeMb", .{ .int64 = @intCast(total / (1024 * 1024)) });
@@ -4932,10 +4827,10 @@ fn cmd_list_databases(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
 }
 
 /// The collection part of the namespace a `listCollections` cursor reports.
-/// mongod uses this pseudo-collection, and the exact string matters: the previous
-/// `"<db>."` had an *empty* collection part, and the driver throws client-side
-/// when it tries to build a getMore or killCursors from a namespace like that --
-/// so the moment such a cursor stopped being id 0 it would have broken.
+/// mongod uses this pseudo-collection, and the exact string matters: the
+/// previous `"<db>."` had an empty collection part, and the driver throws
+/// client-side when it builds a getMore or killCursors from such a namespace.
+/// Any such cursor with a nonzero id would have broken.
 const list_collections_ns: []const u8 = "$cmd.listCollections";
 
 fn cmd_list_collections(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
@@ -4961,17 +4856,17 @@ fn cmd_list_collections(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !
 // ---------------------------------------------------------------------------
 // Statistics
 //
-// `dbStats` and `collStats` report the counters the engine already maintains --
-// `doc_count`, `live_bytes`, `slab_used`, and a page count per index -- so
-// neither reads a document. A `collStats` that scanned would be a command an
-// operator learns not to run, and the numbers would be no truer.
+// `dbStats` and `collStats` report counters the engine already maintains
+// (`doc_count`, `live_bytes`, `slab_used`, and a page count per index), so
+// neither reads a document. A `collStats` that scanned would be a command
+// operators avoid, and its numbers would be no more accurate.
 //
-// **`fsTotalSize` and `fsUsedSize` are not reported.** mongod sends both, and
-// they are the filesystem's free space rather than anything this engine knows.
-// Zig 0.16 has no portable `statfs` -- only the Linux syscall number, no darwin
-// binding -- and a hand-declared struct whose layout is wrong yields a
-// plausible number for how much disk is left, which is the one kind of wrong
-// answer a client cannot detect. Absent fields it can. PLAN §6 records it.
+// `fsTotalSize` and `fsUsedSize` are not reported. mongod sends both, and
+// they describe the filesystem's space, not anything this engine knows.
+// Zig 0.16 has no portable `statfs` (only the Linux syscall number, no darwin
+// binding), and a hand-declared struct with the wrong layout yields a
+// plausible but wrong free-space number that a client cannot detect. A client
+// can detect absent fields. PLAN §6 records it.
 // ---------------------------------------------------------------------------
 
 /// mongod's `appendNumber`: the smallest integer type that holds the value.
@@ -4982,8 +4877,8 @@ fn number_value(v: u64) bson.Value {
     return .{ .int64 = @intCast(v) };
 }
 
-/// A size divided by the scale factor. Measured: the quotient is an integer when
-/// it divides exactly and a double when it does not -- `dataSize` at
+/// A size divided by the scale factor. Measured: the quotient is an integer
+/// when it divides exactly and a double when it does not. `dataSize` at
 /// `scale: 1024` is 0.251953125, while `storageSize` beside it stays an int.
 fn scaled_value(v: u64, scale: u64) bson.Value {
     if (scale <= 1) return number_value(v);
@@ -4991,20 +4886,20 @@ fn scaled_value(v: u64, scale: u64) bson.Value {
     return .{ .double = @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(scale)) };
 }
 
-/// A size divided by the scale factor, **truncated** -- which is what
-/// `collStats` does where `dbStats` keeps the remainder. 89 bytes at
-/// `scale: 1024` is 0 here and 0.0869140625 there, and at `scale: 2.5` (which
-/// truncates to 2) it is 44 here and 44.5 there. The same asymmetry as
-/// `avgObjSize`, in the same pair of commands, and measured the same way.
+/// A size divided by the scale factor, truncated, which is what `collStats`
+/// does while `dbStats` keeps the remainder. 89 bytes at `scale: 1024` is 0
+/// here and 0.0869140625 there, and at `scale: 2.5` (which truncates to 2) it
+/// is 44 here and 44.5 there. The same asymmetry as `avgObjSize`, in the same
+/// pair of commands, measured the same way.
 fn scaled_int(v: u64, scale: u64) bson.Value {
     return number_value(v / scale);
 }
 
 /// Which command is asking for a scale factor. They disagree about what an
-/// out-of-range one is, and the disagreement is measured rather than chosen:
-/// `dbStats` refuses anything above 2^50, while `collStats` parses its `scale`
-/// as an int and *saturates* -- `scale: 2^51` there answers ok with
-/// `scaleFactor: 2147483647`. Their sentences for a scale below 1 differ too.
+/// out-of-range one is (measured): `dbStats` refuses anything above 2^50,
+/// while `collStats` parses its `scale` as an int and saturates, so
+/// `scale: 2^51` there answers ok with `scaleFactor: 2147483647`. Their
+/// messages for a scale below 1 differ too.
 const ScaleOwner = enum { db_stats, coll_stats };
 
 /// The `scale` argument. Null on a refusal already written; 1 when absent.
@@ -5021,10 +4916,10 @@ fn stats_scale(
         .int64 => |i| @floatFromInt(i),
         .double => |d| d,
         .decimal128 => {
-            // mongod accepts a decimal here and this server does not decode
-            // decimal128 at all (README says so of `$mod` too). Sending
-            // mongod's sentence would list `decimal` among the types accepted
-            // while refusing one, so this says what is actually true.
+            // mongod accepts a decimal here, and this server does not decode
+            // decimal128 at all (the README says so for `$mod` too). Sending
+            // mongod's message would list `decimal` among the accepted types
+            // while refusing one, so this message states what is true here.
             try bad_value(
                 reply,
                 "a decimal128 scale is not supported: this server stores decimal128 but does not decode it",
@@ -5045,9 +4940,9 @@ fn stats_scale(
             return null;
         },
     };
-    // Truncated toward zero and *then* judged, which is why `scale: 0.5` is
-    // refused for being 0 -- and why collStats' sentence quotes 0 rather than
-    // the 0.5 the client sent.
+    // Truncated toward zero, then judged. That is why `scale: 0.5` is refused
+    // for being 0, and why collStats' message quotes 0 instead of the 0.5 the
+    // client sent.
     const truncated = std.math.trunc(raw);
     if (!std.math.isFinite(truncated)) {
         try bad_value(reply, "Scale factor must be greater than zero and less than or equal to 2^50");
@@ -5100,21 +4995,20 @@ fn cmd_db_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const scale = try stats_scale(reply, msg, .db_stats) orelse return;
     const free_storage = flag_arg(msg.body.get("freeStorage"));
 
-    // Takes the catalog lock shared and each collection's in turn, so this
-    // command declares none: a database spans collections, and holding two of
-    // their locks at once is the thing `Collection.lock` forbids.
+    // Takes the catalog lock shared and each collection's lock in turn, so
+    // this command declares none: a database spans collections, and
+    // `Collection.lock` forbids holding two collection locks at once.
     const s = ctx.engine.database_stats(db_name);
 
-    // mongod's field order, which costs nothing to match and makes a reply
-    // diffable against one of its own.
+    // mongod's field order: free to match, and it makes a reply diffable
+    // against mongod's.
     try reply.put("db", .{ .string = db_name });
     try reply.put("collections", .{ .int64 = @intCast(s.collections) });
     // No views here, and 0 is what mongod reports for a database without any.
     try reply.put("views", .{ .int64 = 0 });
     try reply.put("objects", .{ .int64 = @intCast(s.objects) });
-    // **Not scaled, and not truncated either** -- where `collStats` truncates
-    // the same quotient to an int. Two commands, one meaning, two answers;
-    // measured with 100 bytes in 3 documents, which is 33 there and
+    // Not scaled and not truncated, while `collStats` truncates the same
+    // quotient to an int. Measured with 100 bytes in 3 documents: 33 there,
     // 33.333333333333336 here.
     if (s.objects == 0) {
         try reply.put("avgObjSize", .{ .int32 = 0 });
@@ -5130,10 +5024,10 @@ fn cmd_db_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (free_storage) try reply.put("freeStorageSize", scaled_value(s.free_storage, scale));
     try reply.put("indexes", .{ .int64 = @intCast(s.indexes) });
     try reply.put("indexSize", scaled_value(s.index_bytes, scale));
-    // The engine reclaims index pages through the pager's free list rather than
-    // per index, so there is no per-index garbage figure to report. Zero is the
-    // true answer to "how much of this index's storage is known to be free",
-    // not a placeholder.
+    // The engine reclaims index pages through the pager's free list, not per
+    // index, so there is no per-index free figure. Zero is the correct answer
+    // to "how much of this index's storage is known to be free", not a
+    // placeholder.
     if (free_storage) try reply.put("indexFreeStorageSize", .{ .int32 = 0 });
     try reply.put("totalSize", scaled_value(s.storage_size + s.index_bytes, scale));
     if (free_storage) try reply.put("totalFreeStorageSize", scaled_value(s.free_storage, scale));
@@ -5145,10 +5039,10 @@ fn cmd_db_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 /// order and without `ns` or `ok`.
 ///
 /// Shared with the `$collStats` aggregation stage, whose `storageStats`
-/// sub-document is exactly this list -- measured field for field. Sharing it is
-/// the point: two emitters would drift, and the stage is what `mongosh`'s
-/// `db.c.stats()` actually calls, so a drift would show up as the shell
-/// disagreeing with the command about the same collection.
+/// sub-document is exactly this list (measured field for field). Two emitters
+/// would drift, and the stage is what `mongosh`'s `db.c.stats()` calls, so a
+/// drift would show up as the shell disagreeing with the command about the
+/// same collection.
 fn coll_stats_pairs(
     arena: std.mem.Allocator,
     coll: *const Collection,
@@ -5202,8 +5096,8 @@ const CollStatsSections = struct {
         return self.storage != null or self.count;
     }
 
-    /// The section named in mongod's NamespaceNotFound sentence, which names the
-    /// *first* one it failed to retrieve.
+    /// The section named in mongod's NamespaceNotFound message, which names
+    /// the first one it failed to retrieve.
     fn first_name(self: CollStatsSections) []const u8 {
         if (self.storage != null) return "storageStats";
         return "count";
@@ -5213,12 +5107,11 @@ const CollStatsSections = struct {
 /// The document a `$collStats` stage produces. Null on a refusal already
 /// written.
 ///
-/// `coll` is null when the namespace does not exist, which is where this stage
-/// and the `collStats` *command* part company: the command answers ok with
-/// zeros, and the stage answers NamespaceNotFound -- unless the spec asked for
-/// no section at all, in which case there is nothing it failed to retrieve and
-/// mongod answers the bare document for a namespace that is not there. All
-/// three measured.
+/// `coll` is null when the namespace does not exist, and here the stage and
+/// the `collStats` command differ: the command answers ok with zeros, and the
+/// stage answers NamespaceNotFound. If the spec asked for no section at all,
+/// nothing failed to be retrieved, and mongod answers the bare document for
+/// the missing namespace. All three measured.
 fn coll_stats_stage_doc(
     ctx: *Context,
     reply: *wire.Reply,
@@ -5276,10 +5169,9 @@ fn leading_coll_stats(stages: []const bson.Value) ?bson.Value {
     return first[0].value;
 }
 
-/// A scalar rendered the way mongod's error sentences render one. Only the
-/// scalars appear in this message in practice; anything else gets its type name,
-/// which is the same choice the update refusals make about mongod's messages
-/// that embed rendered BSON.
+/// A scalar rendered the way mongod's error messages render one. Only scalars
+/// appear in this message in practice; anything else gets its type name, as
+/// the update refusals do for mongod messages that include rendered BSON.
 fn rendered_scalar(arena: std.mem.Allocator, v: bson.Value) ![]const u8 {
     return switch (v) {
         .int32 => |i| try std.fmt.allocPrint(arena, "{d}", .{i}),
@@ -5289,8 +5181,8 @@ fn rendered_scalar(arena: std.mem.Allocator, v: bson.Value) ![]const u8 {
         .bool => |b| if (b) "true" else "false",
         .null => "null",
         .array => |a| if (a.len == 0) "[]" else "[ ... ]",
-        // An empty document renders as itself, which is what mongod prints for
-        // `$facet: {}` -- the type name would be true and unhelpful.
+        // An empty document renders as itself, as mongod prints for
+        // `$facet: {}`; the type name would be correct but unhelpful.
         .doc => |d| if (d.len == 0) "{}" else "{ ... }",
         else => v.type_name(),
     };
@@ -5321,8 +5213,8 @@ fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections
                     return null;
                 },
             };
-            // Its own `scale`, judged by collStats' rule -- the sentence mongod
-            // sends here is collStats', not dbStats'.
+            // Its own `scale`, judged by collStats' rule: mongod sends
+            // collStats' message here, not dbStats'.
             var scale: u64 = 1;
             if (bson.get_pair(sub, "scale")) |v| {
                 if (v != .null) {
@@ -5362,11 +5254,10 @@ fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections
         } else if (std.mem.eql(u8, pair.key, "latencyStats") or
             std.mem.eql(u8, pair.key, "queryExecStats"))
         {
-            // Refused rather than answered with zeros, which is amendment A6's
-            // rule: this server keeps no per-collection latency histogram and no
-            // scan counters, and a section full of zeros would say that nothing
-            // has ever read this collection -- a statement a client cannot tell
-            // apart from the truth.
+            // Refused instead of answered with zeros, per amendment A6: this
+            // server keeps no per-collection latency histogram and no scan
+            // counters, and a section of zeros would say nothing has ever read
+            // this collection, which a client cannot tell from the truth.
             const text = try std.fmt.allocPrint(
                 arena,
                 "$collStats {s} is a section this server does not implement. It is refused " ++
@@ -5392,8 +5283,8 @@ fn coll_stats_sections(reply: *wire.Reply, spec: bson.Value) !?CollStatsSections
 
 fn cmd_coll_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "collStats requires $db");
-    // Judged by dispatch, which also holds this collection's lock shared -- so
-    // the counters below are read under it and `coll` cannot be dropped
+    // Validated by dispatch, which also holds this collection's lock shared,
+    // so the counters below are read under it and `coll` cannot be dropped
     // underneath them.
     const coll_name = str_arg(msg.body.get("collStats")).?;
     const scale = try stats_scale(reply, msg, .coll_stats) orelse return;
@@ -5401,17 +5292,15 @@ fn cmd_coll_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const ns = try std.fmt.allocPrint(arena, "{s}.{s}", .{ db_name, coll_name });
 
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
-        // **A collection that does not exist answers ok**, not
-        // NamespaceNotFound -- measured, and it is the sort of thing only a
-        // comparison settles. It answers a *smaller* document: no `capped`, no
+        // A collection that does not exist answers ok, not NamespaceNotFound
+        // (measured). It answers a smaller document: no `capped`, no
         // `avgObjSize`, no `freeStorageSize`, no `indexBuilds`. The absence of
-        // `capped` is the only thing distinguishing this reply from an empty
-        // collection's, since every number is zero in both. mongod's field
-        // order here differs from the populated one too, and is reproduced.
+        // `capped` is the only difference from an empty collection's reply,
+        // since every number is zero in both. mongod's field order here also
+        // differs from the populated one, and is reproduced.
         //
-        // The `$collStats` *aggregation stage* answers NamespaceNotFound for
-        // the same namespace. Two commands, one question, two answers; see
-        // `run_coll_stats_stage`.
+        // The `$collStats` aggregation stage answers NamespaceNotFound for the
+        // same namespace; see `run_coll_stats_stage`.
         try reply.put("ns", .{ .string = ns });
         try reply.put("size", .{ .int32 = 0 });
         try reply.put("count", .{ .int32 = 0 });
@@ -5430,29 +5319,28 @@ fn cmd_coll_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put("ns", .{ .string = ns });
     try reply.put("size", scaled_int(s.data_size, scale));
     try reply.put("count", number_value(s.doc_count));
-    // **Truncated to an integer, where `dbStats` reports the same quotient as a
-    // double**, and omitted entirely when the collection holds nothing -- both
-    // measured. Neither is scaled.
+    // Truncated to an integer, while `dbStats` reports the same quotient as a
+    // double, and omitted when the collection is empty. Both measured. Neither
+    // is scaled.
     if (s.doc_count > 0) {
         try reply.put("avgObjSize", number_value(s.data_size / s.doc_count));
     }
-    // No sharding here, so no orphans -- 0 is the true answer rather than a
+    // No sharding here, so no orphans; 0 is the correct answer, not a
     // placeholder.
     try reply.put("numOrphanDocs", .{ .int32 = 0 });
     try reply.put("storageSize", scaled_int(s.storage_size, scale));
     try reply.put("freeStorageSize", scaled_int(s.free_storage, scale));
-    // Capped collections are not implemented, and `false` is what this
-    // collection is rather than a stand-in for the answer.
+    // Capped collections are not implemented, so `false` is the correct
+    // value, not a stand-in.
     try reply.put("capped", .{ .bool = false });
     try reply.put("nindexes", .{ .int32 = @intCast(s.index_count) });
     // mongod fills this with per-index storage-engine details. There is no
-    // WiredTiger here to describe, and an empty document says exactly that --
-    // where the `wiredTiger` section mongod sends beside it is omitted
-    // altogether, because naming a storage engine this server does not use
-    // would be the one lie in an otherwise measured reply.
+    // WiredTiger here, and an empty document says so. The `wiredTiger` section
+    // mongod sends beside it is omitted, because naming a storage engine this
+    // server does not use would be the one false field in a measured reply.
     try reply.put("indexDetails", .{ .doc = &.{} });
     // Index builds are synchronous here, so none can be in progress while this
-    // reply is being written.
+    // reply is written.
     try reply.put("indexBuilds", .{ .array = &.{} });
     try reply.put("totalIndexSize", scaled_int(s.index_bytes, scale));
     // Every index, `_id_` included, which is how `nindexes` counts them.
@@ -5473,11 +5361,11 @@ fn cmd_coll_stats(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// `renameCollection`, which is a catalog move and not a copy: the documents stay
-/// where they are in the slab and the indexes stay attached to the same
-/// collection. Measured against mongod 8.3.7 across twelve shapes.
+/// `renameCollection`, a catalog move and not a copy: the documents stay where
+/// they are in the slab and the indexes stay attached to the same collection.
+/// Measured against mongod 8.3.7 across twelve shapes.
 fn cmd_rename_collection(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
-    // **Only on `admin`**, like `listDatabases` -- measured, and the sentence is
+    // Only on `admin`, like `listDatabases`. Measured, and the message is
     // mongod's.
     const on = msg.db_name() orelse return invalid_arg(reply, "renameCollection requires $db");
     if (!std.mem.eql(u8, on, "admin")) {
@@ -5500,9 +5388,9 @@ fn cmd_rename_collection(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) 
         return wrong_type_dynamic(reply, "renameCollection.to", to_value, "string");
     const drop_target = query.truthy(msg.body.get("dropTarget") orelse .{ .bool = false });
 
-    // Both names are *fully qualified*, and an unqualified one is
-    // InvalidNamespace naming the source -- which is the only place in this
-    // server where a command takes a namespace as one string.
+    // Both names are fully qualified, and an unqualified one is
+    // InvalidNamespace naming the source. This is the only command in this
+    // server that takes a namespace as one string.
     const from_dot = std.mem.indexOfScalar(u8, from, '.') orelse
         return invalid_namespace_named(reply, "source", from);
     const to_dot = std.mem.indexOfScalar(u8, to, '.') orelse
@@ -5739,9 +5627,9 @@ fn cmd_drop_user(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// `usersInfo`. Credentials are **never** in the reply -- mongod omits them
-/// unless `showCredentials` is asked for, and this server omits them always,
-/// because there is no reason for a wire protocol to carry a stored key.
+/// `usersInfo`. Credentials are never in the reply: mongod omits them unless
+/// `showCredentials` is asked for, and this server always omits them, because
+/// a wire protocol has no reason to carry a stored key.
 fn cmd_users_info(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "usersInfo requires $db");
     if (int_value(msg.body.get("usersInfo")) != 1) {
@@ -5775,10 +5663,10 @@ fn cmd_users_info(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// The client-first half of SCRAM. A user that does not exist and a wrong
-/// password must cost the same and say the same, so a missing user is *not*
-/// answered here -- the conversation proceeds against a credential derived from
-/// nothing, and the proof fails at `saslContinue` like any other wrong proof.
+/// The client-first half of SCRAM. A missing user and a wrong password must
+/// cost the same and answer the same, so a missing user is not answered here:
+/// the conversation proceeds against a credential derived from nothing, and
+/// the proof fails at `saslContinue` like any other wrong proof.
 fn cmd_sasl_start(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "saslStart requires $db");
     if (db_name.len == 0 or db_name.len > authz.db_max) return authentication_failed(reply);
@@ -5798,7 +5686,7 @@ fn cmd_sasl_start(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     };
 
     // The user name is inside the payload, so it is parsed before the table is
-    // consulted -- and the table is consulted with a *decoy* on a miss.
+    // read, and a decoy credential stands in on a miss.
     var conv: auth_mod.Conversation = .{ .id = 1 };
     const encoded = auth_mod.peek_user(payload) orelse return authentication_failed(reply);
     var user_buf: [authz.user_max]u8 = undefined;
@@ -5835,7 +5723,7 @@ fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
     const cid = int_value(msg.body.get("conversationId")) orelse 0;
     if (ctx.conversation.id == 0 or cid != ctx.conversation.id) {
         // A continue naming a conversation that never started is a protocol
-        // mistake rather than a failed proof, and mongod separates the two.
+        // mistake, not a failed proof, and mongod tells the two apart.
         return reply.put_error(
             @backingInt(ErrorCode.protocol_error),
             "ProtocolError",
@@ -5858,9 +5746,9 @@ fn cmd_sasl_continue(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
         ctx.conversation.cred.stored(),
     ) catch return authentication_failed(reply);
     ctx.authenticated = true;
-    // A new principal has proved no roles yet; the previous one's must not stand
-    // in for them where the user table cannot be read. The bootstrap user is
-    // root, and has no table to be read from.
+    // A new principal has proved no roles yet, so the previous one's must not
+    // stand in for them where the user table cannot be read. The bootstrap
+    // user is root and has no table entry to read.
     const conv = &ctx.conversation;
     const bootstrap = is_bootstrap_user(ctx, conv.db_name(), conv.user_name());
     ctx.grants = if (bootstrap != null) root_grants() else .{};
@@ -5878,7 +5766,7 @@ fn cmd_logout(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// mongod's single sentence for every authentication failure. Deliberately
+/// mongod's single message for every authentication failure. Deliberately
 /// uninformative: a server that says which half was wrong tells an attacker
 /// which half to change.
 fn authentication_failed(reply: *wire.Reply) !void {
@@ -5893,11 +5781,9 @@ fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "create requires $db");
     const coll_name = str_arg(msg.body.get("create")) orelse return bad_value(reply, "create requires a collection name");
     if (ctx.txn) |claim| {
-        // **Inside a transaction an existing namespace is an error**, where
-        // outside one `create` is idempotent and answers `ok` -- on mongod as
-        // well as here. Measured, and it is the sort of rule only a comparison
-        // produces: nothing about a transaction suggests that the same command
-        // should become stricter inside one.
+        // Inside a transaction an existing namespace is an error, while outside
+        // one `create` is idempotent and answers `ok`, on mongod as well as
+        // here. Measured; nothing about transactions would predict it.
         if (ctx.engine.get_collection(db_name, coll_name) != null) {
             return reply.put_error(
                 @backingInt(ErrorCode.namespace_exists),
@@ -5905,10 +5791,10 @@ fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 "Collection already exists.",
             );
         }
-        // The intent, not the collection. `apply_transaction` creates every
-        // namespace the transaction touched under the catalog lock it takes for
-        // the commit -- so the DDL that "cannot be deferred" is deferred by
-        // never running here at all.
+        // Record the intent, not the collection. `apply_transaction` creates
+        // every namespace the transaction touched under the catalog lock it
+        // takes for the commit, so the DDL that "cannot be deferred" is
+        // deferred by never running here.
         try ctx.engine.sessions.txn_buffer(
             ctx.io,
             claim.session,
@@ -5926,9 +5812,9 @@ fn cmd_create(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
 fn cmd_drop(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "drop requires $db");
-    // Judged here rather than in dispatch: `drop` takes the catalog
+    // Validated here instead of in dispatch: `drop` takes the catalog
     // exclusively and no collection lock, so dispatch resolves no namespace
-    // for it. Same rule, same sentences -- see `own_collection_name`.
+    // for it. Same rule and messages; see `own_collection_name`.
     const coll_name = try own_collection_name(reply, msg, "drop", db_name) orelse return;
     if (!try ctx.engine.drop_collection(db_name, coll_name)) {
         return reply.put_error(@backingInt(ErrorCode.namespace_not_found), "NamespaceNotFound", "ns not found");
@@ -5948,12 +5834,12 @@ fn cmd_drop_database(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !voi
 // ---------------------------------------------------------------------------
 
 /// The type name mongod's refusal carries: the first key-pattern value that is
-/// neither a number nor a string. Re-derived here rather than threaded out of
-/// `key_component`, which answers about one value and has no room to say which.
+/// neither a number nor a string. Re-derived here instead of passed out of
+/// `key_component`, which reports on one value and cannot say which.
 /// The name of the pipeline's write stage, or null. Only the last stage may be
-/// one, but this looks at all of them: a `$out` in the middle is refused
-/// elsewhere, and a refusal that depended on *where* it was would be a second
-/// rule to keep in step with the first.
+/// one, but this checks all of them: a `$out` in the middle is refused
+/// elsewhere, and a refusal that depended on position would be a second rule
+/// to keep in sync with the first.
 fn write_stage_name(stages: []const bson.Value) ?[]const u8 {
     for (stages) |stage| {
         if (stage != .doc or stage.doc.len == 0) continue;
@@ -5965,8 +5851,8 @@ fn write_stage_name(stages: []const bson.Value) ?[]const u8 {
 }
 
 /// The read concern a command asked for, by level, or `.local` when it asked
-/// for none. Shape errors are somebody else's: this runs after the envelope has
-/// judged them.
+/// for none. Shape errors are handled elsewhere: this runs after the envelope
+/// checks.
 fn read_concern_level(msg: *wire.Message) ReadLevel {
     const rc = doc_arg(msg.body.get("readConcern")) orelse return .local;
     const level = bson.get_pair(rc, "level") orelse return .local;
@@ -5976,9 +5862,8 @@ fn read_concern_level(msg: *wire.Message) ReadLevel {
 
 /// mongod wraps every `createIndexes` refusal in the spec the client sent:
 /// "Error in specification { key: { x: "bogus" }, name: "x_1" } :: caused by ::
-/// Unknown index plugin 'bogus'". Measured on 8.3.7, and the spacing is the
-/// *other* one -- `render_doc_spaced`, not the tight form an update's refusal
-/// uses. Same server, two rules, one measurement apart.
+/// Unknown index plugin 'bogus'". Measured on 8.3.7. The spacing is the other
+/// form, `render_doc_spaced`, not the tight form an update's refusal uses.
 fn index_spec_refusal(reply: *wire.Reply, spec: []const bson.Pair, because: []const u8) !void {
     const arena = reply.arena_alloc();
     var text: std.ArrayListUnmanaged(u8) = .empty;
@@ -5993,9 +5878,9 @@ fn index_spec_refusal(reply: *wire.Reply, spec: []const bson.Pair, because: []co
     );
 }
 
-/// The string a key pattern named as its index type, for the sentence that
-/// quotes it back. Empty when the offending value is not a string, which the
-/// caller's error already established it is.
+/// The string a key pattern named as its index type, for the message that
+/// quotes it back. Empty when the offending value is not a string; the
+/// caller's error has already established that it is one.
 fn unknown_plugin_name(key_pairs: []const bson.Pair) []const u8 {
     for (key_pairs) |p| if (p.value == .string) return p.value.string;
     return "";
@@ -6020,12 +5905,11 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     const quorum = try judge_commit_quorum(ctx, msg, reply) orelse return;
     const existed = ctx.engine.get_collection(db_name, coll_name) != null;
     if (ctx.txn) |claim| {
-        // **Only on a namespace this transaction itself brings into being.**
-        // Measured: mongod allows `createIndexes` inside a transaction on a
-        // collection created in it or on one that does not exist, and refuses
-        // it with 263 on a pre-existing one. The rule follows from what an
-        // index build costs -- a new collection is empty, so there is nothing
-        // to scan under a lock, which is the whole objection to DDL here.
+        // Only on a namespace this transaction itself creates. Measured: mongod
+        // allows `createIndexes` inside a transaction on a collection created
+        // in it or on one that does not exist, and refuses it with 263 on a
+        // pre-existing one. A new collection is empty, so there is nothing to
+        // scan under a lock, which is the whole objection to DDL here.
         if (existed) return void_from(try not_in_transaction(reply, "createIndexes"));
         var num: i32 = 1; // the implicit `_id_`
         for (indexes) |spec_v| {
@@ -6079,8 +5963,8 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                 (only == .double and only.double == 1.0));
             if (is_id_index) {
                 // The no-op must not swallow options that would change what
-                // the index does — MongoDB rejects a TTL _id index rather
-                // than quietly ignoring the expiry.
+                // the index does. MongoDB rejects a TTL _id index instead of
+                // ignoring the expiry.
                 if (bson.get_pair(spec, "expireAfterSeconds") != null) {
                     return reply.put_error(
                         @backingInt(ErrorCode.invalid_index_specification_option),
@@ -6100,10 +5984,10 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
         const spec_doc = bson.Document{ .arena = undefined, .pairs = spec };
         _ = ctx.engine.create_index(db_name, coll_name, &spec_doc) catch |err| switch (err) {
             error.InvalidIndexSpec => return bad_value(reply, "invalid index spec"),
-            // The three ways a key-pattern *value* can be wrong, all
-            // CannotCreateIndex (67) where this server used to answer 2.
+            // The three ways a key-pattern value can be wrong, all
+            // CannotCreateIndex (67), where this server used to answer 2.
             // mongod prefixes each with the whole spec rendered back, and that
-            // prefix is now sent too -- see `index_spec_refusal`.
+            // prefix is sent too; see `index_spec_refusal`.
             error.ZeroKeyDirection => return index_spec_refusal(
                 reply,
                 spec,
@@ -6121,9 +6005,9 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
                 .{bad_key_type(key_pairs)},
             )),
             // A filter mongod would not accept either. It restricts the
-            // operators because every one of them narrows a set in a way
-            // another predicate can be checked against -- which is what a
-            // future implication test needs. `$ne` and `$regex` do not.
+            // operators to ones that narrow a set in a way another predicate
+            // can be checked against, which a future implication test needs.
+            // `$ne` and `$regex` do not.
             error.PartialFilterUnsupported => return reply.put_error(
                 @backingInt(ErrorCode.cannot_create_index),
                 "CannotCreateIndex",
@@ -6190,21 +6074,22 @@ fn cmd_create_indexes(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !vo
     try reply.put("numIndexesBefore", .{ .int32 = num_before });
     try reply.put("numIndexesAfter", .{ .int32 = @intCast(coll.indexes.items.len + 1) });
     // How many members had to agree before the build was committed. A replica
-    // set answers it and a standalone does not, so it appeared the moment this
-    // server started calling itself one -- found by re-recording the concerns
-    // corpus, which had a write-concern case that happened to run createIndexes.
+    // set reports it and a standalone does not, so it appeared once this
+    // server started calling itself one. Found by re-recording the concerns
+    // corpus, which had a write-concern case that ran createIndexes.
     //
-    // `votingMembers` is the default and, on a set of one, is also the truth:
+    // `votingMembers` is the default, and on a set of one it is also correct:
     // the one voting member agreed by building it. Measured.
     if (ctx.repl_set != null) try reply.put("commitQuorum", quorum);
     try reply.put_ok();
 }
 
 /// `commitQuorum`: `"votingMembers"` (the default), `"majority"` or a count.
-/// Answers the value the reply echoes, or null on a refusal already written.
+/// Returns the value the reply echoes, or null on a refusal already written.
 /// On a member it also sets what `cluster_wait` waits for: the build is one
-/// journaled outcome, and the command answers once that many members hold it
-/// -- mongod's semantics from the client's side, without its two-phase build.
+/// journaled outcome, and the command answers once that many members hold it.
+/// That is mongod's behaviour as the client sees it, without its two-phase
+/// build.
 fn judge_commit_quorum(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !?bson.Value {
     const members: i64 = if (ctx.node) |node| node.member_count() else 1;
     const given = msg.body.get("commitQuorum") orelse bson.Value{ .string = "votingMembers" };
@@ -6352,29 +6237,27 @@ fn e11000_message(
 
 /// Field names a document may not carry, for the version this server reports.
 ///
-/// **MongoDB relaxed this in 5.0 and this server reports 4.4.0**, so the rule it
-/// owes is the older, stricter one -- and it was not enforced at all: a document
-/// with a top-level `$a` was stored, and a client could then never address it,
-/// because `{$a: 1}` in a filter is an operator position and not a field. A
-/// document nothing can query again is the kind of wrong answer that only shows
-/// up much later.
+/// MongoDB relaxed this in 5.0 and this server reports 4.4.0, so the older,
+/// stricter rule applies. It was not enforced at all: a document with a
+/// top-level `$a` was stored, and a client could never address it, because
+/// `{$a: 1}` in a filter is an operator position, not a field. Such a document
+/// cannot be queried, and the problem surfaces much later.
 ///
-/// The two rules differ by path, which is mongod's own asymmetry and not a
-/// simplification here:
+/// The two rules differ by path. This is mongod's own asymmetry:
 ///
-///   - **an insert** refuses a `$`-prefixed name at the *top level*, and any
-///     `$`-prefixed name inside `_id`. An embedded document may hold one --
+///   - An insert refuses a `$`-prefixed name at the top level, and any
+///     `$`-prefixed name inside `_id`. A nested document may hold one:
 ///     `{a: {$b: 1}}` is accepted, and so is the DBRef-shaped `{a: {$db: "x"}}`.
-///   - **a replacement** refuses a `$`-prefixed name at *any depth* except the
-///     DBRef trio, because pre-5.0 the replacement travelled through the update
+///   - A replacement refuses a `$`-prefixed name at any depth except the
+///     DBRef trio, because before 5.0 the replacement went through the update
 ///     machinery, which could not tell a field named `$b` from an operator.
 ///
-/// Dots are legal everywhere in both, which is the half a reader expects to be
-/// symmetric with dollars and is not.
+/// Dots are legal everywhere in both: that is the half a reader expects to
+/// mirror the dollar rules, and it does not.
 ///
-/// The sentence is mongod's shape and the code is `BadValue`; the corpus asserts
-/// only that the error is the server's, and mongod 8.3.7 accepts every one of
-/// these, so neither could be read off the wire. PLAN §6 records that.
+/// The message follows mongod's shape and the code is `BadValue`. The corpus
+/// asserts only that the error is the server's, and mongod 8.3.7 accepts all
+/// of these, so neither could be read off the wire. PLAN §6 records that.
 const dbref_keys = [_][]const u8{ "$ref", "$id", "$db" };
 
 fn is_dbref_key(name: []const u8) bool {
@@ -6408,9 +6291,9 @@ fn nested_dollar_key(pairs: []const bson.Pair, depth: usize) ?[]const u8 {
 fn insert_storage_violation(pairs: []const bson.Pair) ?[]const u8 {
     for (pairs) |p| {
         if (dollar_prefixed(p.key)) return p.key;
-        // `_id` is the one field whose *interior* is judged: it is the key the
-        // whole database addresses a document by, and a `$`-prefixed name in it
-        // is one no filter can spell.
+        // `_id` is the one field whose interior is checked: every document is
+        // addressed by it, and a `$`-prefixed name in it cannot be written in
+        // a filter.
         if (std.mem.eql(u8, p.key, "_id") and p.value == .doc) {
             for (p.value.doc) |sub| if (dollar_prefixed(sub.key)) return sub.key;
         }
@@ -6423,7 +6306,7 @@ fn replacement_storage_violation(pairs: []const bson.Pair) ?[]const u8 {
     return nested_dollar_key(pairs, 0);
 }
 
-/// mongod's sentence for both, with the name it refused.
+/// mongod's message for both, with the name it refused.
 fn storage_refusal(reply: *wire.Reply, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(
         reply.arena_alloc(),
@@ -6453,9 +6336,9 @@ fn render_spec_key(reply: *wire.Reply, key_pairs: []const bson.Pair) ![]const u8
 // ---------------------------------------------------------------------------
 
 /// Append what this command's retryable statements answered, so the record
-/// reaches disk in the same fsync as their writes, and forget it so nothing
-/// appends it twice. `storage.Log.append_session` records why it goes after
-/// the writes rather than before, and what that costs.
+/// reaches disk in the same fsync as their writes, and clear it so nothing
+/// appends it twice. `storage.Log.append_session` explains why it goes after
+/// the writes instead of before, and what that costs.
 fn log_fresh_session(ctx: *Context) !void {
     const r = if (ctx.retry) |*r| r else return;
     if (r.fresh.items.len == 0) return;
@@ -6471,8 +6354,8 @@ fn log_fresh_session(ctx: *Context) !void {
     ) catch |err| {
         if (ctx.node != null) return abandon_cluster_write(ctx, r, err);
         // The writes are appended and about to be committed, so this cannot
-        // become a failure the client acts on. What it costs is a retry after
-        // a restart running a second time, said out loud rather than swallowed.
+        // become a failure the client acts on. The cost is that a retry after a
+        // restart runs a second time; it is logged, not swallowed.
         std.log.warn(
             "a retryable write was not logged as one ({s}); " ++
                 "a retry of it after a restart will run a second time\n",
@@ -6482,10 +6365,10 @@ fn log_fresh_session(ctx: *Context) !void {
     r.fresh.clearRetainingCapacity();
 }
 
-/// A cluster write whose statements could not be captured is journaled not at
-/// all: its operations without them would let a successor run them again on a
-/// retry. Memory goes back to the journal and the client is told to retry,
-/// which entries an earlier flush journaled (with their statements) answer.
+/// A cluster write whose statements could not be captured is not journaled:
+/// its operations without them would let a successor run them again on a
+/// retry. Memory goes back to the journal and the client is told to retry;
+/// entries an earlier flush journaled (with their statements) answer it.
 fn abandon_cluster_write(ctx: *Context, r: *Retry, err: anyerror) error{InterruptedDueToReplStateChange} {
     std.log.err("a retryable write's statements could not be captured ({s}); " ++
         "rolling this member back to its journal", .{@errorName(err)});
@@ -6542,17 +6425,18 @@ fn flush_staged(ctx: *Context, batch: *db.Engine.InsertBatch, db_name: []const u
     while (batch.logged < batch.items.items.len) {
         ctx.engine.log_staged(batch, db_name, coll_name, batch.logged) catch break;
     }
-    // Logged documents are published whatever else failed: a record in the
-    // log with nothing in memory is a write that appears at the next open.
+    // Logged documents are published regardless of other failures: a record
+    // in the log with nothing in memory is a write that appears at the next
+    // open.
     ctx.engine.publish_staged(batch, db_name, coll_name);
 }
 
-/// An insert large enough that its fsync and the copying-in of its documents
-/// are worth overlapping: `db.Engine.InsertBatch` has the design. Answers
-/// false, having touched nothing, when the write must take the one-pass path.
+/// An insert large enough that overlapping its fsync with copying in its
+/// documents pays off; `db.Engine.InsertBatch` has the design. Returns false,
+/// having touched nothing, when the write must take the one-pass path.
 ///
-/// Below a megabyte the overlap is worth little, and each batch starts on a
-/// fresh system page, which a small batch would pay for in slab.
+/// Below a megabyte the overlap gains little, and each batch starts on a fresh
+/// system page, which a small batch would pay for in slab.
 fn insert_two_phase(
     ctx: *Context,
     reply: *wire.Reply,
@@ -6646,12 +6530,12 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     defer write_errors.deinit(reply.arena_alloc());
 
     // Group commit: one fsync for the whole batch instead of one per document.
-    // Nothing to open or close here -- appends never sync, and the dispatch
+    // Nothing to open or close here: appends never sync, and the dispatch
     // epilogue is the single commit point. It runs on every return path, so a
     // failed doc (writeErrors) or a hard error still syncs what was appended,
-    // and does it after the collection lock is released.
+    // after the collection lock is released.
     for (docs, 0..) |*doc, i| {
-        // Judged before anything else this statement does: a name this server
+        // Checked before anything else this statement does: a name this server
         // will not store is a per-statement failure, so the rest of the batch
         // still runs and `ordered` still decides where it stops.
         if (insert_storage_violation(doc.pairs)) |bad| {
@@ -6661,10 +6545,10 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (ordered) break;
             continue;
         }
-        // A statement this session has already run under this transaction
-        // number answers from the record without touching the engine -- which
-        // is what keeps a retried insert from minting a second `_id` for a
-        // document that arrived without one.
+        // A statement this session already ran under this transaction number
+        // answers from the record without touching the engine. That keeps a
+        // retried insert from minting a second `_id` for a document that
+        // arrived without one.
         if (ctx.retry) |*r| {
             if (try r.replay(i)) |seen| {
                 inserted += seen.n;
@@ -6672,25 +6556,23 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
             r.claim_stmt(ctx, i);
         }
-        // Inside a transaction the document is buffered rather than inserted:
-        // it becomes visible when `commitTransaction` applies the whole buffer,
-        // and disappears if the transaction aborts. The `_id` is minted here
-        // so the reply can name it and so two buffered documents cannot end up
-        // sharing one.
+        // Inside a transaction the document is buffered, not inserted: it
+        // becomes visible when `commitTransaction` applies the whole buffer,
+        // and disappears if the transaction aborts. The `_id` is minted here so
+        // the reply can name it and two buffered documents cannot share one.
         if (ctx.txn) |claim| {
             const bytes = try ctx.engine.serialize_with_id(doc, ctx.oid_gen);
             defer ctx.gpa.free(bytes);
             var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
             defer id_arena.deinit();
             const id = (try encoded_id(id_arena.allocator(), bytes)).?;
-            // **A duplicate `_id` is answered here, not at the commit.**
-            // Deferring it was the design's simplification and it is the wrong
-            // one: mongod raises E11000 on the statement, and a client that is
-            // told `ok` writes three more statements against a transaction that
-            // can no longer commit. Detected against the transaction's own view
-            // -- the committed `_id_` index *and* what this transaction has
-            // already buffered -- because both are duplicates and only the
-            // second is invisible to the engine.
+            // A duplicate `_id` is answered here, not at the commit. Deferring
+            // it was the design's simplification, and it was wrong: mongod
+            // raises E11000 on the statement, and a client told `ok` writes
+            // three more statements into a transaction that can no longer commit.
+            // Detected against the transaction's own view (the committed `_id_`
+            // index and what this transaction has already buffered), because
+            // both are duplicates and the engine cannot see the second.
             if (try txn_duplicate_id(ctx, claim, db_name, coll_name, id)) {
                 const e = try reply.arena_alloc().alloc(bson.Pair, 5);
                 e[0] = .{ .key = "index", .value = .{ .int32 = @intCast(i) } };
@@ -6715,9 +6597,9 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         }
         if (ctx.engine.insert(db_name, coll_name, doc, ctx.oid_gen)) |_| {
             inserted += 1;
-            // Only what succeeded: a statement that failed is not recorded, so
-            // the retry re-executes and fails again rather than replaying a
-            // success that never happened. Measured.
+            // Only what succeeded: a failed statement is not recorded, so the
+            // retry re-executes and fails again instead of replaying a success
+            // that never happened. Measured.
             if (ctx.retry) |*r| r.record(i, .{ .n = 1 });
         } else |err| {
             switch (err) {
@@ -6730,7 +6612,7 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     try write_errors.append(reply.arena_alloc(), .{ .doc = e });
                 },
                 // Measured: a per-document writeError with `ok: 1`, not a
-                // command error -- the rest of the batch still goes in.
+                // command error. The rest of the batch still goes in.
                 error.HashedArray, error.DocumentTooLarge => try write_errors.append(
                     reply.arena_alloc(),
                     try refused_document_write_error(reply, i, err),
@@ -6754,9 +6636,9 @@ fn cmd_insert(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 }
 
 /// Parse a `batchSize`-shaped option. Null means the error reply is already
-/// written. `zero_is_default` distinguishes `find`, where 0 is a real request for
-/// an empty batch, from `getMore`, where mongod reads it as "no document target"
-/// -- which is also what an absent field means.
+/// written. `zero_is_default` separates `find`, where 0 requests an empty
+/// batch, from `getMore`, where mongod reads 0 as "no document target", the
+/// same as an absent field.
 fn batch_size_arg(
     reply: *wire.Reply,
     v: bson.Value,
@@ -6781,7 +6663,7 @@ fn batch_size_arg(
     return @as(?u32, std.math.cast(u32, n) orelse std.math.maxInt(u32));
 }
 
-/// The `find` options that shape the cursor rather than the query.
+/// The `find` options that shape the cursor instead of the query.
 const CursorOpts = struct {
     batch_size: ?u32 = null,
     /// One batch and no cursor. Set explicitly, and also by a negative `limit`.
@@ -6791,11 +6673,11 @@ const CursorOpts = struct {
 
 /// Parse the cursor-shaping options, or write an error reply and return null.
 fn parse_cursor_opts(reply: *wire.Reply, msg: *wire.Message) !?CursorOpts {
-    // Every tailable form is refused, and that is parity rather than a gap:
-    // mongod rejects a tailable cursor on a non-capped collection, and this
-    // engine has no capped collections at all. Silently ignoring the flag would
-    // be worse than erroring -- the cursor would report EOF and a driver's tail
-    // loop would exit, which reads to the application as data loss.
+    // Every tailable form is refused, matching mongod: it rejects a tailable
+    // cursor on a non-capped collection, and this engine has no capped
+    // collections. Ignoring the flag would be worse than an error: the cursor
+    // would report EOF and a driver's tail loop would exit, which looks like
+    // data loss to the application.
     if (bool_arg(msg.body.get("tailable")) orelse false) {
         try bad_value(reply, "tailable cursor requested on non capped collection");
         return null;
@@ -6816,11 +6698,11 @@ fn parse_cursor_opts(reply: *wire.Reply, msg: *wire.Message) !?CursorOpts {
 
 /// Whether a source may outlive the request that built it.
 ///
-/// Only a snapshot can fail this: it is the one arm that pins bytes proportional
-/// to the result set, and holding a large one for the idle timeout times the
-/// number of live cursors is exactly what `cursor_buffer_max` exists to prevent.
-/// Over the bound the caller emits everything in one batch instead -- which is
-/// what this server did before cursors existed.
+/// Only a snapshot can fail this: it is the one arm that pins bytes in
+/// proportion to the result set, and holding a large one for the idle timeout,
+/// times the number of live cursors, is what `cursor_buffer_max` prevents.
+/// Over the bound the caller emits everything in one batch instead, as this
+/// server did before cursors existed.
 fn source_keepable(source: cursor.Source) bool {
     const buffered = switch (source) {
         .buffered => |b| b,
@@ -6835,14 +6717,14 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (try refuse_let(msg, reply, "Unrecognized field 'let'")) return;
     const db_name = msg.db_name() orelse return invalid_arg(reply, "find requires $db");
     const coll_name = str_arg(msg.body.get("find")) orelse return bad_value(reply, "find requires a collection name");
-    // A missing `filter` is `{}` -- measured, and recorded in PLAN §6 as a
+    // A missing `filter` is `{}`. Measured, and recorded in PLAN §6 as a
     // divergence since M4: this answered BadValue where mongod defaults it. It
     // surfaced through the transaction suite, which sends `find` without one.
     // A `filter` that is present and not a document is still an error.
     var filter = if (msg.body.get("filter")) |f| doc_arg(f) orelse {
         // TypeMismatch, not BadValue, and the field path is the IDL request
-        // type's -- `find` names `FindCommandRequest` where every other command
-        // names itself, which this file already reproduces for `readConcern`.
+        // type's: `find` names `FindCommandRequest` where every other command
+        // names itself, as this file already reproduces for `readConcern`.
         // The other half of the same PLAN §6 row.
         return wrong_type_dynamic(reply, "FindCommandRequest.filter", f, "object");
     } else &.{};
@@ -6861,16 +6743,16 @@ fn cmd_find(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const target = cursor.batch_target(opts.batch_size, true);
 
     // A find on a namespace that does not exist is an empty cursor, not an
-    // error, and the ordinary path below says exactly that.
+    // error, and the ordinary path below returns one.
     const coll = ctx.engine.get_collection(db_name, coll_name);
 
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     var arena_owned = false;
     defer if (!arena_owned) arena.deinit();
 
-    // Whether this reply is the whole answer, which is what makes the top-k
-    // sort shortcut legal -- it leaves everything past k unspecified, and an
-    // open cursor would later need those documents.
+    // Whether this reply is the whole answer, which makes the top-k sort
+    // shortcut legal: it leaves everything past k unspecified, and an open
+    // cursor would later need those documents.
     const closes_here = single_batch or (limit > 0 and limit <= (target orelse 0));
 
     var feed = try find_feed(ctx, reply, &arena, coll, .{
@@ -6917,8 +6799,8 @@ fn keep_find_cursor(
     opts: CursorOpts,
 ) i64 {
     // Serialized before the arena is handed over: `open_cursor` takes it by
-    // value, so anything allocated after that call would be invisible to the copy
-    // the cursor keeps.
+    // value, so anything allocated after that call would be missing from the
+    // cursor's copy.
     const a = arena.allocator();
     const filter_bytes = serialize_pairs(a, filter) catch return 0;
     const proj_bytes = if (proj_pairs) |pp| (serialize_pairs(a, pp) catch return 0) else "";
@@ -6930,8 +6812,8 @@ fn keep_find_cursor(
         .remaining_limit = feed.remaining_limit,
         .batch_size = opts.batch_size,
         .no_timeout = opts.no_timeout,
-        // feed.source, not the source it started as: the first batch advanced it,
-        // and for a stream that advance *is* the resume point.
+        // feed.source, not the source it started as: the first batch advanced
+        // it, and for a stream that advance is the resume point.
         .source = feed.source,
     });
 }
@@ -6950,9 +6832,9 @@ const FindRequest = struct {
 /// Choose the source for a `find` and open the feed that fills its first batch.
 ///
 /// A whole-index walk is served without materializing anything: the cursor
-/// remembers a key and an offset, so this is what makes `find({})` over a
-/// collection larger than memory possible at all. Every other shape collects its
-/// matches first, exactly as before cursors existed.
+/// remembers a key and an offset, which is what makes `find({})` over a
+/// collection larger than memory possible. Every other shape collects its
+/// matches first, as before cursors existed.
 fn find_feed(
     ctx: *Context,
     reply: *wire.Reply,
@@ -6962,9 +6844,9 @@ fn find_feed(
 ) !Feed {
     const remaining: ?u64 = if (req.limit == 0) null else req.limit;
 
-    // One plan for the whole request: `stream_shape` reads it to decide whether a
-    // resumable walk is possible, and the fallback scan reuses it instead of
-    // planning the same query a second time.
+    // One plan for the whole request: `stream_shape` reads it to decide whether
+    // a resumable walk is possible, and the fallback scan reuses it instead of
+    // planning the same query again.
     var plan_opt = if (coll) |c|
         try index.plan(ctx.gpa, &c.id_index, c.indexes.items, req.filter, req.sort_keys)
     else
@@ -6973,20 +6855,20 @@ fn find_feed(
     const plan: ?*const index.Plan = if (plan_opt) |*p| p else null;
 
     // A transaction's `find` cannot stream: the answer is the committed matches
-    // *plus* this transaction's own unapplied writes, and a resumable walk over
+    // plus this transaction's own unapplied writes, and a resumable walk over
     // index offsets has nowhere to put a document that is not in the index yet.
-    // So it materializes, which is the same arm a sort no index provides takes.
-    // Nor can a snapshot read (`snapshot`, or `majority` behind the commit
-    // point): the walk follows the index as it is now, and only the collected
-    // arm resolves each document to the version its snapshot sees.
+    // So it materializes, like a sort no index provides. A snapshot read
+    // (`snapshot`, or `majority` behind the commit point) cannot stream either:
+    // the walk follows the current index, and only the collected arm resolves
+    // each document to the version its snapshot sees.
     if (coll != null and ctx.txn == null and ctx.read_snapshot == null) {
         const c = coll.?;
         if (stream_shape(c, plan, req.sort_keys)) |st| {
             var feed = Feed{ .source = .{ .stream = st }, .remaining_limit = remaining };
             feed.scan = open_scan(c, &feed.source.stream);
             // `skip` is consumed once, here, through the same anchor the batch
-            // uses -- which is what lets a cursor whose entire first batch falls
-            // inside the skipped prefix still resume from the right place.
+            // uses. That lets a cursor whose entire first batch falls inside
+            // the skipped prefix still resume from the right place.
             try stream_skip(ctx, c, &feed, req.filter, req.skip);
             return feed;
         }
@@ -6995,12 +6877,12 @@ fn find_feed(
     // Documents needed to fill the page, counting the skipped prefix; 0 means
     // unbounded. Only an index-ordered scan may stop there.
     const page_end: usize = if (req.limit == 0) 0 else blk: {
-        // Both cast, and both fall back to unbounded when they do not fit. On a
-        // 64-bit target `usize` is `u64` and neither cast can fail, so this is the
-        // same arithmetic it always was; on a 32-bit one a `skip` or `limit` past
-        // 4 billion means "do not stop early", which is slower and never wrong.
-        // `req.limit` was added at `u64` and assigned to a `usize`, which only ever
-        // type-checked because the two happened to be the same width.
+        // Both cast, and both fall back to unbounded when they do not fit. On
+        // a 64-bit target `usize` is `u64` and neither cast can fail. On a
+        // 32-bit one a `skip` or `limit` past 4 billion means "do not stop
+        // early", which is slower and never wrong. `req.limit` was a `u64`
+        // assigned to a `usize`, which only type-checked because the two had
+        // the same width.
         const skip_usize = std.math.cast(usize, req.skip) orelse break :blk 0;
         const limit_usize = std.math.cast(usize, req.limit) orelse break :blk 0;
         break :blk skip_usize +| limit_usize;
@@ -7059,9 +6941,9 @@ const SourceShape = struct {
 /// Build the source `find` pulls from, with `skip` already consumed.
 ///
 /// The query shape decides which source is possible. An index-ordered scan
-/// yields offsets -- 8 bytes apiece, and valid until the collection is rebuilt.
-/// A sort no index provides had to materialize and order every match, so there
-/// is no ordered offset list to point at and the remainder is snapshotted.
+/// yields offsets, 8 bytes each and valid until the collection is rebuilt. A
+/// sort no index provides must materialize and order every match, so there is
+/// no ordered offset list to point at and the remainder is snapshotted.
 fn find_source(
     reply: *wire.Reply,
     arena: *std.heap.ArenaAllocator,
@@ -7071,12 +6953,12 @@ fn find_source(
 ) !cursor.Source {
     const c = coll orelse return .{ .offsets = .{ .items = &.{} } };
 
-    // A slice index is `usize` and `skip` is `u64`. The two are the same width on a
-    // 64-bit target, which is why neither of the two slicings below ever needed
-    // saying until 32-bit entered the picture. Saturating at `maxInt` rather than at
-    // either length keeps one cast for both: a skip that does not fit `usize` is
-    // larger than any list this can be holding, so both comparisons take their else
-    // branch and skip everything -- which is the same answer.
+    // A slice index is `usize` and `skip` is `u64`. They have the same width on
+    // a 64-bit target, so the slicings below needed no cast before 32-bit
+    // support. Saturating at `maxInt` instead of at either length keeps one
+    // cast for both: a skip that does not fit `usize` is larger than any list
+    // here, so both comparisons take their else branch and skip everything,
+    // which is the same answer.
     const skip: usize = std.math.cast(usize, shape.skip) orelse std.math.maxInt(usize);
 
     if (shape.sort_keys.len == 0 or shape.index_sorted) {
@@ -7107,15 +6989,15 @@ fn find_source(
 /// What a `find` inside a transaction answers: the committed matches, plus the
 /// transaction's own writes that match the same filter.
 ///
-/// Additive, because only inserts are buffered -- an insert cannot hide or
-/// change a committed document, so the overlay never has to remove one. The
-/// moment updates and deletes join the buffer this becomes a merge, and the
-/// comment is here so that is a deliberate step rather than a surprise.
+/// Additive, because only inserts are buffered: an insert cannot hide or
+/// change a committed document, so the overlay never removes one. Once updates
+/// and deletes join the buffer this becomes a merge; this note makes that
+/// change deliberate.
 ///
-/// Every committed match is recorded in the read set on the way past. Recorded
-/// here rather than in `scan_planned` because this is the one place that knows
-/// the read belongs to a transaction *and* still has the bytes: a hash needs
-/// the document, and by the time a batch is filled the offsets are gone.
+/// Every committed match is recorded in the read set as it passes. Recorded
+/// here instead of in `scan_planned` because this is the one place that knows
+/// the read belongs to a transaction and still has the bytes: a hash needs the
+/// document, and by the time a batch is filled the offsets are gone.
 fn transaction_source(
     ctx: *Context,
     reply: *wire.Reply,
@@ -7177,11 +7059,11 @@ const TxnUpdate = struct {
 
 /// An update inside a transaction: apply the operators now, buffer the result.
 ///
-/// The operators run here rather than at commit for a reason worth stating: a
-/// buffered `{$inc: {n: 1}}` re-applied at commit would run against whatever
-/// the document had become by then, which is a different update from the one
-/// the client wrote. So the *result* is buffered, and whether the document it
-/// was computed from still exists is the read set's question.
+/// The operators run here instead of at commit: a buffered `{$inc: {n: 1}}`
+/// re-applied at commit would run against whatever the document had become by
+/// then, which is a different update from the one the client wrote. So the
+/// result is buffered, and the read set checks whether the document it was
+/// computed from still exists.
 ///
 /// Returns null when it has written an error reply.
 fn transaction_update(
@@ -7206,9 +7088,9 @@ fn transaction_update(
 
     if (view.items.len == 0) {
         if (!req.upsert) return .{ .matched = 0, .modified = 0 };
-        // The document an upsert would have inserted, buffered as an insert --
-        // which is what it is, and it makes `n`/`nModified` come out the way
-        // the non-transactional path reports them.
+        // The document an upsert would have inserted, buffered as an insert,
+        // which is what it is. This makes `n`/`nModified` match what the
+        // non-transactional path reports.
         const new_doc = (try build_upsert_doc(
             reply,
             ctx,
@@ -7223,10 +7105,10 @@ fn transaction_update(
         const id = (try encoded_id(arena, bytes)).?;
         try ctx.engine.sessions.txn_buffer(ctx.io, claim.session, .insert, req.db, req.coll, id, bytes);
         // Reported exactly as the non-transactional upsert reports itself:
-        // `n: 1`, `nModified: 0`, and an `upserted` entry naming the `_id` --
-        // measured on mongod, where a transaction changes none of that. The
-        // `_id` has to come from the serialized bytes rather than the tree,
-        // because that is where it was minted.
+        // `n: 1`, `nModified: 0`, and an `upserted` entry naming the `_id`.
+        // Measured on mongod, where a transaction changes none of that. The
+        // `_id` must come from the serialized bytes, not the tree, because
+        // that is where it was minted.
         var stored = try bson.Document.parse(arena, bytes);
         req.upserted.* = stored.get("_id") orelse bson.Value.null;
         return .{ .matched = 1, .modified = 0 };
@@ -7306,20 +7188,12 @@ fn transaction_delete(
     return @intCast(limit);
 }
 
-/// Buffer one write for the transaction this command belongs to, taking the
-/// `_id` from the document itself.
-///
-/// `findAndModify` is the caller: it has three write points and its own reply
-/// to build around them, so routing it through `transaction_update` would mean
-/// teaching that function to return document images. Buffering in place keeps
-/// the branch structure -- and the reply -- exactly as the non-transactional
-/// path has it.
 /// Whether this `_id` is already present in the transaction's view of the
-/// namespace: committed, or buffered by this transaction and not since removed.
+/// namespace: committed, or buffered by this transaction and not removed since.
 ///
-/// The buffer is walked in write order and the *last* entry wins, because a
+/// The buffer is walked in write order and the last entry wins, because a
 /// transaction that inserted a document and then deleted it may insert it
-/// again -- which the upstream `bulk` case does in its first three statements.
+/// again, as the upstream `bulk` case does in its first three statements.
 fn txn_duplicate_id(
     ctx: *Context,
     claim: TxnClaim,
@@ -7345,6 +7219,14 @@ fn txn_duplicate_id(
     return present;
 }
 
+/// Buffer one write for the transaction this command belongs to, taking the
+/// `_id` from the document itself.
+///
+/// `findAndModify` is the caller: it has three write points and its own reply
+/// to build around them, and routing it through `transaction_update` would
+/// mean making that function return document images. Buffering in place keeps
+/// the branch structure, and the reply, the same as the non-transactional
+/// path.
 fn buffer_txn_write(
     ctx: *Context,
     claim: TxnClaim,
@@ -7386,12 +7268,12 @@ const ViewDoc = struct {
 /// This is the merge the append-only overlay became once updates and deletes
 /// could be buffered. A buffered `replace` supersedes the committed document
 /// under the same `_id`; a buffered `remove` hides it; a buffered `insert`
-/// adds one. Later entries win over earlier ones, which is what makes two
-/// updates to one document inside a transaction mean the second.
+/// adds one. Later entries win over earlier ones, so two updates to one
+/// document inside a transaction mean the second.
 ///
-/// The filter is applied *after* the buffer, not before: a document the
-/// transaction changed matches on what it changed it to, which is the whole
-/// point of reading your own writes.
+/// The filter is applied after the buffer, not before: a document the
+/// transaction changed matches on its new value, which is what reading your
+/// own writes means.
 fn transaction_view(
     ctx: *Context,
     claim: TxnClaim,
@@ -7408,11 +7290,11 @@ fn transaction_view(
         for (matched) |off| {
             const bytes = try c.doc_bytes(off);
             const id = try encoded_id(arena, bytes) orelse continue;
-            // **What this document was when the transaction began.** The scan
-            // found what is current; a transaction must see its own world, so a
-            // document written after the snapshot resolves to the version before
-            // that write -- or to nothing, if the write was its insert. This is
-            // what makes a second transaction's read still answer nothing after
+            // What this document was when the transaction began. The scan found
+            // the current version; a transaction must see its own snapshot, so
+            // a document written after the snapshot resolves to the version
+            // before that write, or to nothing if the write was its insert.
+            // That is why a second transaction's read still finds nothing after
             // the first one commits.
             switch (ctx.engine.doc_versions.as_of(
                 ctx.io,
@@ -7429,9 +7311,8 @@ fn transaction_view(
                 }),
                 // It did not exist yet, so it is not in this transaction's view.
                 .absent => {},
-                // The history this read needed is gone. Refused rather than
-                // answered from the present, which is the whole point of having
-                // a horizon.
+                // The history this read needed is gone. Refused instead of
+                // answered from the present; that is what the horizon is for.
                 .too_old => return error.SnapshotTooOld,
             }
         }
@@ -7440,9 +7321,9 @@ fn transaction_view(
     // Then the buffer, in write order, over the top.
     var it = claim.session.txn_iter();
     while (it.next()) |e| {
-        // Quadratic below -- every buffered write scans the view built so far
-        // -- so a transaction with a large write set spends its time here and
-        // nowhere the scan loop can see.
+        // Quadratic below (every buffered write scans the view built so far),
+        // so a transaction with a large write set spends its time here, where
+        // the scan loop's checks cannot see it.
         try ctx.check_deadline();
         if (!std.mem.eql(u8, e.db, db_name)) continue;
         if (!std.mem.eql(u8, e.coll, coll_name)) continue;
@@ -7457,15 +7338,14 @@ fn transaction_view(
             .remove => {
                 if (found) |i| _ = out.orderedRemove(i);
             },
-            // **Copied, not aliased.** `e.doc` is a slice *into the session's
-            // transaction buffer*, and a caller that walks this view while
-            // buffering more writes -- `transaction_update` with `multi: true`
-            // is exactly that -- grows the buffer under its own feet. The
-            // failure it produced was not a wrong answer but an InvalidBson
+            // Copied, not aliased. `e.doc` is a slice into the session's
+            // transaction buffer, and a caller that walks this view while
+            // buffering more writes (`transaction_update` with `multi: true`)
+            // grows the buffer while reading it. The failure was an InvalidBson
             // from parsing freed memory, and it depended on when the list
-            // happened to reallocate: six documents failed, eight passed,
-            // twelve failed again. A committed document needs no copy -- it
-            // lives in the slab, under the collection lock this holds.
+            // reallocated: six documents failed, eight passed, twelve failed.
+            // A committed document needs no copy: it lives in the slab, under
+            // the collection lock this holds.
             .insert, .replace => if (found) |i| {
                 out.items[i] = .{
                     .id = out.items[i].id,
@@ -7482,8 +7362,8 @@ fn transaction_view(
         }
     }
 
-    // Filter last, and drop what no longer matches -- a document the
-    // transaction changed out of the filter is not in its own view of it.
+    // Filter last, and drop what no longer matches: a document the transaction
+    // changed out of the filter is not in its own view of it.
     var w: usize = 0;
     for (out.items) |d| {
         if (!try doc_matches(ctx, filter, d.bytes)) continue;
@@ -7492,8 +7372,8 @@ fn transaction_view(
     }
     out.shrinkRetainingCapacity(w);
 
-    // Everything committed that survived is what this transaction is relying
-    // on, so it goes into the read set.
+    // Every committed document that survived is something this transaction
+    // relies on, so it goes into the read set.
     for (out.items) |d| {
         if (!d.committed) continue;
         try ctx.engine.sessions.txn_read(
@@ -7554,8 +7434,8 @@ fn serialize_pairs(arena: std.mem.Allocator, pairs: []const bson.Pair) ![]const 
 ///
 /// Candidate generation order: the _id_ fast path (docs map lookup), then a
 /// secondary-index plan, then a plain scan. Every candidate is re-checked
-/// with the unchanged filter, so an index that over-approximates is merely
-/// slow — never wrong. With no index created and no usable _id clause, the
+/// with the unchanged filter, so an index that over-approximates is only
+/// slow, never wrong. With no index created and no usable _id clause, the
 /// plain-scan path is the only one reached.
 fn scan_matching(
     ctx: *Context,
@@ -7570,8 +7450,8 @@ fn scan_matching(
 
 /// `scan_matching` plus the option of having an index produce the ordering.
 /// When `sorted` is given it reports whether the candidates came out in
-/// `sort` order, in which case the caller must not sort them again — and
-/// `limit` is then a genuine early stop rather than an arbitrary subset.
+/// `sort` order, in which case the caller must not sort them again, and
+/// `limit` is then a real early stop instead of an arbitrary subset.
 fn scan_sorted(
     ctx: *Context,
     db_name: []const u8,
@@ -7585,11 +7465,11 @@ fn scan_sorted(
     return scan_planned(ctx, db_name, coll_name, filter, limit, out, sort, sorted, null);
 }
 
-/// `scan_sorted` with the plan supplied. `find` decides between a resumable walk
-/// and a materializing scan by looking at the plan, so without this it would plan
-/// once to choose and `scan_sorted` would plan the identical query again --
-/// `index.plan` flattens the filter's clauses and evaluates every index, both
-/// allocating, on the hot read path.
+/// `scan_sorted` with the plan supplied. `find` chooses between a resumable
+/// walk and a materializing scan by looking at the plan, so without this it
+/// would plan once to choose and `scan_sorted` would plan the same query
+/// again. `index.plan` flattens the filter's clauses and evaluates every index,
+/// both allocating, on the hot read path.
 ///
 /// `prebuilt` is borrowed: the caller keeps ownership, including its `deinit`.
 fn scan_planned(
@@ -7613,19 +7493,18 @@ fn scan_planned(
     var n: usize = 0;
 
     // Index plan (the implicit _id_ index first, then the secondaries):
-    // candidates in index order, re-filtered. A candidate *is* a slab offset
-    // now, so the map lookup that used to translate an id into one is gone --
-    // and so is the accidental safety net it provided: a stale entry used to be
-    // dropped silently by `orelse continue`, where now it resolves to
-    // superseded-but-parseable bytes that the re-applied filter might accept.
-    // Loud beats silent: a wrong answer a test can see beats a missing
-    // candidate nothing can.
-    // Candidates arrive as a stream so that a whole-index read never
-    // materializes: at the tens-of-GB target a `countDocuments({})` would
-    // otherwise build a list of every offset in the collection before the
-    // first one is examined. A narrowed plan still materializes, because its
-    // multikey/$in dedupe genuinely needs the whole set, and it is bounded by
-    // selectivity.
+    // candidates in index order, re-filtered. A candidate is a slab offset
+    // now, so the map lookup that used to translate an id into one is gone,
+    // along with the accidental safety net it provided: a stale entry used to
+    // be dropped silently by `orelse continue`, and now it resolves to
+    // superseded but parseable bytes that the re-applied filter might accept.
+    // A wrong answer a test can see is better than a missing candidate nothing
+    // can see.
+    // Candidates arrive as a stream so a whole-index read never materializes:
+    // at the tens-of-GB target a `countDocuments({})` would otherwise build a
+    // list of every offset in the collection before examining the first. A
+    // narrowed plan still materializes, because its multikey/$in dedupe needs
+    // the whole set, and it is bounded by selectivity.
     var offs: std.ArrayListUnmanaged(u64) = .empty;
     defer offs.deinit(ctx.gpa);
     var cands: index.Candidates = undefined;
@@ -7652,16 +7531,16 @@ fn scan_planned(
         }
     } else {
         // No usable predicate: every document, in _id order. The docs map was
-        // the fallback here, and its iteration order was the hash's; walking
+        // the fallback here, and its iteration order was the hash's. Walking
         // the _id_ index instead is ordered, streams, and does not depend on a
-        // structure that is going away.
+        // structure being removed.
         cands = .{ .scan = coll.id_index.iter() };
     }
 
     while (cands.next()) |off| {
-        // **The one chokepoint every non-aggregate read passes through.** find,
-        // count, distinct, update, delete and findAndModify all reach the
-        // collection through here, so one check covers all six.
+        // Every non-aggregate read passes through here: find, count, distinct,
+        // update, delete and findAndModify all reach the collection through
+        // this point, so one check covers all six.
         try ctx.check_deadline();
         if (!try doc_matches(ctx, filter, try coll.doc_bytes(off))) continue;
         if (out) |list| try list.append(ctx.gpa, off);
@@ -7671,22 +7550,18 @@ fn scan_planned(
     return n;
 }
 
-/// A stored document (a slab offset) materialized as a borrowed spine in
-/// `arena`: keys and leaf values point into the slab's stable bytes, only
-/// the pair/value skeleton is allocated. The arena owns the skeleton, so
-/// the result is never deinit'd — the reply arena frees it with the reply.
 /// mongod's blocking-sort limit, here in stored bytes. A sort no index orders
-/// held every match in memory, and on a large collection that got the server
-/// killed for running out of it. mongod spills to disk past this; this server
-/// cannot, so it refuses (292) instead.
+/// held every match in memory, and on a large collection the server was killed
+/// for running out. mongod spills to disk past this; this server cannot, so it
+/// refuses (292) instead.
 pub const blocking_sort_max_bytes: usize = 100 * 1024 * 1024;
 
 /// The best `k` of `offs` by `keys`, parsed into `out`, holding at most a few
-/// times `k` documents at once rather than every match. Candidates are parsed a
+/// times `k` documents at once instead of every match. Candidates are parsed a
 /// chunk at a time into a scratch arena; at each chunk boundary only the best
 /// `k` survive, re-parsed into the other arena, and the scratch is reused. A
-/// sort with a limit used to parse every match first -- a whole collection held
-/// to return twenty documents -- where mongod keeps only the page.
+/// sort with a limit used to parse every match first (a whole collection held
+/// to return twenty documents), where mongod keeps only the page.
 fn select_top_k(
     out: std.mem.Allocator,
     backing: std.mem.Allocator,
@@ -7758,12 +7633,16 @@ fn charge_blocking_sort(total: *usize, bytes: usize) error{SortMemoryLimit}!void
     if (total.* > blocking_sort_max_bytes) return error.SortMemoryLimit;
 }
 
+/// A stored document (a slab offset) materialized as a borrowed spine in
+/// `arena`: keys and leaf values point into the slab's stable bytes, and only
+/// the pair/value skeleton is allocated. The arena owns the skeleton, so
+/// the result is never deinit'd; the reply arena frees it with the reply.
 fn doc_tree(arena: std.mem.Allocator, coll: *const Collection, off: u64) !*const bson.Document {
     return doc_tree_bytes(arena, try coll.doc_bytes(off));
 }
 
-/// The same borrowed spine over bytes that are already in hand -- the slab for a
-/// live scan, or a cursor's own snapshot for a buffered one.
+/// The same borrowed spine over bytes already in hand: the slab for a live
+/// scan, or a cursor's own snapshot for a buffered one.
 fn doc_tree_bytes(arena: std.mem.Allocator, bytes: []const u8) !*const bson.Document {
     const doc = try arena.create(bson.Document);
     doc.* = bson.Document{ .arena = undefined, .pairs = try bson.spine(arena, bytes) };
@@ -7775,26 +7654,26 @@ fn doc_tree_bytes(arena: std.mem.Allocator, bytes: []const u8) !*const bson.Docu
 // ---------------------------------------------------------------------------
 
 /// Largest snapshot a cursor will copy into its own arena. Mirrors MongoDB's
-/// 32 MiB in-memory sort limit, and only the shapes that had to materialize
-/// anyway can reach it.
+/// 32 MiB in-memory sort limit, and only shapes that had to materialize anyway
+/// can reach it.
 ///
-/// Over the bound the cursor is *declined* and the whole result goes out in one
-/// batch -- exactly what this server did before cursors existed. Declining is
-/// the right direction to fail: the alternative, holding the snapshot anyway,
-/// pins it for the idle timeout times the number of live cursors.
+/// Over the bound no cursor is created and the whole result goes out in one
+/// batch, as this server did before cursors existed. The alternative, holding
+/// the snapshot anyway, pins it for the idle timeout times the number of live
+/// cursors.
 const cursor_buffer_max: u64 = 32 * 1024 * 1024;
 
 /// The part of a cursor that a batch consumes. Kept separate from
 /// `cursor.Cursor` so `find` can fill its first batch and only then decide
-/// whether a cursor needs to exist at all.
+/// whether a cursor is needed.
 const Feed = struct {
     source: cursor.Source,
     /// Documents still owed across every remaining batch; null is unbounded.
     remaining_limit: ?u64,
-    /// A `.stream` source's live position in the tree, valid for **this request
-    /// only**. It is deliberately not part of `cursor.Source`: a tree position
-    /// must never outlive the collection lock that made it safe to hold, which is
-    /// the whole reason the stored form is a value-typed anchor instead.
+    /// A `.stream` source's live position in the tree, valid for this request
+    /// only. Deliberately not part of `cursor.Source`: a tree position must
+    /// never outlive the collection lock that made it safe to hold, which is
+    /// why the stored form is a value-typed anchor.
     scan: ?Scan = null,
 
     fn limit_exhausted(self: *const Feed) bool {
@@ -7821,14 +7700,13 @@ const Scan = struct {
     }
 };
 
-/// The next document the source will yield, *without* consuming it -- a batch
-/// that turns out to be full must not swallow a document it cannot carry.
+/// The next document the source will yield, without consuming it: a batch that
+/// turns out to be full must not swallow a document it cannot carry.
 ///
 /// Candidates whose document no longer matches are consumed and skipped here.
-/// That re-check is the index invariant (`src/index.zig`) applied per batch, and
-/// it is also what makes a saved offset safe once documents start being
-/// recycled: a reused offset either fails the filter or resolves to a document
-/// that genuinely matches it.
+/// That re-check is the index invariant (`src/index.zig`) applied per batch,
+/// and it also makes a saved offset safe once documents are recycled: a reused
+/// offset either fails the filter or resolves to a document that matches it.
 fn peek_bytes(
     ctx: *Context,
     coll: ?*Collection,
@@ -7840,8 +7718,8 @@ fn peek_bytes(
         // change feed directly, because an event is not a document in a
         // collection and there is nothing here to re-filter it against.
         .change => return null,
-        // A snapshot of documents that already matched, and that nothing can
-        // mutate underneath us -- so it is not re-filtered.
+        // A snapshot of documents that already matched and that nothing can
+        // mutate, so it is not re-filtered.
         .buffered => |*b| {
             if (b.next >= b.docs.len) return null;
             return b.docs[b.next];
@@ -7849,20 +7727,19 @@ fn peek_bytes(
         .offsets => |*o| {
             const c = coll orelse return null;
             while (o.next < o.items.len) {
-                // **The check in `fill_batch` is not enough**, and a
-                // side-by-side run against mongod is what showed it: this loop
-                // skips candidates the filter rejects without ever returning,
-                // so a `find` whose filter matches nothing does its entire scan
-                // between two of that caller's iterations. Measured at 13 ms
-                // against a 1 ms budget before this line existed.
+                // The check in `fill_batch` is not enough, as a side-by-side run
+                // against mongod showed: this loop skips candidates the filter
+                // rejects without returning, so a `find` whose filter matches
+                // nothing does its entire scan between two of the caller's
+                // iterations. Measured at 13 ms against a 1 ms budget before
+                // this line was added.
                 try ctx.check_deadline();
                 var bytes = try c.doc_bytes(o.items[o.next]);
-                // Under a snapshot the scan's answer is only a candidate: what
-                // this reader should see is what the document was at its
-                // instant. A document written since resolves to its earlier
-                // version, and one *inserted* since is not there at all -- which
-                // is why the filter runs on the resolved bytes rather than the
-                // current ones.
+                // Under a snapshot the scan's answer is only a candidate: this
+                // reader should see the document as it was at its instant. A
+                // document written since resolves to its earlier version, and
+                // one inserted since is not there at all, which is why the
+                // filter runs on the resolved bytes instead of the current ones.
                 if (ctx.read_snapshot) |snap| {
                     var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
                     defer id_arena.deinit();
@@ -7908,10 +7785,9 @@ fn peek_bytes(
 fn consume_one(feed: *Feed) void {
     switch (feed.source) {
         // A change stream is read from the feed, never from this walk:
-        // `peek_bytes` answers null for it, so nothing is ever consumed. An
-        // assertion rather than `unreachable`, which is undefined behaviour in
-        // ReleaseFast -- the one build where being wrong about this would be
-        // silent.
+        // `peek_bytes` returns null for it, so nothing is ever consumed. An
+        // assertion instead of `unreachable`, which is undefined behaviour in
+        // ReleaseFast, the one build where a mistake here would be silent.
         .change => assert_msg(false, "a change-stream cursor reached the document walk"),
         .buffered => |*b| b.next += 1,
         .offsets => |*o| o.next += 1,
@@ -7925,30 +7801,30 @@ fn consume_one(feed: *Feed) void {
 }
 
 /// Resolve the index a `.stream` cursor names. Empty is the implicit `_id_`,
-/// which is deliberately kept out of `Collection.indexes` and so is not findable
-/// by name.
+/// which is deliberately kept out of `Collection.indexes` and so cannot be
+/// found by name.
 fn stream_index(coll: *Collection, name: []const u8) ?*const index.Index {
     if (name.len == 0) return &coll.id_index;
     return coll.find_index(name);
 }
 
-/// Open this request's walk over the index a `.stream` cursor is following.
+/// Open this request's walk over the index a `.stream` cursor follows.
 ///
 /// Null means the cursor can never produce another document: the index it was
-/// following is gone. The caller turns that into `QueryPlanKilled` rather than
-/// an empty batch, because an empty batch would claim the result set ended.
+/// following is gone. The caller turns that into `QueryPlanKilled` instead of
+/// an empty batch, because an empty batch would say the result set ended.
 fn open_scan(coll: *Collection, st: *cursor.Stream) ?Scan {
     const ix = stream_index(coll, st.index_name()) orelse return null;
     // A hint is a node id plus a slot, and `reset_tree` recycles ids 0 and 1 as
-    // different nodes -- so the hint is only meaningful at the epoch it was
-    // taken. The *anchor* is unaffected: it is key bytes and an offset, both
-    // values, so an epoch change costs a band walk rather than correctness.
+    // different nodes, so the hint is only valid at the epoch it was taken.
+    // The anchor is unaffected: it is key bytes and an offset, both values, so
+    // an epoch change costs a band walk, not correctness.
     const trusted = st.index_epoch == ix.epoch;
     st.index_epoch = ix.epoch;
 
     if (!st.started()) {
         // `batchSize: 0` leaves a cursor with no anchor yet, so a first getMore
-        // starts the walk from the beginning rather than resuming.
+        // starts the walk from the beginning instead of resuming.
         return .{ .walk = if (st.backward)
             .{ .rev = ix.iter_reverse() }
         else
@@ -7982,21 +7858,21 @@ fn open_scan(coll: *Collection, st: *cursor.Stream) ?Scan {
 /// Whether this query can be served by walking one index end to end, and if so
 /// which index and in which direction.
 ///
-/// This is the shape that lets a cursor outlive its result set: it holds a key
-/// and an offset instead of a list, so `find({})` over a collection larger than
-/// memory costs O(key) of cursor state rather than 8 bytes per matching
+/// This shape lets a cursor outlive its result set: it holds a key and an
+/// offset instead of a list, so `find({})` over a collection larger than
+/// memory costs O(key) of cursor state instead of 8 bytes per matching
 /// document. Everything else keeps the materialized sources.
 ///
-/// Two shapes qualify. A query the planner declines outright (`{}` with no sort)
-/// walks the `_id_` index forward -- every document has an `_id` and the index is
-/// not sparse, so a full walk cannot miss one. And a plan whose `full_scan()`
-/// holds is by construction a whole-index walk in the requested order; note that
-/// `full_scan()` implies `provides_sort`, since a plan with no run, no range and
-/// no sort direction is declined before it is built.
+/// Two shapes qualify. A query the planner declines outright (`{}` with no
+/// sort) walks the `_id_` index forward: every document has an `_id` and the
+/// index is not sparse, so a full walk cannot miss one. And a plan whose
+/// `full_scan()` holds is by construction a whole-index walk in the requested
+/// order. `full_scan()` implies `provides_sort`, since a plan with no run, no
+/// range and no sort direction is declined before it is built.
 ///
 /// A narrowed plan is excluded on purpose: it dedupes `$in` and multikey
-/// candidates across the whole set, which a stream cannot do without remembering
-/// what it has already emitted.
+/// candidates across the whole set, which a stream cannot do without
+/// remembering what it already emitted.
 fn stream_shape(
     coll: *Collection,
     plan_opt: ?*const index.Plan,
@@ -8015,7 +7891,7 @@ fn stream_shape(
         return st;
     }
     // No usable predicate and no ordering to honour: every document in _id
-    // order, which is what the old materializing fallback did too.
+    // order, as the old materializing fallback did.
     if (sort.len != 0) return null;
     st.index_epoch = coll.id_index.epoch;
     return st;
@@ -8039,12 +7915,12 @@ fn stream_skip(
 }
 
 /// Fill one batch from `feed`, projecting into the reply arena. Returns whether
-/// the source is **exhausted**.
+/// the source is exhausted.
 ///
 /// Exhaustion is observed, never predicted: a batch that reached its document
-/// target returns false even when the source happens to have nothing left, so
-/// the cursor stays open and the client gets one more (possibly empty) batch.
-/// Predicting it here would close the cursor a round trip early and break the
+/// target returns false even when the source has nothing left, so the cursor
+/// stays open and the client gets one more (possibly empty) batch. Predicting
+/// it here would close the cursor a round trip early and break the
 /// command-count assertions in the pinned spec suites.
 fn fill_batch(
     ctx: *Context,
@@ -8059,15 +7935,14 @@ fn fill_batch(
     var builder = cursor.BatchBuilder.init(target);
     const arena = reply.arena_alloc();
     while (true) {
-        // Checked before the target so the batch that takes the last document
-        // the limit allows is itself the one that closes the cursor. This is
-        // what lets `batchSize == limit` finish in a single round trip.
+        // Checked before the target, so the batch that takes the last document
+        // the limit allows is the one that closes the cursor. This lets
+        // `batchSize == limit` finish in a single round trip.
         if (feed.limit_exhausted()) return true;
         if (builder.full()) return false;
-        // The cursor path. `peek_bytes` below skips over non-matching
-        // candidates in a loop of its own, so a `find` whose filter matches
-        // nothing late in a large collection spends all its time here rather
-        // than in `scan_planned`.
+        // The cursor path. `peek_bytes` below skips non-matching candidates in
+        // its own loop, so a `find` whose filter matches nothing late in a
+        // large collection spends all its time there, not in `scan_planned`.
         try ctx.check_deadline();
         const bytes = try peek_bytes(ctx, coll, filter, feed) orelse return true;
         // The stored length is exact with no projection and an upper bound with
@@ -8080,23 +7955,17 @@ fn fill_batch(
     }
 }
 
-/// Register `feed`'s remainder as a cursor and return its id, or 0 when no
-/// cursor is needed or one could not be had.
-///
-/// Every "could not" path degrades to `id: 0` rather than to an error: the
-/// client then has the batch it was given and no cursor, which is precisely how
-/// this server behaved before cursors existed.
 // ---------------------------------------------------------------------------
 // Change streams
 //
 // A change stream is an ordinary `aggregate` and an ordinary `getMore`
-// (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §1). What is new is three things:
+// (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §1). Three things are new:
 // the cursor id survives an empty batch, every cursor reply carries a
 // `postBatchResumeToken`, and an `invalidate` closes the stream.
 // ---------------------------------------------------------------------------
 
-/// How long a `getMore` on a change stream parks before answering an empty
-/// batch. mongod's default await is a second; answering immediately is correct
+/// How long a `getMore` on a change stream waits before answering an empty
+/// batch. mongod's default await is a second. Answering immediately is correct
 /// but makes every driver spin `next()` at full speed, burning a core per idle
 /// stream.
 const change_stream_await_ns: u64 = 1_000 * std.time.ns_per_ms;
@@ -8109,10 +7978,9 @@ fn resume_token(ctx: *Context, reply: *wire.Reply, seq: u64) ![]const bson.Pair 
 }
 
 /// The cursor document a change stream answers with. Unlike `cursor_doc` it
-/// carries `postBatchResumeToken`, which rides **every** reply including an
-/// empty first one -- it is how a client that has seen no events still knows
-/// where it is, and it is what lets a filtered stream resume past events it was
-/// never shown.
+/// carries `postBatchResumeToken`, on every reply including an empty first
+/// one. It tells a client that has seen no events where it is, and lets a
+/// filtered stream resume past events it was never shown.
 fn change_cursor_doc(
     ctx: *Context,
     reply: *wire.Reply,
@@ -8130,18 +7998,10 @@ fn change_cursor_doc(
     return c;
 }
 
-/// Apply the stages a change stream carries -- a `$match` and a `$project` --
-/// to a batch of events, and turn them into reply values. Null on a refusal
-/// already written.
-///
-/// **Projecting `_id` away is fatal to the stream, at read time rather than at
-/// parse time.** Measured: mongod accepts the pipeline and then kills the
-/// stream when the first event flows through it, because an event without a
-/// resume token is one the client cannot resume past. So the check is here,
-/// where the projected event is in hand, and not where the stage was parsed.
-/// The document an event refers to, as it was at that event. Null when there is
-/// nothing to look up -- a `drop` names no document, and a `delete`'s document
-/// is gone by construction, which is why mongod leaves `fullDocument` off both.
+/// The current document an event refers to, from the `_id` index. Null when
+/// there is nothing to look up: a `drop`, `dropDatabase` or `invalidate` names
+/// no document, and a `delete`'s document is gone, which is why mongod leaves
+/// `fullDocument` off them. A BSON null when the document no longer exists.
 fn event_lookup(ctx: *Context, arena: std.mem.Allocator, ev: []const bson.Pair) !?bson.Value {
     const op = str_arg(bson.get_pair(ev, "operationType")) orelse return null;
     if (std.mem.eql(u8, op, "delete") or std.mem.eql(u8, op, "drop") or
@@ -8165,23 +8025,31 @@ fn event_lookup(ctx: *Context, arena: std.mem.Allocator, ev: []const bson.Pair) 
     try bson.encode_key(id_value, ctx.gpa, &enc);
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse return .null;
 
-    // **The document as it is now, not as it was at the event** -- and this is
-    // the one place in the milestone where measuring overruled the design. The
-    // version index makes the point-in-time answer possible, and the first
-    // implementation gave it: two updates in a row reported `v: 2` and then
-    // `v: 3`. mongod reports `v: 3` for *both*, because `updateLookup` promises
-    // the current document and says so; the exact version at the change is what
-    // 6.0's pre- and post-images are for, and they are gated above the version
-    // this server reports.
+    // The document as it is now, not as it was at the event. This is the one
+    // place in the milestone where measuring overruled the design. The version index makes the
+    // point-in-time answer possible, and the first implementation gave it: two
+    // updates in a row reported `v: 2` and then `v: 3`. mongod reports `v: 3`
+    // for both, because `updateLookup` promises the current document; the
+    // exact version at the change is what 6.0's pre- and post-images are for,
+    // and they are gated above the version this server reports.
     //
-    // Being more precise than the contract is still not the contract: a client
-    // that reads `fullDocument` after two updates expects what mongod hands it.
-    // So the lookup is a lookup, the version index is not consulted, and the
-    // divergence that would have been invisible is recorded in PLAN §6 instead.
+    // A client that reads `fullDocument` after two updates expects what mongod
+    // returns, so being more precise than the contract is wrong here. The
+    // lookup reads the current document, the version index is not consulted,
+    // and the divergence is recorded in PLAN §6.
     const off = coll.id_index.lookup_exact(enc.items) orelse return .null;
     return .{ .doc = (try bson.Document.parse(arena, try coll.doc_bytes(off))).pairs };
 }
 
+/// Apply the stages a change stream carries (a `$match` and a `$project`) to a
+/// batch of events, and turn them into reply values. Null on a refusal already
+/// written.
+///
+/// Projecting `_id` away is fatal to the stream, at read time, not parse time.
+/// Measured: mongod accepts the pipeline and then kills the stream when the
+/// first event flows through it, because the client cannot resume past an
+/// event without a resume token. So the check is here, where the projected
+/// event is in hand, not where the stage was parsed.
 fn shape_events(
     ctx: *Context,
     reply: *wire.Reply,
@@ -8194,10 +8062,9 @@ fn shape_events(
     var out: std.ArrayListUnmanaged(bson.Value) = .empty;
     for (docs) |raw| {
         var ev = try bson.Document.parse(arena, raw);
-        // `fullDocument: "updateLookup"` -- the document as of *this* event, not
-        // as of now. An update's event carries only what changed, so the lookup
-        // is what makes the whole document available; asking the version index
-        // at the event's own sequence is what makes it the right one.
+        // `fullDocument: "updateLookup"`: an update's event carries only what
+        // changed, so the lookup attaches the whole document as it is now, not
+        // as it was at the event (see `event_lookup`).
         if (lookup and bson.get_pair(ev.pairs, "fullDocument") == null) {
             if (try event_lookup(ctx, arena, ev.pairs)) |full| {
                 const grown = try arena.alloc(bson.Pair, ev.pairs.len + 1);
@@ -8210,12 +8077,12 @@ fn shape_events(
             if (!try query.matches(ctx.gpa, &.{ .arena = undefined, .pairs = filter }, &ev)) continue;
         }
         if (proj) |pp| {
-            // The **aggregate** `$project`, not `find`'s: a change stream's
+            // The aggregate `$project`, not `find`'s: a change stream's
             // pipeline is a pipeline, so `{optype: "$operationType"}` renames a
-            // field and `{newField: "literal"}` adds one. Sharing the walk's own
-            // `compile_rewrite`/`apply_rewrite` is what keeps the two from
-            // drifting -- and a find-projection here silently dropped every
-            // computed field, which reads as an event missing its fields.
+            // field and `{newField: "literal"}` adds one. Sharing the walk's
+            // `compile_rewrite`/`apply_rewrite` keeps the two from drifting. A
+            // find-projection here silently dropped every computed field, so
+            // events looked like they were missing fields.
             const rewrite = try compile_rewrite(ctx, reply, arena, "$project", .{ .doc = pp }) orelse return null;
             var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
             const ev_ptr = &ev;
@@ -8235,11 +8102,11 @@ fn shape_events(
                         "impossible to resume the stream from that point. Only transformations " ++
                         "that retain the unmodified _id field are allowed.",
                 );
-                // **The label is the contract, not the code.** A driver retries
-                // a change stream on any error it does not recognise as final;
-                // without this label it would reopen the stream, hit the same
-                // pipeline, and loop. `TransientTransactionError` is the same
-                // mechanism on the transaction side.
+                // The label matters, not the code. A driver retries a change
+                // stream on any error it does not recognise as final; without
+                // this label it would reopen the stream, hit the same pipeline,
+                // and loop. `TransientTransactionError` is the same mechanism on
+                // the transaction side.
                 const labels = try reply.arena_alloc().alloc(bson.Value, 1);
                 labels[0] = .{ .string = "NonResumableChangeStreamError" };
                 try reply.put("errorLabels", .{ .array = labels });
@@ -8262,9 +8129,9 @@ fn change_values(reply: *wire.Reply, docs: []const []const u8) ![]bson.Value {
     return out;
 }
 
-/// `ChangeStreamHistoryLost`, which is what a resume point outside the window
-/// owes. mongod's window is its oplog's; this one is memory and a restart
-/// empties it, which the README says.
+/// `ChangeStreamHistoryLost`, for a resume point outside the window. mongod's
+/// window is its oplog's; this one is in memory and a restart empties it, as
+/// the README says.
 fn history_lost(reply: *wire.Reply) !void {
     return reply.put_error(
         @backingInt(ErrorCode.change_stream_history_lost),
@@ -8276,7 +8143,7 @@ fn history_lost(reply: *wire.Reply) !void {
 /// The `$changeStream` stage's own options.
 const ChangeSpec = struct {
     at: u64,
-    /// Whether an event should carry the document as it was at that event.
+    /// Whether an event should carry the current document (`updateLookup`).
     lookup: bool = false,
     /// Whether the position came from a token the client handed back.
     resumed: bool = false,
@@ -8305,10 +8172,10 @@ fn change_stream_spec(ctx: *Context, reply: *wire.Reply, spec: bson.Value) !?Cha
                 try bad_value(reply, "resume token must contain a string '_data' field");
                 return null;
             };
-            // A token this process never issued -- from another server, or from
-            // before a restart -- is history lost rather than a silent restart
-            // from now, which would hand the client a stream missing everything
-            // it was resuming for.
+            // A token this process never issued (from another server, or from
+            // before a restart) is history lost. Silently restarting from now
+            // would give the client a stream missing everything it was resuming
+            // for.
             out.at = ctx.engine.feed.parse_token(data) orelse {
                 try history_lost(reply);
                 return null;
@@ -8320,13 +8187,10 @@ fn change_stream_spec(ctx: *Context, reply: *wire.Reply, spec: bson.Value) !?Cha
                 return null;
             };
             if (std.mem.eql(u8, mode, "default")) continue;
-            // **`updateLookup` is answered now, and from the right instant.**
-            // It was refused while there was no way to read a document as of a
-            // point in time -- answering with the *current* document would have
-            // been a lie about a value at the moment of the event, and a client
-            // cannot tell those apart. The version index makes it answerable,
-            // and the event's own sequence is the instant to ask about, which is
-            // why the feed and the index share one counter.
+            // `updateLookup` attaches the document as it is when the event is
+            // read, as mongod does (`event_lookup`); the version index is not
+            // consulted. The point-in-time version is what 6.0's pre- and
+            // post-images provide, and those are not implemented.
             if (std.mem.eql(u8, mode, "updateLookup")) {
                 out.lookup = true;
                 continue;
@@ -8343,9 +8207,9 @@ fn change_stream_spec(ctx: *Context, reply: *wire.Reply, spec: bson.Value) !?Cha
         } else if (std.mem.eql(u8, pair.key, "allChangesForCluster") or
             std.mem.eql(u8, pair.key, "showExpandedEvents"))
         {
-            // Accepted and inert: the first is how a client-wide watch spells
+            // Accepted and inert: the first is how a client-wide watch states
             // its scope (which the namespace already carries here), and the
-            // second asks for events this server does not emit at all.
+            // second asks for events this server does not emit.
             continue;
         } else {
             const text = try std.fmt.allocPrint(
@@ -8371,15 +8235,15 @@ fn run_change_stream(
 ) !void {
     const spec = try change_stream_spec(ctx, reply, stages[0].doc[0].value) orelse return;
 
-    // Stages after `$changeStream` filter and shape *events*, not documents --
-    // and they have to keep doing it on every later `getMore`, so they are
-    // stored on the cursor rather than applied once. `$match` and `$project`
-    // are exactly the cursor's existing `filter_bytes` and `proj_bytes`, which
-    // is why they need no new state.
+    // Stages after `$changeStream` filter and shape events, not documents, and
+    // must keep doing so on every later `getMore`, so they are stored on the
+    // cursor instead of applied once. `$match` and `$project` map directly to
+    // the cursor's existing `filter_bytes` and `proj_bytes`, so they need no
+    // new state.
     //
-    // Anything else is refused rather than ignored: a stage that was silently
-    // dropped would hand the client events it asked not to see, or fields it
-    // removed -- both are answers that look right.
+    // Anything else is refused, not ignored: a silently dropped stage would
+    // give the client events it asked not to see, or fields it removed, and
+    // both look correct.
     var post_filter: []const bson.Pair = &.{};
     var post_proj: ?[]const bson.Pair = null;
     for (stages[1..]) |stage_v| {
@@ -8403,7 +8267,7 @@ fn run_change_stream(
             post_proj = doc_arg(stage[0].value) orelse
                 return bad_value(reply, "$project requires a document");
         } else {
-            // The walk's own sentence for a stage this server does not have, so
+            // The walk's own message for a stage this server does not have, so
             // a change stream and an ordinary pipeline answer an unknown stage
             // the same way.
             const text = try std.fmt.allocPrint(
@@ -8443,8 +8307,8 @@ fn run_change_stream(
     }
     const shaped = try shape_events(ctx, reply, batch.docs, post_filter, post_proj, spec.lookup) orelse return;
     const ns_name = coll_name orelse "$cmd.aggregate";
-    // **Never closed on an empty batch**, which is the whole of tailability
-    // here. The one exception is an invalidate, below.
+    // Never closed on an empty batch; that is what makes it tailable. The one
+    // exception is an invalidate, below.
     const cursor_id = if (batch.invalidated) 0 else open_cursor(ctx, arena, .{
         .ns = .{ .db = db_name, .coll = ns_name },
         .layout_epoch = 0,
@@ -8467,11 +8331,16 @@ fn run_change_stream(
     try reply.put_ok();
 }
 
+/// Register a cursor described by `spec`, owning `arena`, and return its id, or
+/// 0 when one could not be created (`arena` is then freed).
+///
+/// Every failure path degrades to `id: 0` instead of an error: the client then
+/// has the batch it was given and no cursor, which is how this server behaved
+/// before cursors existed.
 fn open_cursor(ctx: *Context, arena: std.heap.ArenaAllocator, spec: cursor.OpenSpec) i64 {
     var owned = arena;
-    // Stamped here rather than at each call site: a cursor opened while a
-    // snapshot is in force must keep it, and there are five places that open
-    // one.
+    // Stamped here instead of at each call site: a cursor opened while a
+    // snapshot is in force must keep it, and five places open one.
     var stamped = spec;
     if (ctx.auth_required) {
         stamped.owner = ctx.principal.?.uid();
@@ -8508,7 +8377,7 @@ fn open_cursor(ctx: *Context, arena: std.heap.ArenaAllocator, spec: cursor.OpenS
     if (ctx.read_snapshot) |snap| stamped.snapshot = snap.seq;
     return ctx.engine.cursors.open(ctx.io, now_ms(ctx), owned, stamped) catch |err| switch (err) {
         // A namespace too long for the fixed buffers, a store whose every slot
-        // is pinned, or an allocation failure. None is worth failing a query
+        // is pinned, or an allocation failure. None justifies failing a query
         // whose documents are already in the reply.
         error.NameTooLong, error.TooManyCursors, error.OutOfMemory, error.Canceled => {
             owned.deinit();
@@ -8543,16 +8412,16 @@ fn doc_from_pairs(arena: std.mem.Allocator, pairs: []const bson.Pair) !*const bs
 /// Emit a first batch from documents already materialized in the reply arena,
 /// registering a cursor for whatever does not fit in it.
 ///
-/// The snapshot source is the only one available here: these documents are either
-/// generated (`$group`, a listing) or the output of a pipeline that has already
-/// materialized its window, so there is no stable structure to point back into.
-/// That also makes the resulting cursor independent of its collection, which is
-/// what lets a listing hold a cursor over a `$cmd.*` namespace.
+/// Only the snapshot source is available here: these documents are either
+/// generated (`$group`, a listing) or the output of a pipeline that already
+/// materialized its window, so there is no stable structure to point back
+/// into. That also makes the cursor independent of its collection, which lets
+/// a listing hold a cursor over a `$cmd.*` namespace.
 ///
 /// `ns_coll` is the collection part of the reported namespace and the one a
-/// `getMore` must name -- for a listing that is `$cmd.listCollections`, not the
-/// empty string that used to be reported. An empty collection part makes the
-/// driver throw client-side before it even sends the getMore.
+/// `getMore` must name. For a listing that is `$cmd.listCollections`, not the
+/// empty string that used to be reported; an empty collection part makes the
+/// driver throw client-side before it sends the getMore.
 fn emit_first_batch(
     ctx: *Context,
     reply: *wire.Reply,
@@ -8592,9 +8461,9 @@ fn emit_first_batch(
     try reply.put("cursor", .{ .doc = batch });
 }
 
-/// `batchSize` out of an `aggregate`'s `cursor` option. A bare `cursor: {}` means
-/// the default; a missing `cursor` is accepted as the same thing, which is looser
-/// than mongod (it requires the field) but cannot surprise any driver.
+/// `batchSize` from an `aggregate`'s `cursor` option. A bare `cursor: {}` means
+/// the default. A missing `cursor` is accepted as the same thing, which is
+/// looser than mongod (it requires the field) but cannot surprise a driver.
 fn aggregate_batch_size(reply: *wire.Reply, msg: *wire.Message) !?struct { value: ?u32 } {
     const spec = doc_arg(msg.body.get("cursor")) orelse return .{ .value = null };
     const v = bson.get_pair(spec, "batchSize") orelse return .{ .value = null };
@@ -8616,20 +8485,20 @@ fn project_doc(
     return .{ .doc = try bson.copy_pairs(reply.arena_alloc(), doc.pairs) };
 }
 
-/// Refuse a `let`, which this server does not implement and which the version it
-/// reports does not have.
+/// Refuse a `let`, which this server does not implement and which the version
+/// it reports does not have.
 ///
-/// **`aggregate` used to accept it and throw it away**, which is the shape
-/// amendment A6 exists about: a client that parameterises a pipeline with `let`
-/// got a pipeline evaluated without the parameters, answering documents that
-/// were never asked for. The other three refused nothing because nothing looked.
+/// `aggregate` used to accept it and discard it, the case amendment A6 covers:
+/// a client that parameterised a pipeline with `let` got the pipeline
+/// evaluated without the parameters, returning documents it never asked for.
+/// The other three commands refused nothing because nothing checked.
 ///
-/// Four sentences for one option, and they are mongod's own: its IDL names the
-/// field differently per command, and the crud corpus asserts the text. Recorded
-/// rather than measured -- mongod 8.3.7 *supports* `let`, so these are the
-/// answers a pre-5.0 server gives, which is the version this server reports and
-/// therefore the answer it owes. The code is `IDLUnknownField` (40415), which
-/// the corpus does not assert and no probe here can produce.
+/// Four messages for one option, all mongod's: its IDL names the field
+/// differently per command, and the crud corpus asserts the text. Recorded,
+/// not measured: mongod 8.3.7 supports `let`, so these are the answers a
+/// pre-5.0 server gives, which is the version this server reports. The code is
+/// `IDLUnknownField` (40415), which the corpus does not assert and no probe
+/// here can produce.
 fn refuse_let(msg: *wire.Message, reply: *wire.Reply, sentence: []const u8) !bool {
     if (msg.body.get("let") == null) return false;
     try reply.put_error(@backingInt(ErrorCode.idl_unknown_field), "IDLUnknownField", sentence);
@@ -8666,10 +8535,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (try r.replay(si)) |seen| {
                 n_matched += seen.n;
                 n_modified += seen.n_modified;
-                // A replayed upsert has to name the same `_id` it minted the
-                // first time, or the client would take the retry for a second
+                // A replayed upsert must name the same `_id` it minted the first
+                // time, or the client would take the retry for a second
                 // document. The index is this batch position's, not the
-                // recorded one's -- `upserted` indexes into *this* command.
+                // recorded one's: `upserted` indexes into this command.
                 if (seen.doc.len > 0) {
                     var stored = try bson.Document.parse(reply.arena_alloc(), seen.doc);
                     const u = try reply.arena_alloc().alloc(bson.Pair, 2);
@@ -8687,8 +8556,8 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             r.claim_stmt(ctx, si);
         }
         var q = doc_arg(spec.get("q")) orelse return bad_value(reply, "update spec requires q");
-        // A malformed statement is *this statement's* error: the ones around
-        // it still run, and under `ordered: false` so do the ones after it.
+        // A malformed statement is this statement's error: the ones around it
+        // still run, and under `ordered: false` so do the ones after it.
         // Answering a command error instead lost the good statements too.
         {
             const mark = reply.pairs.items.len;
@@ -8699,8 +8568,8 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
         }
         // `u` is a document of operators, a replacement document, or an array
-        // of aggregation stages. The third is a different machine from the
-        // first two and stays separate all the way down.
+        // of aggregation stages. The third uses different machinery from the
+        // first two and stays separate throughout.
         const u_value = spec.get("u") orelse return bad_value(reply, "update spec requires u");
         const u_pipeline: ?[]const bson.Value = switch (u_value) {
             .array => |a| a,
@@ -8712,25 +8581,24 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             &.{};
         const multi = bool_arg(spec.get("multi")) orelse false;
         const upsert = bool_arg(spec.get("upsert")) orelse false;
-        // `sort` on an update spec picks *which* match to write when the filter
-        // matches several -- a MongoDB 8.0 addition. This server advertises 4.4,
-        // and ignoring the field would be the worst of the three possible
-        // answers: the client asked for a specific document and would silently
-        // get a different one. So refuse it, which is also what a real 4.4 does
-        // with an unknown update-spec field.
+        // `sort` on an update spec picks which match to write when the filter
+        // matches several, a MongoDB 8.0 addition. This server advertises 4.4,
+        // and ignoring the field is the worst option: the client asked for a
+        // specific document and would silently get a different one. So it is
+        // refused, as a real 4.4 refuses an unknown update-spec field.
         if (spec.get("sort") != null) {
             return failed_to_parse(reply, "Unknown option to update: sort");
         }
-        // A replacement describes one document, so there is no coherent meaning
-        // for applying it to many: every match would end up identical apart from
-        // its `_id`. MongoDB rejects the combination rather than doing that.
+        // A replacement describes one document, so applying it to many has no
+        // coherent meaning: every match would end up identical apart from its
+        // `_id`. MongoDB rejects the combination.
         if (u_pipeline == null and multi and update.is_replacement(u_doc)) {
             return failed_to_parse(reply, "multi update is not supported for replacement-style update");
         }
-        // A replacement is judged by the stricter of the two storage rules --
-        // `$` at any depth rather than only at the top -- because pre-5.0 a
-        // replacement travelled through the update machinery, which cannot tell
-        // a field named `$b` from an operator. Per statement, like every other
+        // A replacement is judged by the stricter of the two storage rules
+        // (`$` at any depth, not only at the top), because before 5.0 a
+        // replacement went through the update machinery, which cannot tell a
+        // field named `$b` from an operator. Per statement, like every other
         // way a statement can be malformed here.
         if (u_pipeline == null and update.is_replacement(u_doc)) {
             if (replacement_storage_violation(u_doc)) |bad| {
@@ -8768,7 +8636,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 continue;
             };
         } else if (opts.array_filters.len > 0) {
-            // Not "ignored": an identifier a pipeline cannot spell would be a
+            // Not ignored: an identifier a pipeline cannot spell would make a
             // silently different update from the one the client wrote.
             return failed_to_parse(reply, "arrayFilters may not be specified for pipeline-style updates");
         }
@@ -8777,7 +8645,7 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         defer matched.deinit(ctx.gpa);
         // A transaction matches against its own view, so it cannot stop at the
         // first committed match: the document it wants may be one this
-        // transaction itself changed into the filter, or one it changed out.
+        // transaction changed into the filter, or out of it.
         _ = try scan_matching(
             ctx,
             db_name,
@@ -8817,10 +8685,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         if (matched.items.len == 0) {
             if (upsert) {
                 const new_doc = (try build_upsert_doc(reply, ctx, q, u_doc, u_pipeline, opts, &diag)) orelse return;
-                // The `_id` is minted here and taken room for *before* the
+                // The `_id` is minted, and room reserved for it, before the
                 // insert that stores it: an upsert whose result could not be
-                // remembered would mint a second document on the retry, which
-                // is the one outcome this feature exists to make impossible.
+                // recorded would mint a second document on the retry, which
+                // this feature exists to prevent.
                 const id_bytes = if (ctx.retry == null)
                     ""
                 else
@@ -8828,8 +8696,8 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 if (ctx.retry) |*r| {
                     if (try r.reserve_doc(ctx, reply, id_bytes.len)) return;
                 }
-                // A statement's failure, so a writeError beside `ok: 1` as on the
-                // matched path below -- not the command error `findAndModify`
+                // A statement's failure, so a writeError beside `ok: 1` as on
+                // the matched path below, not the command error `findAndModify`
                 // answers. Found by the simulator (tests/sim, seed 3).
                 ctx.engine.insert(db_name, coll_name, new_doc, ctx.oid_gen) catch |err| {
                     try write_errors.append(reply.arena_alloc(), switch (err) {
@@ -8848,9 +8716,9 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 n_matched += 1;
                 if (ctx.retry) |*r| r.record(si, .{ .n = 1, .doc = id_bytes });
             } else if (ctx.retry) |*r| {
-                // Matching nothing is still having run. Without this the retry
-                // would scan again, and a document inserted in between would be
-                // updated by a statement that had already reported no match.
+                // Matching nothing still counts as having run. Without this the
+                // retry would scan again, and a document inserted in between
+                // would be updated by a statement that already reported no match.
                 r.record(si, .{});
             }
             continue;
@@ -8865,8 +8733,8 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         const staging = update_stages(ctx, db_name, coll_name, coll, matched.items);
         defer if (staging) flush_staged(ctx, &staged, db_name, coll_name);
         for (matched.items) |off| {
-            // The apply pass runs *after* `scan_matching` returned, so the
-            // check in the scan loop has already stopped covering it.
+            // The apply pass runs after `scan_matching` returned, so the check
+            // in the scan loop no longer covers it.
             try ctx.check_deadline();
             // Work on a copy: the log write must precede any visible change,
             // and a rejected update must not corrupt the stored document.
@@ -8880,11 +8748,10 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 break :blk c;
             };
             // A replacement document is a `replace` to a watcher; operators and
-            // a pipeline are an `update`. The engine cannot tell -- both store
-            // a document -- so the verb is decided here, where it is known.
-            // Operators and a pipeline both make an `update`; a bare
-            // replacement document makes a `replace`. `u_doc[0].key` starting
-            // with `$` is exactly the distinction the update path already draws.
+            // a pipeline are an `update`. The engine cannot tell (both store a
+            // document), so the verb is decided here, where it is known.
+            // `u_doc[0].key` starting with `$` is the same distinction the
+            // update path already draws.
             const is_update = u_pipeline != null or (u_doc.len > 0 and u_doc[0].key.len > 0 and u_doc[0].key[0] == '$');
             const written = (if (staging)
                 ctx.engine.stage_upsert(&staged, db_name, coll_name, copy, ctx.oid_gen, si, if (is_update) .update else .replace)
@@ -8909,8 +8776,8 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 else => return err,
             };
             // `n` counts matches, `nModified` counts documents the update
-            // actually altered. A write that would store the same bytes is
-            // neither logged nor counted here.
+            // altered. A write that would store the same bytes is neither
+            // logged nor counted here.
             if (written == .modified and !staging) n_modified += 1;
         }
         const overlap = staging and staged.items.items.len > 0 and si + 1 == specs.len;
@@ -8921,8 +8788,8 @@ fn cmd_update(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (!overlap) ctx.engine.publish_staged(&staged, db_name, coll_name);
         }
         // Only if nothing in this statement failed: a duplicate key leaves a
-        // writeError behind and must re-execute on the retry rather than
-        // replay a success that did not happen.
+        // writeError and must re-execute on the retry instead of replaying a
+        // success that did not happen.
         if (ctx.retry) |*r| {
             if (write_errors.items.len == was_errors) r.record(si, .{
                 .n = @intCast(n_matched - was_matched),
@@ -8997,8 +8864,8 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
             r.claim_stmt(ctx, si);
             // A delete of everything is not idempotent, so it may not be
-            // retried, and mongod refuses it *per statement* beside `ok: 1`
-            // rather than failing the command -- the rest of the batch lands.
+            // retried, and mongod refuses it per statement beside `ok: 1`
+            // instead of failing the command: the rest of the batch lands.
             if (limit == 0) {
                 try write_errors.append(reply.arena_alloc(), try retry_refusal(reply, si, "limit=0"));
                 continue;
@@ -9057,9 +8924,9 @@ fn cmd_delete(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 /// The per-statement refusal a non-idempotent write gets when it carries a
 /// transaction number: `multi=true` on an update, `limit=0` on a delete.
 ///
-/// A writeError beside `ok: 1` rather than a command error, measured: the legal
-/// statements in the same batch still land. Same shape this file already uses
-/// for a hashed index meeting an array.
+/// A writeError beside `ok: 1`, not a command error (measured): the legal
+/// statements in the same batch still land. The same shape this file uses for
+/// a hashed index meeting an array.
 fn retry_refusal(reply: *wire.Reply, at: usize, what: []const u8) !bson.Value {
     const arena = reply.arena_alloc();
     const e = try arena.alloc(bson.Pair, 3);
@@ -9090,9 +8957,9 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     if (remove and do_update) return bad_value(reply, "remove and update are mutually exclusive");
     if (!remove and !do_update) return bad_value(reply, "must specify update or remove");
 
-    // Replayed before the scan, and after the shape checks above: a retry of a
+    // Replayed before the scan and after the shape checks above: a retry of a
     // malformed command is still malformed, but a retry of a good one must not
-    // read the collection at all -- the answer it is owed is the one it got.
+    // read the collection at all. It gets the answer it got the first time.
     if (ctx.retry) |*r| {
         if (try r.begin(ctx, reply, msg, "findAndModify", 1, 0)) return;
         if (try r.replay(0)) |seen| return replay_find_and_modify(reply, r, seen);
@@ -9119,8 +8986,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     };
     const u_doc: []const bson.Pair = if (u_pipeline != null) &.{} else doc_arg(msg.body.get("update")) orelse &.{};
     // The replacement rule, as `update` applies it. `findAndModify` carries one
-    // statement, so its failure is the command's rather than an entry beside
-    // `ok: 1`.
+    // statement, so its failure is the command's, not an entry beside `ok: 1`.
     if (u_pipeline == null and update.is_replacement(u_doc)) {
         if (replacement_storage_violation(u_doc)) |bad| {
             return bad_value(reply, try storage_refusal(reply, bad));
@@ -9140,20 +9006,19 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     // Without a sort, only the first match is ever used.
     _ = try scan_matching(ctx, db_name, coll_name, q, if (sort_keys.len > 0) 0 else 1, &matched);
     const arena = reply.arena_alloc();
-    // Optional, and it has to be: dispatch no longer creates a namespace for a
-    // write command inside a transaction, so an upsert into a collection that
-    // does not exist yet reaches here with nothing to read. This was a bare
-    // `return` -- a reply with no `ok` at all, which a driver reports as
-    // `MongoServerError: n/a`, and which the aggregate path above carries a
-    // paragraph about for the same reason.
+    // Optional by necessity: dispatch no longer creates a namespace for a write
+    // command inside a transaction, so an upsert into a collection that does
+    // not exist yet arrives with nothing to read. This was a bare `return`: a
+    // reply with no `ok` field, which a driver reports as
+    // `MongoServerError: n/a`. The aggregate path has the same note.
     const coll = ctx.engine.get_collection(db_name, coll_name);
     // findAndModify reads and rewrites the document, so materialize the
     // (usually tiny) match set as trees in the reply arena.
     var matched_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     if (ctx.txn) |claim| {
         // The transaction's own view, so the document this modifies may be one
-        // the transaction itself wrote or changed into the filter -- and the
-        // one it deleted is not there to be found.
+        // the transaction wrote or changed into the filter, and one it deleted
+        // is not found.
         var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
         try transaction_view(ctx, claim, arena, db_name, coll_name, q, matched.items, coll, &view);
         for (view.items) |d| try matched_docs.append(arena, try doc_tree_bytes(arena, d.bytes));
@@ -9172,9 +9037,9 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     var upserted_id: ?bson.Value = null;
     var value: bson.Value = .null;
     // The reply's two variable parts, serialized for the session table. Built
-    // in each branch *before* that branch's write, which is possible because
-    // what this command answers is decided by what it read and never by what
-    // the write returned -- see `fam_image_bytes`.
+    // in each branch before that branch's write. That works because this
+    // command's answer depends on what it read, never on what the write
+    // returned; see `fam_image_bytes`.
     var image: []const u8 = "";
 
     if (target == null and do_update and upsert) {
@@ -9228,7 +9093,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
         // findAndModify reports `n` (matched) and `updatedExisting`, neither of
         // which distinguishes a no-op, so whether it wrote is not needed here.
         // It has no writeErrors array either, so a document a hashed index
-        // cannot take is a command error here rather than a per-write one.
+        // cannot take is a command error here, not a per-write one.
         if (ctx.txn) |claim| {
             try buffer_txn_write(ctx, claim, .replace, db_name, coll_name, copy);
         } else {
@@ -9244,7 +9109,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     } else if (ctx.retry) |*r| {
         // No match and no upsert. Nothing was written, but the statement ran,
         // and a retry that scanned again could find a document inserted since
-        // and modify it -- which the first attempt reported it had not.
+        // and modify it, though the first attempt reported it had not.
         image = try fam_image_bytes(reply, .null, null);
         if (try r.reserve_doc(ctx, reply, image.len)) return;
     }
@@ -9252,12 +9117,10 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     var leo: std.ArrayListUnmanaged(bson.Pair) = .empty;
     defer leo.deinit(arena);
     try leo.append(arena, .{ .key = "n", .value = .{ .int32 = n } });
-    // A `remove` sends no `updatedExisting` at all -- measured, and it is the
-    // shape rather than the value: an update that matched nothing still sends
-    // `updatedExisting: false`, so this is not "false is omitted", it is "a
-    // remove does not answer that question". Found by comparing the
-    // transactional path against mongod, and it was wrong on the plain path
-    // too.
+    // A `remove` sends no `updatedExisting` at all (measured). An update that
+    // matched nothing still sends `updatedExisting: false`, so a remove does
+    // not answer that question at all. Found by comparing the transactional
+    // path against mongod; the plain path was wrong too.
     if (!remove) {
         try leo.append(arena, .{ .key = "updatedExisting", .value = .{ .bool = updated_existing } });
     }
@@ -9267,7 +9130,7 @@ fn cmd_find_and_modify(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !v
     if (ctx.retry) |*r| r.record(0, .{
         .n = @intCast(n),
         // `updatedExisting` is the one part of this reply that is neither a
-        // count nor a document, and it rides in the counter a single-statement
+        // count nor a document. It is carried in the counter a single-statement
         // command has no other use for.
         .n_modified = @intFromBool(updated_existing),
         .doc = image,
@@ -9290,8 +9153,8 @@ fn fam_image_bytes(reply: *wire.Reply, value: bson.Value, upserted_id: ?bson.Val
 
 /// Answer a `findAndModify` from the record: the same `value` and the same
 /// `lastErrorObject`, and the update applied once however many times it is
-/// sent. The one thing that differs from the first reply is `retriedStmtId`,
-/// which is what tells the client the record is talking.
+/// sent. The only difference from the first reply is `retriedStmtId`, which
+/// tells the client the answer came from the record.
 fn replay_find_and_modify(reply: *wire.Reply, r: *Retry, seen: session.Outcome) !void {
     const arena = reply.arena_alloc();
     var stored = try bson.Document.parse(arena, seen.doc);
@@ -9315,9 +9178,9 @@ fn cmd_count(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const skip: u64 = int_arg(msg.body.get("skip")) orelse 0;
     const limit: u64 = @abs(int_value(msg.body.get("limit")) orelse 0);
 
-    // Counting only needs to know whether the matches reach skip + limit, so the
-    // scan may stop there. Unlike `find` this needs no index to be an early stop:
-    // the *count* of a window does not depend on which documents fall in it.
+    // Counting only needs to know whether the matches reach skip + limit, so
+    // the scan may stop there. Unlike `find`, this needs no index for an early
+    // stop: the count of a window does not depend on which documents fall in it.
     const ceiling: usize = if (limit == 0) 0 else blk: {
         const s = std.math.cast(usize, skip) orelse break :blk 0;
         const l = std.math.cast(usize, limit) orelse break :blk 0;
@@ -9330,30 +9193,30 @@ fn cmd_count(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// `distinct` is the one read command whose answer is a *set*, and both halves
-/// of what that means were measured against mongod 8.3.7 rather than recalled:
+/// `distinct` is the one read command whose answer is a set. Both properties
+/// of that set were measured against mongod 8.3.7:
 ///
-///   - the values come back **sorted in canonical BSON order**, not in the
-///     order they were met. `{s: "a"}, {s: "b"}, {s: null}` answers
-///     `[null, "a", "b"]` -- null ahead of the strings, because that is where
-///     its type ranks.
-///   - deduping uses the same comparator, so an int32 `1` and a double `1.0`
+///   - The values come back sorted in canonical BSON order, not in the order
+///     they were found. `{s: "a"}, {s: "b"}, {s: null}` answers
+///     `[null, "a", "b"]`: null comes first because that is where its type
+///     ranks.
+///   - Deduping uses the same comparator, so an int32 `1` and a double `1.0`
 ///     collapse into one value while `null` and `"1"` stay distinct.
 ///
-/// Both fall out of `bson.compare`, the comparator `$sort` and `$min` already
-/// use, and that is not a coincidence: mongod accumulates into a
-/// `BSONElementSet` ordered by the same `woCompare`. Sorting was the part
-/// worth measuring -- insertion order is the obvious guess and it is wrong.
+/// Both follow from `bson.compare`, the comparator `$sort` and `$min` use,
+/// because mongod accumulates into a `BSONElementSet` ordered by the same
+/// `woCompare`. The sort order needed measuring: insertion order is the
+/// obvious guess and it is wrong.
 ///
 /// Unbounded in memory, like `$group` and `$sort`: every value at the key is
 /// held before the answer is deduped. mongod caps the reply at 16 MB instead;
-/// recorded in PLAN §6 with the other two rather than solved here.
+/// recorded in PLAN §6 with the other two.
 fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "distinct requires $db");
     // A non-string collection name never reaches here: dispatch refuses it
     // with BadValue while resolving the lock target, where mongod answers
-    // InvalidNamespace (73). Left alone deliberately -- that answer is
-    // dispatch's for every command, and changing it is its own measurement.
+    // InvalidNamespace (73). Left as is on purpose: dispatch gives that answer
+    // for every command, and changing it needs its own measurement.
     const coll_name = str_arg(msg.body.get("distinct")) orelse
         return bad_value(reply, "distinct requires a collection name");
 
@@ -9364,10 +9227,10 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     );
     const key = str_arg(key_value) orelse return distinct_wrong_type(reply, "key", key_value, "string");
 
-    // `query` absent, and `query: null`, are both an empty filter -- measured,
-    // and the second is not guessable from the first. Anything else that is
-    // not a document is a TypeMismatch, which is stricter than `count` is
-    // about its own `query`, because mongod parses this one through its IDL.
+    // `query` absent and `query: null` are both an empty filter (measured; the
+    // second does not follow from the first). Anything else that is not a
+    // document is a TypeMismatch, stricter than `count` is about its own
+    // `query`, because mongod parses this one through its IDL.
     const query_value: bson.Value = msg.body.get("query") orelse .null;
     var filter: []const bson.Pair = switch (query_value) {
         .doc => |pairs| pairs,
@@ -9376,7 +9239,7 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     };
     if (try refuse_filter_ctx(ctx, reply, &filter)) return;
 
-    // An absent collection -- or database -- is an empty set, not an error.
+    // An absent collection, or database, is an empty set, not an error.
     // Measured, and the same answer `aggregate` gives.
     const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
         try reply.put("values", .{ .array = &.{} });
@@ -9387,12 +9250,12 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
 
     // The values outlive this frame inside the reply, so they are built in its
-    // arena; the collection lock dispatch is holding is what keeps the slab
-    // bytes they were read from mapped for the duration.
+    // arena. The collection lock that dispatch holds keeps the slab bytes they
+    // were read from mapped for the duration.
     const arena = reply.arena_alloc();
-    // Inside a transaction the documents are the merged view's rather than the
-    // slab's, which is also why this walks *bytes* either way: a buffered
-    // document has no offset, and `collect_values_bytes` never needed one.
+    // Inside a transaction the documents come from the merged view, not the
+    // slab, which is why this walks bytes either way: a buffered document has
+    // no offset, and `collect_values_bytes` never needed one.
     var sources: std.ArrayListUnmanaged([]const u8) = .empty;
     if (ctx.txn) |claim| {
         var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
@@ -9404,28 +9267,27 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     var values: std.ArrayListUnmanaged(bson.Value) = .empty;
     var at_key: std.ArrayListUnmanaged(bson.Value) = .empty;
     for (sources.items) |bytes| {
-        // The value-collection pass, which runs after `scan_matching` and is
-        // therefore past the scan loop's check.
+        // The value-collection pass runs after `scan_matching`, so the scan
+        // loop's check does not cover it.
         try ctx.check_deadline();
         at_key.clearRetainingCapacity();
         // Byte-walked, and the same traversal the matcher and the index use:
         // a path through an array of subdocuments collects from each of them.
         try query.collect_values_bytes(arena, bytes, key, &at_key, 0);
         for (at_key.items) |v| switch (v) {
-            // A terminal array contributes its elements rather than itself,
-            // and exactly one level deep: `[[7, 8], 9]` answers `[7, 8]` and
-            // `9`, never 7 and 8. The interior of the path is already unwound
-            // by `collect_values_bytes`, so this only ever sees the last
-            // segment's value.
+            // A terminal array contributes its elements, not itself, and only
+            // one level deep: `[[7, 8], 9]` answers `[7, 8]` and `9`, never 7
+            // and 8. `collect_values_bytes` already unwinds the interior of the
+            // path, so this only sees the last segment's value.
             .array => |items| try values.appendSlice(arena, items),
             else => try values.append(arena, v),
         };
     }
 
-    // Sort, then collapse equal neighbours -- see the note above for why both
+    // Sort, then collapse equal neighbours; see the note above for why both
     // steps use `bson.compare`. `std.mem.sort` is stable, so when several
-    // documents spell one value differently (`1` and `1.0`) the representation
-    // that survives is the one the scan met first.
+    // documents spell one value differently (`1` and `1.0`) the first one the
+    // scan found survives.
     std.mem.sort(bson.Value, values.items, {}, value_less);
     var n: usize = 0;
     for (values.items) |v| {
@@ -9433,13 +9295,13 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         values.items[n] = v;
         n += 1;
     }
-    // **The 16 MB cap, which is the answer mongod gives instead of spilling.**
-    // Measured against 8.3.7: 20 MB of distinct values answers code 17217,
-    // codeName `Location17217`, "Executor error during distinct command on
-    // namespace: <ns> :: caused by :: distinct too big, 16mb cap". The check is
-    // on the *deduped* set and not on what the scan met, which is the part worth
-    // getting right: 20 MB of one repeated value is one value, and refusing it
-    // would be a wrong answer where mongod returns a one-element array.
+    // The 16 MB cap, mongod's answer instead of spilling. Measured against
+    // 8.3.7: 20 MB of distinct values answers code 17217, codeName
+    // `Location17217`, "Executor error during distinct command on namespace:
+    // <ns> :: caused by :: distinct too big, 16mb cap". The check is on the
+    // deduped set, not on what the scan found: 20 MB of one repeated value is
+    // one value, and refusing it would be wrong where mongod returns a
+    // one-element array.
     {
         var total: usize = 0;
         for (values.items[0..n]) |v| {
@@ -9465,18 +9327,18 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     try reply.put_ok();
 }
 
-/// What `distinct` may answer with, before mongod stops it. Its own constant
-/// rather than `max_bson_object_size`: this is the size of a *reply field*, and
-/// the two only happen to be the same number.
+/// The largest answer `distinct` may give before mongod stops it. A separate
+/// constant from `max_bson_object_size`: this is the size of a reply field,
+/// and the two only happen to be the same number.
 const max_distinct_bytes: usize = 16 * 1024 * 1024;
 
 fn value_less(_: void, a: bson.Value, b: bson.Value) bool {
     return bson.compare(a, b) == .lt;
 }
 
-/// The shape mongod's IDL parser reports a wrong-typed command field in. A
-/// driver that matches on the text is matching on this, so it is reproduced
-/// rather than paraphrased.
+/// The format mongod's IDL parser uses to report a wrong-typed command field.
+/// A driver matching on the text matches on this, so it is reproduced
+/// exactly.
 fn distinct_wrong_type(
     reply: *wire.Reply,
     field: []const u8,
@@ -9495,8 +9357,8 @@ const BucketAuto = struct {
     group_by: Expr,
     buckets: i64,
     /// The `output` accumulators, already in `$group` shape so `run_group` can
-    /// take them unchanged -- the point being that the accumulator surface here
-    /// is the same one `$group` has, not a second implementation of it.
+    /// take them unchanged: the accumulators here are `$group`'s, not a second
+    /// implementation.
     output: ?[]const bson.Pair,
 };
 
@@ -9568,12 +9430,12 @@ fn parse_bucket_auto(
             ));
             return null;
         }
-        // **Refused rather than ignored.** `granularity` rounds every boundary to
-        // a preferred-number series (R5, E12, 1-2-5, ...) and it *changes the
-        // answer*: measured, `R5` moved a boundary from 1 to 0.63. Accepting and
-        // dropping it would answer a different question than the one asked, which
-        // is what A6 forbids -- so the option is refused until the series are
-        // implemented, and the sentence says which of the two it is.
+        // Refused, not ignored. `granularity` rounds every boundary to a
+        // preferred-number series (R5, E12, 1-2-5, ...) and changes the answer:
+        // measured, `R5` moved a boundary from 1 to 0.63. Accepting and
+        // dropping it would answer a different question, which A6 forbids, so
+        // the option is refused until the series are implemented, and the
+        // message says so.
         try reply.put_error(40257, "Location40257", try std.fmt.allocPrint(
             reply.arena_alloc(),
             "the $bucketAuto 'granularity' option is not implemented by this server; " ++
@@ -9598,19 +9460,20 @@ fn parse_bucket_auto(
     return BucketAuto{ .group_by = compiled, .buckets = buckets, .output = output };
 }
 
-/// `$bucketAuto`, whose distribution rule was recovered from thirty-two
-/// measurements rather than read anywhere:
+/// `$bucketAuto`, whose distribution rule was derived from thirty-two
+/// measurements, not documentation:
 ///
-///   1. the target size is **`round(n / k)` computed once**, rounding half away
-///      from zero -- so 5 documents in 2 buckets is 3 and 2, not 2 and 3;
-///   2. every bucket takes the target except the last, which takes the rest;
-///   3. a bucket **may not split equal values**, so after taking the target it
-///      keeps taking while the next value equals the last one taken;
-///   4. buckets that would be empty are dropped -- 6 documents in 4 buckets is
-///      *three* buckets of 2.
+///   1. The target size is `round(n / k)` computed once, rounding half away
+///      from zero, so 5 documents in 2 buckets is 3 and 2, not 2 and 3.
+///   2. Every bucket takes the target except the last, which takes the rest.
+///   3. A bucket may not split equal values, so after taking the target it
+///      keeps taking while the next value equals the last one taken.
+///   4. Buckets that would be empty are dropped: 6 documents in 4 buckets is
+///      three buckets of 2.
 ///
-/// A per-bucket `round(remaining / remaining_buckets)` also fits the 7-document
-/// cases and fails at 9; that near-miss is why the rule is written down here.
+/// A per-bucket `round(remaining / remaining_buckets)` also fits the
+/// 7-document cases and fails at 9; that near-miss is why the rule is written
+/// down here.
 fn run_bucket_auto(
     ctx: *Context,
     reply: *wire.Reply,
@@ -9627,7 +9490,7 @@ fn run_bucket_auto(
         const one = [_]*const bson.Document{doc};
         const ec = EvalCtx{ .arena = arena, .coll = null, .src = .{ .docs = &one }, .i = 0, .diag = &ctx.expr_diag };
         // A missing group value is null and is bucketed with the other nulls,
-        // which sort below every number -- measured.
+        // which sort below every number (measured).
         keyed[i] = .{ .key = (eval_expr(ec, auto.group_by) catch |err| {
             try report_eval(ctx, reply, err);
             return null;
@@ -9658,7 +9521,7 @@ fn run_bucket_auto(
 
     var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     for (ranges.items, 0..) |r, i| {
-        // `max` is the *next* bucket's minimum, except for the last bucket,
+        // `max` is the next bucket's minimum, except for the last bucket,
         // whose max is its own largest value.
         const max_v = if (i + 1 < ranges.items.len) keyed[ranges.items[i + 1].from].key else keyed[r.to - 1].key;
         const id_pairs = try arena.alloc(bson.Pair, 2);
@@ -9670,8 +9533,8 @@ fn run_bucket_auto(
         for (r.from..r.to, 0..) |k, j| docs[j] = keyed[k].doc;
 
         // The bucket's own `_id` is a constant for the documents in it, so the
-        // accumulators run through `run_group` unchanged -- `output` is a
-        // `$group` body and is treated as one rather than reimplemented.
+        // accumulators run through `run_group` unchanged: `output` is a
+        // `$group` body and is treated as one.
         var group_spec: std.ArrayListUnmanaged(bson.Pair) = .empty;
         try group_spec.append(arena, .{ .key = "_id", .value = .{ .doc = try one_pair(arena, "$literal", id_value) } });
         if (auto.output) |o| {
@@ -9685,9 +9548,9 @@ fn run_bucket_auto(
     return out.items;
 }
 
-/// `$unionWith` takes a collection name or `{coll, pipeline?}`. Every refusal is
-/// measured, and the two type errors are IDL-shaped (14) rather than Location
-/// codes because that is where mongod parses this one.
+/// `$unionWith` takes a collection name or `{coll, pipeline?}`. Every refusal
+/// is measured, and the two type errors are IDL-shaped (14), not Location
+/// codes, because that is where mongod parses this one.
 fn union_target(reply: *wire.Reply, spec: bson.Value) !?struct { coll: []const u8, pipeline: []const bson.Value } {
     switch (spec) {
         .string => |name| return .{ .coll = name, .pipeline = &.{} },
@@ -9748,13 +9611,13 @@ fn union_target(reply: *wire.Reply, spec: bson.Value) !?struct { coll: []const u
 
 /// Expand the stages that mongod itself implements as other stages.
 ///
-/// `$sortByCount` **is** `{$group: {_id: <expr>, count: {$sum: 1}}}` followed by
-/// `{$sort: {count: -1}}`, and `$bucket` **is** a `$group` whose `_id` is a
-/// `$switch` over the boundaries, followed by a sort. Neither is a guess:
-/// mongod's own refusal for a `$bucket` with no `default` is **7158303,
-/// "$switch could not find a matching branch for an input, and no default was
-/// specified"** -- the desugaring leaks through the error, so reproducing the
-/// desugaring reproduces the error for free rather than by transcription.
+/// `$sortByCount` is `{$group: {_id: <expr>, count: {$sum: 1}}}` followed by
+/// `{$sort: {count: -1}}`, and `$bucket` is a `$group` whose `_id` is a
+/// `$switch` over the boundaries, followed by a sort. mongod's own refusal for
+/// a `$bucket` with no `default` confirms this: 7158303, "$switch could not
+/// find a matching branch for an input, and no default was specified". The
+/// desugaring shows through the error, so reproducing the desugaring
+/// reproduces the error too.
 ///
 /// Runs before the walk, so every stage below sees only stages it implements.
 fn desugar_pipeline(
@@ -9780,8 +9643,8 @@ fn desugar_pipeline(
         if (one and std.mem.eql(u8, name, "$sortByCount")) {
             const spec = v.doc[0].value;
             switch (spec) {
-                // Measured: a string or an object -- an expression either way --
-                // and anything else is 40149.
+                // Measured: a string or an object (an expression either way);
+                // anything else is 40149.
                 .string, .doc => {},
                 else => {
                     try reply.put_error(40149, "Location40149", "the sortByCount field must be specified as a string or as an object");
@@ -9821,9 +9684,9 @@ fn one_pair(arena: std.mem.Allocator, key: []const u8, value: bson.Value) ![]bso
     return p;
 }
 
-/// `{$bucket: {groupBy, boundaries, default?, output?}}` becomes a `$group` over
-/// a `$switch` and a `$sort`. Every refusal below is measured, and each has its
-/// own code: they are not one shape with a substituted noun.
+/// `{$bucket: {groupBy, boundaries, default?, output?}}` becomes a `$group`
+/// over a `$switch` and a `$sort`. Every refusal below is measured, and each
+/// has its own code.
 fn desugar_bucket(
     reply: *wire.Reply,
     arena: std.mem.Allocator,
@@ -9893,7 +9756,7 @@ fn desugar_bucket(
         }
     }
     // `_id` is `{$switch: {branches: [{case: <in bucket i>, then: <lower i>}...]}}`
-    // with `default` becoming the switch's own default -- which is why a missing
+    // with `default` becoming the switch's own default, which is why a missing
     // one answers `$switch`'s error and not one of $bucket's.
     var branches: std.ArrayListUnmanaged(bson.Value) = .empty;
     for (bounds[0 .. bounds.len - 1], 0..) |lower, i| {
@@ -9918,7 +9781,7 @@ fn desugar_bucket(
         try switch_spec.append(arena, .{ .key = "default", .value = .{ .doc = try one_pair(arena, "$literal", dflt) } });
     }
 
-    // `output` replaces the default `{count: {$sum: 1}}` rather than adding to it.
+    // `output` replaces the default `{count: {$sum: 1}}` instead of adding to it.
     var group: std.ArrayListUnmanaged(bson.Pair) = .empty;
     try group.append(arena, .{ .key = "_id", .value = .{ .doc = try one_pair(arena, "$switch", .{ .doc = switch_spec.items }) } });
     if (bson.get_pair(d, "output")) |out_spec| {
@@ -9933,9 +9796,9 @@ fn desugar_bucket(
 
     const out = try arena.alloc(bson.Value, 2);
     out[0] = .{ .doc = try one_pair(arena, "$group", .{ .doc = group.items }) };
-    // Sorted by `_id`, which puts a `default` bucket wherever BSON order puts it
-    // -- measured: a string default sorts after the numbers, a negative number
-    // before them.
+    // Sorted by `_id`, which puts a `default` bucket wherever BSON order puts
+    // it. Measured: a string default sorts after the numbers, a negative
+    // number before them.
     out[1] = .{ .doc = try one_pair(arena, "$sort", .{ .doc = try one_pair(arena, "_id", .{ .int32 = 1 }) }) };
     return out;
 }
@@ -9955,20 +9818,19 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         .array => |a| a,
         else => return bad_value(reply, "pipeline must be an array"),
     };
-    // `$sortByCount` and `$bucket` become the stages they *are* before anything
-    // else looks at the pipeline. Done here rather than in the walk so that the
-    // write-stage scan, the lock set and the count fast path below all see the
-    // expansion -- a `$bucket` is a `$group`, and every one of them needs to know
-    // that.
+    // `$sortByCount` and `$bucket` are expanded before anything else reads the
+    // pipeline. Done here instead of in the walk so that the write-stage scan,
+    // the lock set and the count fast path below all see the expansion: a
+    // `$bucket` is a `$group`, and each of them needs to know that.
     stages = (try desugar_pipeline(reply, reply.arena_alloc(), stages)) orelse return;
 
-    // **`linearizable` and a write stage are refused together**, and only
-    // together: measured on mongod 8.3.7, a plain pipeline under a linearizable
-    // read concern is accepted and one carrying `$out` or `$merge` is not. The
-    // reason is the promise -- linearizable says "no stale primary read this",
-    // and a stage that then *writes* what it read cannot be given it. The
-    // three-phase read-concern judgement above cannot see this: it knows the
-    // command, and this depends on the pipeline.
+    // `linearizable` and a write stage are refused together, and only together.
+    // Measured on mongod 8.3.7: a plain pipeline under a linearizable read
+    // concern is accepted, and one carrying `$out` or `$merge` is not.
+    // Linearizable promises that no stale primary served the read, and that
+    // cannot hold for a stage that then writes what it read. The three-phase
+    // read-concern check above cannot see this: it knows the command, and this
+    // depends on the pipeline.
     if (write_stage_name(stages)) |stage| {
         if (read_concern_level(msg) == .linearizable) {
             return invalid_arg(reply, try std.fmt.allocPrint(
@@ -9981,15 +9843,15 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         }
     }
 
-    // A database-level pipeline, refused here because this server implements no
-    // stage that can run without a collection. The order is measured: mongod
-    // answers a missing `pipeline` and a bad `cursor.batchSize` *before* this,
-    // which is why those two are parsed above.
-    // **Every collection this pipeline reads, locked together and in order.**
+    // A database-level pipeline, refused here because this server implements
+    // no stage that can run without a collection. The order is measured:
+    // mongod answers a missing `pipeline` and a bad `cursor.batchSize` before
+    // this, which is why those two are parsed above.
+    // Every collection this pipeline reads, locked together and in order.
     // Dispatch resolved the namespace but did not take its lock
-    // (`Command.own_coll_locks`), because a `$lookup` names collections it has
-    // never heard of -- and taking those one at a time admits the `a -> b` /
-    // `b -> a` cycle that `Engine.LockSet` exists to prevent. The set is built
+    // (`Command.own_coll_locks`), because a `$lookup` names collections
+    // dispatch does not know, and taking those one at a time allows the
+    // `a -> b` / `b -> a` cycle `Engine.LockSet` prevents. The set is built
     // from the pipeline before anything reads a document.
     var locks = db.Engine.LockSet.init(ctx.engine, false);
     defer locks.release();
@@ -10000,11 +9862,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             else => continue,
         };
         if (stage.len != 1) continue;
-        // **Every collection the pipeline reads, not only `$lookup`'s.**
-        // `$unionWith` reads a second one too, and it was not in this set: the
-        // stage read a collection whose lock nobody held, which is the shape of
-        // the bug `drop` taught this file. Its name is either the bare string or
-        // the `coll` field, and both forms are added here so the *lock* does not
+        // Every collection the pipeline reads, not only `$lookup`'s.
+        // `$unionWith` reads a second one too, and it was missing from this
+        // set: the stage read a collection whose lock nobody held, the same
+        // kind of bug `drop` had. Its name is either the bare string or the
+        // `coll` field, and both forms are added here so the lock does not
         // depend on which spelling the client used.
         const from: ?[]const u8 = blk: {
             if (std.mem.eql(u8, stage[0].key, "$lookup")) {
@@ -10031,8 +9893,8 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     // `$changeStream` is a source stage like `$collStats`, and it is handled
     // before the collection is looked up for the same reason: a stream over a
-    // namespace that does not exist yet is legal -- the collection may be
-    // created while the client is watching.
+    // namespace that does not exist yet is legal, since the collection may be
+    // created while the client watches.
     if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len == 1 and
         std.mem.eql(u8, stages[0].doc[0].key, "$changeStream"))
     {
@@ -10044,7 +9906,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             );
         }
         if (ctx.repl_set == null) {
-            // Measured against a standalone mongod: 40573, and the sentence
+            // Measured against a standalone mongod: 40573, and the message
             // names mongos as the other place it works.
             return reply.put_error(
                 40573,
@@ -10057,20 +9919,20 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     const coll_name = maybe_coll orelse return db_level_refusal(reply, stages);
 
-    // countDocuments() reaches us as [{$match: F}?, {$group: {_id: <literal>,
-    // n: {$sum: 1}}}]. The general path answers that by materializing every
-    // matching document and then throwing them all away, so recognize the
-    // shape and answer it from a counting scan instead.
+    // countDocuments() arrives as [{$match: F}?, {$group: {_id: <literal>,
+    // n: {$sum: 1}}}]. The general path would materialize every matching
+    // document and then discard them all, so this shape is recognized and
+    // answered from a counting scan instead.
     if (try count_only_pipeline(reply, stages)) |shape| {
         // The fast path answers the filter without going through the branch
-        // below that judges one, so it judges its own -- countDocuments() is
-        // how a driver spells `count`, and a `$bogus` in it must not be the
-        // one shape that still answers zero.
+        // below that validates one, so it validates its own: countDocuments()
+        // is how a driver sends `count`, and a `$bogus` in it must not answer
+        // zero.
         var shape_filter = shape.filter;
         if (try refuse_filter_ctx(ctx, reply, &shape_filter)) return;
         const n = try scan_matching(ctx, db_name, coll_name, shape_filter, 0, null);
-        // No documents means no groups at all, not a group holding zero —
-        // same as the general path, which builds groups per document.
+        // No documents means no groups at all, not a group holding zero,
+        // as in the general path, which builds groups per document.
         var docs: []const *const bson.Document = &.{};
         if (n > 0) {
             const arena = reply.arena_alloc();
@@ -10106,29 +9968,28 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     var trees: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     defer trees.deinit(ctx.gpa);
     var in_trees = false;
-    // No such collection is an empty result, not an absent one. A bare
-    // `return` here sent a reply with no `ok` field at all, which the driver
-    // reports as the uninformative `MongoServerError: n/a` -- and it is what
-    // `db.aggregate(...)` hits, because a database-level aggregate names no
-    // collection. MongoDB answers an aggregate over a missing collection with
-    // an empty cursor.
-    // `$collStats` is a *source* stage: it generates a document instead of
-    // reading one, so it is parsed before the collection is looked up -- for it,
-    // a missing collection is not an empty result. What it produces is seeded
-    // into the materialized stream below, so every stage after it runs through
-    // the ordinary walk rather than a path of its own.
+    // No such collection is an empty result, not a missing one. A bare
+    // `return` here sent a reply with no `ok` field, which the driver reports
+    // as the uninformative `MongoServerError: n/a`. `db.aggregate(...)` hit
+    // it, because a database-level aggregate names no collection. MongoDB
+    // answers an aggregate over a missing collection with an empty cursor.
+    // `$collStats` is a source stage: it generates a document instead of
+    // reading one, so it is parsed before the collection is looked up, and for
+    // it a missing collection is not an empty result. Its output is seeded
+    // into the materialized stream below, so every later stage runs through
+    // the ordinary walk.
     const stats_spec = leading_coll_stats(stages);
     if (stats_spec != null and ctx.txn != null) {
-        // Measured against a single-node replica set: the *stage* is refused
-        // with a sentence of its own, where the `collStats` command inside a
+        // Measured against a single-node replica set: the stage is refused
+        // with its own message, while the `collStats` command inside a
         // transaction says "Cannot run 'collStats' in a multi-document
-        // transaction." Same code, two sentences, and the difference is which
-        // of the two the client actually sent.
+        // transaction." Same code, two messages, depending on which the client
+        // sent.
         //
-        // It is also the answer this engine needs: a transaction's pipeline
-        // reads the merged view, and a `count` that reported the committed
-        // number while the transaction held unapplied writes would be wrong in
-        // the direction nobody checks.
+        // This engine needs the refusal anyway: a transaction's pipeline reads
+        // the merged view, and a `count` reporting the committed number while
+        // the transaction held unapplied writes would be wrong in a way nobody
+        // checks.
         return reply.put_error(
             @backingInt(ErrorCode.operation_not_supported_in_transaction),
             "OperationNotSupportedInTransaction",
@@ -10146,12 +10007,12 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 const arena = reply.arena_alloc();
                 const doc = try coll_stats_stage_doc(ctx, reply, arena, db_name, coll_name, null, sections) orelse
                     return;
-                // A bare `{$collStats: {}}` over a namespace that does not exist is
-                // the one shape that gets here, and this server cannot carry it
-                // through the stages that may follow: the walk below reads documents
-                // through a collection it does not have. Refused rather than
-                // answered without them -- ignoring a stage is how a pipeline
-                // silently means something else. PLAN §6 records it.
+                // A bare `{$collStats: {}}` over a namespace that does not
+                // exist is the one shape that reaches here, and this server
+                // cannot carry it through later stages: the walk below reads
+                // documents through a collection it does not have. Refused
+                // instead of answered without them, because ignoring a stage
+                // silently changes a pipeline's meaning. PLAN §6 records it.
                 if (stages.len > 1) {
                     return bad_value(
                         reply,
@@ -10164,21 +10025,22 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 try emit_first_batch(ctx, reply, db_name, coll_name, null, one, batch_size);
                 return reply.put_ok();
             }
-            // **Not an early reply.** A pipeline over a collection that does not
-            // exist answers an empty cursor, but it is still *judged* first: an
-            // unbound `$$q`, an unknown operator, `{$eq: "x"}` -- mongod refuses
-            // every one of them here, and returning early spelled all six as `[]`.
-            // That is A6's silent zero, and it hid because every corpus creates its
-            // collection before aggregating over it.
+            // Not an early reply. A pipeline over a collection that does not
+            // exist answers an empty cursor, but it is still validated first:
+            // an unbound `$$q`, an unknown operator, `{$eq: "x"}`. mongod
+            // refuses each of them here, and returning early answered all six
+            // as `[]`. That is A6's silent zero, and it went unnoticed because
+            // every corpus creates its collection before aggregating over it.
             //
-            // So the walk runs, over an empty stream. Every stage still parses and
-            // still refuses; no stage reads a document, because there are none.
+            // So the walk runs over an empty stream. Every stage still parses
+            // and still refuses; no stage reads a document, because there are
+            // none.
             break :coll_blk null;
         };
     };
-    // The stage's document, seeded into the stream. `in_trees` is the switch the
-    // pipeline already had for stages that must materialize; this arrives at it
-    // before the first stage instead of in the middle.
+    // The stage's document, seeded into the stream. `in_trees` is the switch
+    // the pipeline already has for stages that must materialize; this reaches
+    // it before the first stage instead of in the middle.
     if (stats_sections) |sections| {
         const arena = reply.arena_alloc();
         const doc = try coll_stats_stage_doc(ctx, reply, arena, db_name, coll_name, coll, sections) orelse
@@ -10192,16 +10054,15 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // stage is then dropped from the pipeline so it is not applied twice.
     var pushed_down: []const bson.Pair = &.{};
     if (in_trees) {
-        // The stream is already materialized -- `$collStats` seeded it -- so
-        // there is nothing to push a `$match` down *into*. Without this guard a
-        // `$match` after `$collStats` would be answered by scanning the
-        // collection and would replace the stage's document with the documents
-        // it was reporting on.
+        // The stream is already materialized (`$collStats` seeded it), so
+        // there is nothing to push a `$match` down into. Without this guard a
+        // `$match` after `$collStats` would scan the collection and replace the
+        // stage's document with the documents it was reporting on.
     } else if (stages.len > 0 and stages[0] == .doc and stages[0].doc.len > 0 and std.mem.eql(u8, stages[0].doc[0].key, "$match")) {
         var filter = doc_arg(stages[0].doc[0].value) orelse return bad_value(reply, "$match requires a document");
         if (try refuse_filter_ctx(ctx, reply, &filter)) return;
         _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
-        // Kept for the transaction path below: the stage is gone from the
+        // Kept for the transaction path below: the stage is removed from the
         // pipeline, so a buffered document would never be filtered by it, and
         // an aggregate inside a transaction would see documents its own
         // `$match` excluded.
@@ -10209,13 +10070,13 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         stages = stages[1..];
     } else {
         // Every document, in _id order. A pipeline materializes its stream
-        // anyway (stages need random access to the window), so this one stays a
-        // list -- but it comes from the _id_ index rather than the docs map,
-        // which is ordered and does not depend on a structure that is going
-        // away. Streaming the whole pipeline is M1's cursor work.
+        // anyway (stages need random access to the window), so this stays a
+        // list, but it comes from the _id_ index instead of the docs map: the
+        // index is ordered and does not depend on a structure being removed.
+        // Streaming the whole pipeline is M1's cursor work.
         // Null only when the collection does not exist, and then there is
-        // nothing to walk -- the stream stays empty and every stage below still
-        // parses, which is the whole point of not returning early.
+        // nothing to walk: the stream stays empty and every stage below still
+        // parses, which is why this does not return early.
         if (coll) |c| {
             var it = c.id_index.iter();
             while (it.next()) |e| try offs.append(ctx.gpa, e.off);
@@ -10223,10 +10084,10 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     }
 
     // Inside a transaction the pipeline's input is the merged view, so it
-    // starts already materialized: a buffered document has no offset, and every
-    // stage below that walks `offs` reads the slab. `in_trees` is the switch the
-    // pipeline already had for the stages that must materialize -- this just
-    // arrives at it one step earlier.
+    // starts materialized: a buffered document has no offset, and every stage
+    // below that walks `offs` reads the slab. `in_trees` is the switch the
+    // pipeline already has for stages that must materialize; this reaches it
+    // one step earlier.
     if (ctx.txn) |claim| {
         const arena = reply.arena_alloc();
         var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
@@ -10240,10 +10101,10 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     var count_stage: ?[]const u8 = null;
 
     for (stages, 0..) |stage_v, stage_index| {
-        // Coarse on its own -- a stage boundary says nothing about a stage that
-        // runs for a minute -- which is why `$lookup` and `$group` carry their
-        // own checks below. This one catches a long pipeline of cheap stages,
-        // which the per-stage checks would not.
+        // Coarse on its own: a stage boundary says nothing about a stage that
+        // runs for a minute, which is why `$lookup` and `$group` have their own
+        // checks below. This one catches a long pipeline of cheap stages,
+        // which the per-stage checks would miss.
         try ctx.check_deadline_now();
         const stage = switch (stage_v) {
             .doc => |pairs| pairs,
@@ -10318,8 +10179,8 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (!size_v.is_number()) {
                 return reply.put_error(28746, "Location28746", "size argument to $sample must be a number");
             }
-            // **Truncated, not rounded**: measured, `{size: 2.9}` returns two
-            // documents. And a non-positive size is refused rather than answered
+            // Truncated, not rounded (measured: `{size: 2.9}` returns two
+            // documents). A non-positive size is refused instead of answered
             // with an empty batch.
             const want_f = @trunc(Num.from(size_v).?.f());
             if (want_f <= 0) {
@@ -10328,8 +10189,8 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             const want: usize = @intFromFloat(@min(want_f, @as(f64, @floatFromInt(end - start))));
             // A partial Fisher-Yates over the window, which takes `want`
             // documents uniformly without materializing a permutation of the
-            // whole stream. The seed comes from the clock rather than from a
-            // fixed number: two `$sample` stages in one pipeline must not agree.
+            // whole stream. The seed comes from the clock, not a fixed number:
+            // two `$sample` stages in one pipeline must not agree.
             var prng = std.Random.DefaultPrng.init(@bitCast(std.Io.Timestamp.now(ctx.io, .real).toMilliseconds() +% @as(i64, @intCast(start))));
             const rand = prng.random();
             var i: usize = 0;
@@ -10345,12 +10206,12 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         } else if (std.mem.eql(u8, stage_name, "$unionWith")) {
             const arena = reply.arena_alloc();
             const other = (try union_target(reply, stage[0].value)) orelse return;
-            // Materialize this side first: the union appends, so the stream has
-            // to be in tree form before anything is added to it -- and it has to
-            // be *collapsed to its window*, because appending past `end` would
-            // resurrect the documents a preceding `$limit` or `$skip` removed.
-            // Measured: `$sort`, `$limit: 2`, `$unionWith` is four documents, and
-            // without this it was nine.
+            // Materialize this side first: the union appends, so the stream
+            // must be in tree form before anything is added, and it must be
+            // collapsed to its window, because appending past `end` would bring
+            // back documents a preceding `$limit` or `$skip` removed. Measured:
+            // `$sort`, `$limit: 2`, `$unionWith` is four documents, and without
+            // this it was nine.
             {
                 var all: std.ArrayListUnmanaged(*const bson.Document) = .empty;
                 errdefer all.deinit(ctx.gpa);
@@ -10366,15 +10227,15 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 start = 0;
                 end = trees.items.len;
             }
-            // A collection that is not there contributes nothing -- measured,
-            // and it is the same rule `$lookup` follows.
+            // A missing collection contributes nothing (measured), the same
+            // rule `$lookup` follows.
             if (ctx.engine.get_collection(db_name, other.coll)) |target| {
                 var input: std.ArrayListUnmanaged(*const bson.Document) = .empty;
                 var it = target.id_index.iter();
                 while (it.next()) |e| try input.append(arena, try doc_tree(arena, target, e.off));
                 // The sub-pipeline runs over the other collection through the
                 // same runner `$facet` uses, so a stage this server refuses is
-                // refused there too rather than being skipped.
+                // refused there too instead of being skipped.
                 const produced = if (other.pipeline.len == 0)
                     input.items
                 else
@@ -10416,13 +10277,13 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                     // what frees it: ownership moves to `trees`, and `trees` is
                     // released by this function's `defer trees.deinit(ctx.gpa)`
                     // and by the $match branch above. Building it from the
-                    // reply arena instead handed a gpa-free an arena-owned
-                    // pointer -- a remote, client-triggerable invalid free that
-                    // macOS malloc turns into SIGTRAP with no panic text, so it
-                    // read as "the connection closed". Any pipeline with $sort
-                    // and no preceding $group reached it.
+                    // reply arena passed an arena-owned pointer to a gpa free:
+                    // a remote, client-triggerable invalid free that macOS
+                    // malloc turns into SIGTRAP with no panic text, so it looked
+                    // like "the connection closed". Any pipeline with $sort and
+                    // no preceding $group reached it.
                     //
-                    // The *documents* stay in the arena on purpose: it outlives
+                    // The documents stay in the arena on purpose: it outlives
                     // the command, and only the ArrayList's own allocator has
                     // to match its deinit.
                     var all: std.ArrayListUnmanaged(*const bson.Document) = .empty;
@@ -10473,11 +10334,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             start = 0;
             end = trees.items.len;
         } else if (std.mem.eql(u8, stage_name, "$facet")) {
-            // Every sub-pipeline sees the *same* input, so the stream is
-            // materialized once and each facet gets the whole list. That is also
-            // why a facet cannot be pushed down or streamed: it is N pipelines
-            // over one window, and the window has to exist before any of them
-            // runs.
+            // Every sub-pipeline sees the same input, so the stream is
+            // materialized once and each facet gets the whole list. That is
+            // also why a facet cannot be pushed down or streamed: it is N
+            // pipelines over one window, and the window must exist before any
+            // of them runs.
             const spec = switch (stage[0].value) {
                 .doc => |d| if (d.len > 0) d else null,
                 else => null,
@@ -10556,11 +10417,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             std.mem.eql(u8, stage_name, "$replaceWith") or
             std.mem.eql(u8, stage_name, "$unwind") or std.mem.eql(u8, stage_name, "$project"))
         {
-            // The stages that rewrite a document, all one shape: read the
+            // The stages that rewrite a document all have one shape: read the
             // window, build a new list, replace the stream. The design review
-            // expected these to need a per-stage iterator because `$unwind` is
-            // 1->N -- true of the window as it stood, and no longer true once a
-            // stage rebuilds the list rather than moving bounds over it.
+            // expected them to need a per-stage iterator because `$unwind` is
+            // 1->N. That held for the window-bounds model, and no longer holds
+            // once a stage rebuilds the list instead of moving bounds over it.
             const arena = reply.arena_alloc();
             var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
             errdefer built.deinit(ctx.gpa);
@@ -10589,13 +10450,13 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             start = 0;
             end = trees.items.len;
         } else if (std.mem.eql(u8, stage_name, "$out") or std.mem.eql(u8, stage_name, "$merge")) {
-            // Refused inside a transaction, and not only for parity: this
-            // stage's write goes through `Context.pending_write`, which the
-            // dispatch epilogue applies *after* every lock is released and
-            // regardless of whether the transaction ever commits. Accepting it
-            // would be the `findAndModify` mistake again -- a write inside a
-            // transaction that is neither invisible nor undoable. mongod
-            // refuses it with 263, measured.
+            // Refused inside a transaction, for more than parity: this stage's
+            // write goes through `Context.pending_write`, which the dispatch
+            // epilogue applies after every lock is released, whether or not the
+            // transaction commits. Accepting it would repeat the
+            // `findAndModify` mistake: a write inside a transaction that is
+            // neither invisible nor undoable. mongod refuses it with 263,
+            // measured.
             if (ctx.txn != null) {
                 _ = try not_in_transaction(reply, stage_name);
                 return;
@@ -10619,7 +10480,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             } else {
                 for (offs.items[start..end]) |off| try out_docs.append(arena, try doc_tree(arena, coll.?, off));
             }
-            // Handed to the epilogue rather than written here: see
+            // Handed to the epilogue instead of written here: see
             // `Context.pending_write`. The documents live in the reply's arena,
             // which outlives it.
             ctx.pending_write = .{
@@ -10638,10 +10499,10 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 else => return bad_value(reply, "$count requires a string"),
             };
         } else if (std.mem.eql(u8, stage_name, "$collStats")) {
-            // Reachable only when it is *not* first: a leading one was consumed
-            // above. mongod's sentence says exactly that, and it is not the
-            // "unrecognized stage" the else arm would otherwise send for a stage
-            // this server does implement.
+            // Reachable only when it is not first: a leading one was consumed
+            // above. mongod's message says so, and it is not the "unrecognized
+            // stage" the else arm would otherwise send for a stage this server
+            // implements.
             return reply.put_error(
                 @backingInt(ErrorCode.location_stage_must_be_first),
                 "Location40602",
@@ -10649,9 +10510,9 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             );
         } else {
             const msg_text = try std.fmt.allocPrint(reply.arena_alloc(), "Unrecognized pipeline stage name: '{s}'", .{stage_name});
-            // 40324 is right for "unrecognized stage" but its name is not
+            // 40324 is right for "unrecognized stage", but its name is not
             // `InvalidPipelineOperator` (that is 168). mongod reports numeric
-            // Location codes under a `Location<n>` name -- verified by asking a
+            // Location codes under a `Location<n>` name, verified by asking a
             // real mongod for an unknown stage.
             const code = @backingInt(ErrorCode.location_unrecognized_stage);
             return reply.put_error(code, "Location40324", msg_text);
@@ -10690,8 +10551,8 @@ const CountShape = struct {
     const Acc = struct { key: []const u8, term: f64 };
 };
 
-/// Recognize `[{$match: F}?, {$group: {_id: <literal>, k: {$sum: <number>}}}]`
-/// — the shape a driver sends for countDocuments().
+/// Recognize `[{$match: F}?, {$group: {_id: <literal>, k: {$sum: <number>}}}]`,
+/// the shape a driver sends for countDocuments().
 ///
 /// Deliberately conservative: a `_id` of `"$field"`, an accumulator over a
 /// field, or any other stage needs the documents themselves, so anything
@@ -10745,14 +10606,13 @@ fn count_only_pipeline(reply: *wire.Reply, stages: []const bson.Value) !?CountSh
     return .{ .filter = filter, .id_value = id_value, .accs = accs.items };
 }
 
-/// Refuse a `$project` that mixes inclusion with exclusion, which mongod
-/// refuses too -- so this is parity rather than a limitation of this server.
-/// Judged on the *flattened* flags, so a nested spec is treated the same way a
-/// dotted one is.
+/// Refuse a `$project` that mixes inclusion with exclusion, which mongod also
+/// refuses, so this is parity, not a limitation. Judged on the flattened
+/// flags, so a nested spec is treated the same way as a dotted one.
 ///
-/// The rest of what this used to refuse -- computed fields and nested specs --
-/// is implemented now. They were refused because both read as falsy, which put
-/// the whole projection into its exclusion branch and returned the entire
+/// Computed fields and nested specs, which this also used to refuse, are now
+/// implemented. They were refused because both read as falsy, which put the
+/// whole projection into its exclusion branch and returned the entire
 /// document minus that field.
 fn refuse_mixed_projection(reply: *wire.Reply, flags: []const bson.Pair) !bool {
     var include: ?bool = null;
@@ -10781,8 +10641,8 @@ fn refuse_mixed_projection(reply: *wire.Reply, flags: []const bson.Pair) !bool {
 }
 
 /// One document put through a projection, as a tree the rest of the pipeline
-/// can read. This is what makes `$project` a stage rather than a note about how
-/// to print the answer.
+/// can read. This is what makes `$project` a real stage, not only an output
+/// format.
 fn projected_tree(
     arena: std.mem.Allocator,
     doc: *const bson.Document,
@@ -10799,10 +10659,10 @@ fn projected_tree(
 /// why not.
 ///
 /// `$out` takes a collection name or `{db, coll}`; `$merge` takes `into` in
-/// either of those shapes. Everything past that -- `whenMatched`,
-/// `whenNotMatched`, `on`, `let` -- selects behaviour this server does not
-/// have, so it is refused rather than ignored: a `whenMatched: "fail"` that
-/// silently merged would be the same lie Tier 0 spent three commits removing.
+/// either of those shapes. Everything else (`whenMatched`, `whenNotMatched`,
+/// `on`, `let`) selects behaviour this server does not have, so it is refused,
+/// not ignored: a `whenMatched: "fail"` that silently merged would be the same
+/// kind of wrong answer Tier 0 spent three commits removing.
 fn write_stage_target(
     reply: *wire.Reply,
     db_name: []const u8,
@@ -10858,72 +10718,70 @@ fn write_stage_target(
 
 /// Apply what an aggregation's last stage asked for. The caller holds no lock.
 ///
-/// Not atomic, and that has to be said out loud: mongod replaces an `$out`
-/// target atomically, and this engine has no cross-collection atomicity and no
-/// rename to build one out of. A crash between the drop and the last insert
-/// leaves the target holding part of the new output where MongoDB would leave
-/// the whole of the old. Recorded in `docs/M2_DESIGN_REVIEW.md` as the open
-/// half of this decision rather than papered over: the shape that fixes it is
-/// write-to-temp-and-rename, and rename is a command this server does not have.
+/// Not atomic. mongod replaces an `$out` target atomically, and this engine
+/// has no cross-collection atomicity and no rename to build it from. A crash
+/// between the drop and the last insert leaves the target holding part of the
+/// new output, where MongoDB would leave all of the old. Recorded in
+/// `docs/M2_DESIGN_REVIEW.md` as the open half of this decision: the fix is
+/// write-to-temp-and-rename, and this server has no rename command.
 fn apply_pending_write(ctx: *Context, pending: PendingWrite) !void {
-    // **The catalog lock, exclusively, and this used to be `engine.lock()`.**
-    // That is the legacy whole-engine lock, and `db.zig`'s field comment says
-    // what it is: something the unit tests take and no production path does. So
-    // this excluded nobody. What it does here is drop a collection -- freeing a
-    // `*Collection` other fibers hold pointers to -- and then create and write
-    // one, all of which mutate the maps every other command reads under the
-    // catalog lock. An `$out` concurrent with a `drop`, a `create`, or a write
-    // to the target was the same use-after-free `drop` itself had at `a7a08a4`,
-    // reachable from any pipeline.
+    // The catalog lock, exclusively. This used to be `engine.lock()`, the
+    // legacy whole-engine lock, which per `db.zig`'s field comment only the
+    // unit tests take, so it excluded nobody. This code drops a collection
+    // (freeing a `*Collection` other fibers hold pointers to) and then creates
+    // and writes one, all of which mutate the maps every other command reads
+    // under the catalog lock. An `$out` concurrent with a `drop`, a `create`,
+    // or a write to the target was the same use-after-free `drop` itself had
+    // at `a7a08a4`, reachable from any pipeline.
     //
-    // Exclusive on the catalog is enough and a collection lock is not also
-    // needed, for the reason `cmd_drop` gives: every collection lock in the
-    // engine is taken while holding the catalog at least shared, so holding it
-    // exclusively already keeps every one of them out.
+    // Holding the catalog exclusively is enough, without a collection lock, for the
+    // reason `cmd_drop` gives: every collection lock in the engine is taken
+    // while holding the catalog at least shared, so holding it exclusively
+    // keeps all of them out.
     //
-    // Taking it here is not a second lock: the epilogue released the command's
-    // own locks two statements ago, precisely so this could be a fresh
-    // acquisition in the declared order (session -> catalog -> collection -> log).
+    // This is not a second lock: the epilogue released the command's own locks
+    // two statements earlier, so this is a fresh acquisition in the declared
+    // order (session -> catalog -> collection -> log).
     try ctx.engine.lock_catalog(true);
     defer ctx.engine.unlock_catalog(true);
     if (pending.mode == .replace) {
         // `$out` means "the target holds this and nothing else". A missing
-        // target is not an error here -- `drop_collection` answers false --
-        // and the drop is logged now, so an `$out` that replaced a collection
-        // survives the next open the same way it survives this one.
+        // target is not an error here (`drop_collection` returns false), and
+        // the drop is logged now, so an `$out` that replaced a collection
+        // survives the next open as it survives this one.
         _ = try ctx.engine.drop_collection(pending.db, pending.coll);
     }
     for (pending.docs) |d| {
-        // The pairs belong to the reply's arena; this Document is only a
-        // carrier, so its own arena is empty and frees nothing that matters.
+        // The pairs belong to the reply's arena; this Document only carries
+        // them, so its own arena is empty and frees nothing that matters.
         var doc: bson.Document = .{ .arena = std.heap.ArenaAllocator.init(ctx.gpa), .pairs = d.pairs };
         defer doc.arena.deinit();
-        // `$out` writes into a collection it has just emptied, so every write
-        // is an insert; `$merge`'s default pair is "replace the document with
-        // this `_id`, or insert it", which is what `replace` already means.
+        // `$out` writes into a collection it just emptied, so every write is
+        // an insert. `$merge`'s default pair is "replace the document with this
+        // `_id`, or insert it", which is what `replace` already does.
         _ = try ctx.engine.replace(pending.db, pending.coll, &doc, ctx.oid_gen);
     }
 }
 
 /// Where a pipeline stage reads its input.
 ///
-/// A pipeline starts as slab offsets -- matched and reordered in place, never
-/// materialized -- and flips to generated documents the moment a stage
-/// produces something that is not in the slab. Both forms are real and a stage
+/// A pipeline starts as slab offsets (matched and reordered in place, never
+/// materialized) and switches to generated documents as soon as a stage
+/// produces something that is not in the slab. Both forms occur, and a stage
 /// that reads only one of them reads the wrong list.
 ///
-/// `$group` used to take `[]const u64` and be handed `offs.items[start..end]`
-/// unconditionally, with `start`/`end` set from whichever list was live. After
-/// a stage that materializes, `offs` is empty and the bounds are the tree
-/// count, so a second `$group` sliced an empty list with a non-zero end and
-/// panicked the server. Any client could send it.
+/// `$group` used to take `[]const u64` and always receive
+/// `offs.items[start..end]`, with `start`/`end` set from whichever list was
+/// live. After a stage that materializes, `offs` is empty and the bounds are
+/// the tree count, so a second `$group` sliced an empty list with a non-zero
+/// end and crashed the server. Any client could send it.
 const Stream = union(enum) {
     offsets: []const u64,
     docs: []const *const bson.Document,
     /// Raw documents the caller already holds. Added for `$expr`, which
-    /// evaluates an aggregation expression against the document a *filter* is
-    /// being matched against -- there is no slab offset there and no
-    /// materialized tree, only bytes.
+    /// evaluates an aggregation expression against the document a filter is
+    /// matching: there is no slab offset there and no materialized tree, only
+    /// bytes.
     bytes: []const []const u8,
 
     fn len(self: Stream) usize {
@@ -10950,20 +10808,20 @@ fn path_in_pairs(pairs: []const bson.Pair, path: []const u8) ?bson.Value {
 }
 
 /// One item of a stream, resolved along `path`, whichever form the stream is
-/// in. The slab side stays byte-walked: `$group` over a million documents does
-/// not build a million trees to read one field.
+/// in. The slab side stays byte-walked: `$group` over a million documents
+/// does not build a million trees to read one field.
 fn stream_path(
     gpa: std.mem.Allocator,
-    /// Null when the stream is materialized. An `.offsets` stream is the only
-    /// form that needs one, because only it reads the slab -- which is what
-    /// lets a pipeline-style update evaluate expressions against a document
-    /// held in memory, before the collection it will be inserted into exists.
+    /// Null when the stream is materialized. Only an `.offsets` stream needs
+    /// one, because only it reads the slab. That lets a pipeline-style update
+    /// evaluate expressions against a document held in memory, before the
+    /// collection it will be inserted into exists.
     coll: ?*const Collection,
     src: Stream,
     i: usize,
     path: []const u8,
 ) !?bson.Value {
-    // The empty path is the document itself, which is what `$$ROOT` compiles to.
+    // The empty path is the document itself; `$$ROOT` compiles to it.
     if (path.len == 0) {
         return switch (src) {
             .offsets => |o| bson.Value{ .doc = try bson.spine(gpa, try coll.?.doc_bytes(o[i])) },
@@ -10980,32 +10838,32 @@ fn stream_path(
 
 /// A compiled aggregation expression.
 ///
-/// Compiled once per pipeline and evaluated per document, and that split is
-/// what preserves the property M2's refusals bought: a pipeline that cannot be
-/// answered is refused before a single document is read, rather than half way
-/// through with part of the work already reported.
+/// Compiled once per pipeline and evaluated per document. That split keeps
+/// the property M2's refusals established: a pipeline that cannot be answered
+/// is refused before any document is read, not partway through with part of
+/// the work already reported.
 const Expr = union(enum) {
     /// A `$`-prefixed string, holding the path without its sigil.
     path: []const u8,
     constant: bson.Value,
-    /// `{a: <expr>, b: <expr>}`: a document whose values are expressions. This
-    /// is what a compound `$group` `_id` is, and it used to collapse every
+    /// `{a: <expr>, b: <expr>}`: a document whose values are expressions. A
+    /// compound `$group` `_id` is one of these; it used to collapse every
     /// document into one group keyed by the unevaluated document.
     fields: []const Field,
     array: []const Expr,
     op: Operator,
     /// `$$name`, keeping any subpath: `$$o.v` inside a `$filter` binding `o`.
-    /// `$$ROOT` is *not* one of these -- it compiles to a plain path, because
-    /// over a top-level document `$$ROOT.a` and `$a` are the same read.
+    /// `$$ROOT` is not one of these: it compiles to a plain path, because over
+    /// a top-level document `$$ROOT.a` and `$a` read the same thing.
     variable: Variable,
 
     const Field = struct { key: []const u8, value: Expr };
     const Variable = struct { name: []const u8, path: []const u8 };
 };
 
-/// Every named argument the date family takes, across all twenty-one operators.
-/// One struct shared rather than one per operator: the overlap is heavy
-/// (`timezone` appears in nine of them) and a single `compile_date` can then
+/// Every named argument the date family takes, across all twenty-one
+/// operators. One shared struct instead of one per operator: the overlap is
+/// large (`timezone` appears in nine of them), and a single `compile_date` can
 /// read a field list per kind instead of a shape per kind.
 const DateArgs = struct {
     /// `date` for most, `startDate` for `$dateAdd`/`$dateSubtract`/`$dateDiff`.
@@ -11034,9 +10892,9 @@ const DateArgs = struct {
 };
 
 /// One variable an enclosing operator bound, for the length of its body.
-/// `value` is optional because a bound element can be *absent*: `$map` over
-/// `[1, null]` binds a null, but `$$this.missing` binds nothing at all, and
-/// the two are different to every comparison in the evaluator.
+/// `value` is optional because a bound element can be absent: `$map` over
+/// `[1, null]` binds a null, but `$$this.missing` binds nothing, and every
+/// comparison in the evaluator treats the two differently.
 const Binding = struct { name: []const u8, value: ?bson.Value };
 
 const OpKind = enum {
@@ -11059,12 +10917,12 @@ const OpKind = enum {
     cond,
     if_null,
     switch_,
-    // The string family. Every one of them was measured against mongod 8.3.7
-    // rather than derived, because the family has **five different answers for a
-    // null operand** and no rule connecting them: `$toUpper` gives "",
-    // `$concat` gives null, `$strLenCP` raises, `$strcasecmp` treats it as "",
-    // and `$substrCP` gives "". A single "null in, null out" implementation
-    // would be wrong four times.
+    // The string family. Every operator was measured against mongod 8.3.7,
+    // because the family has five different answers for a null operand and no
+    // rule connecting them: `$toUpper` gives "", `$concat` gives null,
+    // `$strLenCP` raises, `$strcasecmp` treats it as "", and `$substrCP` gives
+    // "". A single "null in, null out" implementation would be wrong four
+    // times.
     to_upper,
     to_lower,
     concat,
@@ -11081,11 +10939,11 @@ const OpKind = enum {
     index_of_bytes,
     replace_one,
     replace_all,
-    // The array family. Measured the same way and just as irregular: a null
+    // The array family, measured the same way and just as irregular: a null
     // input is the whole answer for `$slice`, `$setUnion` and `$map`, but it
-    // *raises* for `$size` (17124), `$in` (40081), `$setEquals` (17044) and
-    // `$allElementsTrue` (17040) -- four operators over arrays that disagree
-    // about whether a missing array is a question or a mistake.
+    // raises for `$size` (17124), `$in` (40081), `$setEquals` (17044) and
+    // `$allElementsTrue` (17040). Four array operators disagree about whether
+    // a missing array is a question or a mistake.
     size,
     is_array,
     array_elem_at,
@@ -11109,12 +10967,12 @@ const OpKind = enum {
     filter,
     map,
     reduce,
-    // The rest of arithmetic, and trigonometry. This family is the *regular*
-    // one for a change -- almost every operator shares code 28765 for a
-    // non-numeric operand and answers null for a null one -- but its **return
-    // types are not**: `$abs`, `$ceil`, `$floor`, `$trunc` and `$round` hand
-    // back the type they were given, while `$sqrt`, `$exp`, the logarithms and
-    // every trigonometric function always answer a double.
+    // The rest of arithmetic, and trigonometry. This family is mostly regular:
+    // almost every operator shares code 28765 for a non-numeric operand and
+    // answers null for a null one. Its return types are not regular: `$abs`,
+    // `$ceil`, `$floor`, `$trunc` and `$round` return the type they were
+    // given, while `$sqrt`, `$exp`, the logarithms and every trigonometric
+    // function always return a double.
     abs,
     ceil,
     floor,
@@ -11143,8 +11001,8 @@ const OpKind = enum {
     degrees_to_radians,
     radians_to_degrees,
     // Type inspection and conversion. The nine `$to*` shorthands and `$convert`
-    // are one operation: `$toInt` *is* `{$convert: {to: "int"}}`, and mongod says
-    // so in its refusals -- every conversion failure names `$convert` whichever
+    // are one operation: `$toInt` is `{$convert: {to: "int"}}`, and mongod's
+    // refusals show it: every conversion failure names `$convert` whichever
     // spelling was used.
     type_of,
     convert,
@@ -11182,10 +11040,10 @@ const OpKind = enum {
     date_trunc,
 };
 
-/// Whether this is one of the thirteen operators that pull a single number out
-/// of a date. They all accept a bare date *or* `{date, timezone}`, and they all
-/// answer an int32 -- except `$isoWeekYear`, which answers a long. Measured, and
-/// there is no reason for it beyond mongod having chosen that.
+/// Whether this is one of the thirteen operators that extract a single number
+/// from a date. They all accept a bare date or `{date, timezone}`, and they
+/// all return an int32, except `$isoWeekYear`, which returns a long. Measured;
+/// that is simply mongod's choice.
 fn date_extractor(kind: OpKind) bool {
     return switch (kind) {
         .year, .month, .day_of_month, .day_of_week_op, .day_of_year_op => true,
@@ -11247,7 +11105,7 @@ fn shorthand_target(kind: OpKind) ?ConvertTo {
     };
 }
 
-/// Whether this operator takes `{input: ..., ...}` rather than an array of
+/// Whether this operator takes `{input: ..., ...}` instead of an array of
 /// operands. `$trim`'s family and `$replace*` do; everything else does not.
 fn op_takes_document(kind: OpKind) bool {
     return switch (kind) {
@@ -11261,24 +11119,23 @@ const Operator = struct {
     kind: OpKind,
     args: []const Expr,
     /// `$switch` only, and only when it had one. Kept apart from `args`,
-    /// because "no default" and "a default of null" are different answers --
-    /// the first is an error, measured as 40069.
+    /// because "no default" and "a default of null" are different answers: the
+    /// first is an error, measured as 40069.
     fallback: ?*const Expr = null,
     /// `$convert` only: whether `onError` and `onNull` were given at all.
     ///
-    /// Two flags rather than optional slots, because **absent and present-but-
-    /// null are different answers**: `{onError: null}` turns a failed conversion
-    /// into null, while no `onError` at all lets it refuse. The same distinction
-    /// `$switch`'s `fallback` needed, for the same reason.
+    /// Two flags instead of optional slots, because absent and present-but-null
+    /// are different answers: `{onError: null}` turns a failed conversion into
+    /// null, while no `onError` lets it refuse. `$switch`'s `fallback` needed
+    /// the same distinction.
     has_on_error: bool = false,
     has_on_null: bool = false,
     /// The date family's named arguments, or null for every other operator.
     ///
-    /// A struct of optionals rather than positions in `args`, because these
-    /// operators have up to eleven named fields of which almost all are
-    /// optional -- `$dateFromParts` alone has ten. Flattening that into `args`
-    /// with presence flags would need a flag per field and would put the reader
-    /// two lookups away from knowing which slot meant what.
+    /// A struct of optionals instead of positions in `args`, because these
+    /// operators have up to eleven named fields, nearly all optional
+    /// (`$dateFromParts` alone has ten). Flattening that into `args` would need
+    /// a presence flag per field and two lookups to know which slot is which.
     date: ?*const DateArgs = null,
     /// The variables this operator binds while evaluating its body: `$filter`
     /// and `$map` bind one, `$reduce` binds `this` and `value` in that order.
@@ -11314,9 +11171,9 @@ fn op_kind(name: []const u8) ?OpKind {
         .{ "$strLenBytes", OpKind.str_len_bytes },
         .{ "$substrCP", OpKind.substr_cp },
         .{ "$substrBytes", OpKind.substr_bytes },
-        // `$substr` is `$substrBytes` and not a third implementation: measured,
-        // a `$substr` that splits a UTF-8 character reports itself as
-        // `$substrBytes` in the error, which is mongod saying the same thing.
+        // `$substr` is `$substrBytes`, not a third implementation: measured, a
+        // `$substr` that splits a UTF-8 character reports itself as
+        // `$substrBytes` in the error.
         .{ "$substr", OpKind.substr_bytes },
         .{ "$split", OpKind.split },
         .{ "$trim", OpKind.trim },
@@ -11417,21 +11274,20 @@ fn op_kind(name: []const u8) ?OpKind {
 
 /// Operands an operator takes, or null when it is variadic. mongod checks this
 /// at parse time and answers 16020, which is why this is a compile-time table
-/// rather than a runtime length test.
+/// instead of a runtime length test.
 ///
-/// **The six comparisons were missing from it and the evaluator reads
-/// `args[1]` for all of them**, so `{$eq: "x"}` -- a string where an array of
-/// two belongs -- compiled to one argument and then indexed past the end. In
-/// ReleaseFast that is not a panic, it is the process: an ordinary `aggregate`
-/// from any client killed the server. Found by probing 154 operator names and
-/// watching the connection die at `$eq`.
+/// The six comparisons were missing from it, and the evaluator reads `args[1]`
+/// for all of them, so `{$eq: "x"}` (a string where an array of two belongs)
+/// compiled to one argument and then indexed past the end. In ReleaseFast
+/// that is not a panic but a crash: an ordinary `aggregate` from any client
+/// killed the server. Found by probing 154 operator names and watching the
+/// connection die at `$eq`.
 ///
-/// The rule for reading this table: **an entry is owed by every operator whose
-/// evaluation indexes `args` at a fixed position.** `.cond` takes 3 and reads
-/// three, `.literal` and `.not` take 1 and read one, `.subtract`/`.divide`/
-/// `.mod`/`.cmp` and now the six comparisons take 2 and read two. `.all_of`,
-/// `.any_of` and the arithmetic pair iterate instead, which is what makes them
-/// legitimately variadic.
+/// Rule: every operator whose evaluation indexes `args` at a fixed position
+/// needs an entry. `.cond` takes 3 and reads three, `.literal` and `.not` take
+/// 1 and read one, `.subtract`/`.divide`/`.mod`/`.cmp` and the six
+/// comparisons take 2 and read two. `.all_of`, `.any_of` and the arithmetic
+/// pair iterate instead, which makes them legitimately variadic.
 fn op_arity(kind: OpKind) ?usize {
     return switch (kind) {
         .literal, .not => 1,
@@ -11454,10 +11310,10 @@ fn op_arity(kind: OpKind) ?usize {
     };
 }
 
-/// Operators taking a *span* of operands rather than one count. mongod gives
-/// these their own code, 28667, and a sentence that names both ends -- so this
-/// is a second table and not a pair of bounds folded into the first, which
-/// would have to answer 16020 and be wrong about it.
+/// Operators taking a range of operands instead of one count. mongod gives
+/// these their own code, 28667, and a message naming both ends, so this is a
+/// second table. Folding a pair of bounds into the first table would answer
+/// 16020, which would be wrong.
 fn op_arity_span(kind: OpKind) ?struct { min: usize, max: usize } {
     return switch (kind) {
         .slice_array, .range => .{ .min = 2, .max = 3 },
@@ -11470,7 +11326,7 @@ fn op_arity_span(kind: OpKind) ?struct { min: usize, max: usize } {
 }
 
 /// Compilation allocates and reports; it reads no documents, so nothing else
-/// can go wrong. Written out rather than inferred because `compile_expr` and
+/// can go wrong. Written out instead of inferred because `compile_expr` and
 /// `compile_operator` call each other, and Zig cannot infer a cycle.
 const CompileError = std.mem.Allocator.Error;
 
@@ -11478,32 +11334,32 @@ const CompileError = std.mem.Allocator.Error;
 ///
 /// `what` names the position, because a refusal that does not say what it
 /// refused is only half an improvement on a silent zero.
-/// `scope` is the variables an enclosing operator has bound -- `$filter`'s
-/// `as`, `$reduce`'s `$$value`. mongod refuses an unbound `$$name` at *parse*
-/// time, which is why this is a compile-time list rather than a lookup that
-/// fails while evaluating: a pipeline naming a variable nobody bound is an
-/// error over an empty collection too.
+/// `scope` is the variables an enclosing operator has bound: `$filter`'s
+/// `as`, `$reduce`'s `$$value`. mongod refuses an unbound `$$name` at parse
+/// time, which is why this is a compile-time list instead of a lookup that
+/// fails during evaluation: a pipeline naming an unbound variable is an error
+/// over an empty collection too.
 fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, what: []const u8, scope: []const []const u8) CompileError!?Expr {
     switch (v) {
         .string => |str| {
-            // "$x" is a path; "x" is the string itself. The one place that
-            // distinction is made, where it used to be open-coded per use.
+            // "$x" is a path; "x" is the string itself. This is the one place
+            // that distinction is made; it used to be repeated at each use.
             //
-            // `$$NAME` is a *variable*, and the only one this server binds is
-            // `$$ROOT` -- the document itself, which is what `$expr` and a
-            // `$lookup`'s `let` reach for. `$$ROOT` alone is the whole document
-            // and `$$ROOT.a.b` is a path into it, which for a top-level document
-            // is the same thing as `$a.b`; the compiler rewrites it to that
-            // rather than teaching the evaluator a second addressing mode.
-            // Anything else `$$`-prefixed is refused rather than read as a
-            // field named `$NAME`, which is what it used to become.
+            // `$$NAME` is a variable, and the only one this server binds here
+            // is `$$ROOT`: the document itself, which `$expr` and a `$lookup`'s
+            // `let` use. `$$ROOT` alone is the whole document and `$$ROOT.a.b`
+            // is a path into it, which for a top-level document is the same as
+            // `$a.b`; the compiler rewrites it to that instead of giving the
+            // evaluator a second addressing mode. Anything else `$$`-prefixed
+            // is refused instead of read as a field named `$NAME`, which is
+            // what it used to become.
             if (str.len > 1 and str[0] == '$' and str[1] == '$') {
                 const name = str[2..];
                 if (std.mem.eql(u8, name, "ROOT")) return Expr{ .path = "" };
                 if (std.mem.startsWith(u8, name, "ROOT.")) return Expr{ .path = name["ROOT.".len..] };
                 // `$$o.v` names the variable `o` and a path within it. mongod
-                // reports the *head* in the refusal below, not the whole
-                // string -- measured, `$$q.a` says "undefined variable: q".
+                // reports the head in the refusal below, not the whole string
+                // (measured: `$$q.a` says "undefined variable: q").
                 const head = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
                 for (scope) |bound| {
                     if (!std.mem.eql(u8, bound, head)) continue;
@@ -11545,9 +11401,9 @@ fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, wha
                 return Expr{ .fields = out };
             }
             if (d.len != 1) {
-                // 15983, and deliberately not `$group`'s 40238: mongod uses a
-                // different code for an expression than for an accumulator, and
-                // a client that switches on the code would notice.
+                // 15983, deliberately not `$group`'s 40238: mongod uses a
+                // different code for an expression than for an accumulator,
+                // and a client that switches on the code would notice.
                 const detail = try std.fmt.allocPrint(
                     reply.arena_alloc(),
                     "an expression specification must contain exactly one field, the name of the expression",
@@ -11580,8 +11436,8 @@ fn compile_operator(
     what: []const u8,
     scope: []const []const u8,
 ) CompileError!?Expr {
-    // `$literal` is the one operator whose argument is *not* an expression --
-    // that is the whole of what it does.
+    // `$literal` is the one operator whose argument is not an expression; that
+    // is all it does.
     if (kind == .literal) {
         const one = try arena.alloc(Expr, 1);
         one[0] = .{ .constant = spec };
@@ -11605,9 +11461,9 @@ fn compile_operator(
     if (kind == .convert) return compile_convert(reply, arena, spec, what, scope);
     if (date_operator(kind)) return compile_date(reply, arena, kind, spec, what, scope);
     if (kind == .filter or kind == .map or kind == .reduce) return compile_binder(reply, arena, kind, name, spec, what, scope);
-    // `$trim`'s family and `$replace*` take a *document* of named fields, like
-    // `$cond` above. The names are flattened into `args` in a fixed order so the
-    // evaluator reads positions and not a second shape.
+    // `$trim`'s family and `$replace*` take a document of named fields, like
+    // `$cond` above. The names are flattened into `args` in a fixed order so
+    // the evaluator reads positions, not a second shape.
     if (op_takes_document(kind)) {
         const d = doc_arg(spec) orelse {
             const detail = try std.fmt.allocPrint(reply.arena_alloc(), "{s} only supports an object as an argument, found {s}", .{ name, spec.type_name() });
@@ -11623,7 +11479,7 @@ fn compile_operator(
         for (fields, 0..) |field, i| {
             const sub = bson.get_pair(d, field) orelse {
                 // `chars` is the one optional field; every other name is
-                // required, and each has its own code -- measured.
+                // required, and each has its own code (measured).
                 if (i == 1 and kind != .replace_one and kind != .replace_all) break;
                 const code: i32 = if (std.mem.eql(u8, field, "input"))
                     (if (kind == .replace_one or kind == .replace_all) 51746 else 50695)
@@ -11648,7 +11504,7 @@ fn compile_operator(
         return Expr{ .op = .{ .kind = kind, .args = out[0..n] } };
     }
     // Everything else takes its operands as an array, or as a bare value when
-    // there is one of them -- `{$not: "$f"}` is as legal as `{$not: ["$f"]}`.
+    // there is one: `{$not: "$f"}` is as legal as `{$not: ["$f"]}`.
     var args: []const Expr = undefined;
     if (spec == .array) {
         const out = try arena.alloc(Expr, spec.array.len);
@@ -11661,14 +11517,14 @@ fn compile_operator(
         one[0] = (try compile_expr(reply, arena, spec, what, scope)) orelse return null;
         args = one;
     }
-    // `$ifNull` is variadic with a floor rather than a fixed count, and it has
-    // its own code and sentence -- measured, because the obvious guess is that
-    // it shares 16020 with the fixed-arity operators and it does not. The floor
-    // is also what stops `o.args[o.args.len - 1]` underflowing on an empty
-    // operand list, which is the same crash `$eq` had by a different route.
-    // `$setEquals` has a floor rather than a count, like `$ifNull`, and its own
-    // code again -- 17045, measured, where `$setIsSubset` next to it answers
-    // 16020 for the same shape of mistake.
+    // `$ifNull` is variadic with a floor instead of a fixed count, and it has
+    // its own code and message (measured; the obvious guess is that it shares
+    // 16020 with the fixed-arity operators, and it does not). The floor also
+    // stops `o.args[o.args.len - 1]` underflowing on an empty operand list,
+    // the same crash `$eq` had by a different route.
+    // `$setEquals` has a floor instead of a count, like `$ifNull`, and its own
+    // code: 17045, measured, while `$setIsSubset` next to it answers 16020 for
+    // the same kind of mistake.
     if (kind == .set_equals and args.len < 2) {
         const detail = try std.fmt.allocPrint(
             reply.arena_alloc(),
@@ -11712,9 +11568,9 @@ fn compile_operator(
     return Expr{ .op = .{ .kind = kind, .args = args } };
 }
 
-/// `{$convert: {input, to, onError?, onNull?}}`. The four flatten into `args` in
-/// that order, with the two optional ones recorded by flag so that giving them
-/// null is distinguishable from not giving them.
+/// `{$convert: {input, to, onError?, onNull?}}`. The four flatten into `args`
+/// in that order, with the two optional ones recorded by flag so that giving
+/// them as null is distinguishable from not giving them.
 fn compile_convert(
     reply: *wire.Reply,
     arena: std.mem.Allocator,
@@ -11777,9 +11633,9 @@ fn compile_convert(
     } };
 }
 
-/// Every date operator's named arguments, compiled from the field list its kind
-/// declares. An unknown field is refused with the operator's own code -- three
-/// different ones across the family, measured.
+/// Every date operator's named arguments, compiled from the field list its
+/// kind declares. An unknown field is refused with the operator's own code;
+/// the family uses three different ones (measured).
 fn compile_date(
     reply: *wire.Reply,
     arena: std.mem.Allocator,
@@ -11792,8 +11648,8 @@ fn compile_date(
     const out = try arena.create(DateArgs);
     out.* = .{};
 
-    // An extractor takes a bare date as well as a document, and the bare form is
-    // anything that is not a document of named fields -- including an expression
+    // An extractor takes a bare date as well as a document. The bare form is
+    // anything that is not a document of named fields, including an expression
     // that yields a date, so `{$year: {$toDate: "$s"}}` is the bare form too.
     if (date_extractor(kind)) {
         const d: ?[]const bson.Pair = blk: {
@@ -11844,9 +11700,9 @@ fn compile_date(
             return null;
         }
         const compiled = (try compile_expr(reply, arena, p.value, what, scope)) orelse return null;
-        // The one place the field list becomes a struct field. A chain rather
-        // than a table because the names differ from the field names in three
-        // places -- `startDate` is `date`, `dateString` is its own slot.
+        // The one place the field list becomes a struct field. A chain instead
+        // of a table because the names differ from the field names in three
+        // places: `startDate` is `date`, `dateString` is its own slot.
         if (std.mem.eql(u8, p.key, "date") or std.mem.eql(u8, p.key, "startDate")) {
             out.date = compiled;
         } else if (std.mem.eql(u8, p.key, "endDate")) {
@@ -11894,9 +11750,9 @@ fn compile_date(
         }
     }
 
-    // The required fields, each with its own code and sentence. `$dateAdd`'s
-    // names all three in one message where `$dateToString` names the one that is
-    // missing, which is measured rather than tidied into a single shape.
+    // The required fields, each with its own code and message. `$dateAdd`'s
+    // message names all three, while `$dateToString` names the missing one;
+    // both measured and kept as they are.
     switch (kind) {
         .date_add, .date_subtract => {
             if (out.date == null or out.unit == null or out.amount == null) {
@@ -11970,10 +11826,10 @@ fn compile_date(
         else => {
             if (out.date == null) {
                 // The refusal quotes the whole specification back, which is why
-                // it renders rather than naming the field alone.
+                // it renders instead of naming the field alone.
                 // Spaced braces: mongod writes `$year: { timezone: "+02:00" }`,
-                // which is the second of the two document spellings this
-                // codebase already had measured -- and the one a refusal uses.
+                // the second of the two measured document spellings in this
+                // codebase, and the one refusals use.
                 var rendered: std.ArrayListUnmanaged(u8) = .empty;
                 if (spec == .doc) {
                     bson.render_doc_spaced(spec.doc, reply.arena_alloc(), &rendered) catch {};
@@ -11992,17 +11848,17 @@ fn compile_date(
     return Expr{ .op = .{ .kind = kind, .args = &.{}, .date = out } };
 }
 
-/// `$filter`, `$map` and `$reduce`: the operators that *bind* a variable for
-/// the length of their body. Each takes a document, and each flattens into
-/// `args` in a fixed order so the evaluator reads positions:
+/// `$filter`, `$map` and `$reduce`: the operators that bind a variable for the
+/// length of their body. Each takes a document, and each flattens into `args`
+/// in a fixed order so the evaluator reads positions:
 ///
 ///   `$filter` -> input, cond, limit?   binding `as` (default `this`)
 ///   `$map`    -> input, in             binding `as` (default `this`)
 ///   `$reduce` -> input, initialValue, in   binding `this` and `value`
 ///
-/// The scope is extended only for the *body*. `$reduce`'s `initialValue` is
-/// compiled outside it, because measured, `{$reduce: {initialValue: "$$this"}}`
-/// is 17276 -- the accumulator does not exist until the fold starts.
+/// The scope is extended only for the body. `$reduce`'s `initialValue` is
+/// compiled outside it, because `{$reduce: {initialValue: "$$this"}}` is 17276
+/// (measured): the accumulator does not exist until the fold starts.
 fn compile_binder(
     reply: *wire.Reply,
     arena: std.mem.Allocator,
@@ -12025,9 +11881,9 @@ fn compile_binder(
         try reply.put_error(code, try std.fmt.allocPrint(reply.arena_alloc(), "Location{d}", .{code}), detail);
         return null;
     };
-    // An unknown field is refused rather than ignored: measured, mongod answers
-    // 28647 for `{$filter: {input: ..., cond: ..., zz: 1}}`, and a silently
-    // dropped `limit` would be a wrong answer of exactly the kind A6 forbids.
+    // An unknown field is refused, not ignored: mongod answers 28647 for
+    // `{$filter: {input: ..., cond: ..., zz: 1}}` (measured), and a silently
+    // dropped `limit` would be the kind of wrong answer A6 forbids.
     const known: []const []const u8 = switch (kind) {
         .filter => &.{ "input", "cond", "as", "limit" },
         .map => &.{ "input", "in", "as" },
@@ -12061,16 +11917,16 @@ fn compile_binder(
         return null;
     };
     // `$reduce` binds two fixed names; the other two bind one, whose name the
-    // caller may choose. `as` is validated the way mongod does -- measured, a
-    // name starting with a digit is code 9, which is `FailedToParse` and not a
-    // Location code at all.
+    // caller may choose. `as` is validated as in mongod: measured, a name
+    // starting with a digit is code 9, which is `FailedToParse`, not a
+    // Location code.
     var bound: [2][]const u8 = .{ "this", "value" };
     const bound_n: usize = if (kind == .reduce) 2 else 1;
     {
-        // `$reduce` takes `as` too, and it *binds* -- undocumented, and found
-        // only because the shape was in the comparison: `{$reduce: {in: "$$x",
-        // as: "x"}}` answers where we refused. It renames `$$this`; `$$value`
-        // keeps its name whatever `as` says.
+        // `$reduce` also takes `as`, and it binds. This is undocumented, and
+        // found only because the shape was in the comparison: `{$reduce: {in:
+        // "$$x", as: "x"}}` answers where this server refused. It renames
+        // `$$this`; `$$value` keeps its name whatever `as` says.
         if (bson.get_pair(d, "as")) |as_v| {
             switch (as_v) {
                 .string => |as| {
@@ -12088,9 +11944,9 @@ fn compile_binder(
                 // A null `as` is the default name, matching a null `limit`.
                 .null => {},
                 else => {
-                    // Measured: a non-string `as` is not a type error, it is an
-                    // *empty* variable name -- mongod coerces first and
-                    // complains second, with code 9 either way.
+                    // Measured: a non-string `as` is not a type error but an
+                    // empty variable name. mongod coerces first and complains
+                    // second, with code 9 either way.
                     try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(reply.arena_alloc(), "empty variable names are not allowed", .{}));
                     return null;
                 },
@@ -12126,9 +11982,9 @@ fn compile_binder(
     args[n] = (try compile_expr(reply, arena, body_v, what, inner)) orelse return null;
     n += 1;
     if (kind == .filter) {
-        // A null `limit` is *no* limit, not a limit of null -- measured; and a
-        // limit of zero is 327392 rather than an empty array, which is the
-        // difference between refusing a nonsense request and answering it.
+        // A null `limit` is no limit, not a limit of null (measured). A limit
+        // of zero is 327392, not an empty array: mongod refuses the nonsense
+        // request instead of answering it.
         if (bson.get_pair(d, "limit")) |lim| {
             if (lim != .null) {
                 args[n] = (try compile_expr(reply, arena, lim, what, scope)) orelse return null;
@@ -12140,15 +11996,15 @@ fn compile_binder(
 }
 
 /// `{$switch: {branches: [{case, then}, ...], default: <expr>}}`. The branches
-/// flatten into `args` as case, then, case, then; the default stays apart, so
-/// that having none is distinguishable from having one that is null.
+/// flatten into `args` as case, then, case, then; the default stays separate,
+/// so having none is distinguishable from having one that is null.
 fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value, what: []const u8, scope: []const []const u8) CompileError!?Expr {
-    // **Ten refusals, all measured, and eight of them were wrong here.** This
-    // operator answered a generic BadValue for seven shapes mongod gives seven
-    // distinct Location codes to, and *silently accepted* two more -- an unknown
-    // argument at the top level and an unknown key inside a branch, both of which
-    // A6 forbids being ignored. Found by desugaring `$bucket` into a `$switch`,
-    // which is what mongod does: its `$bucket` refusals leak the switch through.
+    // Ten refusals, all measured, and eight of them were wrong here. This
+    // operator answered a generic BadValue for seven shapes that mongod gives
+    // seven distinct Location codes, and silently accepted two more (an
+    // unknown argument at the top level and an unknown key inside a branch),
+    // both of which A6 forbids ignoring. Found by desugaring `$bucket` into a
+    // `$switch`, as mongod does: its `$bucket` refusals expose the switch.
     const switch_error = struct {
         fn f(r: *wire.Reply, code: i32, comptime fmt: []const u8, args: anytype) !void {
             try r.put_error(
@@ -12174,8 +12030,8 @@ fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value
             return null;
         },
     };
-    // An absent `branches` and an empty one are the same refusal, which is why
-    // the lookup above defaults to empty rather than branching twice.
+    // An absent `branches` and an empty one get the same refusal, which is why
+    // the lookup above defaults to empty instead of branching twice.
     if (branches.len == 0) {
         try switch_error(reply, 40068, "$switch requires at least one branch", .{});
         return null;
@@ -12209,11 +12065,11 @@ fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value
         boxed.* = (try compile_expr(reply, arena, dv, what, scope)) orelse return null;
         fallback = boxed;
     } else {
-        // **A switch every one of whose cases is a *constant* false, with no
-        // default, is refused at parse time** -- 40069, and a sentence that is
-        // not the runtime one. Measured: `{case: false}` is 40069 before a
-        // document is read, while a case that depends on a field is the runtime
-        // 40066. mongod is constant-folding, and the two errors are how it shows.
+        // A switch whose every case is a constant false, with no default, is
+        // refused at parse time: 40069, with a message different from the
+        // runtime one. Measured: `{case: false}` is 40069 before a document is
+        // read, while a case that depends on a field is the runtime 40066.
+        // mongod constant-folds, and the two errors show it.
         var all_constant_false = true;
         for (branches, 0..) |_, i| {
             const case_expr = args[i * 2];
@@ -12243,18 +12099,18 @@ const EvalError = error{ DivideByZero, SwitchNoDefault, NonNumericArithmetic, Re
 /// A `$project` taken apart: the inclusion/exclusion flags flattened to dotted
 /// paths, and the computed fields as expressions.
 ///
-/// Flattening is what lets a nested spec work without touching
-/// `query.project`, which `find` shares: `{n: {x: 1}}` *is* `{"n.x": 1}`, and a
-/// dotted path is something the projection already narrows correctly. The
-/// nested form used to read as *falsy*, which flipped the whole projection into
-/// its exclusion branch and returned every document minus that field.
+/// Flattening lets a nested spec work without touching `query.project`, which
+/// `find` shares: `{n: {x: 1}}` is `{"n.x": 1}`, and the projection already
+/// narrows a dotted path correctly. The nested form used to read as falsy,
+/// which flipped the whole projection into its exclusion branch and returned
+/// every document minus that field.
 const ProjectSpec = struct {
     flags: []const bson.Pair,
     computed: []const Expr.Field,
-    /// A projection that only computes -- `{$project: {b: <expr>}}` -- keeps
-    /// `_id` and nothing else. `query.project` cannot say that: with no
-    /// non-`_id` flag it reads the spec as an *exclusion* and returns the whole
-    /// document, so this case is built directly instead.
+    /// A projection that only computes (`{$project: {b: <expr>}}`) keeps
+    /// `_id` and nothing else. `query.project` cannot express that: with no
+    /// non-`_id` flag it reads the spec as an exclusion and returns the whole
+    /// document, so this case is built directly.
     id_only: bool = false,
 };
 
@@ -12341,8 +12197,8 @@ fn compile_rewrite(
             return null;
         };
         const parsed = (try compile_project(reply, arena, pp)) orelse return null;
-        // Mixed inclusion and exclusion is judged on the *flattened* flags, so
-        // a nested spec is treated the same way a dotted one is.
+        // Mixed inclusion and exclusion is judged on the flattened flags, so a
+        // nested spec is treated the same way as a dotted one.
         if (try refuse_mixed_projection(reply, parsed.flags)) return null;
         return Rewrite{ .project = parsed };
     }
@@ -12364,8 +12220,8 @@ fn compile_rewrite(
         return Rewrite{ .replace_root = (try compile_expr(reply, arena, new_root, "$replaceRoot's newRoot", &.{})) orelse return null };
     }
     // `$replaceWith` is `$replaceRoot` with the expression in place of the
-    // `{newRoot: ...}` wrapper -- one stage under two spellings, like
-    // `$addFields` and `$set`. Reached from `aggregate` as well as from a
+    // `{newRoot: ...}` wrapper: one stage under two spellings, like
+    // `$addFields` and `$set`. Reached from `aggregate` and from a
     // pipeline-style update, since the compiler is shared.
     if (std.mem.eql(u8, name, "$replaceWith")) {
         return Rewrite{ .replace_root = (try compile_expr(reply, arena, spec, "$replaceWith's expression", &.{})) orelse return null };
@@ -12396,7 +12252,7 @@ fn apply_rewrite(
             var pairs: []const bson.Pair = doc.pairs;
             for (fields) |f| {
                 // A value that resolves to nothing leaves the field out
-                // entirely, rather than setting it to null.
+                // entirely, instead of setting it to null.
                 const v = (try eval_expr(ec, f.value)) orelse continue;
                 pairs = try set_path(ec.arena, pairs, f.key, v);
             }
@@ -12426,7 +12282,7 @@ fn apply_rewrite(
             var pairs: []const bson.Pair = kept.items;
             for (spec.computed) |f| {
                 // Same rule as `$addFields`: an expression that resolves to
-                // nothing leaves the field out rather than setting it null.
+                // nothing leaves the field out instead of setting it null.
                 const v = (try eval_expr(ec, f.value)) orelse continue;
                 pairs = try set_path(ec.arena, pairs, f.key, v);
             }
@@ -12469,9 +12325,8 @@ fn tree_of(arena: std.mem.Allocator, pairs: []const bson.Pair) EvalError!*const 
 }
 
 /// A document with `path` set to `v`, creating the intermediate documents a
-/// dotted path names. Siblings are kept and an existing field is replaced where
-/// it stands, which is what makes `$addFields` "add or overwrite" rather than
-/// "append".
+/// dotted path names. Siblings are kept and an existing field is replaced in
+/// place, which makes `$addFields` "add or overwrite", not "append".
 fn set_path(
     arena: std.mem.Allocator,
     pairs: []const bson.Pair,
@@ -12606,10 +12461,9 @@ fn unwind_spec(reply: *wire.Reply, v: bson.Value) !?UnwindSpec {
     return spec;
 }
 
-/// Turn a failure only a document could produce into the reply mongod gives.
-/// Whether an error escaping a handler is an expression refusal rather than a
-/// fault. Written out rather than inferred with `@errorSetCast`, which cannot
-/// answer the question without succeeding at it.
+/// Whether an error escaping a handler is an expression refusal, not a fault.
+/// Written out instead of inferred with `@errorSetCast`, which cannot answer
+/// the question without succeeding at it.
 fn is_eval_error(err: anyerror) bool {
     return switch (err) {
         error.DivideByZero,
@@ -12622,6 +12476,7 @@ fn is_eval_error(err: anyerror) bool {
     };
 }
 
+/// The form with no diagnostic.
 fn report_eval_error(reply: *wire.Reply, err: EvalError) !void {
     return report_eval_error_diag(reply, err, null);
 }
@@ -12631,6 +12486,7 @@ fn report_eval(ctx: *Context, reply: *wire.Reply, err: EvalError) !void {
     return report_eval_error_diag(reply, err, &ctx.expr_diag);
 }
 
+/// Turn a failure only a document could produce into the reply mongod gives.
 fn report_eval_error_diag(reply: *wire.Reply, err: EvalError, diag: ?*const ExprDiag) !void {
     if (err == error.ExprRefused) {
         const d = diag orelse return reply.put_error(
@@ -12667,9 +12523,9 @@ fn report_eval_error_diag(reply: *wire.Reply, err: EvalError, diag: ?*const Expr
 }
 
 /// A value as `$toUpper` and friends read it: absent and null are "", a number
-/// is its own text, and a document or an array is a type error. Measured --
-/// `{$toUpper: "$num"}` over `42` answers `"42"`, which is not what "requires a
-/// string" would suggest, and `{$toUpper: "$doc"}` is 16007.
+/// is its own text, and a document or an array is a type error. Measured:
+/// `{$toUpper: "$num"}` over `42` answers `"42"`, despite "requires a string",
+/// and `{$toUpper: "$doc"}` is 16007.
 fn string_coerced(ec: EvalCtx, v: ?bson.Value) EvalError![]const u8 {
     const present = v orelse return "";
     return switch (present) {
@@ -12683,9 +12539,9 @@ fn string_coerced(ec: EvalCtx, v: ?bson.Value) EvalError![]const u8 {
     };
 }
 
-/// `$substrCP`/`$substrBytes`'s index arguments, which are judged before the
-/// string is touched. Their codes differ by operator and by which argument, and
-/// all four were measured.
+/// `$substrCP`/`$substrBytes`'s index arguments, which are checked before the
+/// string is touched. Their codes differ by operator and by argument; all four
+/// were measured.
 fn substr_index(ec: EvalCtx, name: []const u8, v: bson.Value, is_start: bool) EvalError!usize {
     const by_cp = std.mem.eql(u8, name, "$substrCP");
     if (!v.is_number()) {
@@ -12702,8 +12558,8 @@ fn substr_index(ec: EvalCtx, name: []const u8, v: bson.Value, is_start: bool) Ev
             const code: i32 = if (is_start) 34455 else 34454;
             return expr_refuse(ec, code, "{s}: {s} must be a nonnegative integer.", .{ name, if (is_start) "starting index" else "length" });
         }
-        // `$substrBytes` allows a negative *length*, which means "to the end",
-        // and refuses a negative start with a sentence that quotes the number.
+        // `$substrBytes` allows a negative length, which means "to the end",
+        // and refuses a negative start with a message that quotes the number.
         if (is_start) {
             return expr_refuse(ec, 50752, "{s}:  starting index must be non-negative (got: {d})", .{ name, @as(i64, @intFromFloat(n)) });
         }
@@ -12713,8 +12569,8 @@ fn substr_index(ec: EvalCtx, name: []const u8, v: bson.Value, is_start: bool) Ev
 }
 
 /// How many code points a UTF-8 string holds. A continuation byte is one that
-/// is not the start of a character, which is the whole of the difference
-/// between `$strLenCP` and `$strLenBytes`.
+/// does not start a character; that is the only difference between
+/// `$strLenCP` and `$strLenBytes`.
 fn codepoint_len(text: []const u8) usize {
     var n: usize = 0;
     for (text) |b| {
@@ -12749,17 +12605,17 @@ fn substr_by_codepoint(text: []const u8, start: usize, length: usize) []const u8
 
 /// A refusal an expression operator writes for itself.
 ///
-/// The older errors in `EvalError` each stand for one fixed sentence, which
-/// works while every operator has exactly one way to fail. The string family
-/// does not: `$strLenCP` names the *type* it was handed, `$substrBytes` names
-/// the index, `$trim` names the value and its type. So the sentence is built
-/// where the failure happens and carried out by `error.ExprRefused`.
+/// The older errors in `EvalError` each stand for one fixed message, which
+/// works while every operator has one way to fail. The string family does
+/// not: `$strLenCP` names the type it was given, `$substrBytes` names the
+/// index, `$trim` names the value and its type. So the message is built where
+/// the failure happens and carried out by `error.ExprRefused`.
 const ExprDiag = struct {
     code: i32 = 0,
-    /// The sentence, in a fixed buffer rather than an allocation. The evaluator
+    /// The message, in a fixed buffer instead of an allocation. The evaluator
     /// runs inside a per-document arena that is freed before the reply is
-    /// built, so an allocated message would dangle exactly when it is needed --
-    /// and mongod's longest sentence here is under two hundred bytes.
+    /// built, so an allocated message would dangle exactly when it is needed.
+    /// mongod's longest message here is under two hundred bytes.
     buf: [256]u8 = undefined,
     len: usize = 0,
 
@@ -12768,8 +12624,8 @@ const ExprDiag = struct {
     }
 };
 
-/// Refuse with a sentence of this operator's own. The code is mongod's, and its
-/// codeName is the number -- every one of these is a `Location`.
+/// Refuse with this operator's own message. The code is mongod's, and its
+/// codeName is the number: every one of these is a `Location`.
 fn expr_refuse(ec: EvalCtx, code: i32, comptime fmt: []const u8, args: anytype) EvalError {
     if (ec.diag) |d| {
         d.code = code;
@@ -12786,32 +12642,31 @@ const EvalCtx = struct {
     src: Stream,
     i: usize,
     /// Null in the paths that predate the string family; those operators only
-    /// raise the fixed-sentence errors.
+    /// raise the fixed-message errors.
     diag: ?*ExprDiag = null,
     /// True while evaluating a `$group`'s `_id` or an accumulator argument.
     ///
-    /// mongod runs those in its **slot-based engine**, which has its own codes
-    /// and its own wording for a *type* error while agreeing exactly on every
-    /// *domain* error. Measured across `$project`, `$match`'s `$expr` and
-    /// `$group`: `{$sqrt: -1}` is 28714 in all three, but `{$abs: "x"}` is 28765
-    /// in the first two and 7157700 in the third -- and the trigonometric
-    /// functions swap the words, "supports only numeric types" where everything
-    /// else says "only supports numeric types".
+    /// mongod runs those in its slot-based engine, which has its own codes and
+    /// wording for a type error while agreeing exactly on every domain error.
+    /// Measured across `$project`, `$match`'s `$expr` and `$group`:
+    /// `{$sqrt: -1}` is 28714 in all three, but `{$abs: "x"}` is 28765 in the
+    /// first two and 7157700 in the third. The trigonometric functions also
+    /// swap the words: "supports only numeric types" where everything else says
+    /// "only supports numeric types".
     ///
-    /// This is mongod's implementation showing through, and it is reproduced
-    /// rather than smoothed over: a client switching on the code sees both
-    /// numbers from a real server, so a server that answered one of them
-    /// everywhere would be wrong half the time. `see sbe_type_error`.
+    /// This is mongod's implementation showing through, and it is reproduced:
+    /// a client switching on the code sees both numbers from a real server, so
+    /// answering one of them everywhere would be wrong half the time. See
+    /// `sbe_type_error`.
     grouped: bool = false,
-    /// Variables bound by enclosing operators, innermost last -- so a nested
-    /// `$map` shadows the outer `$$this` by being found first when scanned
-    /// backwards, which is what mongod does.
+    /// Variables bound by enclosing operators, innermost last. A backwards
+    /// scan finds a nested `$map`'s `$$this` first, so it shadows the outer
+    /// one, as in mongod.
     vars: []const Binding = &.{},
 
     /// A copy of this context with `extra` bound on top. The evaluator passes
     /// contexts by value, so a binding lasts exactly as long as the call that
-    /// made it -- which is the scoping rule, enforced by the shape rather than
-    /// by remembering to pop.
+    /// made it. The structure enforces the scoping rule; nothing needs to pop.
     fn binding(ec: EvalCtx, extra: []const Binding) !EvalCtx {
         const all = try ec.arena.alloc(Binding, ec.vars.len + extra.len);
         @memcpy(all[0..ec.vars.len], ec.vars);
@@ -12822,8 +12677,8 @@ const EvalCtx = struct {
     }
 };
 
-/// Evaluate `e` against one document. `null` is *absent*, which several
-/// operators distinguish from a present BSON null -- `$ifNull` treats them
+/// Evaluate `e` against one document. `null` means absent, which several
+/// operators distinguish from a present BSON null: `$ifNull` treats them
 /// alike, `$push` does not.
 fn eval_expr(ec: EvalCtx, e: Expr) EvalError!?bson.Value {
     switch (e) {
@@ -12860,22 +12715,22 @@ fn eval_expr(ec: EvalCtx, e: Expr) EvalError!?bson.Value {
                 };
             }
             // Unreachable on any input: the compiler refuses a name nothing
-            // bound, which is why this is absent rather than a refusal.
+            // bound, which is why this returns absent instead of a refusal.
             return null;
         },
     }
 }
 
-/// Compare two evaluated expressions, where `null` is *absent* rather than a
-/// BSON null.
+/// Compare two evaluated expressions, where `null` means absent, not a BSON
+/// null.
 ///
-/// **This used to coerce absent to null, and the comment said so as if it were
-/// the rule.** Measured against mongod 8.3.7: `{$eq: ["$missing", null]}` is
-/// **false**, `{$eq: ["$missing", "$alsoMissing"]}` is **true**, and
-/// `{$cmp: ["$missing", null]}` is **-1** -- missing is its own value, equal
-/// only to itself and ranked *below* null. The old rule made the first of those
-/// true, which is a wrong answer in `$project` as much as in `$expr`, and no
-/// corpus covered it: the aggregate corpus compares fields that exist.
+/// This used to coerce absent to null, and the comment presented that as the
+/// rule. Measured against mongod 8.3.7: `{$eq: ["$missing", null]}` is false,
+/// `{$eq: ["$missing", "$alsoMissing"]}` is true, and
+/// `{$cmp: ["$missing", null]}` is -1. Missing is its own value, equal only to
+/// itself and ranked below null. The old rule made the first one true, which
+/// is wrong in `$project` as much as in `$expr`, and no corpus covered it: the
+/// aggregate corpus compares fields that exist.
 fn compare_absent(a: ?bson.Value, b: ?bson.Value) std.math.Order {
     if (a == null and b == null) return .eq;
     if (a == null) return .lt;
@@ -12883,19 +12738,19 @@ fn compare_absent(a: ?bson.Value, b: ?bson.Value) std.math.Order {
     return bson.compare(a.?, b.?);
 }
 
-/// The name mongod gives a value's type in a refusal, where an *absent* value
-/// is its own type. `{$size: "$nope"}` says "of type: missing" and
-/// `{$size: "$isNull"}` says "of type: null": one operator, two sentences, and
-/// a `?bson.Value` collapsed to null before formatting would print the second
+/// The name mongod gives a value's type in a refusal, where an absent value is
+/// its own type. `{$size: "$nope"}` says "of type: missing" and
+/// `{$size: "$isNull"}` says "of type: null": one operator, two messages. A
+/// `?bson.Value` collapsed to null before formatting would print the second
 /// for both.
 fn operand_type(v: ?bson.Value) []const u8 {
     return if (v) |x| x.type_name() else "missing";
 }
 
-/// Whether this operand is the "no answer" case that most of the array family
+/// Whether this operand is the "no answer" case most of the array family
 /// passes straight through: `$slice` of a missing field is null, not an error.
-/// Which operators take that path and which raise instead is measured per
-/// operator, not derived -- `$size` and `$in` raise on exactly this input.
+/// Which operators pass it through and which raise is measured per operator:
+/// `$size` and `$in` raise on exactly this input.
 fn absent_or_null(v: ?bson.Value) bool {
     return v == null or v.? == .null;
 }
@@ -12909,7 +12764,7 @@ fn array_operand(v: ?bson.Value) ?[]const bson.Value {
 }
 
 /// An index operand, checked the way `$arrayElemAt` checks one: numeric, and
-/// exactly representable in 32 bits. `1.5` is refused rather than truncated.
+/// exactly representable in 32 bits. `1.5` is refused, not truncated.
 const IndexError = enum { not_numeric, not_integral };
 fn index_operand(v: bson.Value) union(enum) { ok: i64, err: IndexError } {
     switch (v) {
@@ -12926,9 +12781,9 @@ fn index_operand(v: bson.Value) union(enum) { ok: i64, err: IndexError } {
     }
 }
 
-/// Sort and deduplicate, which is what every `$set*` operator answers with --
-/// measured: `$setUnion` of `[3, "a", null, true]` comes back
-/// `[null, 3, "a", true]`, BSON canonical type order and not input order.
+/// Sort and deduplicate, which is what every `$set*` operator returns.
+/// Measured: `$setUnion` of `[3, "a", null, true]` comes back
+/// `[null, 3, "a", true]`, BSON canonical type order, not input order.
 fn set_of(arena: std.mem.Allocator, items: []const bson.Value) ![]bson.Value {
     const out = try arena.dupe(bson.Value, items);
     std.mem.sort(bson.Value, out, {}, struct {
@@ -12952,9 +12807,8 @@ fn set_contains(hay: []const bson.Value, needle: bson.Value) bool {
     return false;
 }
 
-/// The array family. Every code and sentence below was compared against
-/// mongod 8.3.7 rather than derived; the family is irregular enough that the
-/// only reliable way to write it was to ask.
+/// The array family. Every code and message below was compared against
+/// mongod 8.3.7; the family is too irregular to derive.
 fn eval_array_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     switch (o.kind) {
         .size => {
@@ -12974,7 +12828,7 @@ fn eval_array_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             };
             const v = try eval_expr(ec, o.args[0]);
             if (absent_or_null(v)) return bson.Value.null;
-            // One code, two sentences: `$arrayElemAt` says "first argument"
+            // One code, two messages: `$arrayElemAt` says "first argument"
             // and `$first` says just "argument", because it has only one.
             const a = array_operand(v) orelse return expr_refuse(ec, 28689, "{s}'s {s}argument must be an array, but is {s}", .{
                 name,
@@ -13009,8 +12863,8 @@ fn eval_array_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             const needle = try eval_expr(ec, o.args[0]);
             const hay = try eval_expr(ec, o.args[1]);
             // The one operator in the family for which a missing array is an
-            // error rather than an answer -- measured, and the reason
-            // `absent_or_null` is consulted per operator and not up front.
+            // error instead of an answer (measured). That is why
+            // `absent_or_null` is checked per operator and not up front.
             const a = array_operand(hay) orelse return expr_refuse(ec, 40081, "$in requires an array as a second argument, found: {s}", .{operand_type(hay)});
             const n = needle orelse bson.Value.null;
             return bson.Value{ .bool = set_contains(a, n) };
@@ -13089,7 +12943,7 @@ fn eval_array_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
                     .ok => |n| nums[i] = n,
                     .err => |e| switch (e) {
                         // 34443/34445/34447 by position, and the step's
-                        // sentence really does lack the space after "type:".
+                        // message lacks the space after "type:" in mongod too.
                         .not_numeric => return expr_refuse(ec, 34443 + 2 * @as(i32, @intCast(i)), "$range requires a numeric {s} value, found value of type:{s}{s}", .{ names[i], if (i == 2) "" else " ", operand_type(v) }),
                         .not_integral => {
                             var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -13129,9 +12983,9 @@ fn eval_array_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             const a = array_operand(v) orelse return expr_refuse(ec, 40386, "$arrayToObject requires an array input, found: {s}", .{operand_type(v)});
             var out: std.ArrayListUnmanaged(bson.Pair) = .empty;
             for (a) |item| {
-                // Both spellings are accepted -- `{k: ..., v: ...}` and the
-                // two-element `[k, v]` -- and a repeated key keeps the *last*
-                // value, measured rather than assumed.
+                // Both spellings are accepted (`{k: ..., v: ...}` and the
+                // two-element `[k, v]`), and a repeated key keeps the last
+                // value (measured).
                 const pair: bson.Pair = switch (item) {
                     .doc => |d| blk: {
                         const k = bson.get_pair(d, "k") orelse return missing_kv(ec, item);
@@ -13176,8 +13030,8 @@ fn eval_array_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
 }
 
 /// `$slice`'s third operand: the same check as the second, with a third and
-/// fourth code and a differently-worded sentence -- "must be numeric" rather
-/// than "must be a numeric value".
+/// fourth code and different wording: "must be numeric" instead of "must be a
+/// numeric value".
 fn slice_count(ec: EvalCtx, e: Expr) EvalError!i64 {
     const v = try eval_expr(ec, e);
     const x = v orelse bson.Value.null;
@@ -13194,8 +13048,8 @@ fn slice_count(ec: EvalCtx, e: Expr) EvalError!i64 {
     };
 }
 
-/// `$arrayToObject`'s refusal quotes the offending document back, which is why
-/// it renders rather than naming a type.
+/// `$arrayToObject`'s refusal quotes the offending document back, which is
+/// why it renders instead of naming a type.
 fn missing_kv(ec: EvalCtx, item: bson.Value) EvalError {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     bson.render_value(item, ec.arena, &buf) catch {};
@@ -13210,10 +13064,10 @@ fn bound_operand(ec: EvalCtx, e: Expr, name: []const u8) EvalError!usize {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     bson.render_value(x, ec.arena, &buf) catch {};
     return switch (index_operand(x)) {
-        // A negative index is refused rather than clamped, and the sentence
-        // below is missing a space between the name and "requires" in mongod
-        // 8.3.7 -- reproduced, because a client matching on the text would
-        // otherwise see two different servers.
+        // A negative index is refused, not clamped. In mongod 8.3.7 the message
+        // below lacks a space between the name and "requires"; reproduced,
+        // because a client matching on the text would otherwise see two
+        // different servers.
         .ok => |n| if (n < 0)
             expr_refuse(ec, 9711601, "{s} requires a nonnegative starting index, found: {d}", .{ name, n })
         else
@@ -13240,9 +13094,9 @@ fn int_operand(ec: EvalCtx, e: Expr) EvalError!i64 {
     };
 }
 
-/// `$setUnion` and friends. They split two ways at once: union and
-/// intersection answer *null* for a null operand while equals, difference and
-/// isSubset *raise*, and each raiser has its own code and its own sentence.
+/// `$setUnion` and friends. They split two ways: union and intersection answer
+/// null for a null operand, while equals, difference and isSubset raise, and
+/// each of those has its own code and message.
 fn eval_set_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     // Three of the five answer null for a null operand; `$setEquals` and
     // `$setIsSubset` raise instead. Measured, not derived.
@@ -13312,8 +13166,8 @@ fn eval_binder(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
         .filter => return expr_refuse(ec, 28651, "input to $filter must be an array not {s}", .{operand_type(v)}),
         .map => return expr_refuse(ec, 16883, "input to $map must be an array not {s}", .{operand_type(v)}),
         else => {
-            // `$reduce` names the offending *value*, where the rest of the
-            // family names its type. Measured: "found: 42", not "found: int".
+            // `$reduce` names the offending value, where the rest of the family
+            // names its type. Measured: "found: 42", not "found: int".
             var buf: std.ArrayListUnmanaged(u8) = .empty;
             bson.render_value(v.?, ec.arena, &buf) catch {};
             return expr_refuse(ec, 40080, "$reduce requires that 'input' be an array, found: {s}", .{buf.items});
@@ -13348,9 +13202,9 @@ fn eval_binder(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             const out = try ec.arena.alloc(bson.Value, a.len);
             for (a, 0..) |item, i| {
                 const inner = try ec.binding(&.{.{ .name = o.binds[0], .value = item }});
-                // A body that resolves to nothing becomes a null *element*:
-                // an array cannot have a hole, and measured, `{$map: {in:
-                // "$nope"}}` over three elements gives three nulls.
+                // A body that resolves to nothing becomes a null element: an
+                // array cannot have a hole, and `{$map: {in: "$nope"}}` over
+                // three elements gives three nulls (measured).
                 out[i] = (try eval_expr(inner, o.args[1])) orelse .null;
             }
             return bson.Value{ .array = out };
@@ -13369,17 +13223,17 @@ fn eval_binder(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     }
 }
 
-/// The code and sentence a *type* error carries inside a `$group`, or null for
+/// The code and message a type error carries inside a `$group`, or null for
 /// an operator whose refusal is the same in every context.
 ///
-/// Every entry measured against mongod 8.3.7 in all three contexts. Note what is
-/// *not* here: `$sqrt`'s negative argument, `$ln`'s non-positive one, `$asin`'s
+/// Every entry measured against mongod 8.3.7 in all three contexts. Not here:
+/// `$sqrt`'s negative argument, `$ln`'s non-positive one, `$asin`'s
 /// out-of-range one, `$round`'s precision, `$abs` of long-min, `$add`'s two
-/// dates, `$log`'s base. Those are domain errors and they are identical
-/// everywhere -- the split is type-versus-domain, not operator-by-operator.
+/// dates, `$log`'s base. Those are domain errors and identical everywhere: the
+/// split is type versus domain, not operator by operator.
 fn sbe_type_error(kind: OpKind) ?SbeTypeError {
     return switch (kind) {
-        // The five arithmetic operators each get a bespoke sentence, and the two
+        // The five arithmetic operators each get their own message, and the two
         // divide-by-zero refusals keep their wording but change their code.
         .add => .{ .code = 7157723, .text = "only numbers and dates are allowed in an $add expression" },
         .subtract => .{ .code = 7157720, .text = "Only numbers and dates are allowed in an $subtract expression. To subtract a number from a date, the date must be the first argument." },
@@ -13398,32 +13252,31 @@ fn sbe_type_error(kind: OpKind) ?SbeTypeError {
         .round => .{ .code = 5155300, .text = "$round only supports numeric types" },
         .trunc => .{ .code = 5155300, .text = "$trunc only supports numeric types" },
         .pow => .{ .code = 5154200, .text = "$pow only supports numeric types" },
-        // Trigonometry says "supports only", and splits across two codes on a
-        // line nothing in the names explains -- so it is a list, not a rule.
+        // Trigonometry says "supports only", and splits across two codes along
+        // a line the names do not explain, so it is a list, not a rule.
         .sin, .cos, .tan, .asin, .acos, .acosh, .atanh => .{ .code = 7157802, .text = "supports only numeric types", .lead_with_name = true },
         .atan, .sinh, .cosh, .tanh, .asinh, .degrees_to_radians, .radians_to_degrees => .{ .code = 7157800, .text = "supports only numeric types", .lead_with_name = true },
         .atan2 => .{ .code = 7157801, .text = "supports only numeric types", .lead_with_name = true },
         // Not a type error, but the same split: `$switch` finding no branch is
-        // 40066 in a `$project` and 7158303 in a `$group`, with one sentence.
+        // 40066 in a `$project` and 7158303 in a `$group`, with one message.
         .switch_ => .{ .code = 7158303, .text = "$switch could not find a matching branch for an input, and no default was specified." },
         else => null,
     };
 }
 
-/// `lead_with_name` because the trigonometric entries hold the *tail* of their
-/// sentence: every one of them reads "<operator> supports only numeric types",
-/// so the shared half is stored once and the name is put in front of it.
+/// `lead_with_name` because the trigonometric entries hold the tail of their
+/// message: each reads "<operator> supports only numeric types", so the shared
+/// part is stored once and the name is put in front of it.
 ///
-/// This used to be inferred from whether the text began with a `$`, which was
-/// wrong in a way that took the server down: `$add`'s bespoke sentence begins
-/// "only numbers and dates...", so it took the name-leading branch and asked
-/// `math_op_name` for a name it has no entry for -- `unreachable`, which in
-/// ReleaseFast is not a panic but whatever follows it. A flag cannot be
-/// mis-inferred.
+/// This used to be inferred from whether the text began with a `$`, and that
+/// crashed the server: `$add`'s own message begins "only numbers and
+/// dates...", so it took the name-leading branch and asked `math_op_name` for
+/// a name it has no entry for. That hit `unreachable`, which in ReleaseFast is
+/// undefined behaviour, not a panic. A flag cannot be mis-inferred.
 const SbeTypeError = struct { code: i32, text: []const u8, lead_with_name: bool = false };
 
-/// Refuse a type error in whichever engine's terms the caller is standing in.
-/// `classic_code` and the formatted sentence are the `$project` answer; the
+/// Refuse a type error in the terms of whichever engine the caller is in.
+/// `classic_code` and the formatted message are the `$project` answer; the
 /// `$group` answer comes from the table above.
 fn type_refuse(ec: EvalCtx, kind: OpKind, classic_code: i32, comptime fmt: []const u8, args: anytype) EvalError {
     if (ec.grouped) {
@@ -13439,9 +13292,9 @@ fn type_refuse(ec: EvalCtx, kind: OpKind, classic_code: i32, comptime fmt: []con
 
 /// The date family's shared preamble: read the timezone, then the date.
 ///
-/// A null or missing *timezone* makes the whole expression null, before the date
-/// is even looked at -- measured, `{$year: {date: "$dt", timezone: null}}` is
-/// null. Returning null here rather than an offset is what carries that.
+/// A null or missing timezone makes the whole expression null before the date
+/// is read. Measured: `{$year: {date: "$dt", timezone: null}}` is null.
+/// Returning null here instead of an offset carries that.
 fn date_zone(ec: EvalCtx, args: *const DateArgs) EvalError!?Tz {
     const e = args.timezone orelse return Tz{};
     const v = try eval_expr(ec, e);
@@ -13451,10 +13304,10 @@ fn date_zone(ec: EvalCtx, args: *const DateArgs) EvalError!?Tz {
         else => return expr_refuse(ec, 40517, "timezone must evaluate to a string", .{}),
     };
     return Tz.parse(name) orelse {
-        // A named zone this server cannot resolve is refused rather than read as
-        // UTC. mongod answers 40485 for a zone that does not exist; this says
-        // which kind of gap it is, because claiming `America/New_York` is not a
-        // zone would be false.
+        // A named zone this server cannot resolve is refused, not read as UTC.
+        // mongod answers 40485 for a zone that does not exist; this message
+        // says which kind of gap it is, because claiming `America/New_York` is
+        // not a zone would be false.
         if (std.mem.indexOfScalar(u8, name, '/') != null) {
             return expr_refuse(
                 ec,
@@ -13467,19 +13320,19 @@ fn date_zone(ec: EvalCtx, args: *const DateArgs) EvalError!?Tz {
     };
 }
 
-/// A value used as a date. ObjectId and Timestamp are accepted, which is worth
-/// saying because neither is a date: an ObjectId's first four bytes and a
-/// Timestamp's high word are both second counts, and mongod reads them.
+/// A value used as a date. ObjectId and Timestamp are accepted, though neither
+/// is a date: an ObjectId's first four bytes and a Timestamp's high word are
+/// both second counts, and mongod reads them.
 fn date_operand(ec: EvalCtx, kind: OpKind, v: bson.Value) EvalError!i64 {
     return switch (v) {
         .datetime => |ms| ms,
         .object_id => |oid| @as(i64, std.mem.readInt(u32, oid[0..4], .big)) * 1000,
         .timestamp => |ts| @as(i64, @intCast(ts >> 32)) * 1000,
         // Inside a `$group` this family answers in the slot-based engine's
-        // terms like every other type error, but with a *third* sentence shape:
-        // the thirteen extractors share 5157904 and name themselves **without
-        // the `$`** ("year parameter 'date' must be coercible to date"), while
-        // `$dateToString` and `$dateTrunc` have codes of their own and keep the
+        // terms like every other type error, with a third message shape: the
+        // thirteen extractors share 5157904 and name themselves without the `$`
+        // ("year parameter 'date' must be coercible to date"), while
+        // `$dateToString` and `$dateTrunc` have their own codes and keep the
         // sigil. Measured across all fifteen.
         else => if (ec.grouped) blk: {
             const name = date_op_name(kind);
@@ -13494,8 +13347,8 @@ fn date_operand(ec: EvalCtx, kind: OpKind, v: bson.Value) EvalError!i64 {
     };
 }
 
-/// An integral named argument -- `amount`, `binSize`, and every field of
-/// `$dateFromParts`. The refusal names the field, the type *and* the value.
+/// An integral named argument: `amount`, `binSize`, and every field of
+/// `$dateFromParts`. The refusal names the field, the type and the value.
 fn date_int_arg(ec: EvalCtx, e: Expr, field: []const u8) EvalError!?i64 {
     const v = try eval_expr(ec, e);
     if (absent_or_null(v)) return null;
@@ -13520,8 +13373,7 @@ fn eval_date_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     const date_v = try eval_expr(ec, args.date.?);
     if (absent_or_null(date_v)) {
         // `$dateToString`'s `onNull` is the only fallback in the family that
-        // covers a null *date*; the rest answer null and have no way to say
-        // otherwise.
+        // covers a null date; the rest answer null and cannot be overridden.
         if (o.kind == .date_to_string) {
             if (args.on_null) |e| return eval_expr(ec, e);
         }
@@ -13550,7 +13402,7 @@ fn eval_date_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             .iso_day_of_week => iso_week_of(days).day,
             else => unreachable,
         };
-        // Every extractor answers an int32 except `$isoWeekYear`, which answers
+        // Every extractor returns an int32 except `$isoWeekYear`, which returns
         // a long. Measured; there is no rule behind it.
         if (o.kind == .iso_week_year) return bson.Value{ .int64 = n };
         return bson.Value{ .int32 = @intCast(n) };
@@ -13568,7 +13420,7 @@ fn eval_date_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             const pairs = try ec.arena.alloc(bson.Pair, 7);
             if (iso) {
                 const w = iso_week_of(days);
-                // An int32 here, where the `$isoWeekYear` *operator* answers a
+                // An int32 here, while the `$isoWeekYear` operator returns a
                 // long for the same number. Measured; the two disagree.
                 pairs[0] = .{ .key = "isoWeekYear", .value = .{ .int32 = @intCast(w.year) } };
                 pairs[1] = .{ .key = "isoWeek", .value = .{ .int32 = w.week } };
@@ -13661,11 +13513,10 @@ fn date_unit(ec: EvalCtx, e: Expr, name: []const u8) EvalError!TimeUnit {
 
 /// Add whole units to a local instant.
 ///
-/// The calendar units cannot be milliseconds, and the reason shows at a month
-/// end: **31 January plus one month is 29 February**, not 2 March -- measured,
-/// and the day is *clamped* to the target month's length rather than rolling
-/// over. `$dateFromParts` does the opposite and rolls; they are different
-/// operations and this is the one that clamps.
+/// The calendar units cannot be milliseconds, as a month end shows: 31 January
+/// plus one month is 29 February, not 2 March (measured). The day is clamped
+/// to the target month's length instead of rolling over. `$dateFromParts` does
+/// the opposite and rolls; this is the one that clamps.
 fn date_shift(ms: i64, unit: TimeUnit, amount: i64) i64 {
     if (unit.fixed_ms()) |per| return ms + amount * per;
     const b = Broken.of(ms);
@@ -13692,10 +13543,10 @@ fn days_in_month(y: i64, m: u8) u8 {
     };
 }
 
-/// `$dateDiff` counts **boundary crossings**, not elapsed time: from
-/// 2019-01-31 to 2020-03-15 is 14 months, because fourteen month boundaries lie
-/// between them, and it is 1 year rather than 1.1. Measured -- an elapsed-time
-/// division would have said 13 months and 1 year and looked right.
+/// `$dateDiff` counts boundary crossings, not elapsed time: from 2019-01-31 to
+/// 2020-03-15 is 14 months, because fourteen month boundaries lie between
+/// them, and it is 1 year, not 1.1. Measured; an elapsed-time division would
+/// have said 13 months and 1 year and looked right.
 fn date_diff(start: i64, end: i64, unit: TimeUnit, sow: u8) i64 {
     switch (unit) {
         .year, .quarter, .month => {
@@ -13709,8 +13560,8 @@ fn date_diff(start: i64, end: i64, unit: TimeUnit, sow: u8) i64 {
             };
         },
         .week => {
-            // Boundaries again: the count of week-starts crossed, where the week
-            // starts on `sow`.
+            // Boundaries again: the count of week starts crossed, where the
+            // week starts on `sow`.
             const a = week_start(@divFloor(start, 86_400_000), sow);
             const b = week_start(@divFloor(end, 86_400_000), sow);
             return @divTrunc(b - a, 7);
@@ -13738,7 +13589,7 @@ fn week_next(days: i64, sow: u8) i64 {
 fn date_truncate(ms: i64, unit: TimeUnit, bin: i64, sow: u8) i64 {
     // The reference point every bin is counted from. mongod uses
     // 2000-01-01T00:00:00Z, which is why `{unit: "month", binSize: 3}` lands on
-    // January and not on the month the date happens to be in.
+    // January and not on the date's own month.
     const ref_days = days_from_civil(2000, 1, 1);
     const ref_ms = ref_days * 86_400_000;
     switch (unit) {
@@ -13756,10 +13607,10 @@ fn date_truncate(ms: i64, unit: TimeUnit, bin: i64, sow: u8) i64 {
             return days_from_civil(y, m, 1) * 86_400_000;
         },
         .week => {
-            // The reference week snaps **forward**: 2000-01-01 was a Saturday, so
-            // a Sunday-based week counts from 2000-01-02 and not from the
-            // 1999-12-26 a backward snap would give. Measured -- with `binSize:
-            // 2` the two differ by exactly one week, and nothing else shows it.
+            // The reference week snaps forward: 2000-01-01 was a Saturday, so a
+            // Sunday-based week counts from 2000-01-02, not the 1999-12-26 a
+            // backward snap would give. Measured: with `binSize: 2` the two
+            // differ by exactly one week, and nothing else shows it.
             const start = week_start(@divFloor(ms, 86_400_000), sow);
             const ref = week_next(ref_days, sow);
             const weeks = @divFloor(start - ref, 7);
@@ -13772,11 +13623,11 @@ fn date_truncate(ms: i64, unit: TimeUnit, bin: i64, sow: u8) i64 {
     }
 }
 
-/// `$dateFromParts`: the fields **roll over** rather than being range-checked.
+/// `$dateFromParts`: the fields roll over instead of being range-checked.
 /// Measured: `{year: 2020, month: 14, day: 1}` is 2021-02-01, and
-/// `{year: 2020, month: 0, day: 0}` is 2019-11-30 -- month 0 is the December
-/// before, and day 0 is the day before the first. That is the opposite of
-/// `$dateAdd`, which clamps a month end rather than rolling it.
+/// `{year: 2020, month: 0, day: 0}` is 2019-11-30: month 0 is the December
+/// before, and day 0 is the day before the first. `$dateAdd` does the
+/// opposite and clamps a month end.
 fn eval_date_from_parts(ec: EvalCtx, args: *const DateArgs, tz: Tz) EvalError!?bson.Value {
     const part = struct {
         fn get(e: EvalCtx, expr: ?Expr, field: []const u8, dflt: i64, seen: *bool) EvalError!?i64 {
@@ -13804,9 +13655,9 @@ fn eval_date_from_parts(ec: EvalCtx, args: *const DateArgs, tz: Tz) EvalError!?b
         const y = (try part(ec, args.year, "year", 1970, &seen)) orelse return bson.Value.null;
         const mo = (try part(ec, args.month, "month", 1, &seen)) orelse return bson.Value.null;
         const dy = (try part(ec, args.day, "day", 1, &seen)) orelse return bson.Value.null;
-        // Roll the month into the year first, then let the day carry: a day of 0
-        // is the last day of the previous month, which falls out of adding
-        // `day - 1` to the first of the month rather than validating it.
+        // Roll the month into the year first, then let the day carry: a day of
+        // 0 is the last day of the previous month, which follows from adding
+        // `day - 1` to the first of the month instead of validating it.
         const total = y * 12 + (mo - 1);
         days = days_from_civil(@divFloor(total, 12), @intCast(@mod(total, 12) + 1), 1) + (dy - 1);
     }
@@ -13915,8 +13766,8 @@ fn parse_date_format(str: []const u8, format: []const u8, tz: Tz) ?i64 {
 
 /// `$dateToString`'s format specifiers, all measured against mongod 8.3.7.
 /// `%w` counts Sunday as 1 while `%u` counts Monday as 1, `%U` is the
-/// Sunday-based week and `%V` the ISO one, and `%Z` is the offset **in
-/// minutes** where `%z` is the `+HHMM` text.
+/// Sunday-based week and `%V` the ISO one, and `%Z` is the offset in minutes
+/// where `%z` is the `+HHMM` text.
 fn format_date(ec: EvalCtx, format: []const u8, ms: i64, tz: Tz) EvalError![]const u8 {
     const b = Broken.of(ms);
     const days = @divFloor(ms, 86_400_000);
@@ -13962,16 +13813,16 @@ fn format_date(ec: EvalCtx, format: []const u8, ms: i64, tz: Tz) EvalError![]con
 /// `$type`, the nine `$to*` shorthands and `$convert`.
 fn eval_convert_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     if (o.kind == .type_of) {
-        // The only operator in the family that answers for an *absent* value
-        // rather than passing it through: `$type` of a missing field is the
-        // string "missing", which is a name no BSON value carries.
+        // The only operator in the family that answers for an absent value
+        // instead of passing it through: `$type` of a missing field is the
+        // string "missing", a name no BSON value carries.
         const v = try eval_expr(ec, o.args[0]);
         return bson.Value{ .string = if (v) |x| x.type_name() else "missing" };
     }
     const input = try eval_expr(ec, o.args[0]);
     if (o.kind != .convert) {
-        // A shorthand answers null for a null or missing input and has no way
-        // to say otherwise -- that is what `$convert`'s `onNull` is for.
+        // A shorthand answers null for a null or missing input and cannot be
+        // overridden; `$convert`'s `onNull` exists for that.
         if (absent_or_null(input)) return bson.Value.null;
         return try convert_value(ec, input.?, shorthand_target(o.kind).?);
     }
@@ -13986,9 +13837,9 @@ fn eval_convert_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     const on_null: ?Expr = if (o.has_on_null) o.args[next] else null;
 
     const to_v = try eval_expr(ec, o.args[1]);
-    // A null `to` makes the whole conversion null, and it does so *before*
-    // `onNull` is consulted -- measured: `{input: "42", to: null}` is null even
-    // though the input was not.
+    // A null `to` makes the whole conversion null, before `onNull` is
+    // consulted. Measured: `{input: "42", to: null}` is null even though the
+    // input was not.
     if (absent_or_null(to_v)) return bson.Value.null;
     const to: ConvertTo = switch (to_v.?) {
         .string => |name| ConvertTo.from_name(name) orelse
@@ -14007,8 +13858,8 @@ fn eval_convert_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     }
     return convert_value(ec, input.?, to) catch |err| {
         if (err != error.ExprRefused) return err;
-        // `onError` replaces the refusal, whatever it was -- including with
-        // null, which is why its presence is a flag and not a null check.
+        // `onError` replaces any refusal, including with null, which is why
+        // its presence is a flag and not a null check.
         if (on_error) |e| return eval_expr(ec, e);
         return err;
     };
@@ -14016,12 +13867,12 @@ fn eval_convert_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
 
 /// The rest of arithmetic, and trigonometry.
 ///
-/// Almost every operator here shares one refusal -- 28765, "$X only supports
-/// numeric types, not Y" -- and answers null for a null or missing operand.
-/// What they do *not* share is the return type, which is the part that had to be
-/// measured: `$abs`, `$ceil`, `$floor`, `$trunc` and `$round` hand back the type
-/// they were given (so `$ceil` of `2.5` is the **double** `3`, not the int `3`),
-/// while everything else answers a double whatever it was handed.
+/// Almost every operator here shares one refusal (28765, "$X only supports
+/// numeric types, not Y") and answers null for a null or missing operand. The
+/// return type differs, and had to be measured: `$abs`, `$ceil`, `$floor`,
+/// `$trunc` and `$round` return the type they were given (so `$ceil` of `2.5`
+/// is the double `3`, not the int `3`), while everything else returns a
+/// double.
 fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     const name = math_op_name(o.kind);
     const first = try eval_expr(ec, o.args[0]);
@@ -14033,8 +13884,8 @@ fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
 
     switch (o.kind) {
         .abs => return switch (a) {
-            // `-int32min` does not fit an int32, so it widens rather than
-            // wrapping. `-int64min` has nowhere left to go and is 28680.
+            // `-int32min` does not fit an int32, so it widens instead of
+            // wrapping. `-int64min` cannot widen further and is 28680.
             .int32 => |x| Num.integral(@as(i64, @intCast(@abs(@as(i64, x)))), x != std.math.minInt(i32)).value(),
             .int64 => |x| if (x == std.math.minInt(i64))
                 expr_refuse(ec, 28680, "can't take $abs of long long min", .{})
@@ -14043,8 +13894,8 @@ fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             .double => |x| bson.Value{ .double = @abs(x) },
         },
         .ceil, .floor => {
-            // An integer is already whole, and comes back untouched *as an
-            // integer*; a double comes back a double even though it is whole.
+            // An integer is already whole and comes back unchanged as an
+            // integer; a double comes back a double even though it is whole.
             if (a != .double) return a.value();
             return bson.Value{ .double = if (o.kind == .ceil) @ceil(a.double) else @floor(a.double) };
         },
@@ -14055,9 +13906,9 @@ fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
                 if (absent_or_null(p)) return bson.Value.null;
                 const pn = Num.from(p.?) orelse return expr_refuse(ec, 16004, "can't convert from BSON type {s} to long", .{p.?.type_name()});
                 place = @intFromFloat(pn.f());
-                // Measured range, and the sentence names the operator -- the
-                // one place in this family where the two share a code (51083)
-                // but not a wording.
+                // Measured range, and the message names the operator: the one
+                // place in this family where two operators share a code (51083)
+                // but not the wording.
                 if (place < -20 or place > 100) {
                     return expr_refuse(ec, 51083, "cannot apply {s} with precision value {d} value must be in [-20, 100]", .{ name, place });
                 }
@@ -14076,9 +13927,9 @@ fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             const b = Num.from(e_v.?) orelse return type_refuse(ec, o.kind, 28763, "$pow's exponent must be numeric, not {s}", .{e_v.?.type_name()});
             if (a.f() == 0 and b.f() < 0) return expr_refuse(ec, 28764, "$pow cannot take a base of 0 and a negative exponent", .{});
             // Two integers and a non-negative exponent stay integral, widening
-            // through int64 to a double exactly as multiplication does -- which
-            // is what this is, so it reuses `num_binop` rather than repeating
-            // the rule and drifting from it.
+            // through int64 to a double exactly as multiplication does, which
+            // is what this is. So it reuses `num_binop` instead of repeating
+            // the rule.
             if (a != .double and b != .double and b.i() >= 0) {
                 var acc: Num = .{ .int32 = 1 };
                 var k: i64 = 0;
@@ -14096,9 +13947,9 @@ fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             if (a.f() < 0) return expr_refuse(ec, 28714, "$sqrt's argument must be greater than or equal to 0", .{});
             return bson.Value{ .double = @sqrt(a.f()) };
         },
-        // `@exp` and not `std.math.exp`: measured, the latter answers
+        // `@exp`, not `std.math.exp`: measured, the latter answers
         // 2.7182818284590455 for `{$exp: 1}` where mongod answers
-        // 2.718281828459045 -- one ULP, and one ULP is a different document.
+        // 2.718281828459045. One ULP is a different document.
         .exp => return bson.Value{ .double = @exp(a.f()) },
         .ln, .log10 => {
             if (!(a.f() > 0)) {
@@ -14135,7 +13986,7 @@ fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             const y = Num.from(y_v.?) orelse return type_refuse(ec, o.kind, 28765, "$atan2 only supports numeric types, not {s}", .{y_v.?.type_name()});
             return bson.Value{ .double = std.math.atan2(a.f(), y.f()) };
         },
-        // The bounded inverse functions share one code and one sentence shape,
+        // The bounded inverse functions share one code and one message shape,
         // differing only in the interval they name.
         .asin, .acos, .atanh, .acosh => {
             const x = a.f();
@@ -14173,9 +14024,9 @@ fn eval_math_op(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     }
 }
 
-/// The name each math operator calls itself in a refusal. A table rather than
-/// `@tagName`, because the tags are snake_case house style and the sentences
-/// have to be mongod's exactly.
+/// The name each math operator calls itself in a refusal. A table instead of
+/// `@tagName`, because the tags are snake_case house style and the messages
+/// must be mongod's exactly.
 fn math_op_name(kind: OpKind) []const u8 {
     return switch (kind) {
         .abs => "$abs",
@@ -14342,17 +14193,17 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
         },
         // -- the string family ---------------------------------------------
         //
-        // **Five different answers to a null operand, and no rule connecting
-        // them.** Measured against mongod 8.3.7, one operator at a time:
+        // Five different answers to a null operand, with no rule connecting
+        // them. Measured against mongod 8.3.7, one operator at a time:
         //
         //     $toUpper/$toLower/$strcasecmp   null and missing read as ""
         //     $concat/$split/$trim/$replace*  one null makes the whole result null
-        //     $strLenCP/$strLenBytes          null is a *type error*
+        //     $strLenCP/$strLenBytes          null is a type error
         //     $indexOfCP/$indexOfBytes        null answers null
         //     $substrCP/$substrBytes          null answers ""
         //
-        // An implementation that picked one policy would be wrong four times, so
-        // each branch below carries the one it was measured with.
+        // One shared policy would be wrong four times, so each branch below
+        // follows the behaviour measured for it.
         .to_upper, .to_lower => {
             const text = try string_coerced(ec, try eval_expr(ec, o.args[0]));
             const out = try ec.arena.alloc(u8, text.len);
@@ -14399,8 +14250,8 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             if (by_cp) return bson.Value{ .string = substr_by_codepoint(text, start, length) };
             if (start > text.len) return bson.Value{ .string = "" };
             const end = @min(text.len, start + length);
-            // Splitting a character is an error rather than a truncation, and
-            // the sentence has two spaces after the colon -- mongod's, not a typo.
+            // Splitting a character is an error, not a truncation, and the
+            // message has two spaces after the colon, as mongod's does.
             if (utf8_continuation(text, start) or utf8_continuation(text, end)) {
                 return expr_refuse(ec, 28657, "$substrBytes:  Invalid range, ending index is in the middle of a UTF-8 character.", .{});
             }
@@ -14538,11 +14389,11 @@ fn eval_operator(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
                 ec,
                 .switch_,
                 // 40066 in a `$project` or a `$match`, 7158303 inside a
-                // `$group` -- the same two-engine split the arithmetic family
-                // has, and the same sentence either way. This used to answer
-                // 40069, which is mongod's *parse-time* code for a switch whose
-                // cases are all constant false; the two are different errors and
-                // `compile_switch` now raises that one where it belongs.
+                // `$group`: the same two-engine split the arithmetic family has,
+                // with the same message either way. This used to answer 40069,
+                // mongod's parse-time code for a switch whose cases are all
+                // constant false; that is a different error, and
+                // `compile_switch` now raises it.
                 40066,
                 "$switch could not find a matching branch for an input, and no default was specified.",
                 .{},
@@ -14568,13 +14419,13 @@ fn doc_matches_tree(ctx: *Context, filter: []const bson.Pair, doc: *const bson.D
 }
 
 /// MongoDB's truthiness: false, null, absent and any numeric zero are false,
-/// and everything else -- including a negative number and an empty string --
-/// is true.
+/// and everything else, including a negative number and an empty string, is
+/// true.
 ///
-/// Re-measured on 8.3.7 through `$expr` with a literal filter, which is the one
-/// place a client can see this rule directly: `{$expr: false}`, `{$expr: 0}` and
+/// Re-measured on 8.3.7 through `$expr` with a literal filter, the one place a
+/// client can see this rule directly: `{$expr: false}`, `{$expr: 0}` and
 /// `{$expr: null}` match nothing; `{$expr: true}`, `{$expr: 1}` and
-/// `{$expr: ""}` match everything. The empty string is the one a reader guesses
+/// `{$expr: ""}` match everything. The empty string is the one people guess
 /// wrong.
 fn expr_truthy(v: ?bson.Value) bool {
     return switch (v orelse return false) {
@@ -14589,10 +14440,9 @@ fn expr_truthy(v: ?bson.Value) bool {
 
 /// Days since 1970-01-01 for a proleptic-Gregorian date, and back again.
 ///
-/// Howard Hinnant's `days_from_civil` / `civil_from_days`, which are the two
-/// everybody uses because they are branch-free and correct across the whole
-/// range rather than only near the epoch. Written out rather than pulled from
-/// `std`, which has no civil-calendar conversion.
+/// Howard Hinnant's `days_from_civil` / `civil_from_days`, the standard
+/// algorithms: branch-free and correct across the whole range, not only near
+/// the epoch. Written out because `std` has no civil-calendar conversion.
 fn days_from_civil(y_in: i64, m: i64, d: i64) i64 {
     const y = y_in - @as(i64, if (m <= 2) 1 else 0);
     const era = @divFloor(if (y >= 0) y else y - 399, 400);
@@ -14618,8 +14468,8 @@ fn civil_from_days(z_in: i64) Civil {
 }
 
 /// Milliseconds since the epoch, broken out. Floor division throughout, so a
-/// date before 1970 gives a positive time of day rather than a negative one --
-/// which is the bug every hand-rolled version of this has.
+/// date before 1970 gives a positive time of day. A negative one is the
+/// common bug in hand-rolled versions of this.
 const Broken = struct {
     y: i64,
     month: u8,
@@ -14646,12 +14496,12 @@ const Broken = struct {
 };
 
 /// A date as `$toString` writes it: `2020-01-02T03:04:05.678Z`, always with
-/// milliseconds and always in UTC -- measured, mongod prints the three digits
+/// milliseconds and always in UTC. Measured: mongod prints the three digits
 /// even when they are zero.
 fn format_iso8601(ms: i64, buf: *[64]u8) []const u8 {
     const b = Broken.of(ms);
     // The year is printed unsigned: `{d:0>4}` over a signed integer writes a
-    // leading `+`, which put a plus in front of every date this ever formatted.
+    // leading `+`, which put a plus in front of every date formatted.
     return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
         @as(u64, @intCast(@max(0, b.y))), b.month, b.day, b.hour, b.minute, b.second, b.millis,
     }) catch buf[0..0];
@@ -14662,7 +14512,7 @@ fn format_iso8601(ms: i64, buf: *[64]u8) []const u8 {
 ///   2020-01-02                    midnight UTC
 ///   2020-01-02T03:04:05           no zone means UTC
 ///   2020-01-02T03:04:05.678Z
-///   2020-01-02T03:04:05+02:00     an offset is *subtracted* to reach UTC
+///   2020-01-02T03:04:05+02:00     an offset is subtracted to reach UTC
 ///
 /// Returns null for anything else, which the caller turns into 241.
 fn parse_iso8601(str: []const u8) ?i64 {
@@ -14697,8 +14547,8 @@ fn parse_iso8601(str: []const u8) ?i64 {
         var digits: usize = 0;
         var frac: i64 = 0;
         while (i < str.len and str[i] >= '0' and str[i] <= '9') : (i += 1) {
-            // Only the first three digits land in a BSON date; the rest are
-            // read and dropped rather than making the string invalid.
+            // Only the first three digits fit in a BSON date; the rest are
+            // read and dropped instead of making the string invalid.
             if (digits < 3) frac = frac * 10 + (str[i] - '0');
             digits += 1;
         }
@@ -14724,17 +14574,17 @@ fn parse_iso8601(str: []const u8) ?i64 {
     return ms + sign * (oh * 3_600_000 + om * 60_000);
 }
 
-/// A time zone, as far as this server goes: **a fixed offset**.
+/// A time zone, as far as this server supports one: a fixed offset.
 ///
-/// mongod carries the IANA database and resolves `America/New_York` to -4 or -5
-/// depending on the instant. This server does not ship a zone database, so a
-/// named zone other than UTC is **refused** rather than silently treated as UTC
-/// -- which would be a wrong answer of exactly the kind amendment A6 forbids,
-/// and a quiet one: `$hour` would be off by hours with no sign of it.
+/// mongod carries the IANA database and resolves `America/New_York` to -4 or
+/// -5 depending on the instant. This server ships no zone database, so a named
+/// zone other than UTC is refused instead of silently treated as UTC, which
+/// would be the kind of wrong answer amendment A6 forbids, and a quiet one:
+/// `$hour` would be off by hours with no sign of it.
 ///
 /// The three offset spellings mongod accepts are all accepted here, measured:
-/// `+02:00`, `+0200` and `+02`. `Z` is **not** one of them -- it is a zone
-/// identifier nowhere in the database, and mongod refuses it.
+/// `+02:00`, `+0200` and `+02`. `Z` is not one of them: it is not a zone
+/// identifier in the database, and mongod refuses it.
 const Tz = struct {
     minutes: i32 = 0,
 
@@ -14781,8 +14631,8 @@ fn day_of_week(days: i64) u8 {
 }
 
 /// ISO-8601 week numbering: the week containing the year's first Thursday is
-/// week 1, and a date in early January can belong to the *previous* ISO year --
-/// measured, 2021-01-01 is week 53 of 2020.
+/// week 1, and a date in early January can belong to the previous ISO year.
+/// Measured: 2021-01-01 is week 53 of 2020.
 const IsoWeek = struct { year: i64, week: u8, day: u8 };
 
 fn iso_week_of(days: i64) IsoWeek {
@@ -14802,7 +14652,7 @@ fn iso_week_of(days: i64) IsoWeek {
 }
 
 /// `$week`: weeks start on Sunday and the days before the year's first Sunday
-/// are week **0** -- measured, 2021-01-01 is week 0.
+/// are week 0. Measured: 2021-01-01 is week 0.
 fn week_of_year(days: i64) u8 {
     const civil = civil_from_days(days);
     const doy = days - days_from_civil(civil.y, 1, 1);
@@ -14841,8 +14691,8 @@ const TimeUnit = enum {
     }
 
     /// Milliseconds per unit, for the units that have a fixed length. Null for
-    /// the calendar ones -- a month is not a number of milliseconds, which is
-    /// the whole reason `$dateAdd` cannot be a multiplication.
+    /// the calendar ones: a month is not a fixed number of milliseconds, which
+    /// is why `$dateAdd` cannot be a multiplication.
     fn fixed_ms(u: TimeUnit) ?i64 {
         return switch (u) {
             .week => 7 * 86_400_000,
@@ -14869,17 +14719,16 @@ fn start_of_week(name: []const u8) ?u8 {
     return null;
 }
 
-/// A `$convert` target. The name and the BSON type number both reach it,
-/// because `to` accepts either -- measured, `{to: "int"}` and `{to: 16}` are the
+/// A `$convert` target. Both the name and the BSON type number map to it,
+/// because `to` accepts either: measured, `{to: "int"}` and `{to: 16}` are the
 /// same request.
 ///
-/// Four targets are **refused rather than converted**, each for the same reason:
-/// this server cannot produce the value. `decimal` needs decimal128 arithmetic
-/// and a decimal is sixteen opaque bytes here; `array` and `object` are parsed
-/// out of JSON by mongod 8.3.7, which needs a JSON reader this has no use for
-/// elsewhere; `binData` needs a `format` argument that is its own small design.
-/// A refusal is the honest answer -- see PLAN amendment A6 -- and PLAN §6 lists
-/// them so the gap is written down rather than discovered.
+/// Four targets are refused instead of converted, for the same reason: this
+/// server cannot produce the value. `decimal` needs decimal128 arithmetic, and
+/// a decimal is sixteen opaque bytes here. mongod 8.3.7 parses `array` and
+/// `object` out of JSON, which needs a JSON reader with no other use here.
+/// `binData` needs a `format` argument that is its own small design. A refusal
+/// is the correct answer (see PLAN amendment A6), and PLAN §6 lists the four.
 const ConvertTo = enum {
     double,
     string,
@@ -14960,9 +14809,9 @@ const ConvertTo = enum {
 };
 
 /// Every conversion failure carries code 241 and the same nine words, and they
-/// sit **in the middle**: "<reason> in $convert with no onError value: <detail>".
-/// Getting that wrong put the phrase at the end of all fifteen sentences at
-/// once, which is why it is built in one place from two parts.
+/// sit in the middle: "<reason> in $convert with no onError value: <detail>".
+/// A mistake once put the phrase at the end of all fifteen messages, so it is
+/// built in one place from two parts.
 fn convert_failed(ec: EvalCtx, reason: []const u8, detail: ?[]const u8) EvalError {
     if (detail) |d| {
         return expr_refuse(ec, 241, "{s} in $convert with no onError value: {s}", .{ reason, d });
@@ -14971,7 +14820,7 @@ fn convert_failed(ec: EvalCtx, reason: []const u8, detail: ?[]const u8) EvalErro
 }
 
 /// A double as C++'s `operator<<` writes it: `%g` at the default precision of
-/// six significant digits. Measured from the overflow message -- `1e11` is
+/// six significant digits. Measured from the overflow message: `1e11` is
 /// "1e+11", `1234567890123` is "1.23457e+12" and `3e9` is "3e+09", so the
 /// exponent is signed and at least two digits.
 fn format_g6(gpa: std.mem.Allocator, x: f64) ![]const u8 {
@@ -15009,13 +14858,13 @@ fn unsupported_conversion(ec: EvalCtx, from: bson.Value, to: ConvertTo) EvalErro
     ), null);
 }
 
-/// Parse a number out of a string the way `$convert` does: **strictly**.
-/// Measured -- `" 42"` and `"2.5"` to an int are both "Did not consume whole
-/// string.", `""` is "No digits", a `0x` prefix has a sentence of its own, and
+/// Parse a number out of a string the way `$convert` does: strictly.
+/// Measured: `" 42"` and `"2.5"` to an int are both "Did not consume whole
+/// string.", `""` is "No digits", a `0x` prefix has its own message, and
 /// `"+42"` is fine.
 fn convert_parse_int(ec: EvalCtx, str: []const u8, to: ConvertTo) EvalError!i64 {
-    // The empty string has its own tail -- "No digits" rather than "Did not
-    // consume whole string." -- so it cannot go through the parser below.
+    // The empty string has its own tail ("No digits", not "Did not consume
+    // whole string."), so it cannot go through the parser below.
     if (str.len == 0) return convert_failed(ec, "Failed to parse number ''", "No digits");
     if (std.mem.startsWith(u8, str, "0x") or std.mem.startsWith(u8, str, "0X") or
         std.mem.startsWith(u8, str, "-0x") or std.mem.startsWith(u8, str, "+0x"))
@@ -15036,14 +14885,14 @@ fn convert_parse_int(ec: EvalCtx, str: []const u8, to: ConvertTo) EvalError!i64 
     return parsed;
 }
 
-/// The overflow refusal names the offending value **as a double**, whichever
-/// type it arrived as: `$toInt` of the long 99999999999 says "1e+11".
+/// The overflow refusal names the offending value as a double, whichever type
+/// it arrived as: `$toInt` of the long 99999999999 says "1e+11".
 fn overflow_refusal(ec: EvalCtx, x: f64) EvalError {
     return convert_failed(ec, "Conversion would overflow target type", format_g6(ec.arena, x) catch "");
 }
 
-/// An integral target reached from a double: NaN, infinity and out-of-range each
-/// have their own sentence, and only the double one renders the value.
+/// An integral target reached from a double: NaN, infinity and out-of-range
+/// each have their own message, and only the double one renders the value.
 fn convert_double_to_int(ec: EvalCtx, x: f64, to: ConvertTo) EvalError!i64 {
     if (std.math.isNan(x)) return convert_failed(ec, "Attempt to convert NaN value to integer type", null);
     if (std.math.isInf(x)) return convert_failed(ec, "Attempt to convert infinity value to integer type", null);
@@ -15057,9 +14906,9 @@ fn convert_double_to_int(ec: EvalCtx, x: f64, to: ConvertTo) EvalError!i64 {
 /// target.
 fn convert_value(ec: EvalCtx, v: bson.Value, to: ConvertTo) EvalError!bson.Value {
     switch (to) {
-        // The four this server does not produce. Refused with a sentence that
-        // says so rather than with mongod's, because mongod *can* do these and
-        // answering in its words would claim we had.
+        // The four this server does not produce. Refused with a message that
+        // says so instead of mongod's, because mongod can do these and using
+        // its words would claim this server could.
         .decimal, .array, .object, .bin_data => return expr_refuse(
             ec,
             241,
@@ -15068,8 +14917,8 @@ fn convert_value(ec: EvalCtx, v: bson.Value, to: ConvertTo) EvalError!bson.Value
         ),
         .regex, .null, .min_key, .max_key, .timestamp => return unsupported_conversion(ec, v, to),
         .bool => {
-            // Every value except a numeric zero is true -- including the empty
-            // string, which is the one most likely to be assumed otherwise.
+            // Every value except a numeric zero is true, including the empty
+            // string, which is the one most often assumed otherwise.
             return bson.Value{ .bool = switch (v) {
                 .double => |x| x != 0,
                 .int32 => |x| x != 0,
@@ -15088,8 +14937,8 @@ fn convert_value(ec: EvalCtx, v: bson.Value, to: ConvertTo) EvalError!bson.Value
                 .bool => |x| if (x) "true" else "false",
                 .datetime => |ms| try ec.arena.dupe(u8, format_iso8601(ms, &buf)),
                 .object_id => |oid| try std.fmt.allocPrint(ec.arena, "{x}", .{oid}),
-                // Two more that reach a string, and each writes itself the way
-                // the shell does rather than the way BSON stores it.
+                // Two more that reach a string, each written the way the shell
+                // writes it, not the way BSON stores it.
                 .regex => |re| try std.fmt.allocPrint(ec.arena, "/{s}/{s}", .{ re.pattern, re.options }),
                 .timestamp => |ts| try std.fmt.allocPrint(ec.arena, "Timestamp({d}, {d})", .{ ts >> 32, @as(u32, @truncate(ts)) }),
                 else => return unsupported_conversion(ec, v, to),
@@ -15103,8 +14952,8 @@ fn convert_value(ec: EvalCtx, v: bson.Value, to: ConvertTo) EvalError!bson.Value
                 .double => |x| try convert_double_to_int(ec, x, to),
                 .bool => |x| @intFromBool(x),
                 .string => |str| try convert_parse_int(ec, str, to),
-                // A date reaches a long and a double but *not* an int --
-                // measured, and the asymmetry is mongod's, not an oversight.
+                // A date reaches a long and a double but not an int. Measured;
+                // the asymmetry is mongod's.
                 .datetime => |ms| if (to == .long) ms else return unsupported_conversion(ec, v, to),
                 else => return unsupported_conversion(ec, v, to),
             };
@@ -15141,8 +14990,8 @@ fn convert_value(ec: EvalCtx, v: bson.Value, to: ConvertTo) EvalError!bson.Value
                 .timestamp => |ts| return bson.Value{ .datetime = @as(i64, @intCast(ts >> 32)) * 1000 },
                 .string => |str| return bson.Value{ .datetime = parse_iso8601(str) orelse
                     return expr_refuse(ec, 241, "an incomplete date/time string has been found, with elements missing: \"{s}\"", .{str}) },
-                // An int32 is *not* accepted where an int64 is, which is the
-                // second place this matrix is asymmetric on width.
+                // An int32 is not accepted where an int64 is: the second place
+                // this matrix is asymmetric on width.
                 else => return unsupported_conversion(ec, v, to),
             }
         },
@@ -15188,7 +15037,7 @@ fn hex_nibble(c: u8) ?u8 {
 }
 
 /// A double as `$toString` writes it: the shortest text that reads back to the
-/// same value, and an integral double without a `.0` -- measured, `2.5` is
+/// same value, and an integral double without a `.0`. Measured: `2.5` is
 /// "2.5" and a whole `7` is "7".
 fn format_double(gpa: std.mem.Allocator, x: f64) ![]const u8 {
     if (x == @trunc(x) and @abs(x) < 1e15) {
@@ -15199,21 +15048,21 @@ fn format_double(gpa: std.mem.Allocator, x: f64) ![]const u8 {
 
 /// A number as the arithmetic operators carry it.
 ///
-/// The three BSON numeric types are a *tower*: int32 widens to int64 widens to
-/// double, and mongod returns the narrowest type that held every operand --
-/// except where the result does not fit, which **widens one more step rather
-/// than failing**. Measured: `int32max + 1` is a *long*, `int64max + 1` is a
-/// *double*, and neither is an error.
+/// The three BSON numeric types form a tower: int32 widens to int64 widens to
+/// double, and mongod returns the narrowest type that held every operand,
+/// except that a result which does not fit widens one more step instead of
+/// failing. Measured: `int32max + 1` is a long, `int64max + 1` is a double,
+/// and neither is an error.
 ///
-/// This replaced an accumulator that was an `f64` throughout. That was wrong in
-/// two directions at once: `{$divide: [6, 3]}` came back int32 where mongod
-/// answers double, and `{$add: [<two large longs>]}` lost the low bits of a
-/// value both servers can represent exactly.
+/// This replaced an accumulator that was an `f64` throughout, which was wrong
+/// in two ways: `{$divide: [6, 3]}` came back int32 where mongod answers
+/// double, and `{$add: [<two large longs>]}` lost the low bits of a value both
+/// servers can represent exactly.
 ///
 /// `decimal128` is deliberately absent. mongod computes with it and lets it
-/// infect the result type; this server stores it as sixteen opaque bytes and has
-/// no arithmetic for it, so a decimal operand is **refused** rather than
-/// silently read as something else. PLAN §6 records the divergence.
+/// determine the result type; this server stores it as sixteen opaque bytes
+/// with no arithmetic, so a decimal operand is refused instead of silently
+/// read as something else. PLAN §6 records the divergence.
 const Num = union(enum) {
     int32: i32,
     int64: i64,
@@ -15257,7 +15106,7 @@ const Num = union(enum) {
     }
 
     /// An integral result, narrowed to the type the operands justify: int32
-    /// only when both were int32 *and* it still fits, int64 otherwise.
+    /// only when both were int32 and it still fits, int64 otherwise.
     fn integral(x: i64, both_narrow: bool) Num {
         if (both_narrow and x >= std.math.minInt(i32) and x <= std.math.maxInt(i32)) {
             return .{ .int32 = @intCast(x) };
@@ -15284,8 +15133,8 @@ fn num_binop(a: Num, b: Num, op: NumOp) Num {
         .sub => @subWithOverflow(a.i(), b.i()),
         .mul => @mulWithOverflow(a.i(), b.i()),
     };
-    // Past int64 the answer becomes a double rather than an error -- measured,
-    // and the reason this is not a checked arithmetic error.
+    // Past int64 the answer becomes a double, not an error (measured), which
+    // is why this is not checked arithmetic.
     if (r[1] != 0) return .{ .double = switch (op) {
         .add => a.f() + b.f(),
         .sub => a.f() - b.f(),
@@ -15294,8 +15143,8 @@ fn num_binop(a: Num, b: Num, op: NumOp) Num {
     return Num.integral(r[0], narrow);
 }
 
-/// Half-to-even, which is what `$round` does and what neither `@round` nor a
-/// `+0.5` truncation gives: measured, 3.5 rounds to 4 and **2.5 rounds to 2**.
+/// Half-to-even, which is what `$round` does and neither `@round` nor a
+/// `+0.5` truncation gives. Measured: 3.5 rounds to 4 and 2.5 rounds to 2.
 fn round_half_even(x: f64) f64 {
     const down = @floor(x);
     const frac = x - down;
@@ -15306,7 +15155,7 @@ fn round_half_even(x: f64) f64 {
 
 fn eval_arithmetic(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     // `$add` and `$multiply` are variadic and check each operand as they go;
-    // `$subtract`, `$divide` and `$mod` are binary and name *both* types in
+    // `$subtract`, `$divide` and `$mod` are binary and name both types in
     // their refusals, so they must read both before judging either.
     if (o.kind == .add or o.kind == .multiply) {
         // No operands at all is the identity, not an error: measured, `{$add:
@@ -15320,7 +15169,7 @@ fn eval_arithmetic(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
             if (present == .datetime) {
                 if (o.kind == .multiply) return type_refuse(ec, o.kind, 14, "$multiply only supports numeric types, not date", .{});
                 // One date and any number of numbers is a date shifted by their
-                // sum; two dates is 16612 rather than a number twice as large.
+                // sum; two dates is 16612, not a number twice as large.
                 if (date != null) return expr_refuse(ec, 16612, "only one date allowed in an $add expression", .{});
                 date = present.datetime;
                 continue;
@@ -15346,9 +15195,9 @@ fn eval_arithmetic(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     if (a == .null or b == .null) return bson.Value.null;
 
     if (o.kind == .subtract) {
-        // Three legal shapes, and the fourth -- a number minus a date -- is the
-        // one that reads as a mistake. `date - date` is the elapsed
-        // milliseconds as a *long*, which is why it is not run through `Num`.
+        // Three legal shapes; the fourth, a number minus a date, is the
+        // mistake. `date - date` is the elapsed milliseconds as a long, which
+        // is why it is not run through `Num`.
         if (a == .datetime and b == .datetime) return bson.Value{ .int64 = a.datetime - b.datetime };
         if (a == .datetime) {
             const n = Num.from(b) orelse return subtract_refusal(ec, a, b);
@@ -15363,28 +15212,28 @@ fn eval_arithmetic(ec: EvalCtx, o: Operator) EvalError!?bson.Value {
     const x = Num.from(a) orelse return pair_refusal(ec, o.kind, code, a, b);
     const y = Num.from(b) orelse return pair_refusal(ec, o.kind, code, a, b);
     if (o.kind == .divide) {
-        // `$divide` is the one arithmetic operator whose answer is **always a
-        // double**, even where the division is exact: measured, `{$divide: [6,
-        // 3]}` is `2.0` and not `2`. The old implementation ran every result
+        // `$divide` is the one arithmetic operator whose answer is always a
+        // double, even when the division is exact. Measured: `{$divide: [6,
+        // 3]}` is `2.0`, not `2`. The old implementation ran every result
         // through the accumulator's int-if-integral rule and got this wrong.
         if (y.f() == 0) return expr_refuse(ec, if (ec.grouped) 4848401 else 2, "can't $divide by zero", .{});
         return bson.Value{ .double = x.f() / y.f() };
     }
     if (y.f() == 0) return expr_refuse(ec, if (ec.grouped) 4848403 else 16610, "can't $mod by zero", .{});
     if (x.is_double() or y.is_double()) return bson.Value{ .double = @rem(x.f(), y.f()) };
-    // Truncated toward zero, so `-7 % 3` is -1 -- which is what `@rem` gives
+    // Truncated toward zero, so `-7 % 3` is -1, which is what `@rem` gives
     // and what mongod answers; `@mod` would give 2.
     return Num.integral(@rem(x.i(), y.i()), x == .int32 and y == .int32).value();
 }
 
-/// `$subtract`'s refusal names both types and reads as a sentence: "can't
-/// $subtract string from int". The order is *operand two from operand one*.
+/// `$subtract`'s refusal names both types in a sentence: "can't $subtract
+/// string from int". The order is operand two from operand one.
 fn subtract_refusal(ec: EvalCtx, a: bson.Value, b: bson.Value) EvalError {
     return type_refuse(ec, .subtract, 14, "can't $subtract {s} from {s}", .{ b.type_name(), a.type_name() });
 }
 
-/// `$divide` and `$mod` name both types in a list rather than a sentence, and
-/// they name them even when only one is at fault.
+/// `$divide` and `$mod` name both types in a list instead of a sentence, and
+/// name both even when only one is at fault.
 fn pair_refusal(ec: EvalCtx, kind: OpKind, code: i32, a: bson.Value, b: bson.Value) EvalError {
     return type_refuse(ec, kind, code, "{s} only supports numeric types, not {s} and {s}", .{
         if (kind == .divide) "$divide" else "$mod",
@@ -15395,8 +15244,8 @@ fn pair_refusal(ec: EvalCtx, kind: OpKind, code: i32, a: bson.Value, b: bson.Val
 
 /// A running total as MongoDB reports it: an integral value inside int32 range
 /// comes back an int32, anything else a double. The count fast path in
-/// `cmd_aggregate` mirrors this exactly, and a divergence between them would
-/// make `countDocuments` disagree with the pipeline it is a shortcut for.
+/// `cmd_aggregate` mirrors this exactly; a difference would make
+/// `countDocuments` disagree with the pipeline it is a shortcut for.
 fn numeric_value(x: f64) bson.Value {
     if (x == @floor(x) and x <= 2_147_483_647 and x >= -2_147_483_648) {
         return .{ .int32 = @intFromFloat(x) };
@@ -15404,10 +15253,10 @@ fn numeric_value(x: f64) bson.Value {
     return .{ .double = x };
 }
 
-/// The accumulators this server implements. Every one of them takes a single
-/// value per document -- a path or a constant -- so none of them needs the
-/// expression evaluator, which is why they land before it rather than after:
-/// the corpus said nine of its ten failures were reachable without one.
+/// The accumulators this server implements. Each takes a single value per
+/// document (a path or a constant), so none needs the expression evaluator.
+/// That is why they were implemented before it: the corpus showed nine of its
+/// ten failures were reachable without one.
 const AccKind = enum { sum, avg, min, max, first, last, push, add_to_set, count };
 
 fn acc_kind(name: []const u8) ?AccKind {
@@ -15433,15 +15282,14 @@ const Accumulator = struct {
 
 /// What one accumulator has seen of one group so far.
 ///
-/// One struct rather than a union: the fields are small, the branches are
-/// per-kind anyway, and a union would need a tag test at every site that a
-/// switch on `kind` already makes.
+/// One struct instead of a union: the fields are small, the branches are per
+/// kind anyway, and a union would need a tag test at every site where a
+/// switch on `kind` already happens.
 const AccState = struct {
     /// `$sum`'s running total, and `$avg`'s numerator.
     total: f64 = 0,
-    /// Documents seen for `$count`; *numeric values* seen for `$avg`, which is
-    /// what makes `$avg` ignore the non-numbers rather than average them in as
-    /// zeroes.
+    /// Documents seen for `$count`; numeric values seen for `$avg`, which makes
+    /// `$avg` ignore non-numbers instead of averaging them in as zeroes.
     n: u64 = 0,
     /// `$min`/`$max`/`$first`/`$last`. Null means nothing qualified, which is
     /// the answer mongod gives for all four.
@@ -15450,17 +15298,14 @@ const AccState = struct {
     items: std.ArrayListUnmanaged(bson.Value) = .empty,
 };
 
-/// Minimal $group: `_id` of a constant or "$field", and `$sum` accumulators
-/// over the same. Everything else is refused rather than answered.
-/// A terminal array contributes its elements *as well as* itself, which is the
-/// multikey equality this engine already applies to filters -- and measured for
-/// `$lookup`: a document whose `localField` is `["a", "b"]` joins to the foreign
-/// documents for `a` and for `b`, and one whose field is the array itself would
-/// still join to a foreign array equal to it.
+/// A terminal array contributes its elements as well as itself, the multikey
+/// equality this engine already applies to filters. Measured for `$lookup`: a
+/// document whose `localField` is `["a", "b"]` joins to the foreign documents
+/// for `a` and for `b`, and one whose field is the array itself would still
+/// join to a foreign array equal to it.
 ///
-/// Without it the array is compared whole and matches nothing, which is a join
-/// that silently returns fewer documents than it should -- the shape of wrongness
-/// this repository refuses.
+/// Without it the array is compared whole and matches nothing: a join that
+/// silently returns fewer documents than it should.
 fn expand_arrays(arena: std.mem.Allocator, values: *std.ArrayListUnmanaged(bson.Value)) !void {
     const original = values.items.len;
     var i: usize = 0;
@@ -15476,7 +15321,7 @@ fn expand_arrays(arena: std.mem.Allocator, values: *std.ArrayListUnmanaged(bson.
 ///
 /// The foreign collection is already locked: `cmd_aggregate` took every
 /// collection the pipeline names as one ordered set before any document was
-/// read, which is the whole reason this stage waited for that machinery.
+/// read, which is why this stage waited for that machinery.
 fn run_lookup(
     ctx: *Context,
     reply: *wire.Reply,
@@ -15492,9 +15337,9 @@ fn run_lookup(
     for (spec) |pair| {
         const which = pair.key;
         if (std.mem.eql(u8, which, "from")) {
-            // Authorization and the lock set read the first `from` and this loop
-            // the last, so a second one named a collection nobody had checked --
-            // `system.users` behind a `read` grant.
+            // Authorization and the lock set read the first `from`, and this
+            // loop the last, so a second one named a collection nobody had
+            // checked: `system.users` behind a `read` grant.
             if (from != null) {
                 try reply.put_error(
                     40413,
@@ -15519,9 +15364,9 @@ fn run_lookup(
         } else if (std.mem.eql(u8, which, "as")) {
             as_path = str_arg(pair.value);
         } else if (std.mem.eql(u8, which, "pipeline") or std.mem.eql(u8, which, "let")) {
-            // A sub-pipeline per input document, which this does not do. Refused
-            // rather than ignored: a lookup whose `pipeline` was dropped joins on
-            // everything and answers a longer array than was asked for.
+            // A sub-pipeline per input document, which this does not support.
+            // Refused, not ignored: a lookup whose `pipeline` was dropped joins
+            // on everything and returns a longer array than was asked for.
             try bad_value(
                 reply,
                 "$lookup with a 'pipeline' is not implemented by this server; the equality form " ++
@@ -15539,9 +15384,9 @@ fn run_lookup(
             return null;
         }
     }
-    // Measured: a missing `from` complains about `pipeline`, a missing `as` is the
-    // IDL's, and one of localField/foreignField without the other is its own
-    // sentence.
+    // Measured: a missing `from` complains about `pipeline`, a missing `as` is
+    // the IDL's, and one of localField/foreignField without the other has its
+    // own message.
     const from_name = from orelse {
         try reply.put_error(
             @backingInt(ErrorCode.failed_to_parse),
@@ -15565,23 +15410,23 @@ fn run_lookup(
     const local_path = local orelse "_id";
     const foreign_path = foreign orelse "_id";
 
-    // A collection that does not exist joins to nothing, which is mongod's
-    // answer -- an empty array rather than an error.
+    // A collection that does not exist joins to nothing, as in mongod: an
+    // empty array, not an error.
     const foreign_coll = ctx.engine.get_collection(db_name, from_name);
     var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     for (input) |doc| {
-        // **The worst case in the whole pipeline.** No index is used on the
-        // foreign side, so this is every input document against every foreign
+        // The worst case in the pipeline. No index is used on the foreign
+        // side, so this is every input document against every foreign
         // document: 100k x 100k is 10^10 comparisons in one command. Checked on
-        // both loops -- the outer one without the stride, because one iteration
+        // both loops, the outer one without the stride, because one iteration
         // of it is already a full foreign scan.
         try ctx.check_deadline_now();
         var matched: std.ArrayListUnmanaged(bson.Value) = .empty;
         if (foreign_coll) |fc| {
-            // The values on the left, which is where the array semantics live: an
-            // array `localField` matches on *any* element, and a path that is not
-            // there at all contributes `null` -- so a missing local field joins to
-            // foreign nulls, measured.
+            // The values on the left, where the array semantics live: an array
+            // `localField` matches on any element, and a path that is missing
+            // contributes `null`, so a missing local field joins to foreign
+            // nulls (measured).
             var locals: std.ArrayListUnmanaged(bson.Value) = .empty;
             try query.collect_values(arena, doc.pairs, local_path, &locals, 0);
             try expand_arrays(arena, &locals);
@@ -15607,10 +15452,9 @@ fn run_lookup(
                 try matched.append(arena, .{ .doc = (try bson.Document.parse(arena, bytes)).pairs });
             }
         }
-        // `as` overwrites, and may be dotted -- both measured. Applied as a
-        // `$set` rather than by hand, so a dotted `as` builds exactly the shape
-        // `$set` builds and there is one implementation of that walk rather than
-        // two that drift.
+        // `as` overwrites and may be dotted (both measured). Applied as a
+        // `$set` instead of by hand, so a dotted `as` builds exactly the shape
+        // `$set` builds, with one implementation of that walk.
         const joined = try clone_doc(reply, doc);
         const set_pairs = try arena.alloc(bson.Pair, 1);
         set_pairs[0] = .{ .key = as_name, .value = .{ .array = matched.items } };
@@ -15625,19 +15469,19 @@ fn run_lookup(
     return out.items;
 }
 
-/// One `$facet` sub-pipeline, run over documents the outer pipeline has already
+/// One `$facet` sub-pipeline, run over documents the outer pipeline already
 /// materialized. Null on a refusal already written.
 ///
-/// **A small runner rather than a recursive call into the walk**, and the reason
-/// is worth stating: the outer walk owns a stream that may be slab offsets, a
-/// `$match` push-down, a transaction's merged view and a cursor's resume point,
-/// none of which a sub-pipeline has or needs. What a facet needs is a list of
-/// documents and the stages that reshape one -- which are exactly the pieces the
-/// walk already factors out (`compile_rewrite`, `run_group`, `sort_docs`), so
-/// this shares those and not the bookkeeping around them.
+/// A small runner instead of a recursive call into the walk. The outer walk
+/// owns a stream that may be slab offsets, a `$match` push-down, a
+/// transaction's merged view and a cursor's resume point; a sub-pipeline needs
+/// none of these. A facet needs a list of documents and the stages that
+/// reshape one, which the walk already factors out (`compile_rewrite`,
+/// `run_group`, `sort_docs`), so this shares those and not the bookkeeping
+/// around them.
 ///
-/// Everything it does not implement is refused, never ignored: a facet whose
-/// stage was dropped answers a plausible list that is not the one asked for.
+/// Anything it does not implement is refused, never ignored: a facet with a
+/// dropped stage returns a plausible list that is not the one asked for.
 fn run_facet_pipeline(
     ctx: *Context,
     reply: *wire.Reply,
@@ -15651,8 +15495,8 @@ fn run_facet_pipeline(
 
     for (stages) |stage_v| {
         // `run_facet_pipeline` is a second, independent copy of the stage
-        // switch above, so every guard the main loop grows has to be added here
-        // too or `$facet` is a hole in it.
+        // switch above, so every guard added to the main loop must be added
+        // here too, or `$facet` bypasses it.
         try ctx.check_deadline_now();
         const stage = switch (stage_v) {
             .doc => |d| d,
@@ -15693,9 +15537,8 @@ fn run_facet_pipeline(
                     return null;
                 },
             };
-            // `$count` of nothing is *nothing*, not zero -- the same rule the
-            // outer walk follows, because a count is a group and no documents
-            // make no groups.
+            // `$count` of nothing is nothing, not zero, as in the outer walk:
+            // a count is a group, and no documents make no groups.
             var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
             if (docs.items.len > 0) {
                 const pairs = try arena.alloc(bson.Pair, 1);
@@ -15729,8 +15572,8 @@ fn run_facet_pipeline(
         } else if (std.mem.eql(u8, name, "$facet") or std.mem.eql(u8, name, "$out") or
             std.mem.eql(u8, name, "$merge"))
         {
-            // mongod's sentence, measured: these three are refused *for being
-            // inside a facet* rather than for being unknown.
+            // mongod's message, measured: these three are refused for being
+            // inside a facet, not for being unknown.
             const text = try std.fmt.allocPrint(
                 arena,
                 "{s} is not allowed to be used within a $facet stage",
@@ -15759,6 +15602,9 @@ fn run_facet_pipeline(
     return docs.items;
 }
 
+/// `$group`: an `_id` expression and the accumulators `acc_kind` knows, each
+/// over an expression. An unknown accumulator is refused (15952). Null on a
+/// refusal already written.
 fn run_group(
     ctx: *Context,
     reply: *wire.Reply,
@@ -15777,8 +15623,8 @@ fn run_group(
     };
     const id_class = (try compile_expr(reply, arena, id_expr, "the _id of a $group", &.{})) orelse return null;
 
-    // Every accumulator is validated before a single document is read, so a
-    // pipeline that cannot be answered is refused rather than half-answered.
+    // Every accumulator is validated before any document is read, so a
+    // pipeline that cannot be answered is refused, not half-answered.
     var accs: std.ArrayListUnmanaged(Accumulator) = .empty;
     defer accs.deinit(arena);
     for (group_pairs) |p| {
@@ -15805,8 +15651,8 @@ fn run_group(
             return null;
         }
         const kind = acc_kind(spec[0].key) orelse {
-            // Still the honest answer for the ones that remain unimplemented --
-            // `$stdDevPop`, `$mergeObjects`, `$top` -- reported with MongoDB's
+            // Still the answer for the ones that remain unimplemented
+            // (`$stdDevPop`, `$mergeObjects`, `$top`), reported with MongoDB's
             // own code for "no such operator". See the note on the codes.
             const detail = try std.fmt.allocPrint(
                 arena,
@@ -15817,8 +15663,7 @@ fn run_group(
             return null;
         };
         // `$count` takes `{}` and nothing else, so it never reaches the
-        // expression classifier -- an empty document is exactly what that
-        // refuses.
+        // expression classifier, which refuses an empty document.
         const arg: Expr = if (kind == .count)
             .{ .constant = .null }
         else blk: {
@@ -15849,9 +15694,9 @@ fn run_group(
     var i: usize = 0;
     while (i < src.len()) : (i += 1) {
         try ctx.check_deadline();
-        // `grouped`: this is the one evaluator call inside a `$group`, so it is
-        // the one that answers in the slot-based engine's terms. See
-        // `sbe_type_error` for what that changes and what it does not.
+        // `grouped`: this is the one evaluator call inside a `$group`, so it
+        // answers in the slot-based engine's terms. See `sbe_type_error` for
+        // what that changes.
         const ec: EvalCtx = .{ .arena = walk_arena.allocator(), .coll = coll, .src = src, .i = i, .diag = &ctx.expr_diag, .grouped = true };
         const id_value: bson.Value = (eval_expr(ec, id_class) catch |err| {
             try report_eval(ctx, reply, err);
@@ -15877,9 +15722,9 @@ fn run_group(
                 st.n += 1;
                 continue;
             }
-            // A path that resolves to nothing is *absent*, which several of
-            // these treat differently from a present null: `$push` skips it
-            // where it would push an explicit null, and `$min` ignores it.
+            // A path that resolves to nothing is absent, which several of these
+            // treat differently from a present null: `$push` skips it where it
+            // would push an explicit null, and `$min` ignores it.
             const found: ?bson.Value = eval_expr(ec, acc.arg) catch |err| {
                 try report_eval(ctx, reply, err);
                 return null;
@@ -15887,11 +15732,10 @@ fn run_group(
             switch (acc.kind) {
                 .count => unreachable,
                 .sum, .avg => {
-                    // A number or nothing. `{$sum: "$name"}` over strings really
-                    // is zero -- MongoDB's rule, not a stand-in for something
-                    // unimplemented -- and `$avg`'s divisor counts only what it
-                    // added, which is what makes it ignore the rest rather than
-                    // average them in as zeroes.
+                    // A number or nothing. `{$sum: "$name"}` over strings is
+                    // zero: MongoDB's rule, not a placeholder. `$avg`'s divisor
+                    // counts only what it added, so it ignores the rest instead
+                    // of averaging them in as zeroes.
                     const num: ?f64 = switch (found orelse bson.Value.null) {
                         .int32 => |n| @as(f64, @floatFromInt(n)),
                         .int64 => |n| @as(f64, @floatFromInt(n)),
@@ -15906,8 +15750,8 @@ fn run_group(
                 .min, .max => {
                     const v = found orelse continue;
                     // Canonical BSON order, across types: the smaller of a
-                    // number and a string is the number, which is a type rule
-                    // rather than a value one.
+                    // number and a string is the number, a type rule, not a
+                    // value rule.
                     if (st.value) |cur| {
                         const ord = bson.compare(v, cur);
                         const take = if (acc.kind == .min) ord == .lt else ord == .gt;
@@ -15931,9 +15775,9 @@ fn run_group(
                 .add_to_set => {
                     const v = found orelse continue;
                     // Linear, because a set of BSON values has no cheap hash
-                    // that respects canonical equality, and because a group key
-                    // with thousands of distinct values in one set is not the
-                    // shape this is for.
+                    // that respects canonical equality, and a group key with
+                    // thousands of distinct values in one set is not the
+                    // intended use.
                     for (st.items.items) |seen| {
                         if (bson.compare(seen, v) == .eq) break;
                     } else try st.items.append(arena, try bson.copy_value(arena, v));
@@ -15997,7 +15841,7 @@ fn query_path_value_bytes(
 }
 
 /// A cursor id from the wire. Accepts int32 as well as int64, so a hand-written
-/// `runCommand` is not rejected on a technicality; the driver always sends a
+/// `runCommand` is not rejected over the type; the driver always sends a
 /// long.
 fn cursor_id_arg(v: ?bson.Value) ?i64 {
     return switch (v orelse return null) {
@@ -16024,14 +15868,14 @@ fn query_plan_killed(reply: *wire.Reply, why: []const u8) !void {
 
 /// Whether this cursor can still be answered from `coll`, or why not.
 ///
-/// What a rebuild since the cursor was created costs depends entirely on what the
-/// cursor remembers. `.offsets` holds slab offsets and a rebuild moved every
+/// What a rebuild since the cursor was created costs depends on what the
+/// cursor remembers. `.offsets` holds slab offsets, and a rebuild moved every
 /// document, so those offsets now name unrelated bytes. `.stream` holds key
-/// bytes, and a repack changes no key -- only the anchor's offset and position
-/// hint go stale, and both are checked before they are believed, so the walk
-/// resumes at the right key and the offsets it yields come fresh out of the tree.
-/// `.buffered` holds copies of the documents and needs no collection at all,
-/// which is what lets a listing hold a cursor over a `$cmd.*` namespace.
+/// bytes, and a repack changes no key: only the anchor's offset and position
+/// hint go stale, and both are checked before use, so the walk resumes at the
+/// right key and the offsets it yields come fresh from the tree. `.buffered`
+/// holds copies of the documents and needs no collection, which lets a
+/// listing hold a cursor over a `$cmd.*` namespace.
 fn cursor_still_valid(c: *cursor.Cursor, coll: ?*Collection) ?[]const u8 {
     const live = coll orelse {
         // A snapshot needs no collection at all, which is what lets a listing
@@ -16047,9 +15891,9 @@ fn cursor_still_valid(c: *cursor.Cursor, coll: ?*Collection) ?[]const u8 {
 }
 
 /// The stored filter and projection, reparsed for this request. They were
-/// serialized into the cursor's own arena because the parsed forms pointed into
-/// the request that created them; `spine` parses the structure and borrows the
-/// leaf bytes, so this costs no copy of the filter's strings.
+/// serialized into the cursor's own arena because the parsed forms pointed
+/// into the request that created them. `spine` parses the structure and
+/// borrows the leaf bytes, so this does not copy the filter's strings.
 fn cursor_query(reply: *wire.Reply, c: *const cursor.Cursor) !struct {
     filter: []const bson.Pair,
     proj: ?[]const bson.Pair,
@@ -16077,10 +15921,10 @@ fn parse_get_more(reply: *wire.Reply, msg: *wire.Message) !?struct { id: i64, ba
 
 /// Claim the cursor for this request, or write the error reply and return null.
 ///
-/// The namespace check inside `pin` is load-bearing rather than cosmetic:
-/// dispatch locks the collection the *message* names, so a getMore quoting one
-/// cursor's id and another collection's name would otherwise iterate the first
-/// collection's index while holding the second collection's lock.
+/// The namespace check inside `pin` is required: dispatch locks the collection
+/// the message names, so a getMore quoting one cursor's id and another
+/// collection's name would otherwise iterate the first collection's index
+/// while holding the second collection's lock.
 fn pin_cursor(ctx: *Context, reply: *wire.Reply, id: i64, ns: cursor.Ns) !?*cursor.Cursor {
     const owner = if (ctx.auth_required) ctx.principal.?.uid() else null;
     const result = ctx.engine.cursors.pin_owned(ctx.io, id, ns, now_ms(ctx), owner);
@@ -16138,8 +15982,8 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "getMore requires $db");
     // Dispatch checks both of these first, with the codes mongod sends
     // (IDLFailedToParse, TypeMismatch, InvalidNamespace). They stay because this
-    // handler must not depend on that having happened -- and the code here was
-    // BadValue, which is not what an empty namespace answers.
+    // handler must not depend on that, and the code here was BadValue, which
+    // is not what an empty namespace answers.
     const coll_name = str_arg(msg.body.get("collection")) orelse
         return wrong_type(reply, "getMore.collection", msg.body.get("collection") orelse .null, "string");
     if (coll_name.len == 0) return empty_collection_name(reply);
@@ -16148,17 +15992,17 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     const ns = cursor.Ns{ .db = db_name, .coll = coll_name };
     const c = try pin_cursor(ctx, reply, id, ns) orelse return;
-    // Set to true by every path that must not leave the cursor behind, including
-    // the error paths below: a cursor whose collection is gone can never answer
-    // again, so keeping it would only occupy a slot until the idle sweep.
+    // Set to true by every path that must not leave the cursor behind,
+    // including the error paths below: a cursor whose collection is gone can
+    // never answer again, so keeping it would only hold a slot until the sweep.
     var done = false;
     defer ctx.engine.cursors.release(ctx.io, c, now_ms(ctx), done);
 
-    // A change stream reads the feed, not the collection: its namespace may not
-    // even exist, and the layout-epoch check below is about documents moving,
+    // A change stream reads the feed, not the collection: its namespace may
+    // not exist, and the layout-epoch check below is about documents moving,
     // which cannot invalidate a position in a feed.
     if (c.source == .change) {
-        // The stages this stream carries, read here rather than below: the
+        // The stages this stream carries, read here instead of below: the
         // ordinary path's `cursor_query` runs after a collection check that a
         // change stream must not make.
         const q = try cursor_query(reply, c);
@@ -16172,11 +16016,11 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
-        // **Parked holding nothing.** The catalog and collection locks were
+        // Parked holding nothing. The catalog and collection locks were
         // released before the handler ran for a read of this shape, and the
-        // feed's own mutex is taken and dropped inside `wait` -- a reader
-        // parked while holding the catalog lock stops every writer, which is
-        // the deadlock the M4 lock work exists to prevent.
+        // feed's own mutex is taken and dropped inside `wait`. A reader parked
+        // while holding the catalog lock would stop every writer: the deadlock
+        // the M4 lock work prevents.
         if (batch.docs.len == 0) {
             ctx.engine.feed.wait(ctx.io, cs.at, change_stream_await_ns);
             batch = ctx.engine.feed.read(ctx.io, reply.arena_alloc(), cs.at, scope, want) catch |err| switch (err) {
@@ -16188,8 +16032,8 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             };
         }
         cs.at = batch.next;
-        // The one moment a change-stream cursor closes. Everything else --
-        // including an empty batch -- keeps the id, which is what "tailable"
+        // The one moment a change-stream cursor closes. Everything else,
+        // including an empty batch, keeps the id; that is what "tailable"
         // means on this wire.
         if (batch.invalidated) done = true;
         const ns_str = try format_namespace(reply, c.ns().db, c.ns().coll);
@@ -16200,9 +16044,9 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 if (batch.invalidated) 0 else id,
                 ns_str,
                 "nextBatch",
-                // The cursor remembers the stream's `fullDocument` mode the same way
-                // it remembers its filter: a change stream's later batches must be
-                // shaped like its first.
+                // The cursor remembers the stream's `fullDocument` mode the
+                // same way it remembers its filter: a change stream's later
+                // batches must be shaped like its first.
                 try shape_events(ctx, reply, batch.docs, q.filter, q.proj, c.source.change.lookup) orelse return,
                 batch.next,
             ),
@@ -16230,9 +16074,9 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const q = try cursor_query(reply, c);
 
     var feed = Feed{ .source = c.source, .remaining_limit = c.remaining_limit };
-    // Persist on every exit, not just the success path. For a stream the advance
-    // *is* the resume anchor, so an early return that skipped this would report a
-    // batch and then hand the same documents out again on the next getMore.
+    // Persist on every exit, not only the success path. For a stream the
+    // advance is the resume anchor, so an early return that skipped this would
+    // report a batch and then return the same documents on the next getMore.
     // Registered after `release`'s defer, so it runs before it.
     defer {
         ctx.engine.cursors.keep_source(c, feed.source);
@@ -16241,9 +16085,9 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     if (feed.source == .stream) {
         // Only a stream needs the collection here; `open_scan` walks its index.
         assert_msg(coll != null, "a streaming cursor reached getMore with no collection");
-        // Reopening the walk is where a resume actually happens. Null means the
-        // index the cursor was following is gone, or its anchor could not be
-        // located within the walk bound -- either way there is no honest way to
+        // Reopening the walk is where a resume happens. Null means the index
+        // the cursor was following is gone, or its anchor could not be found
+        // within the walk bound. Either way there is no correct way to
         // continue, and an empty batch would falsely claim the result ended.
         feed.scan = open_scan(coll.?, &feed.source.stream);
         if (feed.scan == null) {
@@ -16256,8 +16100,8 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     }
     var values: std.ArrayListUnmanaged(bson.Value) = .empty;
     // Deliberately not `batch_size orelse c.batch_size`: mongod does not carry
-    // the find's batchSize into a bare getMore. Measured -- find with
-    // batchSize 2 then a bare getMore returns 4998 of 5000 documents.
+    // the find's batchSize into a bare getMore. Measured: find with batchSize 2
+    // then a bare getMore returns 4998 of 5000 documents.
     const target = cursor.batch_target(req.batch_size, false);
     done = try fill_batch(ctx, reply, coll, &feed, q.filter, q.proj, target, &values);
 
@@ -16270,9 +16114,9 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
 fn cmd_kill_cursors(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     const db_name = msg.db_name() orelse return invalid_arg(reply, "killCursors requires $db");
-    // Unlike getMore, killCursors' own field really is the collection name --
-    // so it is judged by the command-value rule, and judged here because this
-    // command takes no lock at all for dispatch to have resolved one.
+    // Unlike getMore, killCursors' own field is the collection name, so it is
+    // judged by the command-value rule, and judged here because this command
+    // takes no lock for dispatch to have resolved one.
     const coll_name = try own_collection_name(reply, msg, "killCursors", db_name) orelse return;
     const cursors_arg = msg.body.get("cursors") orelse
         return bad_value(reply, "killCursors requires a cursors array");
@@ -16297,9 +16141,9 @@ fn cmd_kill_cursors(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
             try not_found.append(arena, v);
             continue;
         };
-        // A namespace mismatch reports not-found rather than erroring:
-        // killCursors is best-effort by design, and the driver ignores its reply
-        // entirely.
+        // A namespace mismatch reports not-found instead of an error:
+        // killCursors is best-effort by design, and the driver ignores its
+        // reply entirely.
         const owner = if (ctx.auth_required and !ctx.grants.root()) ctx.principal.?.uid() else null;
         switch (ctx.engine.cursors.kill_owned(ctx.io, id, ns, owner)) {
             .killed => try killed.append(arena, .{ .int64 = id }),
@@ -16311,8 +16155,8 @@ fn cmd_kill_cursors(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void
     try reply.put("cursorsNotFound", .{ .array = not_found.items });
     // Empty by construction: a cursor pinned by an in-flight getMore is marked
     // and reported killed, since the client's intent is satisfied and the
-    // request frees it on release. `cursorsUnknown` exists for shape -- every
-    // outcome here is classified.
+    // request frees it on release. `cursorsUnknown` exists for the reply's
+    // shape; every outcome here is classified.
     try reply.put("cursorsAlive", .{ .array = &.{} });
     try reply.put("cursorsUnknown", .{ .array = &.{} });
     try reply.put_ok();
@@ -16336,17 +16180,16 @@ fn clone_doc(reply: *wire.Reply, doc: *const bson.Document) !*bson.Document {
 
 /// The reply an update refusal turns into.
 ///
-/// Shared by all four places that apply an update, because a refusal wired
-/// into three of them would be a silent divergence between `update`,
-/// `findAndModify` and the upsert path -- and the two new ones exist to stop
-/// a silent divergence in the first place.
+/// Shared by all four places that apply an update: a refusal wired into only
+/// three would be a silent divergence between `update`, `findAndModify` and
+/// the upsert path, and the two newer ones were added to stop exactly that.
 ///
 /// Every message here was measured on mongod 8.3.7 and is reproduced verbatim,
-/// except where mongod's text embeds a shell-syntax rendering of the offending
+/// except where mongod's text includes a shell-syntax rendering of the offending
 /// BSON (`Cannot create field 'nope' in element {y: [ { b: 3 } ]}`): there is
-/// no formatter here that produces it, and a half-copy would be worse than a
-/// clear sentence that does not pretend. Codes are exact throughout, and codes
-/// are what the corpus asserts.
+/// no formatter here that produces it, and a partial copy would be worse than
+/// a clear message. Codes are exact throughout, and codes are what the corpus
+/// asserts.
 ///
 /// mongod wraps the refusals it only reaches with a document in hand in
 /// `Plan executor error during update :: caused by :: `. That prefix is
@@ -16442,8 +16285,8 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 "name, found '{s}' and '{s}'",
             .{ diag.segment, diag.other },
         )),
-        // mongod has a sentence of its own for `$not`, pointing at the operator
-        // that does what the client meant. Measured, tail included.
+        // mongod has its own message for `$not`, pointing at the operator that
+        // does what the client meant. Measured, tail included.
         error.UnknownArrayFilterOperator => return bad_value(reply, try std.fmt.allocPrint(
             arena,
             "Error parsing array filter :: caused by :: unknown top level operator: {s}. {s}",
@@ -16456,9 +16299,9 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                         "using $getField or $setField.",
             },
         )),
-        // One sentence, two codes: `$expr` answers QueryFeatureNotAllowed
-        // where `$where` and `$text` answer BadValue. Measured on 8.3.7, and
-        // not a rule anything else here would predict.
+        // One message, two codes: `$expr` answers QueryFeatureNotAllowed while
+        // `$where` and `$text` answer BadValue. Measured on 8.3.7; nothing else
+        // here would predict it.
         error.ArrayFilterOperatorNotAllowed => {
             const msg = try std.fmt.allocPrint(
                 arena,
@@ -16487,9 +16330,9 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "Error parsing array filter :: caused by :: {s} argument's entries must be objects",
             .{diag.segment},
         )),
-        // No measured counterpart: mongod's own nesting limit is far past
-        // anything this refuses, so the sentence says what happened rather
-        // than borrowing one.
+        // No measured counterpart: mongod's own nesting limit is far beyond
+        // anything this refuses, so the message says what happened instead of
+        // borrowing one.
         error.ArrayFilterTooDeep => return failed_to_parse(
             reply,
             "Error parsing array filter :: caused by :: too many nested logical operators",
@@ -16527,11 +16370,11 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 .{diag.path},
             ),
         ),
-        // mongod has two sentences here -- "$pop expects 1 or -1, found: 2"
-        // and "Expected a number in: t: \"x\"" -- both code 9, and both about
-        // an argument that is not one of the two values `$pop` takes. One
-        // sentence covering both says the same thing without rendering the
-        // operand, which no formatter here does.
+        // mongod has two messages here, "$pop expects 1 or -1, found: 2" and
+        // "Expected a number in: t: \"x\"", both code 9, and both about an
+        // argument that is not one of the two values `$pop` takes. One message
+        // covers both without rendering the operand, which no formatter here
+        // does.
         error.BadPopArgument => return failed_to_parse(reply, try std.fmt.allocPrint(
             arena,
             "$pop expects 1 or -1, at field '{s}'",
@@ -16542,8 +16385,8 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "$pullAll requires an array argument but was given a {s}",
             .{diag.other},
         )),
-        // `$push` and `$addToSet` disagree about the code for the identical
-        // mistake: 2 and 14. Measured on both, and not derivable from either.
+        // `$push` and `$addToSet` use different codes for the same mistake: 2
+        // and 14. Measured on both; neither can be derived from the other.
         error.BadEach => if (std.mem.eql(u8, diag.segment, "$addToSet")) return reply.put_error(
             @backingInt(ErrorCode.type_mismatch),
             "TypeMismatch",
@@ -16554,9 +16397,9 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             "Unrecognized or invalid $push modifier '{s}' at field '{s}'",
             .{ diag.segment, diag.path },
         )),
-        // Six sentences for one modifier, measured on 8.3.7. The two that
-        // differ only in a `$` are mongod's own: the whole-element form and a
-        // field of one are validated by different code there.
+        // Six messages for one modifier, measured on 8.3.7. The two that differ
+        // only in a `$` are mongod's own: the whole-element form and a field of
+        // one are validated by different code there.
         error.BadPushSortOperand => return bad_value(
             reply,
             "The $sort is invalid: use 1/-1 to sort the whole element, or " ++
@@ -16612,9 +16455,8 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             ),
         ),
         // No mongod code to copy: it has no such limit. `BadValue` is what it
-        // answers for an update it will not parse, and the sentence says the
-        // number rather than leaving a client to guess which field was too
-        // many.
+        // answers for an update it will not parse, and the message states the
+        // number so a client need not guess which field was one too many.
         error.TooManyUpdatePaths => return reply.put_error(
             @backingInt(ErrorCode.bad_value),
             "BadValue",
@@ -16625,16 +16467,16 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
                 .{ update.max_written_paths, diag.path },
             ),
         ),
-        // mongod renders the offending *element* here rather than naming its
-        // type, and it wraps the sentence: "Plan executor error during update ::
-        // caused by :: Cannot create field 'b' in element {a: 7}". Measured on
-        // 8.3.7 across nine value shapes; `bson.render_element` is the half that
-        // could not be derived. When the element is unknown -- a refusal from a
-        // path walk that never held one -- the older sentence naming the type is
-        // still the honest answer.
-        // `$bit`'s four sentences, every one measured on mongod 8.3.7. They share
-        // `BadValue` and share nothing else, which is why the operator has four
-        // errors rather than one with a parameter.
+        // mongod renders the offending element here instead of naming its type,
+        // and wraps the message: "Plan executor error during update :: caused
+        // by :: Cannot create field 'b' in element {a: 7}". Measured on 8.3.7
+        // across nine value shapes; `bson.render_element` is the part that could
+        // not be derived. When the element is unknown (a refusal from a path
+        // walk that never held one), the older message naming the type is
+        // still used.
+        // `$bit`'s four messages, each measured on mongod 8.3.7. They share
+        // `BadValue` and nothing else, which is why the operator has four
+        // errors instead of one with a parameter.
         error.BitNeedsDocument => return bad_value(reply, try std.fmt.allocPrint(
             arena,
             "The $bit modifier is not compatible with a {s}. You must pass in an embedded " ++
@@ -16664,8 +16506,8 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
             return bad_value(reply, text.items);
         },
         // The one that names the document it failed on. mongod renders the
-        // `_id` element *without* braces here, which is a third spacing rule in
-        // one server and the reason this is written out rather than shared.
+        // `_id` element without braces here, a third spacing rule in one
+        // server, so this is written out instead of shared.
         error.BitOnNonIntegral => {
             var text: std.ArrayListUnmanaged(u8) = .empty;
             try text.appendSlice(arena, "Plan executor error during update :: caused by :: ");
@@ -16701,11 +16543,10 @@ fn update_refusal(reply: *wire.Reply, err: anyerror, diag: update.Diagnostic) !v
 /// Read an `arrayFilters` argument into the bindings `$[<identifier>]`
 /// resolves against.
 ///
-/// Only the shape is the command's business, and only the shape is checked
-/// here: which identifier a filter names, whether it is spelled legally and
-/// whether the update ever uses it all belong to `update.validate`, which is
-/// the half that can see the update's paths. `field` is the dotted name
-/// mongod puts in the message, and it differs between the two callers.
+/// Only the shape is checked here. Which identifier a filter names, whether
+/// it is spelled legally and whether the update uses it belong to
+/// `update.validate`, which can see the update's paths. `field` is the dotted
+/// name mongod puts in the message, and it differs between the two callers.
 ///
 /// Returns null having written the error reply, like the other `*_arg`
 /// helpers.
@@ -16737,11 +16578,11 @@ fn parse_array_filters(
     return out;
 }
 
-/// Stages this server implements. Every one of them reads a collection, which
-/// is the only thing this list is consulted for: which sentence a
-/// database-level `{aggregate: 1}` gets. A stage missing from it falls through
-/// to the walk's "Unrecognized pipeline stage name", so the list going stale
-/// costs a message and never a result -- the walk, not this, decides what runs.
+/// Stages this server implements. Every one reads a collection, and this list
+/// is only used to pick the message a database-level `{aggregate: 1}` gets. A
+/// stage missing from it falls through to the walk's "Unrecognized pipeline
+/// stage name", so a stale list costs a message, never a result: the walk, not
+/// this list, decides what runs.
 const collection_stages = [_][]const u8{
     "$match",     "$sort",    "$skip",  "$limit",       "$group",
     "$addFields", "$set",     "$unset", "$replaceRoot", "$replaceWith",
@@ -16749,8 +16590,8 @@ const collection_stages = [_][]const u8{
     "$facet",
 };
 
-/// `{aggregate: 1}` -- a pipeline with no collection. mongod names the stage
-/// that needed one, and has a separate sentence for the empty pipeline.
+/// `{aggregate: 1}`: a pipeline with no collection. mongod names the stage
+/// that needed one, and has a separate message for the empty pipeline.
 fn db_level_refusal(reply: *wire.Reply, stages: []const bson.Value) !void {
     if (stages.len == 0) {
         return reply.put_error(
@@ -16776,11 +16617,10 @@ fn db_level_refusal(reply: *wire.Reply, stages: []const bson.Value) !void {
                 text,
             );
         }
-        // Not a stage this server has. Its own refusal is the honest one and it
-        // already exists, so send that rather than blaming the missing
-        // collection: mongod runs `$documents` at the database level, and
-        // "a collection is required" would be a false explanation of why this
-        // server will not.
+        // Not a stage this server has. Its own refusal already exists and is
+        // accurate, so send that instead of blaming the missing collection:
+        // mongod runs `$documents` at the database level, and "a collection is
+        // required" would be a false reason for this server's refusal.
         const text = try std.fmt.allocPrint(
             reply.arena_alloc(),
             "Unrecognized pipeline stage name: '{s}'",
@@ -16799,15 +16639,6 @@ fn db_level_refusal(reply: *wire.Reply, stages: []const bson.Value) !void {
     );
 }
 
-/// The collection name a command carries as its own value, judged the way
-/// mongod judges it: a non-string is InvalidNamespace naming the type it got, an
-/// empty string is InvalidNamespace naming the database. Returns null having
-/// already written the reply.
-///
-/// Dispatch calls this for every command that takes a collection lock. The two
-/// that do not -- `drop`, which takes the catalog exclusively instead, and
-/// `killCursors`, which takes nothing -- call it themselves, which is why it is a
-/// function and not four lines inline.
 /// A required field that is not there. mongod's IDL parser answers this before
 /// it judges anything the field would have contained.
 fn missing_required_field(
@@ -16827,6 +16658,15 @@ fn missing_required_field(
     );
 }
 
+/// The collection name a command carries as its own value, judged as mongod
+/// judges it: a non-string is InvalidNamespace naming the type it got, an
+/// empty string is InvalidNamespace naming the database. Returns null having
+/// already written the reply.
+///
+/// Dispatch calls this for every command that takes a collection lock. The
+/// two that do not (`drop`, which takes the catalog exclusively instead, and
+/// `killCursors`, which takes nothing) call it themselves, which is why it is
+/// a function and not four inline lines.
 fn own_collection_name(
     reply: *wire.Reply,
     msg: *wire.Message,
@@ -16850,9 +16690,9 @@ fn own_collection_name(
     return s;
 }
 
-/// The empty collection name, reached through a named field. mongod's sentence
-/// here is not the one it sends when the command's own value is empty -- see the
-/// namespace resolution in `dispatch`.
+/// The empty collection name, reached through a named field. mongod's message
+/// here differs from the one it sends when the command's own value is empty;
+/// see the namespace resolution in `dispatch`.
 fn empty_collection_name(reply: *wire.Reply) !void {
     return reply.put_error(
         @backingInt(ErrorCode.invalid_namespace),
@@ -16895,11 +16735,11 @@ fn wrong_type_dynamic(
     return reply.put_error(@backingInt(ErrorCode.type_mismatch), "TypeMismatch", text);
 }
 
-/// The stages an update may be written out of. Every one rewrites a single
-/// document into a single document, which is what makes them usable here:
-/// `$match` could drop it, `$group` and `$unwind` could change how many there
-/// are, and `$sort` means nothing to one. mongod refuses those four by name
-/// rather than by shape, and so does this.
+/// The stages an update may be written with. Each rewrites a single document
+/// into a single document, which is what makes them usable here: `$match`
+/// could drop it, `$group` and `$unwind` could change how many there are, and
+/// `$sort` means nothing for one. mongod refuses those four by name, not by
+/// shape, and so does this.
 const update_pipeline_stages = [_][]const u8{
     "$addFields", "$set", "$project", "$unset", "$replaceRoot", "$replaceWith",
 };
@@ -16917,10 +16757,10 @@ fn apply_update_pipeline(
     coll: ?*const Collection,
 ) !?*const bson.Document {
     const arena = reply.arena_alloc();
-    // The `_id` the document came in with. Every stage may drop it -- a
-    // `$replaceRoot` almost always does -- and it comes back afterwards,
-    // because a pipeline update rewrites a document rather than replacing one
-    // document with another. Measured on all six stages.
+    // The `_id` the document came in with. Any stage may drop it (a
+    // `$replaceRoot` almost always does), and it is restored afterwards,
+    // because a pipeline update rewrites a document instead of replacing it
+    // with another. Measured on all six stages.
     const original_id = doc.get("_id");
     var current = doc;
     for (stages) |stage| {
@@ -16961,8 +16801,8 @@ fn apply_update_pipeline(
             try report_eval(ctx, reply, err);
             return null;
         };
-        // Every stage here is 1->1, so this holds by construction; it is an
-        // assertion rather than a branch because a stage that broke it would
+        // Every stage here is 1->1, so this holds by construction. It is an
+        // assertion instead of a branch because a stage that broke it would
         // silently drop or duplicate the document being updated.
         assert(built.items.len == 1);
         current = built.items[0];
@@ -16995,8 +16835,8 @@ fn contains_name(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Whether a name is a stage this server knows anywhere, which is the whole of
-/// the difference between "not here" (72) and "not at all" (40324).
+/// Whether a name is a stage this server knows anywhere. That is the
+/// difference between "not here" (72) and "not at all" (40324).
 fn is_known_pipeline_stage(name: []const u8) bool {
     const known = [_][]const u8{
         "$match",  "$group",  "$sort",        "$limit",     "$skip",
@@ -17009,13 +16849,13 @@ fn is_known_pipeline_stage(name: []const u8) bool {
 /// Build the document for an upsert: equality fields from the filter, then
 /// the update operators applied. Owned by the reply arena.
 ///
-/// The `_id` is settled *here* rather than in the storage engine. `insert`
-/// generates one into the bytes it writes and leaves the caller's tree without
-/// it, so `updateOne(..., {upsert: true}).upsertedId` came back null and
+/// The `_id` is set here, not in the storage engine. `insert` generates one
+/// into the bytes it writes and leaves the caller's tree without it, so
+/// `updateOne(..., {upsert: true}).upsertedId` came back null and
 /// `findOneAndUpdate` with `returnDocument: after` returned a document missing
-/// its `_id`. Both are what the client is told about a document it has never
-/// seen, and both were wrong. Found by `tests/spec/operators/`, which is the
-/// first corpus here to upsert into an empty collection and then look.
+/// its `_id`. Both describe a document the client has never seen, and both
+/// were wrong. Found by `tests/spec/operators/`, the first corpus here to
+/// upsert into an empty collection and then read it back.
 fn build_upsert_doc(
     reply: *wire.Reply,
     ctx: *Context,
@@ -17038,12 +16878,11 @@ fn build_upsert_doc(
     const owned = try arena.create(bson.Document);
     owned.* = bson.Document{ .arena = std.heap.ArenaAllocator.init(arena), .pairs = try pairs.toOwnedSlice(arena) };
     // Apply update operators to build the final doc; _id handled by insert.
-    // `inserting` is what `$setOnInsert` asks about, and this is the only
-    // caller that answers yes.
-    // A pipeline runs over the document the filter implies, exactly as it
-    // would over a stored one; operators get the `inserting` bit, which is
-    // what `$setOnInsert` asks about and this is the only caller that answers
-    // yes.
+    // `inserting` is what `$setOnInsert` checks, and this is the only caller
+    // that sets it.
+    // A pipeline runs over the document the filter implies, as it would over
+    // a stored one; operators get the `inserting` bit, which `$setOnInsert`
+    // checks and only this caller sets.
     var built: *const bson.Document = owned;
     if (u_pipeline) |stages| {
         built = (try apply_update_pipeline(ctx, reply, stages, owned, null)) orelse return null;
@@ -17056,9 +16895,8 @@ fn build_upsert_doc(
         };
     }
     // After the update, because `$setOnInsert` may supply the `_id` itself and
-    // a generated one would then be the wrong answer. At the front, because
-    // that is where MongoDB stores it and where the `_id_` index descends on
-    // it.
+    // a generated one would then be wrong. At the front, because that is where
+    // MongoDB stores it and where the `_id_` index descends on it.
     if (built.get("_id") == null) {
         const with_id = try arena.alloc(bson.Pair, built.pairs.len + 1);
         with_id[0] = .{ .key = "_id", .value = .{ .object_id = ctx.oid_gen.new(ctx.io) } };
@@ -17092,13 +16930,12 @@ fn parse_sort_keys(reply: *wire.Reply, value: ?bson.Value) ![]const query.SortKe
 /// Judge a filter before anything is scanned, writing the error reply and
 /// returning true when it is refused.
 ///
-/// Every command that takes a filter calls this, which is the point: the
-/// refusals it carries are the shared query path's, not one command's, and the
-/// bug it closes read the same way through all six -- `{x: {$bogus: 1}}`
-/// answered `ok: 1` with nothing in it.
+/// Every command that takes a filter calls this, so its refusals belong to the
+/// shared query path, not one command. The bug it fixes looked the same in all
+/// six: `{x: {$bogus: 1}}` answered `ok: 1` with nothing in it.
 ///
-/// mongod's codes here are uniformly BadValue; the sentences are not, and each
-/// one below was read off 8.3.7 rather than composed.
+/// mongod's codes here are uniformly BadValue; the messages are not, and each
+/// one below was read from 8.3.7, not composed.
 fn refuse_filter(reply: *wire.Reply, filter: []const bson.Pair) !bool {
     var diag: query.FilterDiagnostic = .{};
     query.validate_filter(filter, &diag) catch |err| switch (err) {
@@ -17113,15 +16950,15 @@ fn refuse_filter(reply: *wire.Reply, filter: []const bson.Pair) !bool {
 
 /// `refuse_filter`, plus taking `$expr` out of the filter and compiling it.
 ///
-/// **Every command that takes a filter calls this**, which is what makes `$expr`
-/// work everywhere rather than in the handlers somebody remembered. The filter
-/// is rewritten in place with its `$expr` clauses removed, and the compiled
-/// expressions go on the context for `doc_matches` to apply.
+/// Every command that takes a filter calls this, so `$expr` works everywhere,
+/// not only in handlers someone remembered. The filter is rewritten in place
+/// with its `$expr` clauses removed, and the compiled expressions go on the
+/// context for `doc_matches` to apply.
 ///
-/// Only the **top level** is supported. mongod accepts a `$expr` inside `$or`
-/// and `$nor` too; this refuses it there, because those are disjunctions and a
-/// clause pulled out of one changes what the filter means. That is a divergence
-/// and it is a refusal rather than a wrong answer -- PLAN §6 carries it.
+/// Only the top level is supported. mongod also accepts a `$expr` inside `$or`
+/// and `$nor`; this refuses it there, because those are disjunctions and a
+/// clause pulled out of one changes the filter's meaning. That divergence is
+/// a refusal, not a wrong answer; PLAN §6 records it.
 fn refuse_filter_ctx(ctx: *Context, reply: *wire.Reply, filter: *[]const bson.Pair) !bool {
     var exprs: std.ArrayListUnmanaged(Expr) = .empty;
     const arena = reply.arena_alloc();
@@ -17130,25 +16967,26 @@ fn refuse_filter_ctx(ctx: *Context, reply: *wire.Reply, filter: *[]const bson.Pa
         ctx.exprs = exprs.items;
         filter.* = kept;
     }
-    // Anything left is judged as before -- and `query.validate_filter` still
-    // refuses a `$expr` it meets anywhere else, which is now exactly the nested
-    // case this function does not handle.
+    // Anything left is judged as before, and `query.validate_filter` still
+    // refuses a `$expr` it finds anywhere else, which is now exactly the
+    // nested case this function does not handle.
     return refuse_filter(reply, filter.*);
 }
 
-/// Take every `$expr` out of a filter's conjunctive spine, compiling as it goes,
-/// and answer what is left. Null means the compile refused and the reply says so.
+/// Take every `$expr` out of a filter's conjunctive spine, compiling as it
+/// goes, and return what is left. Null means the compile refused and the reply
+/// says so.
 ///
-/// **The spine is the top level and any `$and` under it, at any depth.** Both
-/// are conjunctions, so a clause lifted out of one still has to hold and the
-/// filter means the same thing without it. `$or` and `$nor` are not on the
-/// spine and are left alone -- a clause pulled out of a disjunction would turn
-/// "either of these" into "both", which is why `$expr` inside one is still
-/// refused by `query.validate_filter` rather than quietly hoisted.
+/// The spine is the top level and any `$and` under it, at any depth. Both are
+/// conjunctions, so a clause lifted out of one must still hold and the filter
+/// means the same without it. `$or` and `$nor` are not on the spine and are
+/// left alone: a clause pulled out of a disjunction would turn "either of
+/// these" into "both", which is why `$expr` inside one is still refused by
+/// `query.validate_filter` instead of being hoisted.
 ///
 /// A `$and` that gives up all its clauses disappears; one that gives up some
-/// keeps the rest. An emptied `$and` left behind would be an empty conjunction,
-/// which is true -- harmless here and confusing to read in a debugger.
+/// keeps the rest. An emptied `$and` left behind would be an empty
+/// conjunction, which is true: harmless, but confusing in a debugger.
 fn extract_exprs(
     reply: *wire.Reply,
     arena: std.mem.Allocator,
@@ -17182,9 +17020,9 @@ fn extract_exprs(
     return kept.items;
 }
 
-/// A document matched: the filter's own clauses, then every `$expr` the command
-/// carries. Both, always -- which is the whole reason this is a function and not
-/// a `query.matches_bytes` call at six sites.
+/// A document matched: the filter's own clauses, then every `$expr` the
+/// command carries. Always both, which is why this is a function instead of a
+/// `query.matches_bytes` call at six sites.
 fn doc_matches(ctx: *Context, filter: []const bson.Pair, bytes: []const u8) !bool {
     if (!try query.matches_bytes(ctx.gpa, filter, bytes)) return false;
     if (ctx.exprs.len == 0) return true;
@@ -17202,14 +17040,14 @@ fn doc_matches(ctx: *Context, filter: []const bson.Pair, bytes: []const u8) !boo
 /// entry.
 ///
 /// mongod answers a malformed statement with `ok: 1` and a per-statement
-/// entry, not with a command error: the statements around it still run, and
-/// under `ordered: false` so do the ones after it. This server answered a
-/// command error, so a batch holding one bad statement lost the good ones
-/// too -- a data difference, not only a shape one.
+/// entry, not a command error: the statements around it still run, and under
+/// `ordered: false` so do the ones after it. This server answered a command
+/// error, so a batch holding one bad statement lost the good ones too: a
+/// difference in the data, not only in the reply.
 ///
-/// Rendered by running the *same* refusal path and then taking its `code` and
-/// `errmsg` back off the reply, so the two shapes cannot drift apart: there is
-/// one place that knows what a bad update says.
+/// Rendered by running the same refusal path and then taking its `code` and
+/// `errmsg` back off the reply, so the two shapes cannot drift apart: one
+/// place knows what a bad update says.
 fn take_write_error(reply: *wire.Reply, mark: usize, statement: usize) !bson.Value {
     var code: i32 = @backingInt(ErrorCode.bad_value);
     var errmsg: []const u8 = "";
@@ -17227,9 +17065,9 @@ fn take_write_error(reply: *wire.Reply, mark: usize, statement: usize) !bson.Val
     return .{ .doc = e };
 }
 
-/// The reply a refused filter gets. Most of these are BadValue; `$type` has
-/// two that are not, measured -- an empty array of types is FailedToParse and
-/// a bool operand is TypeMismatch.
+/// The reply a refused filter gets. Most are BadValue; `$type` has two that
+/// are not (measured): an empty array of types is FailedToParse and a bool
+/// operand is TypeMismatch.
 fn filter_refusal(reply: *wire.Reply, diag: query.FilterDiagnostic) !void {
     const msg = try filter_message(reply.arena_alloc(), diag);
     return switch (diag.kind.code()) {
@@ -17240,8 +17078,8 @@ fn filter_refusal(reply: *wire.Reply, diag: query.FilterDiagnostic) !void {
     };
 }
 
-/// The sentence a refused filter carries. Shared by every command's filter and
-/// by `$pull`'s condition, which is one too.
+/// The message a refused filter carries. Shared by every command's filter and
+/// by `$pull`'s condition, which is also a filter.
 fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]const u8 {
     return switch (diag.kind) {
         .unknown => try std.fmt.allocPrint(
@@ -17255,9 +17093,9 @@ fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]con
                 "with a '$' symbol, consider using $getField or $setField.",
             .{diag.operator},
         ),
-        // No mongod counterpart: it answers these, and this server
-        // cannot. Saying so is amendment A6's rule -- the alternative
-        // is the empty result that made this whole class invisible.
+        // No mongod counterpart: mongod answers these, and this server
+        // cannot. Saying so is amendment A6's rule; the alternative is the
+        // empty result that hid this whole class of bug.
         .unsupported => try std.fmt.allocPrint(
             arena,
             "{s} is a MongoDB query operator this server does not implement. It is " ++
@@ -17312,7 +17150,7 @@ fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]con
             "Invalid numerical type code: {d}",
             .{diag.number},
         ),
-        // Its own sentence, and the advice in it is mongod's.
+        // Its own message, and the advice in it is mongod's.
         .invalid_type_code_zero => "Invalid numerical type code: 0. Instead use {$exists:false}.",
         .type_operand => "type must be represented as a number or a string",
         .type_needs_one => try std.fmt.allocPrint(
@@ -17328,14 +17166,13 @@ fn filter_message(arena: std.mem.Allocator, diag: query.FilterDiagnostic) ![]con
     };
 }
 
-/// A write command's `ordered` flag, which defaults to **true** -- every
-/// driver's `insertMany` and `bulkWrite` send an ordered batch unless told
-/// otherwise.
+/// A write command's `ordered` flag, which defaults to true: every driver's
+/// `insertMany` and `bulkWrite` send an ordered batch unless told otherwise.
 ///
 /// An ordered batch stops at its first failing statement; an unordered one
-/// runs the rest. This server ignored the field entirely and always ran the
-/// rest, so an ordered `insertMany` that hit a duplicate key still wrote every
-/// document after it -- a difference in the *data*, not in the reply.
+/// runs the rest. This server ignored the field and always ran the rest, so
+/// an ordered `insertMany` that hit a duplicate key still wrote every document
+/// after it: a difference in the data, not only in the reply.
 fn ordered_arg(msg: *wire.Message) bool {
     return bool_arg(msg.body.get("ordered")) orelse true;
 }
@@ -17367,7 +17204,7 @@ fn int_arg(v: ?bson.Value) ?u64 {
     return if (i < 0) null else @intCast(i);
 }
 
-/// Numeric argument as a signed integer, with no clamping — callers that care
+/// Numeric argument as a signed integer, with no clamping. Callers that care
 /// about the sign (find's limit, delete's limit, $skip) apply their own rule.
 fn int_value(v: ?bson.Value) ?i64 {
     return switch (v orelse return null) {
@@ -17379,16 +17216,6 @@ fn int_value(v: ?bson.Value) ?i64 {
     };
 }
 
-/// A `$skip`/`$limit` stage operand: a non-negative document count. Writes
-/// the error reply and returns null when the operand is not a number.
-/// `$skip` and `$limit`'s operand.
-///
-/// **This used to clamp a negative to zero**, so `{$limit: -1}` answered an
-/// empty result where mongod refuses -- a nonsense request spelled as a
-/// legitimate "nothing matched", which is the answer A6 exists to forbid. Every
-/// code and sentence below is measured: the two stages have *different* codes
-/// for the same mistake, and `{$limit: 0}` has a third code and a sentence that
-/// mentions neither the stage nor the value, while `{$skip: 0}` is simply legal.
 /// The count of a `$limit` directly after `stages[i]`, when it is a plain
 /// positive integer; anything else is left to the `$limit` stage to judge.
 fn limit_after(stages: []const bson.Value, i: usize) ?usize {
@@ -17403,6 +17230,15 @@ fn limit_after(stages: []const bson.Value, i: usize) ?usize {
     return if (n > 0) @intCast(n) else null;
 }
 
+/// A `$skip`/`$limit` stage operand: a non-negative document count. Writes
+/// the error reply and returns null when the operand is not a valid count.
+///
+/// This used to clamp a negative to zero, so `{$limit: -1}` answered an empty
+/// result where mongod refuses: a nonsense request answered as "nothing
+/// matched", which A6 forbids. Every code and message below is measured: the
+/// two stages use different codes for the same mistake, and `{$limit: 0}` has
+/// a third code and a message that mentions neither the stage nor the value,
+/// while `{$skip: 0}` is legal.
 fn stage_count(reply: *wire.Reply, v: bson.Value, stage: []const u8) !?usize {
     const limit = std.mem.eql(u8, stage, "$limit");
     const code: i32 = if (limit) 5107201 else 5107200;
@@ -17437,8 +17273,8 @@ fn stage_count(reply: *wire.Reply, v: bson.Value, stage: []const u8) !?usize {
         return null;
     }
     if (limit and n == 0) {
-        // 15958, and a sentence that names neither the stage nor the value --
-        // measured. `{$skip: 0}` is legal, so this is the one asymmetry.
+        // 15958, with a message naming neither the stage nor the value
+        // (measured). `{$skip: 0}` is legal, so this is the one asymmetry.
         try reply.put_error(15958, "Location15958", "the limit must be positive");
         return null;
     }
@@ -17475,8 +17311,8 @@ fn bad_value(reply: *wire.Reply, msg: []const u8) !void {
 }
 
 /// What a hashed index answers for a document holding an array at its path.
-/// Measured on mongod 8.3.7: refused when the *document* arrives rather than
-/// when the index is created, because there is no single hash for an array.
+/// Measured on mongod 8.3.7: refused when the document arrives, not when the
+/// index is created, because there is no single hash for an array.
 const hashed_array_message = "hashed indexes do not currently support array values";
 
 /// The createIndexes shape: a command error, because the index does not come
@@ -17529,20 +17365,16 @@ fn failed_to_parse(reply: *wire.Reply, msg: []const u8) !void {
     return reply.put_error(@backingInt(ErrorCode.failed_to_parse), "FailedToParse", msg);
 }
 
-/// The E11000 text, shared by the top-level error reply and the per-document
-/// `writeErrors` entries of a batch insert. Uses the collection's
-/// dup_index (set by a rejected unique-index write) when the conflict came
-/// from a secondary index; otherwise it is the _id_ index. Per-collection
-/// so concurrent writers on other collections cannot clobber it.
 /// The index a duplicate key violated, as the two documents mongod sends
-/// beside every 11000: `keyPattern` is the index's key spec with its directions
-/// intact, `keyValue` is the offending document's values for those paths.
+/// beside every 11000: `keyPattern` is the index's key spec with its
+/// directions intact, `keyValue` is the offending document's values for those
+/// paths.
 ///
 /// They are the only part of that answer a client can read without parsing
-/// English -- *which* unique index rejected the write, and on what -- and they
-/// were missing here until `tests/spec/retryable/` compared a reply whole. The
-/// four driver-based corpora match through the driver's own error object and
-/// never see them.
+/// English (which unique index rejected the write, and on what), and they were
+/// missing here until `tests/spec/retryable/` compared a whole reply. The four
+/// driver-based corpora match through the driver's own error object and never
+/// see them.
 const DupKey = struct {
     pattern: []const bson.Pair,
     value: []const bson.Pair,
@@ -17578,7 +17410,7 @@ fn dup_key_fields(
     for (ix.keys, 0..) |k, i| {
         pattern[i] = .{ .key = k.path, .value = k.pattern_value() };
         // A path the document does not have reads as `null`, which is also the
-        // value the index stored for it -- measured, and the reason a second
+        // value the index stored for it (measured). That is why a second
         // document missing the same paths collides with the first.
         var values: std.ArrayListUnmanaged(bson.Value) = .empty;
         defer values.deinit(arena);
@@ -17598,6 +17430,11 @@ fn put_dup_key(pairs: []bson.Pair, at: usize, dup: DupKey) void {
     pairs[at + 1] = .{ .key = "keyValue", .value = .{ .doc = dup.value } };
 }
 
+/// The E11000 text, shared by the top-level error reply and the per-document
+/// `writeErrors` entries of a batch insert. Uses the collection's
+/// dup_index (set by a rejected unique-index write) when the conflict came
+/// from a secondary index; otherwise it is the _id_ index. Per-collection
+/// so concurrent writers on other collections cannot clobber it.
 fn duplicate_key_message(
     ctx: *Context,
     reply: *wire.Reply,
@@ -17681,7 +17518,7 @@ fn duplicate_key_error(
 ) !void {
     const msg_text = try duplicate_key_message(ctx, reply, db_name, coll_name, doc);
     try reply.put_error(@backingInt(ErrorCode.duplicate_key), "DuplicateKey", msg_text);
-    // A command error carries the same two fields a writeError does -- measured
+    // A command error carries the same two fields a writeError does: measured
     // on `findAndModify`, which has no writeErrors array to put them in.
     const dup = try dup_key_fields(ctx, reply, db_name, coll_name, doc);
     try reply.put("keyPattern", .{ .doc = dup.pattern });
@@ -17780,13 +17617,12 @@ fn test_ctx(io: std.Io, engine: *db.Engine, gen: *bson.ObjectIdGen, connection_i
         .client_desc = "127.0.0.1:0",
         .engine = engine,
         .server_start = std.Io.Timestamp.now(io, .real),
-        // **The shipped default.** This was null, which modelled a standalone --
-        // and P0's gate exposed what that meant: eight tests were exercising
-        // transactions and retryable writes, which only a replica set member
-        // offers, against a context that said it was not one. They passed
-        // because nothing enforced the claim in that direction. A test context
-        // that does not match what the binary starts as is testing a
-        // configuration nobody runs.
+        // The shipped default. This was null, which modelled a standalone, and
+        // P0's gate showed the problem: eight tests exercised transactions and
+        // retryable writes, which only a replica set member offers, against a
+        // context that said it was not one. They passed because nothing
+        // enforced that claim. A test context that does not match what the
+        // binary starts as tests a configuration nobody runs.
         .repl_set = "multifora",
     };
 }
@@ -17878,14 +17714,14 @@ test "authorization refuses writes before session checkout or catalog effects" {
 }
 
 test "a standalone server makes its first user only from --bootstrap-user" {
-    // **No address proves a client local.** The loopback exception closed the
-    // network bind, and a TLS gateway on the same host reopened it: every client
-    // arrives from 127.0.0.1. So a standalone server takes no unauthenticated
-    // `createUser` at all -- loopback included -- and its first user is made at
-    // startup by `create_bootstrap_user`.
+    // No address proves a client is local. The loopback exception closed the
+    // network bind, and a TLS gateway on the same host reopened it: every
+    // client arrives from 127.0.0.1. So a standalone server accepts no
+    // unauthenticated `createUser`, loopback included, and its first user is
+    // created at startup by `create_bootstrap_user`.
     //
-    // Mutation check: drop `ctx.node != null` from `first_user_exception` and the
-    // loopback attempt below succeeds.
+    // Mutation check: drop `ctx.node != null` from `first_user_exception` and
+    // the loopback attempt below succeeds.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -17903,7 +17739,7 @@ test "a standalone server makes its first user only from --bootstrap-user" {
                 .{ .key = "roles", .value = .{ .array = &.{.{ .string = "root" }} } },
             }, "admin"),
         );
-        // Nothing was created by the attempt -- the refusal is not cosmetic.
+        // The attempt created nothing: the refusal is real.
         try testing.expect(t.engine.users.is_empty(io));
     }
 
@@ -17926,13 +17762,12 @@ test "a standalone server makes its first user only from --bootstrap-user" {
 }
 
 test "every operator that indexes a fixed argument declares its arity" {
-    // The rule this test exists to keep, stated as a test because a comment did
-    // not: **an operator whose evaluation reads `args` at a fixed position owes
-    // an entry in `op_arity`.** Six comparisons did not have one, the evaluator
-    // read `args[1]` for all of them, and `{$eq: "x"}` -- a string where an array
-    // of two belongs -- indexed past the end. In ReleaseFast that is not a panic,
-    // it is the process: an ordinary `aggregate` from any client killed the
-    // server.
+    // The rule this test enforces: an operator whose evaluation reads `args` at
+    // a fixed position needs an entry in `op_arity`. Six comparisons had none,
+    // the evaluator read `args[1]` for all of them, and `{$eq: "x"}` (a string
+    // where an array of two belongs) indexed past the end. In ReleaseFast that
+    // is not a panic but a crash: an ordinary `aggregate` from any client
+    // killed the server.
     const fixed = [_]OpKind{
         .literal,           .not,              .subtract,           .divide,
         .mod,               .cmp,              .eq,                 .ne,
@@ -17956,11 +17791,11 @@ test "every operator that indexes a fixed argument declares its arity" {
         try testing.expect(op_arity(kind) != null);
     }
     // `$slice`, `$range` and `$indexOfArray` read `args[1]` unconditionally and
-    // `args[2]`/`args[3]` when present, so a *floor* discharges the same debt --
-    // and it must be a floor of at least two, which is the part worth pinning:
-    // a span with `min = 1` would put `$slice` back where `$eq` was.
-    // `$round` and `$trunc` join them: both read `args[0]` always and `args[1]`
-    // when there is one, so a floor of *one* is what they owe rather than two.
+    // `args[2]`/`args[3]` when present, so a floor satisfies the rule, and it
+    // must be at least two: a span with `min = 1` would put `$slice` back where
+    // `$eq` was.
+    // `$round` and `$trunc` join them: both always read `args[0]` and read
+    // `args[1]` when present, so they need a floor of one, not two.
     const spanned = [_]OpKind{ .slice_array, .range, .index_of_array, .round, .trunc };
     for (spanned) |kind| {
         errdefer std.debug.print("kind: {s}\n", .{@tagName(kind)});
@@ -17968,8 +17803,8 @@ test "every operator that indexes a fixed argument declares its arity" {
         try testing.expect(span.min >= 1);
         try testing.expect(op_arity(kind) == null);
     }
-    // And the ones that iterate are legitimately variadic, so they must *not*
-    // be pinned to a count -- `{$add: [1, 2, 3]}` is three operands and legal.
+    // The ones that iterate are legitimately variadic, so they must not be
+    // pinned to a count: `{$add: [1, 2, 3]}` is three operands and legal.
     const variadic = [_]OpKind{
         .add,        .multiply,      .all_of,    .any_of,
         .if_null,    .switch_,       .set_union, .set_intersection,
@@ -17983,21 +17818,20 @@ test "every operator that indexes a fixed argument declares its arity" {
 
 test "a bound variable lives for its body and no longer, and an unbound one never runs" {
     // The invariant the array family added: `$filter`, `$map` and `$reduce`
-    // bind a variable *for their body*, and the binding is a compile-time
-    // scope rather than a runtime lookup.
+    // bind a variable for their body, and the binding is a compile-time scope,
+    // not a runtime lookup.
     //
-    // Why that distinction is the whole test: a runtime lookup would answer a
-    // pipeline naming an unbound `$$q` with an empty result over an empty
-    // collection, because nothing would ever evaluate it. mongod refuses such
-    // a pipeline before reading a document, and so does this -- which is the
-    // difference between "no matches" and "you wrote that wrong", and A6 says
-    // the second must never be spelled as the first.
+    // Why that matters: a runtime lookup would answer a pipeline naming an
+    // unbound `$$q` with an empty result over an empty collection, because
+    // nothing would evaluate it. mongod refuses such a pipeline before reading
+    // a document, and so does this. That is the difference between "no
+    // matches" and "you wrote that wrong", and A6 forbids presenting the second
+    // as the first.
     //
     // Mutation check: pass `scope` instead of `inner` when compiling a
     // binder's body and the first case below refuses `$$this`; keep the scope
-    // but resolve names at evaluation time and the *empty*-collection case
-    // stops refusing, which is the failure no corpus over a populated
-    // collection can see.
+    // but resolve names at evaluation time and the empty-collection case stops
+    // refusing, a failure no corpus over a populated collection can see.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -18050,15 +17884,15 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
     }
 
     // ...and nothing outside it does. `$$this` one stage later is not bound by
-    // the `$map` that has finished, so the whole pipeline is refused.
+    // the finished `$map`, so the whole pipeline is refused.
     {
         var reply = try Agg.run(&ctx, "c", .{ .string = "$$this" });
         defer reply.deinit();
         try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
     }
 
-    // `$reduce`'s `initialValue` is compiled *outside* the scope its body gets:
-    // the accumulator does not exist until the fold starts, and mongod agrees.
+    // `$reduce`'s `initialValue` is compiled outside the scope its body gets:
+    // the accumulator does not exist until the fold starts, as in mongod.
     {
         var reply = try Agg.run(&ctx, "c", .{ .doc = &.{.{ .key = "$reduce", .value = .{ .doc = &.{
             .{ .key = "input", .value = .{ .string = "$a" } },
@@ -18069,7 +17903,7 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
         try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
     }
 
-    // An inner binder shadows an outer one and gives it back afterwards. The
+    // An inner binder shadows an outer one and restores it afterwards. The
     // outer `$$o` is a document, the inner `$$this` an element of `a`, and the
     // sum below is only right if neither read the other's binding.
     {
@@ -18090,8 +17924,8 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
         try testing.expectEqual(@as(i32, 9), out[2].int32);
     }
 
-    // The one that needs an *empty* collection: a pipeline naming a variable
-    // nobody bound is refused even though no document would ever evaluate it.
+    // This one needs an empty collection: a pipeline naming an unbound variable
+    // is refused even though no document would ever evaluate it.
     {
         var msg = try parse_fake_msg("create", .{ .string = "empty" }, &.{});
         defer msg.deinit();
@@ -18108,11 +17942,11 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
         try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
     }
 
-    // ...and again over a collection that does not exist at all, which used to
-    // be answered `[]` because the aggregate returned before the pipeline was
-    // ever compiled. Same refusal, and it must stay the same: a namespace that
-    // is not there is a reason to have no documents, never a reason to stop
-    // judging what was asked.
+    // ...and again over a collection that does not exist, which used to be
+    // answered `[]` because the aggregate returned before the pipeline was
+    // compiled. Same refusal, and it must stay that way: a missing namespace
+    // is a reason to have no documents, never a reason to skip validating the
+    // request.
     {
         var reply = try Agg.run(&ctx, "nosuch", .{ .doc = &.{.{ .key = "$filter", .value = .{ .doc = &.{
             .{ .key = "input", .value = .{ .string = "$a" } },
@@ -18122,9 +17956,9 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
         try testing.expectEqual(@as(i32, 17276), Agg.code(&reply));
     }
 
-    // And a well-formed pipeline over that same absent namespace is still an
-    // empty cursor rather than an error -- the fix must not turn "no documents"
-    // into "no such thing".
+    // A well-formed pipeline over the same absent namespace is still an empty
+    // cursor, not an error: the fix must not turn "no documents" into "no such
+    // thing".
     {
         var reply = try Agg.run(&ctx, "nosuch", .{ .string = "$a" });
         defer reply.deinit();
@@ -18137,20 +17971,19 @@ test "a bound variable lives for its body and no longer, and an unbound one neve
 test "arithmetic returns the type its operands justify, and $group refuses in other words" {
     // Two invariants the corpus cannot hold, for two different reasons.
     //
-    // **The return type.** The unified test format compares numbers *by value*
-    // -- `run.js`'s `numeric()` widens an Int32, a Long and a Double to one JS
-    // number before comparing -- so a corpus case cannot tell an int32 `3` from
-    // a double `3`. This family's whole difficulty is exactly that distinction:
-    // int + int is an int until it overflows to a long, a long overflows to a
-    // double, `$divide` is *always* a double even when exact, and `$ceil` of a
-    // double is a double. So the types are pinned here, against the BSON tag.
+    // The return type. The unified test format compares numbers by value
+    // (`run.js`'s `numeric()` widens an Int32, a Long and a Double to one JS
+    // number before comparing), so a corpus case cannot tell an int32 `3` from
+    // a double `3`. That distinction is this family's main difficulty: int +
+    // int is an int until it overflows to a long, a long overflows to a double,
+    // `$divide` is always a double even when exact, and `$ceil` of a double is
+    // a double. So the types are checked here, against the BSON tag.
     //
-    // **The two engines.** mongod runs a `$group`'s expressions in its
-    // slot-based engine, which answers a *type* error with a different code and
-    // different words while agreeing on every *domain* error. Both are asserted
-    // below, because a server that answered one of them everywhere would be
-    // wrong half the time -- and the corpus does hold this one, so this test is
-    // the cheaper place to notice it breaking.
+    // The two engines. mongod runs a `$group`'s expressions in its slot-based
+    // engine, which answers a type error with a different code and wording
+    // while agreeing on every domain error. Both are asserted below, because
+    // answering one of them everywhere would be wrong half the time. The corpus
+    // does cover this one; this test is the cheaper place to see it break.
     //
     // Mutation check: make `num_binop` compute in f64 throughout and the int
     // cases fall to double; make `$divide` use `numeric_value` and the exact
@@ -18209,13 +18042,13 @@ test "arithmetic returns the type its operands justify, and $group refuses in ot
     };
 
     // Every operand list below is written out as a literal. A helper returning
-    // `&.{ a, b }` from its parameters was the first attempt and it returns a
-    // pointer into its own frame -- the slice dangled, and the first case read
-    // whatever was left there and reported a double.
+    // `&.{ a, b }` from its parameters was tried first, and it returns a
+    // pointer into its own frame: the slice dangled, and the first case read
+    // leftover stack and reported a double.
     const Case = struct { name: []const u8, expr: bson.Value, want: std.meta.Tag(bson.Value) };
     const cases = [_]Case{
-        // int and int stay int; past int32 the *same* operator answers a long,
-        // and past int64 a double -- neither is an error.
+        // int and int stay int; past int32 the same operator answers a long,
+        // and past int64 a double. Neither is an error.
         .{ .name = "int + int", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int32 = 7 }, .{ .int32 = 7 } } } }} }, .want = .int32 },
         .{ .name = "int32 overflow", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int32 = 2147483647 }, .{ .int32 = 1 } } } }} }, .want = .int64 },
         .{ .name = "int64 overflow", .expr = .{ .doc = &.{.{ .key = "$add", .value = .{ .array = &.{ .{ .int64 = 9223372036854775807 }, .{ .int32 = 1 } } } }} }, .want = .double },
@@ -18234,11 +18067,11 @@ test "arithmetic returns the type its operands justify, and $group refuses in ot
         .{ .name = "abs of long", .expr = .{ .doc = &.{.{ .key = "$abs", .value = .{ .int64 = -7 } }} }, .want = .int64 },
         .{ .name = "abs of int32 min", .expr = .{ .doc = &.{.{ .key = "$abs", .value = .{ .int32 = -2147483648 } }} }, .want = .int64 },
         // `$pow` follows multiplication's widening, and a negative exponent
-        // leaves the integers behind entirely.
+        // leaves the integers behind.
         .{ .name = "pow ints", .expr = .{ .doc = &.{.{ .key = "$pow", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = 10 } } } }} }, .want = .int32 },
         .{ .name = "pow past int32", .expr = .{ .doc = &.{.{ .key = "$pow", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = 62 } } } }} }, .want = .int64 },
         .{ .name = "pow negative exponent", .expr = .{ .doc = &.{.{ .key = "$pow", .value = .{ .array = &.{ .{ .int32 = 2 }, .{ .int32 = -1 } } } }} }, .want = .double },
-        // Everything transcendental answers a double whatever it was handed.
+        // Everything transcendental returns a double whatever it was given.
         .{ .name = "sqrt of int", .expr = .{ .doc = &.{.{ .key = "$sqrt", .value = .{ .int32 = 16 } }} }, .want = .double },
         .{ .name = "sin of int", .expr = .{ .doc = &.{.{ .key = "$sin", .value = .{ .int32 = 0 } }} }, .want = .double },
     };
@@ -18249,10 +18082,10 @@ test "arithmetic returns the type its operands justify, and $group refuses in ot
         try testing.expectEqual(c.want, std.meta.activeTag(Agg.value(&reply, "r")));
     }
 
-    // Three values, not types: the rules a reader would most likely write down
-    // wrongly from memory. `$round` is **half to even**, so 2.5 goes *down*;
-    // `$mod` truncates toward zero, so -7 mod 3 is -1 and not 2; and `$trunc`
-    // with a precision keeps the digits rather than rounding them.
+    // Three values, not types: rules easy to misremember. `$round` is half to
+    // even, so 2.5 goes down; `$mod` truncates toward zero, so -7 mod 3 is -1,
+    // not 2; and `$trunc` with a precision keeps the digits instead of
+    // rounding them.
     {
         const values = [_]struct { name: []const u8, expr: bson.Value, want: f64 }{
             .{ .name = "round 2.5 down", .expr = .{ .doc = &.{.{ .key = "$round", .value = .{ .double = 2.5 } }} }, .want = 2 },
@@ -18282,8 +18115,8 @@ test "arithmetic returns the type its operands justify, and $group refuses in ot
         defer b.deinit();
         try testing.expectEqual(@as(i32, 7157723), Agg.code(&b));
     }
-    // ...and a *domain* error, which is the same number in both. This pair is
-    // the whole reason the table is per-operator and not a blanket rule.
+    // ...and a domain error, which is the same number in both. This pair is
+    // why the table is per operator and not a blanket rule.
     {
         const bad_sqrt = bson.Value{ .doc = &.{.{ .key = "$sqrt", .value = .{ .int32 = -1 } }} };
         var a = try Agg.project(&ctx, bad_sqrt);
@@ -18298,18 +18131,18 @@ test "arithmetic returns the type its operands justify, and $group refuses in ot
 test "the civil calendar round-trips, and a date before 1970 keeps a positive time of day" {
     // The calendar arithmetic `$toString` and `$toDate` are built on, checked
     // where a corpus cannot reach it: over every day of two centuries, and at
-    // the anchors that catch the two mistakes this code invites.
+    // the anchors that catch the two likely mistakes.
     //
-    // **Floor division, not truncating division.** A negative millisecond count
+    // Floor division, not truncating division. A negative millisecond count
     // divided the C way gives a negative remainder, so 1969-12-31T23:59:59Z
-    // comes out as a *negative* time of day and the date lands a day late. Every
-    // hand-rolled version of this has that bug; the assertion below is the one
-    // that catches it.
+    // comes out as a negative time of day and the date lands a day late.
+    // Hand-rolled versions commonly have that bug; the assertion below catches
+    // it.
     //
-    // Mutation check: change either `@divFloor` in `Broken.of` to `@divTrunc` and
-    // the pre-epoch cases fail; drop the `- 1` from the leap-year adjustment in
-    // `days_from_civil` and the 2000-02-29 anchor fails while the round-trip
-    // still passes, which is why both are here.
+    // Mutation check: change either `@divFloor` in `Broken.of` to `@divTrunc`
+    // and the pre-epoch cases fail; drop the `- 1` from the leap-year
+    // adjustment in `days_from_civil` and the 2000-02-29 anchor fails while the
+    // round-trip still passes, which is why both are here.
 
     // Every day from 1900 through 2099, there and back.
     {
@@ -18343,8 +18176,8 @@ test "the civil calendar round-trips, and a date before 1970 keeps a positive ti
         }
     }
 
-    // The anchors. 2000 is a leap year and 1900 is not, which is the rule a
-    // simple `% 4` gets wrong in exactly one of the two.
+    // The anchors. 2000 is a leap year and 1900 is not; a simple `% 4` gets
+    // exactly one of the two wrong.
     try testing.expectEqual(@as(i64, 0), days_from_civil(1970, 1, 1));
     try testing.expectEqual(@as(i64, 11016), days_from_civil(2000, 2, 29));
     try testing.expectEqual(@as(i64, -25508), days_from_civil(1900, 3, 1));
@@ -18354,14 +18187,14 @@ test "the civil calendar round-trips, and a date before 1970 keeps a positive ti
     // The measured shape, milliseconds always present.
     try testing.expectEqualStrings("2020-01-02T03:04:05.678Z", format_iso8601(1577934245678, &buf));
     try testing.expectEqualStrings("1970-01-01T00:00:00.000Z", format_iso8601(0, &buf));
-    // One second before the epoch: the date must be the last day of 1969 and the
-    // time must be 23:59:59, not 1970-01-01 with a negative clock.
+    // One second before the epoch: the date must be the last day of 1969 and
+    // the time 23:59:59, not 1970-01-01 with a negative clock.
     try testing.expectEqualStrings("1969-12-31T23:59:59.000Z", format_iso8601(-1000, &buf));
     try testing.expectEqualStrings("1969-12-31T23:59:59.999Z", format_iso8601(-1, &buf));
     try testing.expectEqualStrings("1900-01-01T00:00:00.000Z", format_iso8601(-2208988800000, &buf));
 
     // The four string forms `$toDate` accepts, and the offset's direction: an
-    // offset ahead of UTC is *subtracted* to get there.
+    // offset ahead of UTC is subtracted to reach UTC.
     try testing.expectEqual(@as(?i64, 1577934245678), parse_iso8601("2020-01-02T03:04:05.678Z"));
     try testing.expectEqual(@as(?i64, 1577923200000), parse_iso8601("2020-01-02"));
     try testing.expectEqual(@as(?i64, 1577934245000), parse_iso8601("2020-01-02T03:04:05"));
@@ -18381,16 +18214,16 @@ test "the civil calendar round-trips, and a date before 1970 keeps a positive ti
 }
 
 test "a conversion answers the target's own type, and onError tells absent from null" {
-    // What the corpus cannot hold, again: the runner compares numbers by value,
-    // so a `$convert` to long that answered an int32 would pass every case in
-    // `conversions.json`. The tags are asserted here instead.
+    // Again something the corpus cannot hold: the runner compares numbers by
+    // value, so a `$convert` to long that answered an int32 would pass every
+    // case in `conversions.json`. The tags are asserted here instead.
     //
-    // The second half is the `$convert` distinction that a null check cannot
-    // express: **absent and present-but-null are different**. `{onError: null}`
-    // turns a failed conversion into null; no `onError` at all lets it refuse.
+    // The second half is the `$convert` distinction a null check cannot
+    // express: absent and present-but-null differ. `{onError: null}` turns a
+    // failed conversion into null; no `onError` lets it refuse.
     //
     // Mutation check: make `$convert` read `onError` by testing the evaluated
-    // value for null instead of by its presence flag, and the third case below
+    // value for null instead of its presence flag, and the third case below
     // starts refusing where it should answer null.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
@@ -18441,7 +18274,7 @@ test "a conversion answers the target's own type, and onError tells absent from 
         .{ .name = "to string", .expr = .{ .doc = &.{.{ .key = "$toString", .value = .{ .int32 = 7 } }} }, .want = .string },
         .{ .name = "to date", .expr = .{ .doc = &.{.{ .key = "$toDate", .value = .{ .int64 = 0 } }} }, .want = .datetime },
         .{ .name = "type is a string", .expr = .{ .doc = &.{.{ .key = "$type", .value = .{ .string = "$s" } }} }, .want = .string },
-        // `to` given as a BSON type number rather than a name.
+        // `to` given as a BSON type number instead of a name.
         .{ .name = "convert to 18", .expr = .{ .doc = &.{.{ .key = "$convert", .value = .{ .doc = &.{
             .{ .key = "input", .value = .{ .string = "$s" } },
             .{ .key = "to", .value = .{ .int32 = 18 } },
@@ -18462,17 +18295,17 @@ test "a conversion answers the target's own type, and onError tells absent from 
         } } }} });
         defer reply.deinit();
         try testing.expectEqual(@as(?i32, 241), Agg.code(&reply));
-        // The sentence, not only the code. The nine shared words sit **in the
-        // middle**, before the detail -- and putting them at the end instead was
-        // wrong in all fifteen conversion refusals at once, which no corpus case
-        // would have caught: the unified format asserts `errorCode` and lets the
-        // message be whatever the server says.
+        // The message, not only the code. The nine shared words sit in the
+        // middle, before the detail. Putting them at the end was once wrong in
+        // all fifteen conversion refusals at once, and no corpus case would
+        // have caught it: the unified format asserts `errorCode` and accepts
+        // any message.
         try testing.expectEqualStrings(
             "Failed to parse number 'x' in $convert with no onError value: Did not consume whole string.",
             bson.get_pair(reply.pairs.items, "errmsg").?.string,
         );
     }
-    // `onError: null`: the same conversion answers null. A null *check* on the
+    // `onError: null`: the same conversion answers null. A null check on the
     // evaluated fallback cannot tell this from the case above.
     {
         var reply = try Agg.project(&ctx, .{ .doc = &.{.{ .key = "$convert", .value = .{ .doc = &.{
@@ -18487,19 +18320,19 @@ test "a conversion answers the target's own type, and onError tells absent from 
 }
 
 test "the three date rules that are the opposite of the obvious one" {
-    // These are asserted here as well as in the corpus because each one is a
-    // *choice between two plausible behaviours*, and picking the other reads as
-    // correct in code review:
+    // These are asserted here as well as in the corpus because each is a
+    // choice between two plausible behaviours, and the wrong one looks correct
+    // in code review:
     //
-    //   `$dateAdd` **clamps** a month end -- 31 January plus one month is 29
+    //   `$dateAdd` clamps a month end: 31 January plus one month is 29
     //   February, not 2 March.
-    //   `$dateFromParts` **rolls over** -- month 14 is next February, month 0 is
+    //   `$dateFromParts` rolls over: month 14 is next February, month 0 is
     //   the December before, and day 0 is the day before the first.
-    //   `$dateDiff` counts **boundary crossings** -- 2019-01-31 to 2020-03-15 is
+    //   `$dateDiff` counts boundary crossings: 2019-01-31 to 2020-03-15 is
     //   14 months and 1 year, where elapsed time would say 13 and 1.
     //
     // The ISO week numbering is here for the same reason: 2021-01-01 belongs to
-    // week 53 of **2020**, and a `$week` that returned 1 for it would look right.
+    // week 53 of 2020, and a `$week` that returned 1 for it would look right.
     //
     // Mutation check: drop the `@min` clamp in `date_shift` and the first case
     // rolls to 2 March; make `date_diff` divide elapsed milliseconds and the
@@ -18615,7 +18448,7 @@ test "the three date rules that are the opposite of the obvious one" {
                 }},
             });
             defer reply.deinit();
-            // A long, not an int32 -- every `$dateDiff` answers one.
+            // A long, not an int32: every `$dateDiff` returns one.
             try testing.expectEqual(u.want, Agg.value(&reply).int64);
         }
     }
@@ -18628,15 +18461,15 @@ test "the three date rules that are the opposite of the obvious one" {
         try testing.expectEqual(@as(u8, 53), w.week);
         try testing.expectEqual(@as(u8, 5), w.day); // a Friday
         try testing.expectEqual(@as(u8, 0), week_of_year(jan1));
-        // And 2020-03-15 is a Sunday, so it is day 7 of ISO week 11 and day 1 of
-        // the Sunday-based week.
+        // And 2020-03-15 is a Sunday, so it is day 7 of ISO week 11 and day 1
+        // of the Sunday-based week.
         const mar15 = days_from_civil(2020, 3, 15);
         try testing.expectEqual(@as(u8, 11), iso_week_of(mar15).week);
         try testing.expectEqual(@as(u8, 7), iso_week_of(mar15).day);
         try testing.expectEqual(@as(u8, 0), day_of_week(mar15));
         try testing.expectEqual(@as(u8, 11), week_of_year(mar15));
     }
-    // `$dateTrunc` counts bins from a reference week that snaps **forward** past
+    // `$dateTrunc` counts bins from a reference week that snaps forward past
     // 2000-01-01, a Saturday. Only a binSize above 1 can show it.
     {
         var reply = try Agg.one(&ctx, .{ .doc = &.{.{ .key = "$dateTrunc", .value = .{ .doc = &.{
@@ -18648,7 +18481,7 @@ test "the three date rules that are the opposite of the obvious one" {
         var buf: [64]u8 = undefined;
         try testing.expectEqualStrings("2020-03-15T00:00:00.000Z", format_iso8601(Agg.value(&reply).datetime, &buf));
     }
-    // A named zone is refused rather than read as UTC: reading it as UTC would be
+    // A named zone is refused, not read as UTC: reading it as UTC would be
     // hours wrong with nothing to show it.
     {
         var reply = try Agg.one(&ctx, .{ .doc = &.{.{ .key = "$hour", .value = .{ .doc = &.{
@@ -18662,26 +18495,26 @@ test "the three date rules that are the opposite of the obvious one" {
 
 test "the advertisement means the same thing in both directions" {
     // P0's decision, as behaviour. The server calls itself a replica set by
-    // default, and that claim is load-bearing in *two* directions:
+    // default, and that claim applies in two directions:
     //
-    //   with `--repl-set`:  the set-only surface works, and everything the claim
-    //                       implies that a set of one can deliver is delivered --
-    //                       `replSetGetStatus`, `replSetGetConfig`.
+    //   with `--repl-set`:  the set-only surface works, and everything the
+    //                       claim implies that a set of one can deliver is
+    //                       delivered: `replSetGetStatus`, `replSetGetConfig`.
     //   with `--repl-set ""`: the set-only surface is refused, with the codes a
     //                       standalone mongod answers. Before this the flag
-    //                       changed `hello` and nothing else, so a client could
-    //                       use transactions against a server that had just told
-    //                       it there was no set.
+    //                       changed only `hello`, so a client could use
+    //                       transactions on a server that had just said there
+    //                       was no set.
     //
-    // And the one thing the claim implies that this server *cannot* deliver --
-    // the oplog -- is refused rather than read as empty. That is the finding
-    // behind the decision: `local.oplog.rs` answered **zero documents**, so a
-    // tool measuring replication lag from the newest entry read no lag, and a
-    // client tailing it waited forever for operations that never come.
+    // The one thing the claim implies that this server cannot deliver, the
+    // oplog, is refused instead of read as empty. That finding drove the
+    // decision: `local.oplog.rs` answered zero documents, so a tool measuring
+    // replication lag from the newest entry saw no lag, and a client tailing
+    // it waited forever for operations that never come.
     //
-    // Mutation check: drop the `repl_set == null` guard in `begin_retry` and the
-    // standalone accepts a transaction; drop the oplog branch in `dispatch` and
-    // the read answers an empty batch again.
+    // Mutation check: drop the `repl_set == null` guard in `begin_retry` and
+    // the standalone accepts a transaction; drop the oplog branch in `dispatch`
+    // and the read answers an empty batch again.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -18708,7 +18541,7 @@ test "the advertisement means the same thing in both directions" {
         defer msg.deinit();
         try dispatch(&ctx, &msg, &reply);
         try testing.expectEqualStrings("multifora", bson.get_pair(reply.pairs.items, "set").?.string);
-        // 1 is PRIMARY, and the one member of a one-member set is always it.
+        // 1 is PRIMARY, and the one member of a one-member set is always primary.
         try testing.expectEqual(@as(i32, 1), bson.get_pair(reply.pairs.items, "myState").?.int32);
         const members = bson.get_pair(reply.pairs.items, "members").?.array;
         try testing.expectEqual(@as(usize, 1), members.len);
@@ -18734,7 +18567,7 @@ test "the advertisement means the same thing in both directions" {
         .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
     }));
     // The oplog is refused in both directions, and the write refusal is
-    // mongod's own: 73, with its sentence.
+    // mongod's own: 73, with its message.
     try testing.expectEqual(@as(i32, 20), (try run_for_code_db(&ctx, "find", .{ .string = "oplog.rs" }, &.{
         .{ .key = "filter", .value = .{ .doc = &.{} } },
     }, "local")).?);
@@ -18763,8 +18596,8 @@ test "the advertisement means the same thing in both directions" {
         .{ .key = "cursor", .value = .{ .doc = &.{} } },
     })).?);
     // ...and with no set advertised, `local.oplog.rs` is an ordinary namespace
-    // that does not exist -- which is what a standalone mongod says too, so the
-    // empty read is honest here and only here.
+    // that does not exist, as a standalone mongod also says, so the empty read
+    // is correct here and only here.
     try testing.expectEqual(@as(?i32, null), try run_for_code_db(&ctx, "find", .{ .string = "oplog.rs" }, &.{
         .{ .key = "filter", .value = .{ .doc = &.{} } },
     }, "local"));
@@ -18773,8 +18606,8 @@ test "the advertisement means the same thing in both directions" {
 test "the storage rules for dollar-prefixed names, which differ by path" {
     // The two rules are mongod's own asymmetry for the version this server
     // reports, and the corpus gates every case on it. Kept here because the
-    // corpus asserts only *that* an error came back, not which document shape
-    // produced it -- so the shapes are what a regression would move.
+    // corpus asserts only that an error came back, not which document shape
+    // caused it, and the shapes are what a regression would change.
     const insert_cases = [_]struct { what: []const u8, doc: []const bson.Pair, bad: bool }{
         .{ .what = "top-level $a", .bad = true, .doc = &.{
             .{ .key = "_id", .value = .{ .int32 = 1 } },
@@ -18829,12 +18662,11 @@ test "the storage rules for dollar-prefixed names, which differ by path" {
 }
 
 test "an absent field is not a null, and it ranks below one" {
-    // Measured against mongod 8.3.7, and the rule this file used to carry was
-    // the opposite: `{$eq: ["$missing", null]}` is **false** there, missing
-    // equals only missing, and `{$cmp: ["$missing", null]}` is -1. The old
-    // coercion made the first true -- a wrong answer in `$project` as much as in
-    // a `$expr` filter -- and no corpus caught it because they compare fields
-    // that exist.
+    // Measured against mongod 8.3.7, and this file used to carry the opposite
+    // rule: `{$eq: ["$missing", null]}` is false there, missing equals only
+    // missing, and `{$cmp: ["$missing", null]}` is -1. The old coercion made
+    // the first true, a wrong answer in `$project` as much as in a `$expr`
+    // filter, and no corpus caught it because they compare fields that exist.
     const one: ?bson.Value = .{ .int32 = 1 };
     const nul: ?bson.Value = .null;
     const gone: ?bson.Value = null;
@@ -18877,9 +18709,9 @@ test "ping and hello replies parse" {
 }
 
 test "maxTimeMS is judged exactly as mongod judges it" {
-    // Every expectation here was read off mongod 8.3.7 rather than recalled --
-    // the table is in `take_max_time_ms`'s doc comment. Before this the field
-    // was accepted and thrown away, so a client asking for a bound got none.
+    // Every expectation here was read from mongod 8.3.7; the table is in
+    // `take_max_time_ms`'s doc comment. Before this the field was accepted and
+    // discarded, so a client asking for a bound got none.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -18892,16 +18724,16 @@ test "maxTimeMS is judged exactly as mongod judges it" {
     const c_failed_to_parse = @backingInt(ErrorCode.failed_to_parse);
 
     const cases = [_]struct { v: bson.Value, want: ?i32 }{
-        // Refused, and each with its own code -- three different ones, which is
-        // why guessing a single "invalid argument" would have been wrong.
+        // Refused, each with its own code: three different ones, so a single
+        // "invalid argument" guess would have been wrong.
         .{ .v = .{ .int32 = -1 }, .want = c_bad_value },
         .{ .v = .{ .string = "abc" }, .want = c_type_mismatch },
         .{ .v = .{ .bool = true }, .want = c_type_mismatch },
         .{ .v = .{ .double = 5.5 }, .want = c_failed_to_parse },
         .{ .v = .{ .int64 = 2147483648 }, .want = c_bad_value },
-        // Accepted. Zero and null both mean "no limit" -- accepted-and-ignored
-        // here is mongod's answer and is not the A6 failure it resembles,
-        // because an absent limit is exactly what was asked for.
+        // Accepted. Zero and null both mean "no limit". Accepting and ignoring
+        // them is mongod's answer and not the A6 failure, because an absent
+        // limit is what was asked for.
         .{ .v = .{ .int32 = 0 }, .want = null },
         .{ .v = .null, .want = null },
         .{ .v = .{ .int32 = 60_000 }, .want = null },
@@ -18915,10 +18747,10 @@ test "maxTimeMS is judged exactly as mongod judges it" {
 }
 
 test "a deadline does not survive the command that set it" {
-    // One Context serves a whole connection, so a limit left behind would
-    // quietly apply to everything after it -- and the second command would fail
-    // for a reason its own request never mentioned. `dispatch` clears it; this
-    // is what says so.
+    // One Context serves a whole connection, so a leftover limit would apply
+    // to everything after it, and the second command would fail for a reason
+    // its own request never mentioned. `dispatch` clears it; this test checks
+    // that.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -18937,11 +18769,11 @@ test "a deadline does not survive the command that set it" {
 }
 
 test "the deadline check fires on the first call, and not before it is due" {
-    // The stride is what makes a per-document check affordable, and the `-% 1`
-    // is what stops it also making the check *skippable*: without it a loop of
-    // fewer than `deadline_check_stride` iterations would never read the clock,
-    // so a budget already spent before the loop began would go unnoticed and
-    // 1023 arbitrarily expensive iterations would run unchecked.
+    // The stride makes a per-document check affordable, and the `-% 1` keeps
+    // it from also making the check skippable: without it a loop of fewer than
+    // `deadline_check_stride` iterations would never read the clock, so a
+    // budget already spent before the loop would go unnoticed and 1023
+    // expensive iterations would run unchecked.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -18969,8 +18801,8 @@ test "the deadline check fires on the first call, and not before it is due" {
 
 test "getCmdLineOpts reports how the server was started" {
     // It used to answer a hardcoded `dbpath: "multiforadb.log"` and
-    // `port: 27017` whatever was passed -- to the one command a person runs
-    // when they want to know how a running server was configured.
+    // `port: 27017` whatever was passed, in the command people run to find out
+    // how a running server was configured.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19010,8 +18842,8 @@ test "getCmdLineOpts reports how the server was started" {
     const repl = bson.get_pair(parsed, "replication").?.doc;
     try testing.expectEqualStrings("rs0", bson.get_pair(repl, "replSetName").?.string);
 
-    // With no command line -- the C API and wasm -- the answer is empty rather
-    // than invented. "You were not started from one" is the true answer.
+    // With no command line (the C API and wasm) the answer is empty, not
+    // invented: the server was not started from one.
     var ctx2 = tdb.ctx(io);
     var reply2 = wire.Reply.init(testing.allocator);
     defer reply2.deinit();
@@ -19023,11 +18855,11 @@ test "getCmdLineOpts reports how the server was started" {
 }
 
 test "serverStatus counts live connections, not connections ever made" {
-    // **The bug this pins.** `current` was `ctx.connection_id`, the monotonic
-    // count of connections ever accepted, so it never came back down. Here the
-    // Context's `connection_id` is deliberately set to something much larger
-    // than the live count, because that gap is the whole bug: on the old code
-    // `current` reports the big number.
+    // The bug this test pins: `current` was `ctx.connection_id`, the
+    // monotonic count of connections ever accepted, so it never came back
+    // down. The Context's `connection_id` is deliberately set much larger than
+    // the live count, because that gap is the bug: on the old code `current`
+    // reports the big number.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19049,11 +18881,11 @@ test "serverStatus counts live connections, not connections ever made" {
     const conns = bson.get_pair(reply.pairs.items, "connections").?.doc;
     try testing.expectEqual(@as(i32, 3), bson.get_pair(conns, "current").?.int32);
     try testing.expectEqual(@as(i32, 7), bson.get_pair(conns, "available").?.int32);
-    // The monotonic number is still reported -- under the name that means it.
+    // The monotonic number is still reported, under the name that describes it.
     try testing.expectEqual(@as(i32, 900), bson.get_pair(conns, "totalCreated").?.int32);
 
-    // And it tracks: a connection closing has to move `current` back down,
-    // which is the half a one-shot read cannot show.
+    // And it tracks: a connection closing must move `current` back down, which
+    // a one-shot read cannot show.
     _ = live.fetchSub(1, .monotonic);
     var reply2 = wire.Reply.init(testing.allocator);
     defer reply2.deinit();
@@ -19065,14 +18897,14 @@ test "serverStatus counts live connections, not connections ever made" {
 }
 
 test "serverStatus reports what the slab is doing" {
-    // The churn gate reads these, and it needs them to be the collections' own
-    // figures rather than a second opinion about them -- a counter that drifts
-    // from what the catalog says would make the gate measure the drift.
+    // The churn gate reads these, and it needs the collections' own figures,
+    // not a separate count: a counter that drifts from the catalog would make
+    // the gate measure the drift.
     //
     // Mutation check: report the engine's running `live_bytes`/`dead_bytes`
-    // instead of summing the collections. Not red here, and that is the point:
-    // it is red in `checkpoint`, where the two are compared, which is why this
-    // reads the same side of that comparison.
+    // instead of summing the collections. That does not fail here; it fails in
+    // `checkpoint`, where the two are compared, which is why this test reads
+    // the same side of that comparison.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19101,15 +18933,15 @@ test "serverStatus reports what the slab is doing" {
     try testing.expectEqual(@as(i64, 1), bson.get_pair(mf, "slabRuns").?.int64);
     try testing.expect(bson.get_pair(mf, "allocTailBytes").?.int64 > 0);
     // Present even at zero: a gate that cannot tell "nothing ready" from
-    // "field missing" cannot be read at all.
+    // "field missing" cannot be read.
     try testing.expect(bson.get_pair(mf, "freeReadyBytes") != null);
 }
 
 test "the wire version agrees with the version the server calls itself" {
-    // These two are read by different parts of a driver -- the handshake picks
-    // features off the wire version, `runOnRequirements` in the spec suites
-    // reads the string -- and when they disagreed the driver believed the wire
-    // version and withheld commands the version string promised.
+    // Different parts of a driver read these two: the handshake picks
+    // features from the wire version, and `runOnRequirements` in the spec
+    // suites reads the string. When they disagreed, the driver trusted the
+    // wire version and withheld commands the version string promised.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19202,11 +19034,11 @@ test "insert counts only successful inserts" {
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    // documents: [{_id:1}, {_id:1} (dup), {_id:2}] → n: **1** and one
-    // writeError. The batch is ordered (that is the default, and this message
-    // sends no `ordered` field), so it stops at the duplicate and never
-    // reaches `{_id: 2}`. Measured on mongod 8.3.7; this test asserted n: 2
-    // for as long as `ordered` was ignored.
+    // documents: [{_id:1}, {_id:1} (dup), {_id:2}] → n: 1 and one writeError.
+    // The batch is ordered (the default; this message sends no `ordered`
+    // field), so it stops at the duplicate and never reaches `{_id: 2}`.
+    // Measured on mongod 8.3.7; this test asserted n: 2 while `ordered` was
+    // ignored.
     const docs = [_]bson.Value{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} },
@@ -19232,9 +19064,9 @@ fn parse_fake_msg(name: []const u8, value: bson.Value, extra: []const bson.Pair)
 }
 
 /// The same, on a named database. `commitTransaction` and `abortTransaction`
-/// are refused for the *database* before anything else -- Unauthorized (13)
-/// anywhere but `admin` -- so a test that means to reach the deployment
-/// refusal behind it has to say where it is sending the command.
+/// are refused for the database before anything else (Unauthorized (13)
+/// anywhere but `admin`), so a test meant to reach the deployment refusal
+/// behind it must say where it sends the command.
 fn parse_fake_msg_db(
     name: []const u8,
     value: bson.Value,
@@ -19259,7 +19091,7 @@ fn parse_fake_msg_db(
     return wire.Message.parse(testing.allocator, msg.items);
 }
 
-/// Runs one command and hands back its reply's `code`, or null on ok:1.
+/// Runs one command and returns its reply's `code`, or null on ok:1.
 fn run_for_code(ctx: *Context, name: []const u8, value: bson.Value, extra: []const bson.Pair) !?i32 {
     return run_for_code_db(ctx, name, value, extra, "test");
 }
@@ -19277,10 +19109,9 @@ fn run_for_code_db(
     defer msg.deinit();
     try dispatch(ctx, &msg, &reply);
     if (bson.get_pair(reply.pairs.items, "code")) |c| return c.int32;
-    // A write command reports a refused *statement* in `writeErrors` beside
-    // `ok: 1` -- mongod's shape, and this server's since batches learned to
-    // survive one bad statement. The code a caller is asking about is the
-    // same code either way.
+    // A write command reports a refused statement in `writeErrors` beside
+    // `ok: 1`, as mongod does, and as this server does since batches survive
+    // one bad statement. The code a caller asks about is the same either way.
     if (bson.get_pair(reply.pairs.items, "writeErrors")) |we| {
         if (we.array.len > 0) {
             if (bson.get_pair(we.array[0].doc, "code")) |c| return c.int32;
@@ -19321,18 +19152,18 @@ test "a well-formed session id changes nothing and is not echoed" {
     defer msg.deinit();
     try dispatch(&ctx, &msg, &reply);
     try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
-    // mongod answers a well-formed lsid with exactly `{ok: 1}` and no echo,
-    // measured; a driver reads only `$clusterTime` and `operationTime` back.
+    // mongod answers a well-formed lsid with exactly `{ok: 1}` and no echo
+    // (measured); a driver reads only `$clusterTime` and `operationTime` back.
     try testing.expect(bson.get_pair(reply.pairs.items, "lsid") == null);
     try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "sess"));
 }
 
 test "a malformed session id is refused without leaking a lock" {
-    // The second half is the point. `reject_bad_session_fields` runs before any
-    // lock is taken, and the way to show it is to keep using the engine after
-    // each refusal: a leaked *shared* catalog lock is invisible to readers and
-    // only stops the next write that needs it exclusively. That is exactly how
-    // the nameless-command bug hid for a milestone.
+    // The second half matters most. `reject_bad_session_fields` runs before
+    // any lock is taken, and the way to show it is to keep using the engine
+    // after each refusal: a leaked shared catalog lock is invisible to readers
+    // and only blocks the next write that needs it exclusively. That is how
+    // the nameless-command bug went unnoticed for a milestone.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19342,7 +19173,7 @@ test "a malformed session id is refused without leaking a lock" {
 
     const uuid = @as([16]u8, @splat(0x7C));
     const good = bson.Value{ .binary = .{ .subtype = 4, .data = &uuid } };
-    // Every code here was measured against mongod 8.3.7, not recalled.
+    // Every code here was measured against mongod 8.3.7.
     const cases = [_]struct { code: i32, lsid: bson.Value }{
         .{ .code = 14, .lsid = .{ .int32 = 5 } },
         .{ .code = 40414, .lsid = .{ .doc = &.{} } },
@@ -19381,12 +19212,12 @@ test "a malformed session id is refused without leaking a lock" {
 }
 
 test "a transaction's write is invisible until it commits, and gone if it aborts" {
-    // The count is the assertion, and it was the assertion when this test read
-    // "a transactional write is refused rather than applied": ignoring
+    // The count is the assertion, as it was when this test checked that a
+    // transactional write is refused and not applied: ignoring
     // `txnNumber` would answer ok, write the document, and leave the client to
-    // discover at commitTransaction that its transaction was never one. The
-    // write is buffered now, so the same count means the same thing -- nothing
-    // is visible until the buffer is applied.
+    // discover at commitTransaction that there was no transaction. The write
+    // is buffered now, so the same count means the same thing: nothing is
+    // visible until the buffer is applied.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19448,9 +19279,9 @@ test "a transaction's write is invisible until it commits, and gone if it aborts
         .{ .key = "documents", .value = docs },
         .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
     })).?);
-    // A long, and only a long -- the type check used to admit an int32, and
-    // the concerns corpus caught it by sending one. Mutation: put `.int32`
-    // back beside `.int64` and the first two rows here answer 20.
+    // A long, and only a long. The type check used to admit an int32, and the
+    // concerns corpus caught it by sending one. Mutation: put `.int32` back
+    // beside `.int64` and the first two rows here answer 20.
     for ([_]bson.Value{
         .{ .string = "nope" },
         .{ .int32 = 1 },
@@ -19469,7 +19300,7 @@ test "a transaction's write is invisible until it commits, and gone if it aborts
         .{ .key = "startTransaction", .value = .{ .bool = true } },
     })).?);
     // Still the two the committed transaction left: every row above was
-    // refused before it reached the engine, which is what they are about.
+    // refused before it reached the engine, which is what they test.
     try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "txn"));
 }
 
@@ -19490,17 +19321,17 @@ test "afterClusterTime is compared, never waited for" {
     try testing.expect(now > 0);
 
     // Local arrays throughout: an anonymous literal holding a runtime value is
-    // a temporary in this frame, and one handed to something outliving it is a
-    // segfault rather than an error.
+    // a temporary in this frame, and one passed to something that outlives it
+    // segfaults instead of failing cleanly.
     var rc = [_]bson.Pair{.{ .key = "afterClusterTime", .value = .{ .timestamp = now } }};
     const at_now = bson.Value{ .doc = &rc };
 
-    // A standalone, said explicitly: the test context now defaults to the
-    // replica set the binary starts as, so the configuration under test has to
-    // be named rather than inherited.
+    // A standalone, set explicitly: the test context defaults to the replica
+    // set the binary starts as, so the configuration under test must be named,
+    // not inherited.
     ctx.repl_set = null;
-    // No clock of its own: a standalone refuses this outright. Measured, and
-    // the same deployment still accepts gossip -- the two halves are separate.
+    // No clock of its own: a standalone refuses this outright. Measured: the
+    // same deployment still accepts gossip, so the two halves are separate.
     try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "find", .{ .string = "ct" }, &.{
         .{ .key = "filter", .value = .{ .doc = &.{} } },
         .{ .key = "readConcern", .value = at_now },
@@ -19512,9 +19343,9 @@ test "afterClusterTime is compared, never waited for" {
         .{ .key = "readConcern", .value = at_now },
     }));
 
-    // One second ahead is refused, and refused *immediately*: mongod does not
-    // wait on a primary, because the primary is the clock. Nothing in this
-    // path blocks, which is what the 0 ms in the review measured.
+    // One second ahead is refused, immediately: mongod does not wait on a
+    // primary, because the primary is the clock. Nothing in this path blocks,
+    // matching the 0 ms the review measured.
     var future = [_]bson.Pair{.{
         .key = "afterClusterTime",
         .value = .{ .timestamp = clock.pack(clock.secs_of(now) + 1, 1) },
@@ -19545,9 +19376,9 @@ test "a gossiped clock is taken, and refused only past the drift bound" {
     ctx.repl_set = "rs-test";
 
     const before = ctx.engine.clock.read(io);
-    // This machine's real wall clock, because that is what the bound is
-    // measured against -- not the current cluster time, which the +600 s row
-    // below is about to push far past it.
+    // This machine's real wall clock, because the bound is measured against
+    // it, not against the current cluster time, which the +600 s row below
+    // pushes far past it.
     const wall = wall_secs(&ctx);
 
     var sig = [_]bson.Pair{
@@ -19564,10 +19395,10 @@ test "a gossiped clock is taken, and refused only past the drift bound" {
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "ping", .{ .int32 = 1 }, &.{
         .{ .key = "$clusterTime", .value = .{ .doc = &ahead } },
     }));
-    // Taken, by a lot: measured, +600 s moves a real server's clock. The
-    // consequence is that the refusal in the test above is a consistency check
-    // and not an authorization one -- a client wanting a future timestamp
-    // accepted need only gossip the clock there first.
+    // Accepted, by a wide margin: measured, +600 s moves a real server's
+    // clock. So the refusal in the test above is a consistency check, not an
+    // authorization one: a client wanting a future timestamp accepted only
+    // needs to gossip the clock there first.
     try testing.expect(ctx.engine.clock.read(io) >= clock.pack(wall + 600, 1));
     try testing.expect(ctx.engine.clock.read(io) > before);
 
@@ -19592,9 +19423,9 @@ test "the replica-set advertisement says what it must and nothing it cannot keep
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    // Off by default, which is what keeps every other test in this file
-    // describing a standalone -- named explicitly, because the context default
-    // is now the advertisement itself.
+    // Off by default, which keeps every other test in this file describing a
+    // standalone. Named explicitly, because the context default is now the
+    // advertisement itself.
     ctx.repl_set = null;
     {
         var reply = wire.Reply.init(testing.allocator);
@@ -19618,7 +19449,7 @@ test "the replica-set advertisement says what it must and nothing it cannot keep
     try testing.expectEqualStrings("127.0.0.1:27099", bson.get_pair(p, "me").?.string);
     try testing.expectEqualStrings("127.0.0.1:27099", bson.get_pair(p, "primary").?.string);
     // `hosts` must contain the address the client dialled, or a driver
-    // rediscovers this server under a second name and monitors it twice.
+    // discovers this server under a second name and monitors it twice.
     const hosts = bson.get_pair(p, "hosts").?.array;
     try testing.expectEqual(@as(usize, 1), hosts.len);
     try testing.expectEqualStrings("127.0.0.1:27099", hosts[0].string);
@@ -19626,25 +19457,24 @@ test "the replica-set advertisement says what it must and nothing it cannot keep
     try testing.expect(!bson.get_pair(p, "secondary").?.bool);
     try testing.expect(bson.get_pair(p, "electionId") != null);
 
-    // The three absences, each one load-bearing and none of them an oversight.
+    // The three absent fields, each deliberate.
     //
     // `topologyVersion` would tell a driver this server speaks the streaming
     // hello protocol, which it does not: the measured symptom is a
     // connect/disconnect loop once per heartbeat. See `add_server_info`.
     try testing.expect(bson.get_pair(p, "topologyVersion") == null);
     // The cluster clock is its own row. Absent, causal consistency stays off;
-    // present and invented, it would be a lie a client orders reads by.
+    // present and invented, it would mislead a client that orders reads by it.
     try testing.expect(bson.get_pair(p, "$clusterTime") == null);
     try testing.expect(bson.get_pair(p, "operationTime") == null);
 }
 
 test "a retryable write the table cannot remember is refused, not applied" {
-    // The one part of this feature no corpus can reach, and the part with the
-    // most riding on it: both bounds have to refuse *before* the write, or the
-    // client is told a write is deduplicated when the server has already
-    // forgotten how to deduplicate it.
+    // The part of this feature no corpus can reach, and the most important:
+    // both bounds must refuse before the write, or the client is told a write
+    // is deduplicated when the server can no longer deduplicate it.
     //
-    // The count is the assertion, as it is for the transactional write above.
+    // The count is the assertion, as for the transactional write above.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19654,10 +19484,10 @@ test "a retryable write the table cannot remember is refused, not applied" {
 
     const docs = bson.Value{ .array = &.{.{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} }} };
     // A local array, not `&.{...}` returned from a helper: an anonymous struct
-    // literal holding a runtime value is a temporary in the *helper's* frame,
-    // and handing one to something that outlives it segfaults rather than
-    // failing. `data` points at `uuid`, so bumping a byte of it below is what
-    // makes each of these a different session.
+    // literal holding a runtime value is a temporary in the helper's frame,
+    // and passing one to something that outlives it segfaults instead of
+    // failing. `data` points at `uuid`, so changing a byte of it below makes
+    // each of these a different session.
     var uuid: [16]u8 = @splat(0);
     var id_pair = [_]bson.Pair{
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
@@ -19678,11 +19508,11 @@ test "a retryable write the table cannot remember is refused, not applied" {
         .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
     })).?);
     // Mutation: evict instead of refusing in `session.Table.entry`, and this
-    // becomes 2 -- the refused write applied, deduplicated by nothing.
+    // becomes 2: the refused write applied, with no deduplication.
     try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "cap"));
 
-    // The other bound. Room for the statement is taken before the batch runs,
-    // so a batch too large to remember writes none of its documents.
+    // The other bound. Room for the statements is reserved before the batch
+    // runs, so a batch too large to record writes none of its documents.
     ctx.engine.sessions.capacity = session.default_capacity;
     ctx.engine.sessions.budget_bytes = ctx.engine.sessions.used_bytes;
     uuid[0] = 3;
@@ -19693,8 +19523,8 @@ test "a retryable write the table cannot remember is refused, not applied" {
     })).?);
     try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "cap"));
 
-    // And a write carrying no transaction number is untouched by either bound:
-    // it was never deduplicated, so there is nothing to refuse it for.
+    // A write carrying no transaction number is untouched by either bound: it
+    // was never deduplicated, so there is no reason to refuse it.
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "cap" }, &.{
         .{ .key = "documents", .value = docs },
     }));
@@ -19702,16 +19532,16 @@ test "a retryable write the table cannot remember is refused, not applied" {
 }
 
 test "a transaction reads its own writes, and a read that moved is a conflict" {
-    // The two halves of the read row. Reading inside a transaction answers the
-    // committed documents *plus* the transaction's own unapplied ones, and what
-    // it read goes into a read set the commit checks -- which is this server's
-    // stand-in for a snapshot it has no version chain to build.
+    // The two halves of the read row. Reading inside a transaction returns the
+    // committed documents plus the transaction's own unapplied ones, and what
+    // it read goes into a read set the commit checks. That read set stands in
+    // for a snapshot this server has no version chain to build.
     //
-    // The conflict is deliberately *stricter* than mongod, which holds a
-    // snapshot and conflicts only write-against-write: a transaction that
-    // merely read a document someone else changed commits there and is refused
-    // here. Safe because the refusal carries `TransientTransactionError`, which
-    // is what makes a driver run the whole transaction again.
+    // The conflict is deliberately stricter than mongod, which holds a
+    // snapshot and conflicts only write against write: a transaction that only
+    // read a document someone else changed commits there and is refused here.
+    // That is safe because the refusal carries `TransientTransactionError`,
+    // which makes a driver rerun the whole transaction.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19759,7 +19589,7 @@ test "a transaction reads its own writes, and a read that moved is a conflict" {
     try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
 
     // Someone else changes the document the transaction read, and the commit
-    // refuses -- with the label that makes a driver retry.
+    // refuses, with the label that makes a driver retry.
     try testing.expect((try run_for_code(&ctx, "update", .{ .string = "t" }, &.{
         .{ .key = "updates", .value = .{ .array = &.{.{ .doc = &.{
             .{ .key = "q", .value = .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} } },
@@ -19789,10 +19619,10 @@ test "a transaction reads its own writes, and a read that moved is a conflict" {
         "admin",
     )).?);
 
-    // A transaction that wrote nothing has nothing whose correctness depended
-    // on the read, so a document that moved underneath does not stop it --
-    // mongod commits these too, for the different reason that it never
-    // validates reads at all.
+    // A transaction that wrote nothing has no write whose correctness depended
+    // on the read, so a document that changed underneath does not stop it.
+    // mongod commits these too, for a different reason: it never validates
+    // reads.
     const read_only = [_]bson.Pair{
         .{ .key = "lsid", .value = lsid },
         .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
@@ -19828,9 +19658,9 @@ test "a transaction reads its own writes, and a read that moved is a conflict" {
 test "an update and a delete inside a transaction go through its own view" {
     // The merge the append-only overlay became. A buffered replace supersedes
     // the committed document, a buffered remove hides it, and the filter is
-    // applied *after* the buffer -- so a document this transaction changed
-    // matches on what it changed it to. Every row was measured against a
-    // single-node replica set; the whole probe of eight scenarios agrees.
+    // applied after the buffer, so a document this transaction changed matches
+    // on its new value. Every row was measured against a single-node replica
+    // set; all eight probed scenarios agree.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19871,7 +19701,7 @@ test "an update and a delete inside a transaction go through its own view" {
         } }} } },
     }))) == null);
 
-    // Outside, nothing has happened at all.
+    // Outside, nothing has happened.
     try testing.expectEqual(@as(i32, 2), try doc_count(&ctx, "t"));
 
     // Inside, the view is one document holding the new value: the replace
@@ -19891,8 +19721,8 @@ test "an update and a delete inside a transaction go through its own view" {
         try testing.expectEqual(@as(i64, 9), seen.get("v").?.int32);
     }
 
-    // And a filter reading the *new* value finds it, which is what "the filter
-    // is applied after the buffer" means. Mutation check: filter before the
+    // A filter reading the new value finds it, which is what "the filter is
+    // applied after the buffer" means. Mutation check: filter before the
     // buffer instead and this finds nothing.
     {
         var reply = wire.Reply.init(testing.allocator);
@@ -19916,10 +19746,10 @@ test "an update and a delete inside a transaction go through its own view" {
     )) == null);
     try testing.expectEqual(@as(i32, 1), try doc_count(&ctx, "t"));
 
-    // `findAndModify` buffers too, and the assertion that matters is the one
-    // that caught it writing straight through: after the abort the document is
-    // untouched. It was allowed into a transaction for one commit *without* a
-    // buffered write path, and it applied immediately and survived the abort.
+    // `findAndModify` buffers too, and the key assertion is the one that
+    // caught it writing directly: after the abort the document is untouched.
+    // For one commit it was allowed into a transaction without a buffered
+    // write path, and it applied immediately and survived the abort.
     const fam = [_]bson.Pair{
         .{ .key = "lsid", .value = lsid },
         .{ .key = "txnNumber", .value = .{ .int64 = 2 } },
@@ -19958,15 +19788,15 @@ test "an update and a delete inside a transaction go through its own view" {
 
 test "committing and aborting judge what they were handed, in mongod's order" {
     // This test read "refused as a standalone refuses them" and asserted 20 for
-    // every shape, which was true while there were no transactions. There are
-    // now, so each shape has its own answer and they are re-measured against a
-    // single-node replica set running mongod 8.3.7, over raw OP_MSG because the
-    // driver replaces a malformed `lsid` with its own.
+    // every shape, which held while there were no transactions. Now each shape
+    // has its own answer, re-measured against a single-node replica set
+    // running mongod 8.3.7, over raw OP_MSG because the driver replaces a
+    // malformed `lsid` with its own.
     //
-    // The row worth keeping apart: **no transaction number is CommandFailed
-    // (125), a number naming no transaction is NoSuchTransaction (251)**. The
-    // first says the client never named one; the second says the one it named
-    // is gone.
+    // The distinction to keep: no transaction number is CommandFailed (125),
+    // and a number naming no transaction is NoSuchTransaction (251). The first
+    // says the client never named one; the second says the one it named is
+    // gone.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -19979,10 +19809,10 @@ test "committing and aborting judge what they were handed, in mongod's order" {
         .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
     } };
 
-    // The refusal is uniform: measured, nothing a client can put beside these
-    // two commands changes the answer. `txnNumber` as a string is the row that
-    // matters -- on `insert` that is TypeMismatch (14), and answering 14 here
-    // would mean the txn-field checks are still running for these commands.
+    // The refusal is uniform: measured, nothing a client puts beside these two
+    // commands changes the answer. `txnNumber` as a string is the key row: on
+    // `insert` that is TypeMismatch (14), and answering 14 here would mean the
+    // txn-field checks still run for these commands.
     const uniform = [_]struct { why: []const u8, code: i32, extra: []const bson.Pair }{
         .{ .why = "bare", .code = 125, .extra = &.{} },
         .{ .why = "a session id and nothing else", .code = 125, .extra = &.{
@@ -20011,11 +19841,11 @@ test "committing and aborting judge what they were handed, in mongod's order" {
         } },
     };
     for ([_][]const u8{ "commitTransaction", "abortTransaction" }) |cmd| {
-        // On `admin`, because these are refused for the *database* first --
+        // On `admin`, because these are refused for the database first:
         // Unauthorized (13) anywhere else, whatever else they carry. A
-        // standalone's not-a-replica-set refusal used to fire before that check
-        // could matter, which is how the database rule stayed invisible until
-        // the corpus was re-recorded against a replica set.
+        // standalone's not-a-replica-set refusal used to fire before that
+        // check, so the database rule went unnoticed until the corpus was
+        // re-recorded against a replica set.
         try testing.expectEqual(@as(i32, 13), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{})).?);
         for (uniform) |c| {
             const code = try run_for_code_db(&ctx, cmd, .{ .int32 = 1 }, c.extra, "admin");
@@ -20024,13 +19854,13 @@ test "committing and aborting judge what they were handed, in mongod's order" {
                 return e;
             };
         }
-        // The command value's own type is not looked at: it is the missing
-        // transaction number that answers.
+        // The command value's own type is not checked: the missing transaction
+        // number determines the answer.
         try testing.expectEqual(@as(i32, 125), (try run_for_code_db(&ctx, cmd, .{ .string = "yes" }, &.{}, "admin")).?);
 
-        // But the session id still is, and *first*: measured, a malformed one
-        // on these two commands is answered as a malformed session id, not as
-        // a missing replica set. Mutation: drop the early return in
+        // The session id is still checked, and first: measured, a malformed
+        // one on these two commands is answered as a malformed session id, not
+        // as a missing replica set. Mutation: drop the early return in
         // `reject_txn_fields` and these become 20.
         try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, cmd, .{ .int32 = 1 }, &.{
             .{ .key = "lsid", .value = .{ .int32 = 1 } },
@@ -20053,10 +19883,10 @@ test "committing and aborting judge what they were handed, in mongod's order" {
 }
 
 test "endSessions judges the array it is handed" {
-    // Still a no-op, and that is not what is being tested. The command arrives
-    // in normal operation -- a driver sends it on close for every session it
-    // handed out -- so a blind `ok` here tells a client the server understood
-    // something it never looked at. Codes measured against mongod 8.3.7.
+    // Still a no-op; that is not what is tested. The command arrives in
+    // normal operation (a driver sends it on close for every session it handed
+    // out), so a blind `ok` tells a client the server understood something it
+    // never checked. Codes measured against mongod 8.3.7.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -20070,7 +19900,7 @@ test "endSessions judges the array it is handed" {
 
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "endSessions", .{ .array = &.{} }, &.{}));
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "endSessions", .{ .array = &.{one} }, &.{}));
-    // `uid` rides along once authentication is on, exactly as it does in lsid.
+    // `uid` is included once authentication is on, as it is in lsid.
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "endSessions", .{ .array = &.{.{ .doc = &.{
         .{ .key = "id", .value = good },
         .{ .key = "uid", .value = .{ .binary = .{
@@ -20097,10 +19927,10 @@ test "endSessions judges the array it is handed" {
 }
 
 test "startSession hands out a session id, and refreshSessions judges one" {
-    // Both answered CommandNotFound until now. PLAN §6 called that honest on
-    // the grounds that no driver calls either -- true of us, and not of
-    // mongod, which answers both from any database. Every code and shape below
-    // is mongod 8.3.7's, measured.
+    // Both answered CommandNotFound before. PLAN §6 considered that correct
+    // because no driver calls either, which is true here but not of mongod,
+    // which answers both from any database. Every code and shape below is
+    // mongod 8.3.7's, measured.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -20121,15 +19951,15 @@ test "startSession hands out a session id, and refreshSessions judges one" {
         const bin = bson.get_pair(id, "id").?.binary;
         try testing.expectEqual(@as(u8, 4), bin.subtype);
         try testing.expectEqual(@as(usize, 16), bin.data.len);
-        // A client is entitled to parse this as the UUID the field is typed
-        // as. Mutation: drop either line in `cmd_start_session` and this
-        // fails one time in sixteen, so it is asserted rather than eyeballed.
+        // A client may parse this as the UUID the field is typed as.
+        // Mutation: drop either line in `cmd_start_session` and this fails
+        // one time in sixteen, so it is asserted, not inspected by eye.
         try testing.expectEqual(@as(u8, 0x40), bin.data[6] & 0xf0);
         try testing.expectEqual(@as(u8, 0x80), bin.data[8] & 0xc0);
         @memcpy(&first, bin.data);
     }
-    // Two sessions are two sessions. Nothing records them, so the only thing
-    // that could make them equal is not drawing them at all.
+    // Two sessions are distinct. Nothing records them, so only skipping the
+    // random draw could make them equal.
     {
         var reply = wire.Reply.init(testing.allocator);
         defer reply.deinit();
@@ -20140,8 +19970,8 @@ test "startSession hands out a session id, and refreshSessions judges one" {
         try testing.expect(!std.mem.eql(u8, &first, id.data));
     }
 
-    // refreshSessions judges its list exactly as endSessions judges its own,
-    // and the field paths differ only by the command's name.
+    // refreshSessions validates its list exactly as endSessions does, and the
+    // field paths differ only by the command's name.
     const uuid = @as([16]u8, @splat(0x77));
     const good = bson.Value{ .binary = .{ .subtype = 4, .data = &uuid } };
     const one = bson.Value{ .doc = &.{.{ .key = "id", .value = good }} };
@@ -20158,10 +19988,9 @@ test "startSession hands out a session id, and refreshSessions judges one" {
 test "a read concern is judged by shape, then by the command, then by the deployment" {
     // All five levels were accepted and discarded, so a client asking for
     // `snapshot` was told it got a snapshot. Every code here is mongod
-    // 8.3.7's, and so is the *order*, which is the part reasoning would miss:
-    // `count` refuses `snapshot` with InvalidOptions and `find` refuses it
-    // with NotAReplicaSet, because a per-command support table answers before
-    // the replica-set question is asked.
+    // 8.3.7's, and so is the order: the per-command support table answers
+    // before the deployment check, so `count` refuses `snapshot` with
+    // InvalidOptions while `find` accepts it.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -20169,15 +19998,14 @@ test "a read concern is judged by shape, then by the command, then by the deploy
     defer tdb.deinit();
     var ctx = tdb.ctx(io);
 
-    // The support table, one row per distinct answer. `count` is the row that
-    // matters: it is alone in taking `linearizable` and refusing `snapshot`.
+    // The support table, one row per distinct answer. `count` is the key row:
+    // it takes `linearizable` and refuses `snapshot`.
     //
     // `linearizable` is accepted since the advertisement: on a set whose
-    // primary cannot be deposed it is trivially satisfiable, and re-recording
-    // the corpus against a replica set is what caught this server still
-    // answering NotAReplicaSet to it. `snapshot` stays refused, and stays a
-    // refusal to fix -- it needs MVCC, and serving a non-snapshot read under
-    // that name is the lie M4's review would not ship.
+    // primary cannot be deposed it is trivially satisfied, and re-recording
+    // the corpus against a replica set caught this server still answering
+    // NotAReplicaSet to it. `snapshot` is accepted where the command supports
+    // it, served by the version index (MVCC).
     const Row = struct { cmd: []const u8, level: []const u8, code: ?i32 };
     const rows = [_]Row{
         .{ .cmd = "find", .level = "local", .code = null },
@@ -20185,9 +20013,9 @@ test "a read concern is judged by shape, then by the command, then by the deploy
         .{ .cmd = "find", .level = "available", .code = null },
         .{ .cmd = "find", .level = "linearizable", .code = null },
         // `find` and `distinct` answered NotAReplicaSet (123) here until there
-        // was a snapshot to serve. There is one now, so the level is accepted
-        // and the four `concerns` reds that carried this divergence turn green
-        // -- the refusal was right for exactly as long as it was true.
+        // was a snapshot to serve. Now there is one, so the level is accepted
+        // and the four `concerns` reds that carried this divergence pass. The
+        // refusal was correct only while there was no snapshot.
         .{ .cmd = "find", .level = "snapshot", .code = null },
         .{ .cmd = "count", .level = "majority", .code = null },
         .{ .cmd = "count", .level = "linearizable", .code = null },
@@ -20204,9 +20032,9 @@ test "a read concern is judged by shape, then by the command, then by the deploy
             .{ .int32 = 1 }
         else
             .{ .string = "rc" };
-        // Built into locals rather than returned from a helper: `&.{...}`
+        // Built into locals instead of returned from a helper: `&.{...}`
         // holding a runtime value inside a function is a stack temporary, and
-        // handing one to the dispatcher is the SEGV this test found first.
+        // passing one to the dispatcher caused the SEGV this test found first.
         var level_pair = [_]bson.Pair{.{ .key = "level", .value = .{ .string = row.level } }};
         var extra: [2]bson.Pair = undefined;
         var n: usize = 1;
@@ -20219,7 +20047,7 @@ test "a read concern is judged by shape, then by the command, then by the deploy
             n = 2;
         } else if (std.mem.eql(u8, row.cmd, "find")) {
             // This server requires `filter`, where mongod defaults it to `{}`.
-            // A divergence found on the way past and recorded in PLAN §6, not
+            // A divergence found along the way and recorded in PLAN §6, not
             // fixed here.
             extra[1] = .{ .key = "filter", .value = .{ .doc = &.{} } };
             n = 2;
@@ -20231,8 +20059,8 @@ test "a read concern is judged by shape, then by the command, then by the deploy
         };
     }
 
-    // Shape, judged before any of that -- an unsupported level on a command
-    // that supports none still answers for the shape when the shape is wrong.
+    // Shape is checked first: an unsupported level on a command that supports
+    // none is still answered for the shape when the shape is wrong.
     const empty_filter = bson.Pair{ .key = "filter", .value = .{ .doc = &.{} } };
     try testing.expectEqual(@as(i32, 14), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
         empty_filter,
@@ -20254,9 +20082,9 @@ test "a read concern is judged by shape, then by the command, then by the deploy
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "ping", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{} } },
     }));
-    // The causal-consistency fields, each refused as itself -- on a standalone,
-    // which is the deployment this half of the test is about and now has to be
-    // named: the context defaults to the replica set the binary starts as.
+    // The causal-consistency fields, each refused by name, on a standalone.
+    // That deployment must now be named, because the context defaults to the
+    // replica set the binary starts as.
     const advertised = ctx.repl_set;
     ctx.repl_set = null;
     try testing.expectEqual(@as(i32, 20), (try run_for_code(&ctx, "find", .{ .string = "rc" }, &.{
@@ -20275,14 +20103,14 @@ test "a read concern is judged by shape, then by the command, then by the deploy
 }
 
 test "a write concern is judged by shape, then by the command, then by the deployment" {
-    // `{w: 2}` no longer refuses the command: since the advertisement, an
-    // unmeetable concern is reported *beside* the write as a writeConcernError,
-    // which is what mongod does -- the rows below that used to be BadValue are
-    // `null` now, and the block after the table is what checks they were not
-    // simply forgotten. The ordering here is measured too: a `find` carrying `{w: 51}` answers
-    // FailedToParse and a `find` carrying `{w: 2}` answers "does not support
-    // writeConcern", so the grammar is judged before the command is asked
-    // whether it takes one at all.
+    // `{w: 2}` no longer refuses the command: since the advertisement, a
+    // concern that cannot be met is reported next to the write as a
+    // writeConcernError, as mongod does. The rows below that used to be
+    // BadValue are `null` now, and the block after the table checks they were
+    // not just forgotten. The order is measured too: a `find` carrying
+    // `{w: 51}` answers FailedToParse and a `find` carrying `{w: 2}` answers
+    // "does not support writeConcern", so the grammar is checked before asking
+    // whether the command takes one.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -20330,9 +20158,9 @@ test "a write concern is judged by shape, then by the command, then by the deplo
         };
     }
 
-    // A command that takes no write concern says so -- and says it only after
-    // the grammar has passed. Mutation: move the `write_concern` check above
-    // the numeric range and the second row answers 72.
+    // A command that takes no write concern says so, but only after the
+    // grammar passes. Mutation: move the `write_concern` check above the
+    // numeric range and the second row answers 72.
     try testing.expectEqual(@as(i32, 72), (try run_for_code(&ctx, "find", .{ .string = "wc" }, &.{
         .{ .key = "filter", .value = .{ .doc = &.{} } },
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
@@ -20342,17 +20170,17 @@ test "a write concern is judged by shape, then by the command, then by the deplo
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 51 } }} } },
     })).?);
 
-    // The half a code reading cannot show, and it is the opposite of what it
-    // used to be: `w: 2` now *writes*, and reports the concern beside it. A
-    // collection of its own, because the table above contains rows that write
-    // for uninteresting reasons.
+    // What reading the code cannot show, and the opposite of the old
+    // behaviour: `w: 2` now writes, and reports the concern beside it. A
+    // separate collection, because the table above has rows that write for
+    // unrelated reasons.
     try testing.expectEqual(@as(i32, 0), try doc_count(&ctx, "kept"));
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "insert", .{ .string = "kept" }, &.{
         .{ .key = "documents", .value = docs },
         .{ .key = "writeConcern", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .int32 = 2 } }} } },
     }));
-    // The failure was not dropped on the floor -- checked *before* the count
-    // below, because every dispatch clears this and `count` is a dispatch.
+    // The failure was not dropped: checked before the count below, because
+    // every dispatch clears this and `count` is a dispatch.
     try testing.expect(ctx.write_concern_error != null);
     try testing.expectEqual(
         @as(i32, @backingInt(ErrorCode.unsatisfiable_write_concern)),
@@ -20370,9 +20198,9 @@ test "a write concern is judged by shape, then by the command, then by the deplo
         ctx.write_concern_error.?.code,
     );
 
-    // The two transaction commands judge the concern's *shape* and then answer
-    // for the transaction: measured against a replica set, `{bogus: 1}` is
-    // IDLUnknownField and a well-formed one that names no level falls through
+    // The two transaction commands check the concern's shape and then answer
+    // for the transaction. Measured against a replica set: `{bogus: 1}` is
+    // IDLUnknownField, and a well-formed one that names no level falls through
     // to "must be run within a transaction" (125). Both rows read 20 while
     // these commands refused whatever they carried.
     try testing.expectEqual(@as(i32, 40415), (try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &.{
@@ -20384,9 +20212,9 @@ test "a write concern is judged by shape, then by the command, then by the deplo
     try testing.expectEqual(@as(i32, 2), (try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "bogus" } }} } },
     }, "admin")).?);
-    // `majority` is one of the three `abortTransaction` accepts -- and
-    // `commitTransaction` accepts only `local`, which is a difference between
-    // the two that only measuring them side by side produces.
+    // `majority` is one of the three `abortTransaction` accepts, while
+    // `commitTransaction` accepts only `local`; only measuring them side by
+    // side shows the difference.
     try testing.expectEqual(@as(i32, 125), (try run_for_code_db(&ctx, "abortTransaction", .{ .int32 = 1 }, &.{
         .{ .key = "readConcern", .value = .{ .doc = &.{.{ .key = "level", .value = .{ .string = "majority" } }} } },
     }, "admin")).?);
@@ -20526,9 +20354,9 @@ fn dispatch_insert(
     try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
     // `ok: 1` is not success for an insert batch: a rejected document comes
     // back as a writeError alongside it. Asserting only `ok` let a corpus
-    // silently shrink -- when _id_ became a unique index, the mixed-type
-    // corpus below lost its int64 1 document and every test over it still
-    // passed, over nine documents instead of ten.
+    // silently shrink: when _id_ became a unique index, the mixed-type corpus
+    // below lost its int64 1 document and every test over it still passed,
+    // over nine documents instead of ten.
     if (bson.get_pair(reply.pairs.items, "writeErrors")) |we| {
         std.debug.print("dispatch_insert: unexpected writeErrors: {any}\n", .{we});
         return error.TestUnexpectedResult;
@@ -20768,10 +20596,10 @@ test "TTL index round-trips through createIndexes/listIndexes; bad specs give 67
             } } },
         } } },
         // The three hashed refusals. Each code is a bare location number
-        // measured on mongod 8.3.7, and each is a different kind of no: two
-        // hashed components order nothing, a unique hashed index cannot tell
-        // a duplicate from a collision, and an unrecognised string names an
-        // index type this server does not have.
+        // measured on mongod 8.3.7, and each refuses for a different reason:
+        // two hashed components order nothing, a unique hashed index cannot
+        // tell a duplicate from a collision, and an unrecognised string names
+        // an index type this server does not have.
         .{ .code = 31303, .spec = .{ .doc = &.{
             .{ .key = "key", .value = .{ .doc = &.{
                 .{ .key = "a", .value = .{ .string = "hashed" } },
@@ -20862,8 +20690,8 @@ test "unique index constraint returns 11000 through insert and update" {
 
 test "an array under a hashed index fails its own document and no other" {
     // Measured on mongod 8.3.7: `ok: 1` with one writeError, not a command
-    // error -- so the rest of the batch still lands. Getting this wrong the
-    // other way would turn one bad document into a whole failed insert.
+    // error, so the rest of the batch still lands. The other way would turn
+    // one bad document into a whole failed insert.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -20883,9 +20711,9 @@ test "an array under a hashed index fails its own document and no other" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "a", .value = .{ .int32 = 8 } } } },
     };
     var ctx = tdb.ctx(io);
-    // Unordered on purpose: what this test is about is that one bad document
-    // does not sink the ones around it, and an *ordered* batch stops at the
-    // first failure by design -- so the claim is only observable here.
+    // Unordered on purpose: this test is about one bad document not sinking
+    // the ones around it, and an ordered batch stops at the first failure by
+    // design, so the behaviour is only observable here.
     var msg = try parse_fake_msg("insert", .{ .string = "evt" }, &.{
         .{ .key = "documents", .value = .{ .array = &docs } },
         .{ .key = "ordered", .value = .{ .bool = false } },
@@ -20935,7 +20763,7 @@ fn clear_id_list(gpa: std.mem.Allocator, list: *std.ArrayListUnmanaged([]u8)) vo
     list.clearRetainingCapacity();
 }
 
-/// Runs `distinct` and hands back its `values`. The caller owns `reply`,
+/// Runs `distinct` and returns its `values`. The caller owns `reply`,
 /// because the values are allocated in the reply's arena.
 fn distinct_values(
     tdb: *TestDb,
@@ -20955,11 +20783,11 @@ fn distinct_values(
 }
 
 test "distinct answers a sorted set, not the order it met the values" {
-    // The load-bearing property, and the one that is not guessable: mongod
-    // sorts the answer in canonical BSON order. Insertion order is the
-    // obvious implementation and it is wrong -- so the documents here are
-    // seeded in an order that tells the two apart, and `null` is included
-    // because its type ranks below strings and would otherwise trail them.
+    // The key property, and not obvious: mongod sorts the answer in canonical
+    // BSON order. Insertion order is the obvious implementation and it is
+    // wrong, so the documents here are inserted in an order that tells the
+    // two apart, and `null` is included because its type ranks below strings
+    // and would otherwise trail them.
     //
     // Mutation check: delete the `std.mem.sort` in cmd_distinct and this
     // reads ["b", "a", null].
@@ -20973,8 +20801,8 @@ test "distinct answers a sorted set, not the order it met the values" {
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "s", .value = .{ .string = "b" } } } },
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 2 } }, .{ .key = "s", .value = .{ .string = "a" } } } },
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 3 } }, .{ .key = "s", .value = .null } } },
-        // No `s` at all: contributes nothing, where an explicit null contributes
-        // null. Measured -- the two are not the same absence.
+        // No `s` at all: contributes nothing, while an explicit null
+        // contributes null. Measured: the two are different absences.
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 4 } }} },
         .{ .doc = &.{ .{ .key = "_id", .value = .{ .int32 = 5 } }, .{ .key = "s", .value = .{ .string = "a" } } } },
     });
@@ -20991,10 +20819,10 @@ test "distinct answers a sorted set, not the order it met the values" {
 }
 
 test "distinct unwinds a terminal array exactly one level" {
-    // `[[7, 8], 9]` answers `[7, 8]` and `9` -- the inner array is a value,
-    // not something to descend into. Both halves are measured, and both
-    // mutations are visible here: no unwinding at all makes `[1, 2, 2]` a
-    // value, and recursive unwinding turns `[7, 8]` into 7 and 8.
+    // `[[7, 8], 9]` answers `[7, 8]` and `9`: the inner array is a value, not
+    // something to descend into. Both halves are measured, and both mutations
+    // show here: no unwinding makes `[1, 2, 2]` a value, and recursive
+    // unwinding turns `[7, 8]` into 7 and 8.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -21039,10 +20867,10 @@ test "distinct unwinds a terminal array exactly one level" {
 }
 
 test "distinct dedupes by value, so an int 1 and a double 1.0 are one" {
-    // Deduping and sorting are the same comparator, which is why this falls
-    // out for free -- and why `null` and `"1"` survive alongside it. The
-    // surviving spelling is the first the scan met, because the sort is
-    // stable; a switch to an unstable sort would make this arbitrary.
+    // Deduping and sorting use the same comparator, so this comes for free,
+    // and `null` and `"1"` survive alongside it. The surviving spelling is the
+    // first one the scan found, because the sort is stable; an unstable sort
+    // would make it arbitrary.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -21106,9 +20934,9 @@ test "distinct traverses a path through an array of subdocuments" {
 }
 
 test "distinct answers the empty set where it has nothing, rather than erroring" {
-    // Three separate ways of having nothing, all of them `ok: 1` with an empty
-    // array rather than an error. The empty key in particular reads like a
-    // malformed request and is not one.
+    // Three different ways of having nothing, all `ok: 1` with an empty array,
+    // not an error. The empty key in particular looks like a malformed request
+    // and is not one.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -21136,9 +20964,9 @@ test "distinct answers the empty set where it has nothing, rather than erroring"
 }
 
 test "distinct refuses a malformed request with mongod's own codes" {
-    // Measured against mongod 8.3.7, not recalled: the missing `key` is an IDL
-    // parse failure (40414) while a wrong-typed one is a TypeMismatch (14),
-    // and a *null* query is an empty filter rather than a wrong type.
+    // Measured against mongod 8.3.7: the missing `key` is an IDL parse failure
+    // (40414), a wrong-typed one is a TypeMismatch (14), and a null query is
+    // an empty filter, not a wrong type.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -21162,16 +20990,16 @@ test "distinct refuses a malformed request with mongod's own codes" {
     }));
     // An unknown top-level field is tolerated. mongod's IDL refuses it with
     // 40415, but this server tolerates unknown fields on every command, and
-    // `comment` and `rawData` -- which the CRUD corpus requires be ignored --
-    // arrive through exactly this door.
+    // `comment` and `rawData` (which the CRUD corpus requires be ignored)
+    // arrive through exactly this path.
     try testing.expectEqual(@as(?i32, null), try run_for_code(&ctx, "distinct", .{ .string = "d" }, &.{
         key_x,
         .{ .key = "comment", .value = .{ .string = "c" } },
         .{ .key = "rawData", .value = .{ .bool = true } },
     }));
 
-    // The message text is mongod's, reproduced rather than paraphrased,
-    // because a driver that matches on it is matching on this.
+    // The message text is mongod's, reproduced exactly, because a driver that
+    // matches on it matches on this.
     var reply = wire.Reply.init(testing.allocator);
     defer reply.deinit();
     var msg = try parse_fake_msg("distinct", .{ .string = "d" }, &.{});
@@ -21213,15 +21041,15 @@ test "drop does not unlock the collection it just freed" {
     // Regression test for a use-after-free: dispatch held `drop`'s collection
     // lock across the handler, the handler freed the Collection the lock lives
     // in, and dispatch then ran `unlock_collection` on freed memory. One
-    // insert and one drop was enough -- SIGSEGV inside `Io.RwLock.unlock`.
+    // insert and one drop was enough: SIGSEGV inside `Io.RwLock.unlock`.
     //
-    // Two things kept it hidden. `drop` had no unit test at all: before this
-    // one, every `parse_fake_msg("drop", ...)` in the tree was inside a test
-    // written to hunt it. And over the wire it did not fault -- 25
-    // insert/drop cycles against a live server pass -- because the general
-    // allocator leaves the freed page mapped, so the atomic write lands
-    // somewhere harmless. testing.allocator is what makes it visible, which
-    // is exactly why this test belongs here rather than in an e2e script.
+    // Two things kept it hidden. `drop` had no unit test: before this one,
+    // every `parse_fake_msg("drop", ...)` in the tree was inside a test
+    // written to find it. And over the wire it did not fault (25 insert/drop
+    // cycles against a live server pass), because the general allocator
+    // leaves the freed page mapped, so the atomic write lands somewhere
+    // harmless. testing.allocator makes it visible, which is why this test
+    // belongs here and not in an e2e script.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -21236,7 +21064,7 @@ test "drop does not unlock the collection it just freed" {
     try testing.expect(ctx.engine.get_collection("test", "arr") == null);
 
     // The namespace is reusable afterwards, and dropping it again is
-    // NamespaceNotFound rather than a second free.
+    // NamespaceNotFound, not a second free.
     try dispatch_insert(&tdb, io, "arr", &.{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 2 } }} },
     });
@@ -21249,7 +21077,7 @@ test "drop does not unlock the collection it just freed" {
 }
 
 test "dropDatabase frees its collections without unlocking them" {
-    // The same shape one level up, and the reason the epilogue is now keyed on
+    // The same problem one level up, and the reason the epilogue is keyed on
     // `kind == .write`: dropDatabase is the one write that never held a
     // collection lock, so it never reached the commit/checkpoint epilogue.
     var threaded: std.Io.Threaded = .init_single_threaded;
@@ -21271,9 +21099,9 @@ test "dropDatabase frees its collections without unlocking them" {
 }
 
 test "a positional update is refused on the wire and stores nothing" {
-    // The end of the chain the unit tests start: the refusal has to reach the
-    // client as a code, and the stored document -- not just the working copy
-    // -- has to be the one that was there before.
+    // The end of the chain the unit tests start: the refusal must reach the
+    // client as a code, and the stored document (not only the working copy)
+    // must be the one that was there before.
     //
     // Every case here previously answered ok: 1 with nModified: 1, having
     // replaced `y` with a document keyed by the path segment's text.
@@ -21327,8 +21155,8 @@ test "a positional update is refused on the wire and stores nothing" {
 
 test "an all-positional update writes every element on the wire" {
     // The other end of the same chain: `$[]` reaches the stored document, and
-    // reaches *all* of it. `distinct` on `y.b` is the check that says so in one
-    // number -- two values means only one element moved.
+    // all of it. `distinct` on `y.b` checks that in one number: two values
+    // means only one element changed.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -21368,8 +21196,8 @@ test "an all-positional update writes every element on the wire" {
 }
 
 test "arrayFilters reach the update, and are refused before the scan" {
-    // The plumbing, end to end: an identifier in the path only means anything
-    // if the filter beside it arrives with it.
+    // End to end: an identifier in the path only means something if the
+    // filter beside it arrives with it.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -21401,10 +21229,10 @@ test "arrayFilters reach the update, and are refused before the scan" {
         .{ .key = "updates", .value = .{ .array = &updates } },
     }));
 
-    // Only the element the filter selected moved. Mutation check: drop the
-    // `arrayFilters` read in `cmd_update` and this is a `NoArrayFilter` reply
-    // instead, which is the honest failure -- but silently ignoring the field
-    // would write both elements.
+    // Only the element the filter selected changed. Mutation check: drop the
+    // `arrayFilters` read in `cmd_update` and this becomes a `NoArrayFilter`
+    // reply, a correct failure; silently ignoring the field would write both
+    // elements.
     var reply = wire.Reply.init(testing.allocator);
     defer reply.deinit();
     const values = try distinct_values(&tdb, io, &reply, "af", &.{
@@ -21414,11 +21242,10 @@ test "arrayFilters reach the update, and are refused before the scan" {
     try testing.expectEqual(@as(i32, 1), values[0].int32);
     try testing.expectEqual(@as(i32, 9), values[1].int32);
 
-    // A filter no path uses is refused even when the query matches nothing at
-    // all, which is what makes the check belong beside the scan rather than
-    // inside `apply`. Mutation check: delete the standalone `update.validate`
-    // call and this answers ok -- `apply` runs once per matched document, and
-    // there are none.
+    // A filter no path uses is refused even when the query matches nothing,
+    // which is why the check belongs beside the scan and not inside `apply`.
+    // Mutation check: delete the standalone `update.validate` call and this
+    // answers ok: `apply` runs once per matched document, and there are none.
     const unused = [_]bson.Value{.{ .doc = &.{
         .{ .key = "q", .value = .{ .doc = &.{.{ .key = "nomatch", .value = .{ .int32 = 1 } }} } },
         .{ .key = "u", .value = .{ .doc = &.{
@@ -21430,7 +21257,7 @@ test "arrayFilters reach the update, and are refused before the scan" {
         .{ .key = "updates", .value = .{ .array = &unused } },
     }));
 
-    // Shape is the command's business, and it answers TypeMismatch for it.
+    // Shape is the command's job, and it answers TypeMismatch for it.
     const bad = [_]bson.Value{.{ .doc = &.{
         .{ .key = "q", .value = .{ .doc = &.{} } },
         .{ .key = "u", .value = .{ .doc = &.{
@@ -21456,15 +21283,15 @@ test "arrayFilters reach the update, and are refused before the scan" {
 test "aggregate $sort without a preceding $group sorts and frees correctly" {
     // Regression test for a remote, client-triggerable invalid free: the
     // $sort stage materialized its document list from the reply arena and
-    // handed it to `trees`, which is freed with the gpa. Two things made it
-    // survive for so long, and this test is shaped to close both:
+    // passed it to `trees`, which is freed with the gpa. Two things let it
+    // survive, and this test is shaped to cover both:
     //
-    //  - every existing aggregate test sorts *after* a $group, which leaves
-    //    the stream already materialized so the guilty branch never runs.
-    //    So this pipeline must have $sort with NO $group before it.
-    //  - the symptom was allocator-dependent (macOS malloc aborted; other
+    //  - every existing aggregate test sorts after a $group, which leaves the
+    //    stream already materialized, so the faulty branch never runs. So
+    //    this pipeline must have $sort with NO $group before it.
+    //  - the symptom depended on the allocator (macOS malloc aborted; other
     //    allocators may not notice). testing.allocator detects an invalid
-    //    free itself, which is what gives this teeth in every mode.
+    //    free itself, so this test catches it in every mode.
     //
     // Mutation check: change the `all.append(ctx.gpa, ...)` back to
     // `all.append(arena, ...)` in cmd_aggregate and this goes red.
@@ -21510,15 +21337,15 @@ test "aggregate $sort without a preceding $group sorts and frees correctly" {
 }
 
 test "$out and $merge write through the epilogue" {
-    // The write stages are the reason `Context.pending_write` exists. They
-    // write to a collection the pipeline is not reading, and doing that inside
-    // the handler would take a second collection lock while the first is held
-    // -- which `Collection.lock`'s own comment forbids. So the handler computes
+    // The write stages are why `Context.pending_write` exists. They write to a
+    // collection the pipeline is not reading, and doing that inside the
+    // handler would take a second collection lock while the first is held,
+    // which `Collection.lock`'s own comment forbids. So the handler computes
     // and the epilogue writes, with nothing held.
     //
     // Mutation check: apply the write inside the `$out` branch instead of
-    // stashing it. Deadlocks rather than fails, which is the argument for the
-    // epilogue in one line.
+    // stashing it. It deadlocks instead of failing, which is why the epilogue
+    // exists.
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -21577,7 +21404,7 @@ test "$out and $merge write through the epilogue" {
         try testing.expectEqual(@as(u64, 3), coll.doc_count);
     }
 
-    // And the three shapes that are refused rather than half-honoured.
+    // And the three shapes that are refused instead of partly honoured.
     const Case = struct { name: []const u8, stages: []const bson.Value, code: i32 };
     const out_then_match = [_]bson.Value{
         .{ .doc = &.{.{ .key = "$out", .value = .{ .string = "dst" } }} },
@@ -21608,16 +21435,16 @@ test "$out and $merge write through the epilogue" {
 
 test "$project is a stage, not a note about how to print the answer" {
     // It used to set a variable applied once, at the emit. Three consequences,
-    // all measured on a live server before this changed: only the *last*
+    // all measured on a live server before this changed: only the last
     // `$project` in a pipeline had any effect; a `$match` after one still saw
     // the field it had removed; and `{y: {$literal: 5}}` read as falsy, which
-    // flipped the whole projection into its exclusion branch and returned every
-    // document minus `y`.
+    // flipped the whole projection into its exclusion branch and returned
+    // every document minus `y`.
     //
     // Every answer below is byte-identical to mongod 8.3.7 on the same input.
     //
-    // Mutation check: move the projection back to the emit -- pass `pp` to
-    // `emit_first_batch` instead of transforming the stream -- and the first
+    // Mutation check: move the projection back to the emit (pass `pp` to
+    // `emit_first_batch` instead of transforming the stream) and the first
     // two cases go red.
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
@@ -21721,18 +21548,18 @@ test "$project is a stage, not a note about how to print the answer" {
 
 test "a pipeline may group what an earlier stage generated" {
     // A remote crash, reachable by any client with a two-stage pipeline and no
-    // authentication in front of it: `$group` took `[]const u64` and was handed
-    // `offs.items[start..end]` whatever the stream was made of. After a stage
-    // that materializes -- another `$group`, and now `$project` -- `offs` is
-    // empty while the bounds count trees, so the slice ran off an empty list
-    // and panicked the server thread.
+    // authentication in front of it: `$group` took `[]const u64` and always
+    // received `offs.items[start..end]`, whatever the stream held. After a
+    // stage that materializes (another `$group`, and now `$project`), `offs`
+    // is empty while the bounds count trees, so the slice ran off an empty
+    // list and crashed the server thread.
     //
-    // "index out of bounds: index 2, len 0", measured against the binary at the
-    // previous commit before this was written.
+    // "index out of bounds: index 2, len 0", measured against the binary at
+    // the previous commit before this was written.
     //
-    // Mutation check: hand `run_group` `.{ .offsets = offs.items[start..end] }`
-    // unconditionally, and this aborts the run rather than failing it -- which
-    // is exactly why it was worth a test rather than a code read.
+    // Mutation check: give `run_group` `.{ .offsets = offs.items[start..end] }`
+    // unconditionally, and this aborts the run instead of failing it, which is
+    // why it needed a test and not a code read.
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -21758,8 +21585,8 @@ test "a pipeline may group what an earlier stage generated" {
                 .doc = &.{
                     .{ .key = "_id", .value = .null },
                     .{ .key = "groups", .value = .{ .doc = &.{.{ .key = "$sum", .value = .{ .int32 = 1 } }} } },
-                    // And a path that only resolves against the *generated* document,
-                    // which is what makes this more than a bounds check.
+                    // And a path that only resolves against the generated
+                    // document, which makes this more than a bounds check.
                     .{ .key = "docs", .value = .{ .doc = &.{.{ .key = "$sum", .value = .{ .string = "$n" } }} } },
                 },
             },
@@ -21786,16 +21613,16 @@ test "a pipeline may group what an earlier stage generated" {
 }
 
 test "$group refuses what it cannot compute instead of answering zero" {
-    // The failure this closes was not a missing feature, it was a wrong number
+    // The failure this closes was not a missing feature but a wrong number
     // reported as success. `{$avg: "$x"}` answered `0`, and so did `$max` and
     // `$push`; a compound `_id` collapsed every document into one group keyed
     // by the unevaluated expression; `{$literal: 1}` came back echoed. Six of
     // eight probed pipelines answered `ok: 1` with a wrong result. An
-    // unrecognised stage is a bug report; an `$avg` that returns `0` is a
-    // corrupted report nobody files.
+    // unrecognised stage gets reported as a bug; an `$avg` that returns `0`
+    // does not.
     //
-    // Every code and codeName below was read off mongod 8.3.7, not recalled,
-    // and this test is where they are pinned.
+    // Every code and codeName below was read from mongod 8.3.7, not recalled,
+    // and this test pins them.
     //
     // Mutation check: drop any one arm of the validation in `run_group` and
     // the matching row answers `ok: 1` again.
@@ -21814,9 +21641,9 @@ test "$group refuses what it cannot compute instead of answering zero" {
     const path_x = bson.Value{ .string = "$x" };
     const sum_one = bson.Value{ .doc = &.{.{ .key = "$sum", .value = .{ .int32 = 1 } }} };
     const cases = [_]Case{
-        // `$avg` and `$push` stood here until the accumulators landed. The
-        // ones that remain unimplemented answer the same way, which is the
-        // point: the refusal is a property of what is missing, not of a list.
+        // `$avg` and `$push` were here until the accumulators landed. The
+        // ones still unimplemented answer the same way: the refusal follows
+        // from what is missing, not from a list.
         .{
             .name = "$stdDevPop",
             .group = &.{
@@ -21857,9 +21684,9 @@ test "$group refuses what it cannot compute instead of answering zero" {
             .group = &.{.{ .key = "v", .value = sum_one }},
             .code = 15955,
         },
-        // A compound `_id`, `$literal` and a `$multiply` argument stood here
+        // A compound `_id`, `$literal` and a `$multiply` argument were here
         // until the expression evaluator landed. What is refused is still what
-        // is missing, and these are the two that remain missing.
+        // is missing, and these are the two that remain.
         .{
             .name = "an unknown expression operator",
             .group = &.{
@@ -21901,8 +21728,8 @@ test "$group refuses what it cannot compute instead of answering zero" {
         };
     }
 
-    // And the one shape that *is* implemented still answers, so the refusals
-    // above are a fence and not a wall.
+    // And the one implemented shape still answers, so the refusals above do
+    // not block everything.
     const good = [_]bson.Value{.{ .doc = &.{.{ .key = "$group", .value = .{ .doc = &.{
         .{ .key = "_id", .value = .{ .string = "$k" } },
         .{ .key = "v", .value = .{ .doc = &.{.{ .key = "$sum", .value = path_x }} } },
@@ -21923,9 +21750,9 @@ test "$group refuses what it cannot compute instead of answering zero" {
 }
 
 test "count_only_pipeline accepts only shapes a count can answer" {
-    // The fast path skips materializing documents, so mis-accepting a
-    // pipeline would silently return a wrong aggregate rather than a slow
-    // one. Pin exactly which shapes it claims.
+    // The fast path skips materializing documents, so wrongly accepting a
+    // pipeline would silently return a wrong aggregate, not a slow one. Pin
+    // exactly which shapes it claims.
     var reply = wire.Reply.init(testing.allocator);
     defer reply.deinit();
 
@@ -21969,24 +21796,23 @@ test "count_only_pipeline accepts only shapes a count can answer" {
 }
 
 test "a sorted full scan over a multikey index returns each document once" {
-    // scan_sorted streams a whole-index read instead of materializing it, which
-    // is what keeps a countDocuments({}) from building a list of every offset in
-    // the collection. But one document contributes several entries to a multikey
-    // index, so walking that index end to end yields it once per array element.
-    // The materializing path deduped; a stream cannot, so Plan.full_scan()
-    // refuses multikey indexes and this shape keeps materializing.
+    // scan_sorted streams a whole-index read instead of materializing it,
+    // which keeps a countDocuments({}) from building a list of every offset in
+    // the collection. But one document contributes several entries to a
+    // multikey index, so walking that index end to end yields it once per
+    // array element. The materializing path deduped; a stream cannot, so
+    // Plan.full_scan() refuses multikey indexes and this shape keeps
+    // materializing.
     //
     // The shape is `find({}).sort({tags: 1})`: no filter, so the only reason to
-    // use an index at all is that it supplies the order.
+    // use an index is that it supplies the order.
     //
-    // Mutation check, and it is worth stating precisely because the obvious
-    // version of it does nothing: two independent guards refuse this, so
-    // removing either one alone leaves the test green. `index_provides_sort`
-    // returns null for a multikey index, and `Plan.full_scan` refuses one
-    // again. Remove *both* and each document comes back three times. So this
-    // test pins the pair, not either guard -- which is the useful property,
-    // since it is the behaviour that matters rather than which check delivers
-    // it.
+    // Mutation check, stated carefully because the obvious version does
+    // nothing: two independent guards refuse this, so removing either one
+    // alone leaves the test green. `index_provides_sort` returns null for a
+    // multikey index, and `Plan.full_scan` refuses one again. Remove both and
+    // each document comes back three times. So this test pins the pair, not
+    // either guard: the behaviour matters, not which check delivers it.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -22029,22 +21855,22 @@ test "a sorted full scan over a multikey index returns each document once" {
 
 test "a command with no collection name errors and holds no lock" {
     // Regression for a leaked catalog lock. dispatch resolved the namespace
-    // *after* taking the catalog lock, with `orelse return` -- and a plain
-    // return runs neither the errdefer nor the explicit unlocks, so the lock
-    // was held shared forever. `db.aggregate(...)` sends {aggregate: 1}, whose
-    // value is not a string, so it reached exactly that path.
+    // after taking the catalog lock, with `orelse return`, and a plain return
+    // runs neither the errdefer nor the explicit unlocks, so the lock was held
+    // shared forever. `db.aggregate(...)` sends {aggregate: 1}, whose value is
+    // not a string, so it reached that path.
     //
-    // Two assertions, because the first alone would have passed before the fix
-    // for the wrong reason: the reply must be a real error (it used to be an
-    // empty document, which a driver reports as the useless "n/a"), and a
-    // subsequent write that has to take the catalog exclusive to create a
-    // collection must still complete. The second is the lock check.
+    // Two assertions, because the first alone would have passed before the
+    // fix for the wrong reason: the reply must be a real error (it used to be
+    // an empty document, which a driver reports as the useless "n/a"), and a
+    // later write that must take the catalog exclusive to create a collection
+    // must still complete. The second is the lock check.
     //
     // Mutation check: restore the `orelse return` pair after the lock
-    // acquisition and this test hangs on the insert rather than failing -- the
-    // suite times out. That is a deadlock, so it cannot be asserted more
-    // politely from a single fiber; the e2e suite covers the same sequence
-    // where a hang surfaces as a client timeout instead.
+    // acquisition and this test hangs on the insert instead of failing; the
+    // suite times out. A deadlock cannot be asserted more cleanly from a
+    // single fiber; the e2e suite covers the same sequence, where a hang shows
+    // up as a client timeout.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -22053,7 +21879,7 @@ test "a command with no collection name errors and holds no lock" {
 
     {
         var ctx = tdb.ctx(io);
-        // {aggregate: 1} -- a database-level aggregate, no collection named.
+        // {aggregate: 1}: a database-level aggregate, no collection named.
         var msg = try parse_fake_msg("aggregate", .{ .int32 = 1 }, &.{
             .{ .key = "pipeline", .value = .{ .array = &.{} } },
             .{ .key = "cursor", .value = .{ .doc = &.{} } },
@@ -22066,8 +21892,8 @@ test "a command with no collection name errors and holds no lock" {
         try testing.expectEqual(@as(f64, 0.0), bson.get_pair(reply.pairs.items, "ok").?.double);
         // This asserted BadValue until the namespace rules were measured. A
         // database-level pipeline is InvalidNamespace, and with an empty
-        // pipeline mongod's sentence blames the pipeline rather than the type of
-        // the value -- which is the sentence this now sends.
+        // pipeline mongod's message blames the pipeline, not the type of the
+        // value; this now sends that message.
         try testing.expectEqual(
             @as(i32, @backingInt(ErrorCode.invalid_namespace)),
             bson.get_pair(reply.pairs.items, "code").?.int32,
@@ -22086,15 +21912,14 @@ test "a command with no collection name errors and holds no lock" {
 }
 
 test "a transaction reads the world it began in, after another commits" {
-    // Slice 4: the isolation case, which is the one failure items 1-4 could not
-    // reach without a snapshot. B opens, A inserts and *commits*, and B's read
-    // must still answer nothing -- because the document did not exist when B
-    // began, and the version index says so with `absent` rather than with a
-    // missing entry.
+    // Slice 4: the isolation case, the one failure items 1-4 could not reach
+    // without a snapshot. B opens, A inserts and commits, and B's read must
+    // still find nothing, because the document did not exist when B began, and
+    // the version index records that with `absent`, not with a missing entry.
     //
     // Mutation check: read `0` instead of `claim.session.txn_snapshot` in
-    // `transaction_view` and B sees the document, which is the wrong answer this
-    // slice exists to prevent.
+    // `transaction_view` and B sees the document, the wrong answer this slice
+    // prevents.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -22120,7 +21945,7 @@ test "a transaction reads the world it began in, after another commits" {
     };
 
     // The namespace exists before either transaction, so neither has to create
-    // it -- this case is about a document, not a collection.
+    // it: this case is about a document, not a collection.
     try dispatch_insert(&tdb, io, "c", &.{
         .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 99 } }} },
     });
@@ -22171,16 +21996,16 @@ test "a transaction reads the world it began in, after another commits" {
 }
 
 test "two transactions writing one document conflict at the write" {
-    // Measured on a single-node replica set: the *second* transaction's insert
+    // Measured on a single-node replica set: the second transaction's insert
     // is refused with WriteConflict and a TransientTransactionError label, and
     // its next command is NoSuchTransaction because the conflict ended it.
-    // mongod raises this from its snapshot; this raises it from the knowledge
-    // of who else has an uncommitted write on the document, which needs no
+    // mongod raises this from its snapshot; this server raises it from knowing
+    // who else has an uncommitted write on the document, which needs no
     // snapshot and lives in the session table.
     //
-    // Mutation check: have `intent_held_by_other` answer false and the second
-    // insert succeeds -- both transactions then buffer the same `_id` and the
-    // loser finds out at its commit, which is the behaviour this replaces.
+    // Mutation check: have `intent_held_by_other` return false and the second
+    // insert succeeds: both transactions then buffer the same `_id` and the
+    // loser finds out at its commit, the behaviour this replaces.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -22189,9 +22014,9 @@ test "two transactions writing one document conflict at the write" {
     var ctx = tdb.ctx(io);
 
     const doc = [_]bson.Value{.{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }} }};
-    // Static, not built in a helper: an lsid's bytes are pointed at by the
-    // message, so a local array would be a dangling pointer the moment the
-    // helper returned -- which it was, and the test crashed rather than failed.
+    // Static, not built in a helper: the message points at an lsid's bytes, so
+    // a local array would dangle as soon as the helper returned. It did, and
+    // the test crashed instead of failing.
     const uuid_a = @as([16]u8, @splat(0xA1));
     const uuid_b = @as([16]u8, @splat(0xB2));
     const a = [_]bson.Pair{
@@ -22215,9 +22040,9 @@ test "two transactions writing one document conflict at the write" {
 
     // A buffers the document; B is refused for it.
     // Through `execute`, not `dispatch`: a write conflict travels as an error
-    // and is rendered by the envelope, which is the same path a connection
-    // takes. A test that called dispatch directly would see the raw error and
-    // learn nothing about what a client is told.
+    // and is rendered by the envelope, the same path a connection takes. A
+    // test calling dispatch directly would see the raw error and learn
+    // nothing about what a client is told.
     const Run = struct {
         fn code(c: *Context, name: []const u8, value: bson.Value, extra: []const bson.Pair) !?i32 {
             var msg = try parse_fake_msg(name, value, extra);
@@ -22234,8 +22059,8 @@ test "two transactions writing one document conflict at the write" {
         @as(?i32, @backingInt(ErrorCode.write_conflict)),
         try Run.code(&ctx, "insert", .{ .string = "c" }, &(b ++ open_insert)),
     );
-    // ...and B is over: its next command says so, which is what makes a driver
-    // retry the transaction instead of writing into a corpse.
+    // ...and B is over: its next command says so, which makes a driver retry
+    // the transaction instead of writing into a dead one.
     try testing.expectEqual(
         @as(?i32, @backingInt(ErrorCode.no_such_transaction)),
         try Run.code(&ctx, "insert", .{ .string = "c" }, &(b ++ [_]bson.Pair{
@@ -22251,20 +22076,21 @@ test "two transactions writing one document conflict at the write" {
 }
 
 test "a multi-update inside a transaction survives the buffer growing under it" {
-    // `transaction_view` handed out slices *into* the session's transaction
-    // buffer, and `transaction_update` with `multi: true` walks that view while
-    // buffering a replacement per document -- so the buffer reallocated under
-    // its own iteration and the next document was parsed out of freed memory.
+    // `transaction_view` returned slices into the session's transaction
+    // buffer, and `transaction_update` with `multi: true` walks that view
+    // while buffering a replacement per document, so the buffer reallocated
+    // during its own iteration and the next document was parsed from freed
+    // memory.
     //
     // It surfaced as `InvalidBson` -> "internal error" from a `bulkWrite`, and
-    // it was not monotone in the number of documents: six failed, eight passed,
-    // twelve failed, because what matters is when the list happens to grow.
-    // That is why this uses enough documents to force several growths rather
-    // than the two that would read more clearly.
+    // it was not monotone in the number of documents: six failed, eight
+    // passed, twelve failed, depending on when the list grew. So this uses
+    // enough documents to force several growths, not the two that would read
+    // more clearly.
     //
-    // Mutation check: alias `e.doc` again instead of copying it and this fails
-    // -- in ReleaseSafe on the parse, in ReleaseFast on whatever the allocator
-    // left behind.
+    // Mutation check: alias `e.doc` again instead of copying it and this
+    // fails: in ReleaseSafe on the parse, in ReleaseFast on whatever the
+    // allocator left behind.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -22315,8 +22141,8 @@ test "a multi-update inside a transaction survives the buffer growing under it" 
     })));
     try testing.expectEqual(@as(?i32, null), try run_for_code_db(&ctx, "commitTransaction", .{ .int32 = 1 }, &in_txn, "admin"));
 
-    // Every document landed, and every one carries the field the update set --
-    // which is the half that a use-after-realloc would have eaten silently.
+    // Every document landed, and every one carries the field the update set,
+    // which a use-after-realloc would have silently lost.
     var n: usize = 0;
     const coll = tdb.engine.get_collection("test", "c").?;
     var it = coll.id_index.iter();
@@ -22331,26 +22157,26 @@ test "a multi-update inside a transaction survives the buffer growing under it" 
 }
 
 test "dbStats reports the counters, and a delete moves the right one" {
-    // The shape is checked against mongod in `tests/spec/admin/`; what this
-    // asserts is what the numbers *mean*, which no corpus can see: `dataSize`
-    // is live document bytes, `storageSize` is slab taken and not given back,
-    // and a delete moves the first without moving the second -- their
-    // difference being the garbage a rebuild would reclaim.
+    // The shape is checked against mongod in `tests/spec/admin/`; this checks
+    // what the numbers mean, which no corpus can see: `dataSize` is live
+    // document bytes, `storageSize` is slab taken and not given back, and a
+    // delete moves the first without moving the second. Their difference is
+    // the garbage a rebuild would reclaim.
     //
     // Mutation check: report `live_bytes` as `storage_size` in
-    // `collection_stats` and this fails with "expected 60, found 28" -- the
-    // slab appears to shrink when a document is deleted, which is the whole
-    // claim. The other direction cannot be checked from here: a mutation that
-    // stops a delete from freeing live bytes trips the engine's own accounting
-    // assertion first, which is the better place for it to be caught.
+    // `collection_stats` and this fails with "expected 60, found 28": the slab
+    // appears to shrink when a document is deleted. The other direction cannot
+    // be checked here: a mutation that stops a delete from freeing live bytes
+    // trips the engine's own accounting assertion first, a better place to
+    // catch it.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
     var tdb = try TestDb.init(io);
     defer tdb.deinit();
 
-    // Three documents whose sizes are known to differ, so avgObjSize is not an
-    // integer -- the one figure `dbStats` reports as a double where `collStats`
+    // Three documents of known different sizes, so avgObjSize is not an
+    // integer: the one figure `dbStats` reports as a double where `collStats`
     // truncates it.
     try dispatch_insert(&tdb, io, "c", &.{
         .{ .doc = &.{
@@ -22398,16 +22224,16 @@ test "dbStats reports the counters, and a delete moves the right one" {
     const before = try Snap.get(&tdb, io, &.{});
     try testing.expectEqual(@as(i64, 1), before.collections);
     try testing.expectEqual(@as(i64, 3), before.objects);
-    // One index -- `_id_` -- and it counts.
+    // One index, `_id_`, and it counts.
     try testing.expectEqual(@as(i64, 1), before.indexes);
     const data_before = before.data.int32;
     const storage_before = before.storage.int32;
     try testing.expect(data_before > 0);
     try testing.expect(storage_before >= data_before);
-    // The rule rather than a hardcoded outcome, so this does not depend on
+    // The rule instead of a hardcoded outcome, so this does not depend on
     // exact BSON sizes: `dbStats` does not truncate, so the quotient is an
     // integer only when it divides exactly. `collStats` truncates the same
-    // quotient, which is the difference between the two commands.
+    // quotient; that is the difference between the two commands.
     if (@rem(data_before, before.objects) == 0) {
         try testing.expect(before.avg == .int32);
     } else {
@@ -22444,7 +22270,7 @@ test "dbStats reports the counters, and a delete moves the right one" {
     try testing.expectEqual(storage_before - data_after, after.free.?.int32);
 
     // The scale factor divides sizes and leaves counters alone, and an
-    // inexact quotient comes back as a double -- measured on mongod.
+    // inexact quotient comes back as a double (measured on mongod).
     const scaled = try Snap.get(&tdb, io, &.{
         .{ .key = "scale", .value = .{ .int32 = 1024 } },
     });
@@ -22452,7 +22278,7 @@ test "dbStats reports the counters, and a delete moves the right one" {
     try testing.expectEqual(@as(i64, 2), scaled.objects);
     try testing.expect(scaled.data == .double);
 
-    // A database that was never created is zeros rather than an error.
+    // A database that was never created is zeros, not an error.
     var ctx = tdb.ctx(io);
     var msg = try parse_fake_msg_db("dbStats", .{ .int32 = 1 }, &.{}, "no_such_db");
     defer msg.deinit();
@@ -22463,7 +22289,7 @@ test "dbStats reports the counters, and a delete moves the right one" {
     try testing.expectEqual(@as(i64, 0), bson.get_pair(reply.pairs.items, "collections").?.int64);
     try testing.expectEqual(@as(i32, 0), bson.get_pair(reply.pairs.items, "avgObjSize").?.int32);
 
-    // The scale argument is judged, not accepted and ignored.
+    // The scale argument is validated, not accepted and ignored.
     try testing.expectEqual(
         @as(?i32, @backingInt(ErrorCode.bad_value)),
         try run_for_code(&ctx, "dbStats", .{ .int32 = 1 }, &.{
@@ -22482,10 +22308,10 @@ test "collStats truncates what dbStats does not, and names every index" {
     // The asymmetry is measured, not chosen: over the same collection,
     // `dbStats` reports `avgObjSize` as an unrounded double and `collStats`
     // truncates it, and the same holds for a scaled size. Asserting it here
-    // means a later tidy-up that unifies the two number paths -- the obvious
-    // refactor -- fails instead of quietly making one of them wrong.
+    // means a later cleanup that unifies the two number paths (the obvious
+    // refactor) fails instead of quietly making one of them wrong.
     //
-    // Mutation check: use `scaled_value` in `cmd_coll_stats` (i.e. undo the
+    // Mutation check: use `scaled_value` in `cmd_coll_stats` (undo the
     // truncation) and the scaled-size assertion fails on the type; leave `_id_`
     // out of `indexSizes` and the nindexes assertion fails.
     var threaded: std.Io.Threaded = .init_single_threaded;
@@ -22536,7 +22362,7 @@ test "collStats truncates what dbStats does not, and names every index" {
     try testing.expect(avg == .int32);
     try testing.expectEqual(@divTrunc(size, 3), avg.int32);
 
-    // Two indexes, `_id_` and `a_1`, and `indexSizes` names both -- so a client
+    // Two indexes, `_id_` and `a_1`, and `indexSizes` names both, so a client
     // reading it can account for all of `totalIndexSize`.
     const nindexes = bson.get_pair(p, "nindexes").?.int32;
     try testing.expectEqual(@as(i32, 2), nindexes);
@@ -22552,7 +22378,7 @@ test "collStats truncates what dbStats does not, and names every index" {
         bson.get_pair(p, "storageSize").?.int32 + bson.get_pair(p, "totalIndexSize").?.int32,
         bson.get_pair(p, "totalSize").?.int32,
     );
-    // Not a WiredTiger deployment, and the reply does not pretend otherwise.
+    // Not a WiredTiger deployment, and the reply does not claim to be.
     try testing.expect(bson.get_pair(p, "wiredTiger") == null);
     try testing.expect(bson.get_pair(p, "capped").?.bool == false);
 
@@ -22589,8 +22415,8 @@ test "collStats truncates what dbStats does not, and names every index" {
         try testing.expectEqual(@divTrunc(size, 1024), scaled.int32);
     }
 
-    // A collection that was never created answers ok with zeros, and is told
-    // apart from an empty one by the *absence* of `capped`.
+    // A collection that was never created answers ok with zeros, and differs
+    // from an empty one by the absence of `capped`.
     {
         var m_msg = try parse_fake_msg("collStats", .{ .string = "nosuch" }, &.{});
         defer m_msg.deinit();
@@ -22606,8 +22432,8 @@ test "collStats truncates what dbStats does not, and names every index" {
         try testing.expect(bson.get_pair(mp, "freeStorageSize") == null);
     }
 
-    // And the scale argument is judged with collStats' own sentence, which is
-    // not the one dbStats sends.
+    // And the scale argument is validated with collStats' own message, which
+    // differs from dbStats'.
     var scale_reply = wire.Reply.init(testing.allocator);
     defer scale_reply.deinit();
     var scale_msg = try parse_fake_msg("collStats", .{ .string = "c" }, &.{
@@ -22622,15 +22448,15 @@ test "collStats truncates what dbStats does not, and names every index" {
 }
 
 test "$lookup joins by element, and $facet runs its pipelines over one window" {
-    // The two stages together, because they are the two that read a *window*
-    // rather than a stream, and the interesting parts are the ones a corpus
-    // cannot see: which locks were held, and that an array `localField` joins
-    // by element rather than whole.
+    // The two stages together, because they are the two that read a window
+    // instead of a stream, and the interesting parts are what a corpus cannot
+    // see: which locks were held, and that an array `localField` joins by
+    // element, not whole.
     //
     // Mutation check: drop `expand_arrays` and the array-join assertion falls
-    // from 3 to 0 -- a join that silently returns fewer documents, which is the
-    // shape this repository refuses; make `$facet` reuse the outer stream and the
-    // second facet sees what the first one left.
+    // from 3 to 0, a join that silently returns fewer documents, which this
+    // repository refuses; make `$facet` reuse the outer stream and the second
+    // facet sees what the first one left.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -22670,8 +22496,8 @@ test "$lookup joins by element, and $facet runs its pipelines over one window" {
         }
     };
 
-    // The join, including the two rules only a comparison produces: an array
-    // `localField` joins by element, and a *missing* one joins to a foreign null.
+    // The join, including the two rules only a comparison shows: an array
+    // `localField` joins by element, and a missing one joins to a foreign null.
     {
         const lookup = [_]bson.Value{.{ .doc = &.{.{ .key = "$lookup", .value = .{ .doc = &.{
             .{ .key = "from", .value = .{ .string = "items" } },
@@ -22698,7 +22524,7 @@ test "$lookup joins by element, and $facet runs its pipelines over one window" {
         }
     }
 
-    // A collection that is not there joins to nothing rather than failing.
+    // A collection that does not exist joins to nothing instead of failing.
     {
         const lookup = [_]bson.Value{.{ .doc = &.{.{ .key = "$lookup", .value = .{ .doc = &.{
             .{ .key = "from", .value = .{ .string = "nosuch" } },
@@ -22733,8 +22559,7 @@ test "$lookup joins by element, and $facet runs its pipelines over one window" {
         try testing.expectEqual(@as(usize, 1), bson.get_pair(out[0].doc, "first").?.array.len);
     }
 
-    // And the two refusals that are about *being inside* a facet rather than
-    // about being unknown.
+    // And the two refusals for being inside a facet, not for being unknown.
     {
         const nested = [_]bson.Value{.{ .doc = &.{.{ .key = "$facet", .value = .{ .doc = &.{
             .{ .key = "a", .value = .{ .array = &.{
@@ -22751,8 +22576,8 @@ test "$lookup joins by element, and $facet runs its pipelines over one window" {
 }
 
 test "the $collStats stage answers what the command does, and differs where mongod differs" {
-    // `mongosh`'s `db.c.stats()` sends the *stage*, not the command, so the two
-    // have to agree about the same collection -- which is why they share
+    // `mongosh`'s `db.c.stats()` sends the stage, not the command, so the two
+    // must agree about the same collection, which is why they share
     // `coll_stats_pairs`. This asserts the agreement, and the two places mongod
     // deliberately disagrees with itself: a missing namespace is ok from the
     // command and NamespaceNotFound from the stage, unless the stage asked for
@@ -22823,14 +22648,14 @@ test "the $collStats stage answers what the command does, and differs where mong
             );
         }
         // ...but the stage's document is not the command's reply: no `ok`, and
-        // the namespace lives at the top rather than inside the section.
+        // the namespace is at the top, not inside the section.
         try testing.expect(bson.get_pair(storage, "ns") == null);
         try testing.expect(bson.get_pair(storage, "ok") == null);
 
-        // The `count` *section* is a second answer to the same question, and it
-        // has to agree with both. It is asserted separately because it is
-        // produced separately: a mutation that added one to it passed this test
-        // until this assertion existed.
+        // The `count` section is a second answer to the same question, and it
+        // must agree with both. It is asserted separately because it is
+        // produced separately: a mutation that added one to it passed this
+        // test until this assertion was added.
         var counted = try Stage.run(&ctx, "c", .{ .doc = &.{
             .{ .key = "count", .value = .{ .doc = &.{} } },
         } }, &.{});
@@ -22845,8 +22670,8 @@ test "the $collStats stage answers what the command does, and differs where mong
         );
     }
 
-    // A stage after it runs on the document it produced, through the ordinary
-    // walk -- so a `$match` that excludes it answers an empty batch rather than
+    // A later stage runs on the document it produced, through the ordinary
+    // walk, so a `$match` that excludes it answers an empty batch instead of
     // scanning the collection it was reporting on.
     {
         const match = [_]bson.Value{.{ .doc = &.{
@@ -22864,7 +22689,7 @@ test "the $collStats stage answers what the command does, and differs where mong
         try testing.expectEqual(@as(usize, 0), bson.get_pair(cur, "firstBatch").?.array.len);
     }
 
-    // Not first: its own sentence, not the unrecognized-stage one.
+    // Not first: its own message, not the unrecognized-stage one.
     {
         var msg = try parse_fake_msg("aggregate", .{ .string = "c" }, &.{
             .{ .key = "pipeline", .value = .{ .array = &.{
@@ -22884,7 +22709,7 @@ test "the $collStats stage answers what the command does, and differs where mong
     }
 
     // A namespace that does not exist: ok when nothing was asked for,
-    // NamespaceNotFound when something was -- where the *command* answers ok to
+    // NamespaceNotFound when something was, while the command answers ok to
     // both.
     {
         var bare = try Stage.run(&ctx, "nosuch", .{ .doc = &.{} }, &.{});
@@ -22908,8 +22733,8 @@ test "the $collStats stage answers what the command does, and differs where mong
         try testing.expectEqual(@as(f64, 1.0), bson.get_pair(cmd_reply.pairs.items, "ok").?.double);
     }
 
-    // An unknown section is refused rather than ignored, and a section this
-    // server does not keep is refused rather than answered with zeros.
+    // An unknown section is refused, not ignored, and a section this server
+    // does not keep is refused instead of answered with zeros.
     {
         var unknown = try Stage.run(&ctx, "c", .{ .doc = &.{
             .{ .key = "nosuch", .value = .{ .doc = &.{} } },
@@ -22932,13 +22757,13 @@ test "the $collStats stage answers what the command does, and differs where mong
 }
 
 test "listDatabases honours the options it used to accept and ignore" {
-    // `{filter: {name: "x"}}` answered with *every* database. That is not a
-    // lenient parse -- it is a wrong answer to the question asked, and one the
-    // client cannot detect, because a list is a plausible answer to any filter.
+    // `{filter: {name: "x"}}` was answered with every database: a wrong answer
+    // to the question asked, and one the client cannot detect, because a list
+    // is a plausible answer to any filter.
     //
     // Mutation check: skip the `continue` that drops a non-matching entry and
     // the filter assertions fail; keep `totalSize` under `nameOnly` and that
-    // assertion does.
+    // assertion fails.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -22977,7 +22802,7 @@ test "listDatabases honours the options it used to accept and ignore" {
         );
     }
 
-    // A filter that matches nothing answers nothing.
+    // A filter that matches nothing returns nothing.
     {
         var reply = try List.run(&ctx, &.{
             .{ .key = "filter", .value = .{ .doc = &.{
@@ -22998,7 +22823,7 @@ test "listDatabases honours the options it used to accept and ignore" {
         try testing.expectEqual(@as(usize, 1), bson.get_pair(reply.pairs.items, "databases").?.array.len);
     }
 
-    // `nameOnly` trims the entries *and* drops the two totals.
+    // `nameOnly` trims the entries and drops the two totals.
     {
         var reply = try List.run(&ctx, &.{
             .{ .key = "nameOnly", .value = .{ .bool = true } },
@@ -23011,9 +22836,9 @@ test "listDatabases honours the options it used to accept and ignore" {
         try testing.expect(bson.get_pair(reply.pairs.items, "totalSizeMb") == null);
     }
 
-    // The rule nothing but a comparison produces: under `nameOnly` the filter
-    // is matched against an entry that has only a name, so a filter on `empty`
-    // matches nothing at all.
+    // Only a comparison shows this rule: under `nameOnly` the filter is
+    // matched against an entry that has only a name, so a filter on `empty`
+    // matches nothing.
     {
         var reply = try List.run(&ctx, &.{
             .{ .key = "nameOnly", .value = .{ .bool = true } },
@@ -23025,7 +22850,7 @@ test "listDatabases honours the options it used to accept and ignore" {
         try testing.expectEqual(@as(usize, 0), bson.get_pair(reply.pairs.items, "databases").?.array.len);
     }
 
-    // A filter is judged the way a `find` filter is.
+    // A filter is validated the way a `find` filter is.
     {
         var reply = try List.run(&ctx, &.{
             .{ .key = "filter", .value = .{ .doc = &.{
@@ -23049,14 +22874,14 @@ test "listDatabases honours the options it used to accept and ignore" {
 }
 
 test "a collection name that is not a name is refused, and creates nothing" {
-    // The empty collection name was *served*: `{insert: "", documents: [...]}`
-    // answered ok and created a collection whose name was the empty string,
-    // which `listCollections` then reported and no driver call could address
-    // again. mongod answers InvalidNamespace to all of it.
+    // The empty collection name was served: `{insert: "", documents: [...]}`
+    // answered ok and created a collection named by the empty string, which
+    // `listCollections` then reported and no driver call could address again.
+    // mongod answers InvalidNamespace to all of it.
     //
-    // Mutation check: take the `s.len == 0` arm out of `own_collection_name` and
-    // the last assertion here fails on the collection existing -- which is the
-    // half that matters, since a wrong error code leaves nothing behind.
+    // Mutation check: take the `s.len == 0` arm out of `own_collection_name`
+    // and the last assertion here fails on the collection existing. That is
+    // the important half, since a wrong error code leaves nothing behind.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -23102,8 +22927,8 @@ test "a collection name that is not a name is refused, and creates nothing" {
             .code = .invalid_namespace,
             .text = "Invalid namespace specified: test",
         },
-        // `drop` and `killCursors` take no collection lock, so they judge their
-        // own value -- same rule, reached by a different route.
+        // `drop` and `killCursors` take no collection lock, so they validate
+        // their own value: same rule, reached by a different route.
         .{
             .name = "drop",
             .value = .{ .int32 = 1 },
@@ -23118,8 +22943,8 @@ test "a collection name that is not a name is refused, and creates nothing" {
             .code = .invalid_namespace,
             .text = "Invalid namespace specified: test",
         },
-        // A *named* field goes through the IDL first, so the same three
-        // mistakes get three different answers.
+        // A named field goes through the IDL first, so the same three mistakes
+        // get three different answers.
         .{
             .name = "getMore",
             .value = .{ .int64 = 1 },
@@ -23158,7 +22983,7 @@ test "a collection name that is not a name is refused, and creates nothing" {
         try testing.expectEqualStrings(c.text, bson.get_pair(reply.pairs.items, "errmsg").?.string);
     }
 
-    // The half that outlived the reply: the refused insert must not have left a
+    // What outlives the reply: the refused insert must not have left a
     // namespace behind.
     try testing.expect(tdb.engine.get_collection("test", "") == null);
 }
@@ -23166,20 +22991,20 @@ test "a collection name that is not a name is refused, and creates nothing" {
 test "compare-equal _id encodings collide under the unique _id_ index" {
     // _id uniqueness moved from a docs-map probe keyed on serialize_value to
     // the _id_ B+tree, keyed on the canonical bson.encode_key (PLAN A3/A4).
-    // That changes observable behavior, in MongoDB's direction: int32 1,
-    // int64 1 and double 1.0 are one _id, not three.
+    // That changes observable behaviour, toward MongoDB's: int32 1, int64 1
+    // and double 1.0 are one _id, not three.
     //
     // Mutation check: setting `unique = false` back on id_index makes these
     // collisions vanish (this test and "insert counts only successful inserts"
     // both go red).
     //
-    // The other half of the change is covered elsewhere, which is worth
-    // knowing so nobody re-checks it here: passing `id_key` instead of null as
-    // check_unique's exclude on the insert path is caught by "insert counts
-    // only successful inserts", not by this test. Two documents with the
-    // *same* encoding share an id_key, so exclude-self hides the collision;
-    // int32 1 and int64 1 have different id_keys, so this test survives that
-    // mutation. The two tests are complementary, not redundant.
+    // The other half of the change is covered elsewhere, so it need not be
+    // re-checked here: passing `id_key` instead of null as check_unique's
+    // exclude on the insert path is caught by "insert counts only successful
+    // inserts", not by this test. Two documents with the same encoding share
+    // an id_key, so exclude-self hides the collision; int32 1 and int64 1 have
+    // different id_keys, so this test survives that mutation. The two tests
+    // complement each other.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -23217,7 +23042,7 @@ test "compare-equal _id encodings collide under the unique _id_ index" {
         .{ .doc = &.{.{ .key = "_id", .value = .{ .string = "1" } }} },
     });
 
-    // And the collision is not merely rejection: a lookup by any of the
+    // The collision is not only a rejection: a lookup by any of the
     // equivalent encodings finds the one stored document.
     for ([_]bson.Value{ .{ .int32 = 1 }, .{ .int64 = 1 }, .{ .double = 1.0 } }) |probe| {
         var ids: std.ArrayListUnmanaged([]u8) = .empty;
@@ -23243,10 +23068,10 @@ test "indexed queries are equivalent to scans over a mixed corpus" {
     // It used to carry int32 1 and int64 1 as two documents, to exercise the
     // old docs-map fast path (they compare equal but serialize differently).
     // _id_ is a unique index now, keyed on the canonical bson.encode_key, so
-    // those two *are* the same _id and the second is rejected -- which is
-    // MongoDB's behavior. The int64 encoding still appears below, on a
-    // distinct value; the collision itself is asserted in "compare-equal _id
-    // encodings collide under the unique _id_ index".
+    // those two are the same _id and the second is rejected, as in MongoDB.
+    // The int64 encoding still appears below, on a distinct value; the
+    // collision itself is asserted in "compare-equal _id encodings collide
+    // under the unique _id_ index".
     const corpus = [_]bson.Value{
         .{ .doc = &.{
             .{ .key = "_id", .value = .{ .int32 = 1 } },
@@ -23335,8 +23160,8 @@ test "indexed queries are equivalent to scans over a mixed corpus" {
         .{ .pairs = &.{ .{ .key = "a", .value = .{ .int32 = 10 } }, .{ .key = "tags", .value = .{ .int32 = 10 } } } },
     };
 
-    // First with a compound (a, b) index, then after dropping it — and the
-    // _id fast path is exercised by the _id filters in both runs.
+    // First with a compound (a, b) index, then after dropping it; the _id fast
+    // path is exercised by the _id filters in both runs.
     try dispatch_create_index(&tdb, io, "eq", .{ .doc = &.{
         .{ .key = "key", .value = .{ .doc = &.{
             .{ .key = "a", .value = .{ .int32 = 1 } },
@@ -23419,11 +23244,11 @@ test "indexed queries are equivalent to scans over a mixed corpus" {
 
 /// Insert `n` documents `{_id: 1..n, a: i % 5, pad}` in one batch.
 ///
-/// Goes through `dispatch_insert` rather than dispatching itself, because that
-/// helper checks `ok`, `writeErrors` *and* `n` -- and its comment records what
-/// omitting those cost last time: a corpus silently lost a document and every
-/// test over it still passed. A cursor test whose premise is "60 documents" must
-/// not be able to become "0 documents" quietly.
+/// Goes through `dispatch_insert` instead of dispatching itself, because that
+/// helper checks `ok`, `writeErrors` and `n`, and its comment records what
+/// skipping those cost before: a corpus silently lost a document and every
+/// test over it still passed. A cursor test that assumes 60 documents must
+/// not quietly become a test over 0.
 const seed_pad = "0123456789012345678901234567890123456789";
 
 fn seed_docs(tdb: *TestDb, io: std.Io, coll: []const u8, n: i32) !void {
@@ -23479,16 +23304,16 @@ fn dispatch_get_more(ctx: *Context, coll: []const u8, id: i64) !i32 {
 }
 
 test "a rebuild kills an offsets cursor and spares a streaming one" {
-    // This is also the test that proves the streaming source is *selected*: a
-    // whole-index walk and an indexed-predicate scan are given different sources,
-    // and a rebuild is exactly what tells them apart. If `find({})` quietly fell
-    // back to materializing offsets, both would die here.
+    // This test also proves the streaming source is selected: a whole-index
+    // walk and an indexed-predicate scan get different sources, and a rebuild
+    // tells them apart. If `find({})` quietly fell back to materializing
+    // offsets, both would die here.
     //
-    // A rebuild is triggered directly rather than through churn, because whether
-    // churn crosses the compaction threshold is not something a test should have
-    // to guess at. The garbage below is still needed: `compact` now skips a
-    // collection with nothing to reclaim, so a clean one is not rewritten at
-    // all and there would be no rebuild to observe.
+    // A rebuild is triggered directly instead of through churn, because a test
+    // should not have to guess whether churn crosses the compaction threshold.
+    // The garbage below is still needed: `compact` now skips a collection with
+    // nothing to reclaim, so a clean one is not rewritten and there would be
+    // no rebuild to observe.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -23508,13 +23333,13 @@ test "a rebuild kills an offsets cursor and spares a streaming one" {
     }, 5);
     try testing.expect(narrowed.id != 0);
 
-    // Both still work before the rebuild, so the difference below is the rebuild.
+    // Both still work before the rebuild, so the difference below is due to it.
     try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", walk.id));
     try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", narrowed.id));
 
-    // Rewrite every document, so the collection has as many dead bytes as live
-    // ones and is worth rebuilding. A replace rather than a delete: the count
-    // stays at 60, which is what the drain below checks.
+    // Rewrite every document, so the collection has as many dead bytes as
+    // live ones and is worth rebuilding. A replace instead of a delete: the
+    // count stays at 60, which the drain below checks.
     try ctx.engine.lock();
     var again: i32 = 1;
     while (again <= 60) : (again += 1) {
@@ -23535,7 +23360,7 @@ test "a rebuild kills an offsets cursor and spares a streaming one" {
 
     // The stream remembers key bytes, which a repack does not change.
     try testing.expectEqual(@as(i32, 0), try dispatch_get_more(&ctx, "c", walk.id));
-    // The offsets name bytes that have moved, so continuing would be a wrong
+    // The offsets name bytes that have moved, so continuing would give a wrong
     // answer; QueryPlanKilled says so instead.
     try testing.expectEqual(
         @backingInt(ErrorCode.query_plan_killed),
@@ -23548,8 +23373,8 @@ test "a rebuild kills an offsets cursor and spares a streaming one" {
     );
 
     // The surviving stream drains to exactly the 60 documents, once each.
-    // Three batches of 5 are already out: the first batch, the getMore before the
-    // rebuild, and the one just after it.
+    // Three batches of 5 are already out: the first batch, the getMore before
+    // the rebuild, and the one just after it.
     var seen: u32 = 5 + 5 + 5;
     var id = walk.id;
     var rounds: u32 = 0;
@@ -23576,7 +23401,7 @@ test "an upsert reports the _id it generated" {
     // the only way it can name it again. `Engine.insert` generates one into
     // the bytes it writes and leaves the caller's tree without it, so both
     // `upserted` here and `findAndModify`'s returned document used to come
-    // back without an `_id` at all -- `upsertedId: null` on the driver.
+    // back without an `_id` (`upsertedId: null` on the driver).
     //
     // Mutation check: delete the `_id` block in `build_upsert_doc` and both
     // halves go red.
@@ -23605,8 +23430,7 @@ test "an upsert reports the _id it generated" {
     try testing.expectEqual(@as(usize, 1), upserted.len);
     try testing.expect(bson.get_pair(upserted[0].doc, "_id").? == .object_id);
 
-    // And an `_id` the update supplied itself is the one that is used, rather
-    // than being generated over.
+    // An `_id` the update supplied itself is used instead of a generated one.
     const with_id = [_]bson.Value{.{ .doc = &.{
         .{ .key = "q", .value = .{ .doc = &.{.{ .key = "k", .value = .{ .int32 = 2 } }} } },
         .{ .key = "u", .value = .{ .doc = &.{
@@ -23627,10 +23451,10 @@ test "an upsert reports the _id it generated" {
 
 test "a pipeline-style update keeps the _id its stages dropped" {
     // `$replaceRoot` almost always drops the `_id`, and a pipeline update
-    // rewrites a document rather than replacing one document with another --
-    // so the `_id` comes back. Mutation check: delete the restore block in
-    // `apply_update_pipeline` and the document becomes unfindable by the id
-    // it was stored under.
+    // rewrites a document instead of replacing it with another, so the `_id`
+    // is restored. Mutation check: delete the restore block in
+    // `apply_update_pipeline` and the document can no longer be found by the
+    // id it was stored under.
     var threaded: std.Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -23695,8 +23519,8 @@ test "a pipeline-style update refuses what it cannot be written out of" {
         } },
     });
 
-    // A real stage refused here (72) reads differently from a name that is no
-    // stage at all (40324), and mongod distinguishes them -- so this does.
+    // A real stage refused here (72) differs from a name that is no stage at
+    // all (40324), and mongod distinguishes them, so this does too.
     const cases = [_]struct { stage: bson.Pair, code: i32 }{
         .{ .stage = .{ .key = "$match", .value = .{ .doc = &.{} } }, .code = 72 },
         .{ .stage = .{ .key = "$group", .value = .{ .doc = &.{} } }, .code = 72 },
@@ -23739,8 +23563,8 @@ test "a pipeline-style update refuses what it cannot be written out of" {
         .{ .key = "updates", .value = .{ .array = &reid_updates } },
     }));
 
-    // `arrayFilters` has nothing to bind to in a pipeline, and is refused
-    // rather than ignored.
+    // `arrayFilters` has nothing to bind to in a pipeline, and is refused,
+    // not ignored.
     const ok_stage = [_]bson.Value{.{ .doc = &.{.{ .key = "$addFields", .value = .{ .doc = &.{
         .{ .key = "a", .value = .{ .int32 = 1 } },
     } } }} }};
@@ -23780,7 +23604,7 @@ test "a collation is refused wherever it is carried, and 'simple' is not" {
     const simple = bson.Value{ .doc = &.{.{ .key = "locale", .value = .{ .string = "simple" } }} };
     const en_us = bson.Value{ .doc = &.{.{ .key = "locale", .value = .{ .string = "en_US" } }} };
     // `simple` plus anything is not `simple`: every other field changes the
-    // ordering, so it cannot ride along on the one locale that changes nothing.
+    // ordering, so it cannot accompany the one locale that changes nothing.
     const strength = bson.Value{ .doc = &.{
         .{ .key = "locale", .value = .{ .string = "simple" } },
         .{ .key = "strength", .value = .{ .int32 = 2 } },
@@ -23802,9 +23626,9 @@ test "a collation is refused wherever it is carried, and 'simple' is not" {
         }));
     }
 
-    // **And per statement**, which is where `update`, `delete` and
-    // `createIndexes` carry it. These went on being ignored after the top-level
-    // check landed, which is the half-refusal this test exists to prevent.
+    // And per statement, where `update`, `delete` and `createIndexes` carry
+    // it. These kept being ignored after the top-level check landed: the
+    // partial refusal this test prevents.
     for ([_]struct { spec: bson.Value, code: ?i32 }{
         .{ .spec = simple, .code = null },
         .{ .spec = en_us, .code = bad_value_code },
@@ -23830,7 +23654,7 @@ test "a collation is refused wherever it is carried, and 'simple' is not" {
         }));
     }
 
-    // A second statement's collation is reached too -- a loop that checked only
+    // A second statement's collation is reached too: a loop that checked only
     // the first element would pass every case above.
     const mixed = [_]bson.Value{
         .{ .doc = &.{
@@ -24089,8 +23913,8 @@ test "a member that cannot open its Engine still checks roles" {
 }
 
 test "a cursor resumes after an index key longer than its inline anchor" {
-    // A key past `cursor.anchor_key_max` used to trip an assert -- one 2 KB
-    // string `_id` and a `find({})` aborted the server -- and then could only
+    // A key past `cursor.anchor_key_max` used to trip an assert (one 2 KB
+    // string `_id` and a `find({})` aborted the server), and then could only
     // be refused on the next getMore. The cursor now keeps the whole key.
     //
     // Mutation check: drop the copy in `Store.keep_source` and the ownership
@@ -24134,7 +23958,7 @@ test "a cursor resumes after an index key longer than its inline anchor" {
         first = false;
         if (id == 0 or seen.getLast() <= cursor.anchor_key_max) continue;
         // Stopped on a long key: the cursor must hold it in its own memory, not
-        // in the index bytes the request borrowed -- those move with the tree.
+        // in the index bytes the request borrowed, which move with the tree.
         const now = now_ms(&ctx);
         const c = try tdb.engine.cursors.pin(io, id, .{ .db = "test", .coll = "t" }, now);
         defer tdb.engine.cursors.release(io, c, now, false);

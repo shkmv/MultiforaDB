@@ -215,9 +215,9 @@ pub const Generation = struct {
             reader.descriptor.base,
         );
         self.descriptor = reader.descriptor;
-        // Kept, not closed: this reader has read and hashed the whole image, and
-        // the Engine opened after publication reads it again through
-        // `Storage.open_base` -- which reopened and re-hashed a multi-GB file
+        // Kept, not closed: this reader has read and hashed the whole image.
+        // The Engine opened after publication reads it again through
+        // `Storage.open_base`, which reopened and re-hashed a multi-GB file
         // when it found no reader. The handle outlives the rename above.
         self.storage.?.release_reader();
         self.storage.?.reader = reader;

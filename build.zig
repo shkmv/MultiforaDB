@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     // `zig build sim`: the engine as a wasm32-wasi module (src/wasm.zig), for
     // tests/sim/vopr.js and tests/wasm. A second root beside src/main.zig, not
     // a variant of it: std.Io.Threaded compiles networking out on WASI, so a
-    // root that reaches src/server.zig cannot build for this target at all.
+    // root that reaches src/server.zig cannot build for this target.
     // `zig build vopr [-- --seed N ...]` runs it (tests/sim/README.md).
     const install_sim_wasm = b.addInstallFileWithDir(
         add_wasm(b).getEmittedBin(),
@@ -86,14 +86,14 @@ pub fn build(b: *std.Build) void {
     sim_step.dependOn(&vopr_cluster_install.step);
 
     // The C library (PLAN §3's last row). A third root beside src/main.zig and
-    // src/wasm.zig, and a root rather than part of src/lib.zig for the reason
-    // the wasm one is: the exports have no business being linked into the
-    // server binary, and keeping the roots separate makes that structural.
+    // src/wasm.zig, not part of src/lib.zig, for the same reason as the wasm
+    // root: the exports must not be linked into the server binary, and separate
+    // roots enforce that.
     //
-    // Static, because an embedded database is linked into its host rather than
-    // shipped beside it, and libc because `std.heap.c_allocator` is the host's
-    // own heap -- a library that brought its own would be a second one the host
-    // cannot see or replace.
+    // Static, because the library is linked into its host, not shipped
+    // beside it. Links libc because `std.heap.c_allocator` is the host's own
+    // heap; a library with its own heap would add one the host cannot see or
+    // replace.
     const capi_mod = b.createModule(.{
         .root_source_file = b.path("src/capi.zig"),
         .target = target,
@@ -109,9 +109,9 @@ pub fn build(b: *std.Build) void {
     const capi_step = b.step("capi", "Build the C library and install its header");
     capi_step.dependOn(&b.addInstallArtifact(capi, .{}).step);
 
-    // The C gate, compiled against the header a consumer gets rather than
-    // against the Zig source -- a header that drifts from the exports is the
-    // one failure a Zig-side test cannot see.
+    // The C gate, compiled against the header a consumer gets, not against the
+    // Zig source. A Zig-side test cannot see the header drifting from the
+    // exports.
     const capi_smoke_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -133,8 +133,8 @@ pub fn build(b: *std.Build) void {
 
     // The other half of the gate: the same commands through the library and
     // through a real TCP server, compared body for body. It spawns
-    // zig-out/bin/multiforadb, so it depends on the install step -- running it
-    // against a stale server binary would measure the drift of a past commit.
+    // zig-out/bin/multiforadb, so it depends on the install step; a stale
+    // server binary would compare against an older commit.
     const capi_diff_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -175,16 +175,13 @@ pub fn build(b: *std.Build) void {
     const test_help = b.step("test", "Run unit tests");
     test_help.dependOn(&run_tests.step);
 
-    // AGENTS.md lists `zig fmt` clean among the mechanical rules it calls
-    // enforced, and nothing enforced it -- `src/commands.zig` had drifted out
-    // and every diff touching the file was paying for it, in ~170 lines of
-    // churn that had to be either swept into an unrelated commit or reverted by
-    // hand. A rule nobody checks is a rule that decays quietly, which is the
-    // shape of half of PLAN §6.
+    // AGENTS.md lists `zig fmt` clean as an enforced rule, but nothing enforced
+    // it. `src/commands.zig` had drifted, and every diff touching the file
+    // carried ~170 lines of unrelated churn that had to be committed or
+    // reverted by hand.
     //
-    // Wired into `test` rather than a step of its own, because a check that has
-    // to be remembered is the situation this replaces. `zig build fmt` (below)
-    // is the fix-it counterpart, so the failure comes with its own remedy.
+    // Part of `test`, not a separate step, so nobody has to remember to run
+    // it. `zig build fmt` (below) fixes what it reports.
     const fmt_paths = [_]std.Build.LazyPath{
         b.path("src"),
         b.path("tools"),
@@ -204,20 +201,20 @@ pub fn build(b: *std.Build) void {
     }) });
     test_help.dependOn(&b.addRunArtifact(sim_io_tests).step);
 
-    // The C gate joins `zig build test`: a surface nothing runs is a surface that rots, and this one is compiled
-    // against the installed header rather than the Zig source, so it is the
-    // only thing that can catch the header drifting from the exports.
+    // The C gate is part of `zig build test`, so it runs on every test run. It
+    // is compiled against the installed header, not the Zig source, so it is
+    // the only check that catches the header drifting from the exports.
     test_help.dependOn(capi_smoke_step);
 
-    // The B+tree harnesses were in no build step, so `zig build test` -- which
-    // only compiles src/lib.zig's test block -- could not see an API break in
+    // The B+tree harnesses were in no build step, so `zig build test` (which
+    // only compiles src/lib.zig's test block) could not see an API break in
     // them. They are also the only coverage for records past the inline limit
-    // and for randomized split/remove interleavings, i.e. exactly what M0's
-    // arena work puts at risk. Wire them up so they cannot rot unnoticed.
+    // and for randomized split/remove interleavings, which M0's arena work puts
+    // at risk. This step builds them.
     //
     // Kept out of `test` because stress.zig runs for seconds and the three
-    // main harnesses print rather than assert-and-exit; `zig build fuzz` is
-    // the gate to run alongside the e2e matrix on any index change.
+    // main harnesses print instead of asserting and exiting. Run `zig build
+    // fuzz` alongside the e2e matrix on any index change.
     const fuzz_step = b.step("fuzz", "Run the B+tree stress and fuzz harnesses");
 
     const fuzz_split_mod = b.createModule(.{
@@ -321,11 +318,11 @@ fn add_wasm(b: *std.Build) *std.Build.Step.Compile {
         .name = "multiforadb",
         .root_module = wasm_mod,
     });
-    // Reactor, and *not* `entry = .disabled` on top of it. The reactor model is
-    // already the no-main model; disabling the entry as well strips the
-    // `_initialize` export that reactor exists to provide, and a WASI host then
-    // refuses to service any import ("wasi.start() has not been called") because
-    // nothing ever told it the instance was live.
+    // Reactor, without `entry = .disabled`. The reactor model already has no
+    // main. Disabling the entry as well strips the `_initialize` export the
+    // reactor provides, and a WASI host then refuses to service any import
+    // ("wasi.start() has not been called") because nothing told it the
+    // instance was live.
     wasm.rdynamic = true;
     wasm.wasi_exec_model = .reactor;
     return wasm;

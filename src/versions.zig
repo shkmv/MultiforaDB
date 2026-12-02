@@ -1,47 +1,46 @@
 //! Which version of a document a snapshot should read.
 //!
-//! **Out of band, because the record format has no room**
-//! (`docs/M4_5_MVCC_DESIGN_REVIEW.md` §2): a stored document *is* its BSON, with
+//! Kept out of band because the record format has no room
+//! (`docs/M4_5_MVCC_DESIGN_REVIEW.md` §2): a stored document is its BSON, with
 //! the length read from its own prefix at the offset, so there is nowhere to put
-//! a version stamp or a pointer to a predecessor. What the engine does already
-//! have is the predecessor itself -- a replace writes the new document at a new
-//! offset and leaves the old bytes where they are until a rebuild or a window
-//! reclamation takes them. The versions exist; this names them.
+//! a version stamp or a pointer to a predecessor. The predecessor itself already
+//! exists: a replace writes the new document at a new offset and leaves the old
+//! bytes in place until a rebuild or a window reclamation frees them. This
+//! index records where those versions are.
 //!
-//! An entry says: *at* this write sequence, the document's offset *was* that.
-//! A reader at snapshot R therefore wants the oldest entry whose seq is above R
-//! -- that write happened after R, so what R sees is what the document was
-//! before it. `null` is a real answer and means the document did not exist yet.
+//! An entry means: at this write sequence, the document's offset was that.
+//! A reader at snapshot R wants the oldest entry whose seq is above R. That
+//! write happened after R, so R sees the document as it was before it. `null`
+//! means the document did not exist yet.
 //!
-//! **Only recently-changed documents are in here, and that is the whole bound.**
-//! An `_id` absent from the index has not changed since the window began, so the
+//! Only recently changed documents are in here, which bounds the index. An
+//! `_id` absent from the index has not changed since the window began, so the
 //! current version is right for every snapshot in the window. A collection
-//! nobody writes to costs nothing, which is the constraint PLAN amendment A3
-//! exists for: M0 removed a per-document hashmap because 64-100 bytes *per
-//! document* was the wrong shape, and re-introducing one would undo it.
+//! nobody writes to costs nothing. That is the constraint of PLAN amendment A3:
+//! M0 removed a per-document hashmap because 64-100 bytes per document was too
+//! much, and adding one back would undo it.
 const std = @import("std");
 const assert_mod = @import("assert.zig");
 const assert_msg = assert_mod.assert_msg;
 
 /// How many superseded versions one document may accumulate before the oldest
-/// are forgotten. A workload that rewrites one document furiously would
-/// otherwise build an unbounded chain for it while the rest of the index stays
-/// empty -- the review names that in §7, and the bound turns it into
-/// `SnapshotTooOld` for the readers that care, which is the right failure.
+/// are forgotten. Otherwise a workload that rewrites one document constantly
+/// builds an unbounded chain for it (review §7). The bound turns that into
+/// `SnapshotTooOld` for the affected readers.
 pub const max_chain: usize = 64;
 
-/// How many documents the index tracks. The window, in the review's terms: a
-/// snapshot older than what is retained cannot be served, and saying so is the
-/// answer rather than serving the present under its name. Past it the documents
-/// written longest ago are forgotten first (`evict_oldest`).
+/// How many documents the index tracks (the review's "window"). A snapshot
+/// older than what is retained is refused, not served from the present. Past
+/// this limit, the documents written longest ago are forgotten first
+/// (`evict_oldest`).
 pub const max_documents: usize = 4096;
 
-/// One superseded version: at `seq`, this document's offset *was* `off`.
+/// One superseded version: at `seq`, this document's offset was `off`.
 const Version = struct {
     seq: u64,
-    /// `null` means it did not exist before that write -- an insert's
-    /// predecessor, and the reason a reader can be told "not there" rather than
-    /// shown a document from its future.
+    /// `null` means it did not exist before that write (an insert's
+    /// predecessor). This lets a reader get "not there" instead of a document
+    /// from its future.
     off: ?u64,
 };
 
@@ -54,18 +53,18 @@ pub const Resolved = union(enum) {
     older: u64,
     /// The document did not exist at that snapshot.
     absent,
-    /// The snapshot is older than the retained history: refuse rather than
-    /// answer from the present.
+    /// The snapshot is older than the retained history: refuse instead of
+    /// answering from the present.
     too_old,
 };
 
 pub const Index = struct {
     gpa: std.mem.Allocator,
-    /// A **leaf**, like the clock's and the feed's: nothing else is taken while
-    /// it is held. It is needed because two collections are written
-    /// concurrently and their collection locks do not exclude each other -- so
-    /// `note` really is called from several threads at once, which the first
-    /// version of this discovered by double-freeing a key under ReleaseSafe.
+    /// A leaf lock, like the clock's and the feed's: nothing else is taken while
+    /// it is held. Two collections are written concurrently and their
+    /// collection locks do not exclude each other, so `note` is called from
+    /// several threads at once. The first version had no lock and double-freed
+    /// a key under ReleaseSafe.
     mutex: std.Io.Mutex = .init,
     /// `db\x00coll\x00<encoded id>` -> versions, oldest first. Owned keys.
     map: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(Version)) = .empty,
@@ -96,11 +95,10 @@ pub const Index = struct {
         return buf;
     }
 
-    /// Record that a write at `seq` replaced whatever was at `was` -- `null` when
-    /// the document did not exist. Never fails a write: an index that cannot
-    /// grow forgets history, which costs a reader its snapshot and costs the
-    /// writer nothing -- and raises the horizon, so the reader is told so
-    /// instead of being shown the present.
+    /// Record that a write at `seq` replaced whatever was at `was` (`null` when
+    /// the document did not exist). Never fails a write: an index that cannot
+    /// grow forgets history and raises the horizon. A reader then loses its
+    /// snapshot and is told so, instead of being shown the present.
     pub fn note(
         self: *Index,
         io: std.Io,
@@ -130,9 +128,9 @@ pub const Index = struct {
             return self.forget(seq);
         };
         if (got.value_ptr.items.len > max_chain) {
-            // The oldest superseded version goes, and the horizon rises with it:
-            // a snapshot below the version we just forgot can no longer be
-            // served, and it must be told so rather than shown the present.
+            // Drop the oldest superseded version and raise the horizon: a
+            // snapshot below the forgotten version can no longer be served and
+            // must be refused, not shown the present.
             const dropped = got.value_ptr.orderedRemove(0);
             if (dropped.seq > self.horizon) self.horizon = dropped.seq;
         }
@@ -143,10 +141,10 @@ pub const Index = struct {
     /// The window is full: forget the quarter of documents whose last write is
     /// oldest, and raise the horizon only to the newest write forgotten.
     ///
-    /// A snapshot above that loses nothing -- every write it could be shielded
-    /// from is still here. The window used to forget the document being written
-    /// and raise the horizon to *now*, so one bulk insert past 4096 documents
-    /// made every open transaction, on any collection, SnapshotTooOld.
+    /// A snapshot above that loses nothing: every write it must not see is
+    /// still here. The window used to forget the document being written and
+    /// raise the horizon to now, so one bulk insert past 4096 documents made
+    /// every open transaction, on any collection, SnapshotTooOld.
     fn evict_oldest(self: *Index) void {
         const Aged = struct { newest: u64, key: []const u8 };
         const aged = self.gpa.alloc(Aged, self.map.count()) catch return;
@@ -168,18 +166,18 @@ pub const Index = struct {
             self.gpa.free(kv.key);
             self.forget(a.newest);
         }
-        // A quarter of the table is tombstones now, and every probe after this
-        // walks them: measured at 13 us per `note` without this, 0.2 us with it.
+        // A quarter of the table is now tombstones, and every later probe walks
+        // them. Measured: 13 us per `note` without this, 0.2 us with it.
         self.map.rehash(std.hash_map.StringContext{});
     }
 
     /// A version that could not be recorded: no snapshot below its write may be
-    /// served, since it would read the present where the past belonged.
+    /// served, since it would read the present instead of the past.
     fn forget(self: *Index, seq: u64) void {
         if (seq > self.horizon) self.horizon = seq;
     }
 
-    /// Forget a document's history entirely -- its namespace is gone.
+    /// Forget a document's history entirely: its namespace is gone.
     pub fn forget_namespace(self: *Index, io: std.Io, db: []const u8, coll: []const u8) void {
         self.mutex.lock(io) catch return;
         defer self.mutex.unlock(io);
@@ -207,11 +205,10 @@ pub const Index = struct {
     /// The offsets no snapshot at or above `horizon` may lose: every superseded
     /// version a reader below the newest write could still be sent to.
     ///
-    /// This is the *precise* reclamation horizon's input. Without it a
-    /// checkpoint has to choose between freeing a window a snapshot still reads
-    /// -- which is not a wrong answer but a read of whatever was written there
-    /// next, and it would parse -- and freeing nothing at all while any
-    /// transaction is open.
+    /// Input to the precise reclamation horizon. Without it a checkpoint must
+    /// choose between two options. It can free a window a snapshot still reads,
+    /// so the snapshot reads whatever was written there next, and that parses.
+    /// Or it can free nothing while any transaction is open.
     pub fn pinned_offsets(
         self: *Index,
         io: std.Io,
@@ -224,8 +221,8 @@ pub const Index = struct {
         var it = self.map.valueIterator();
         while (it.next()) |list| {
             for (list.items) |v| {
-                // A write at or below the horizon is one every live snapshot is
-                // already past, so the version it superseded is unreachable.
+                // Every live snapshot is past a write at or below the horizon,
+                // so the version it superseded is unreachable.
                 if (v.seq <= horizon) continue;
                 if (v.off) |off| try out.append(gpa, off);
             }
@@ -233,8 +230,8 @@ pub const Index = struct {
     }
 
     /// Forget history no snapshot can ask for any more. Bounds the index by the
-    /// horizon rather than only by its two caps, which is what stops a server
-    /// with no open transactions from carrying versions for ever.
+    /// horizon as well as by its two caps, so a server with no open
+    /// transactions does not keep versions forever.
     pub fn trim_below(self: *Index, io: std.Io, horizon: u64) void {
         self.mutex.lock(io) catch return;
         defer self.mutex.unlock(io);
@@ -278,7 +275,7 @@ pub const Index = struct {
         const need = db.len + coll.len + id.len + 2;
         // A key too long for the stack is built on the heap, never skipped:
         // `note` records long keys, and answering `.current` for one showed a
-        // snapshot the present. No memory means no answer, which is `too_old`.
+        // snapshot the present. Out of memory answers `too_old`.
         const heap_key: ?[]u8 = if (need > stack_key.len)
             (self.key(db, coll, id) catch return .too_old)
         else
@@ -294,8 +291,8 @@ pub const Index = struct {
         };
         const list = self.map.get(k) orelse return .current;
         // Oldest first, so the first entry above the snapshot is the write the
-        // reader must be shielded from -- and what it was *before* that write is
-        // what the reader sees.
+        // reader must not see. The reader sees the document as it was before
+        // that write.
         for (list.items) |v| {
             if (v.seq <= snapshot) continue;
             return if (v.off) |off| .{ .older = off } else .absent;
@@ -346,8 +343,7 @@ test "a chain longer than the bound raises the horizon rather than growing" {
         idx.note(io, "d", "c", "id1", seq, seq * 10);
     }
     // The oldest history is gone, and a snapshot that needed it is refused
-    // rather than answered from the present -- which is the difference between
-    // a bound and a bug.
+    // instead of answered from the present.
     try std.testing.expect(idx.horizon > 0);
     try std.testing.expectEqual(Resolved.too_old, idx.as_of(io, "d", "c", "id1", 1));
     // A snapshot inside what is retained still resolves.

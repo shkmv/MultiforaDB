@@ -14,7 +14,7 @@ The published beta predates P4.
 
 ## 1. Scope decision: MultiforaDB members only
 
-The human requested P4 after publishing beta and answered on 2026-10-13:
+The project owner requested P4 after publishing beta and answered on 2026-10-13:
 **only MultiforaDB nodes**. MongoDB compatibility applies to clients, not to
 mixing real `mongod` members into the set.
 
@@ -49,7 +49,7 @@ still needs the failure-protocol review described below.
 ## 3. First measurements
 
 `tests/spec/replication/reference.js` drives three disposable mongod 8.3.9 nodes
-and records replies/observations, not MultiforaDB passes. It exercises driver
+and records their replies and observations. These are not MultiforaDB passes. It exercises driver
 discovery, data/index replication, secondary write refusal, acknowledgment errors,
 primary kill, driver reselection, rollback and old-primary rejoin.
 
@@ -59,8 +59,8 @@ returns success; majority times out with code 64 and leaves its write local.
 After killing that primary, the majority seed survives, both isolated local
 branches are absent, and restarting the old primary reconciles them away.
 
-The apply-pause experiment is deliberately inconclusive about acknowledgment
-before application: confirmed `rsSyncApplyStop` also prevented the tested entry
+The apply-pause experiment does not settle whether acknowledgment precedes
+application: confirmed `rsSyncApplyStop` also prevented the tested entry
 from appearing in the followers' oplogs. It returned code 64. Do not interpret
 that as proof that majority must wait for application. MongoDB 8.0 documentation
 describes durable oplog acknowledgment followed by asynchronous application;
@@ -76,8 +76,8 @@ document and updated roles/credentials survive. Committed transactions still
 recognize repeated commits. Older retry history answers 217 without reexecuting;
 an older stream token answers 286 (`ChangeStreamHistoryLost`). An existing member
 after failover does preserve that retry image and stream token. These are separate
-recovery cases: snapshot migration needs explicit incomplete-history markers and
-bounded resumability rather than an unconditional historical-reply promise.
+recovery cases. Snapshot migration needs explicit incomplete-history markers and
+bounded resumability. It cannot promise every historical reply.
 Evidence: `tests/spec/replication/snapshot-stream-reference-20261014.json`.
 
 ## 4. Durable logical history proposal
@@ -104,7 +104,7 @@ mutation outcome. The write/WAL/journal failure protocol needs fault injection,
 including allocation, fsync and cancellation failures before publication.
 
 Format versioning, upgrade/downgrade behavior, retention limits and snapshot
-installation are part of this design, not incidental serialization choices.
+installation are part of this design.
 Existing beta files must remain openable; enabling a new clustered format must
 be explicit. A checkpoint cannot discard history still required for replication.
 
@@ -129,7 +129,7 @@ with seed zero (integrity checks, not peer authentication).
   implemented. The later codec must include mutations and retry results together.
 - One bounded buffer is allocated before opening/creating the file. Appending and
   scanning allocate nothing. A configured file-size limit refuses growth rather
-  than discarding history. There is no retention API; protected suffix removal is
+  instead of discarding history. There is no retention API; protected suffix removal is
   provided by the coupling layer in §4.4.
 - Appending writes header, payload and footer before advancing the in-memory tail.
   Only successful fsync advances the local durable position. Any write/sync failure
@@ -144,9 +144,9 @@ with seed zero (integrity checks, not peer authentication).
   that frame was never durable. Media corruption there now costs a member entries
   it may have acknowledged; it fetches them again from the leader. Identity and
   version errors in the file header stay errors. A short file header is an error,
-  not a fresh database. Recovery fsyncs
-  the validated prefix before reporting local durability. The existing parent
-  directory is synced too; its ancestor directories must already be durable.
+  not a fresh database. Recovery fsyncs the validated prefix before reporting
+  local durability. The existing parent directory is synced too; its ancestor
+  directories must already be durable.
 - No local durability coordinate is a quorum commit mark. Persistent state and
   committed-prefix protection are provided by §4.3–4.4; authenticated transport,
   snapshots and speculative Engine rollback remain separate work.
@@ -191,7 +191,7 @@ a versioned schema. It remains experimental and does not apply anything to Engin
   bytes. This is parsing atomicity; Engine must still make application atomic.
 - Buffers belong to the caller. BSON validation reuses the existing parser with a
   FixedBufferAllocator over caller-supplied scratch, reset per operation/statement.
-  Insufficient validation scratch is an explicit error, not a heap fallback.
+  Insufficient validation scratch is an explicit error; there is no heap fallback.
   This does not add recursion or increase the existing BSON depth limit. Validated
   views borrow immutable payload bytes and expire when the journal buffer is reused.
   Scratch, output and input must not overlap.
@@ -209,7 +209,7 @@ still integration work. The codec must not be treated as an implemented follower
 `src/repl_state.zig` stores current term, vote and a nominated committed-prefix
 anchor independently of the data journal. It does not run elections or infer
 quorum from local fsync. The coupling layer in §4.4 checks the exact locally
-durable entry; the consensus caller still owes proof that it was committed by the set.
+durable entry; the consensus caller must still prove that the set committed it.
 
 Use a constant 128-byte checksummed snapshot, bound to cluster/member identities,
 with version, generation, term, voted-for UUID (zero means no vote), committed
@@ -245,7 +245,8 @@ Gates: immutable output on invalid transitions, one vote per term after reopen,
 protected commit anchors, exact identities/format, bounded file size over repeated
 updates, every installation failure boundary, and SIGKILL before/after rename.
 Mutation-check vote replacement and publication before directory fsync. These are
-storage gates, not election/majority passes or proof of power-loss recovery.
+storage gates. They are not election/majority passes or proof of power-loss
+recovery.
 Eleven unit tests, three added SIGKILL cases and two invariant mutations now
 exercise these boundaries. The file remains 128 bytes over 100 saved changes;
 allocation failure is armed after initialization to guard hot-path allocation.
@@ -277,7 +278,7 @@ boundary (zero is the empty prefix). Validate the retained boundary before
 ftruncate, then fsync the shortened journal, then publish its new tail/durable
 position and trim its derived lookup index. An I/O failure poisons the journal;
 reopen validates the same saved commit anchor and accepts only a complete prefix.
-This removes log bytes only, not speculative Engine changes. No public write/read
+This removes log bytes only. It does not undo speculative Engine changes. No public write/read
 behavior is connected until the rollback/application design is implemented.
 
 Lookups must not rescan the entire retained log on every commit. Preallocate a
@@ -296,21 +297,21 @@ before/after suffix fsync. Mutation-check anchor matching and the removal floor.
 Implemented gates: seventeen journal tests (five added), eight coupling tests,
 ten combined SIGKILL cases and three new invariant mutations. The 10,000-entry
 same-file A/B reads 62,560 bytes/2,208 reads with sparse boundaries and
-850,000 bytes/30,000 reads without them, with the same anchor. This is read volume,
-not a throughput estimate. Evidence: `tests/e2e/results/p4-ledger-20261014.txt`.
+850,000 bytes/30,000 reads without them, with the same anchor. These figures are
+read volume, not a throughput estimate. Evidence: `tests/e2e/results/p4-ledger-20261014.txt`.
 
-## 5. Elections and rollback: do not choose by convenience
+## 5. Elections and rollback
 
-Raft is a candidate for a homogeneous set, not an approved answer. Its durable
+Raft is a candidate for a homogeneous set. It is not yet approved. Its durable
 term/vote/log-prefix model is useful, but a conventional committed-only state
 machine does not automatically implement MongoDB's locally visible `w: 1` writes.
-Choosing it still owes a speculative apply/rollback design or an explicit,
-human-approved compatibility restriction. Do not silently strengthen every
+Choosing it still requires a speculative apply/rollback design or an explicit,
+owner-approved compatibility restriction. Do not silently strengthen every
 write to majority and call it the same acknowledgment behavior.
 
 Recommended semantics to preserve: `w: 1` may acknowledge locally and later roll
 back; majority-acknowledged entries cannot roll back; loss of voting majority
-prevents a new leader and fences the old leader. `wtimeout` is not an undo.
+prevents a new leader and fences the old leader. `wtimeout` does not undo a write.
 Default write concern and support for non-voting members remain measured choices.
 
 Rollback must restore data, indexes, catalog, credentials, grants and retry
@@ -333,7 +334,7 @@ separate mode; a host cannot accidentally become a networked cluster.
 
 Publish change events from committed logical history, with cluster-stable resume
 identities and retained history across restart/failover. Primary-only TTL
-decisions must enter that history, rather than each member expiring independently.
+decisions must enter that history. Members do not expire documents independently.
 Transient cursors/transactions may end at failover with measured errors; durable
 retry history must survive it without executing a completed write again.
 
@@ -346,12 +347,12 @@ entry, lag window, connection and waiting acknowledgment needs a bound.
 ## 7. Proposed order within P4
 
 1. Scope is agreed: MultiforaDB nodes only. Finish acknowledgment/rollback and
-   integration failure-protocol review. Expand the reference to transactions, retries,
-   change streams, majority reads, partitions and initial sync.
-2. Journal framing, resolved-outcome codec, state storage, exact local commit binding
-   and protected branch truncation are implemented in isolation. Define the engine
-   recovery protocol next;
-   connect deterministic engine replay only after its two-file protocol is reviewed.
+   integration failure-protocol review. Expand the reference to transactions,
+   retries, change streams, majority reads, partitions and initial sync.
+2. Journal framing, resolved-outcome codec, state storage, exact local commit
+   binding and protected branch truncation are implemented in isolation. Define
+   the engine recovery protocol next. Connect deterministic engine replay only
+   after its two-file protocol is reviewed.
 3. Add authenticated peer transfer and snapshot/tail catch-up in an explicitly
    experimental fixed-primary mode. This is not automatic failover or complete P4.
 4. Add the chosen consensus/election and branch-repair protocol, persistent
@@ -363,7 +364,7 @@ Required invariants: one leader per term; no rollback of committed entries;
 no acknowledgment before the requested durable coverage; no partial transaction;
 idempotent reapplication; snapshot+tail at one boundary; no write by a fenced
 leader; recovery after every persisted-prefix boundary. Each gets a mutation or
-fault injection that demonstrates its gate actually fails.
+fault injection that shows its gate fails.
 
 ## Sources
 

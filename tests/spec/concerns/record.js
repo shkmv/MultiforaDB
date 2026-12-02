@@ -8,18 +8,17 @@
 // CommandNotFound where mongod answers them, and the two transaction commands
 // did the same until the commit before this corpus.
 //
-// Two of those are the M2 class of lie rather than a missing feature. A client
+// Two of those are false answers of the M2 kind, not missing features. A client
 // asking for `readConcern: {level: "snapshot"}` is told it got a snapshot; a
 // client asking for `writeConcern: {w: 2}` is told two nodes acknowledged the
 // write. There is one node, and there is no snapshot.
 //
-// Every case here is a raw command, because that is the layer these options
-// live at -- the driver would rewrite or refuse several of them before they
-// reached a server. The reply is recorded whole rather than projected: a
-// standalone's replies to these commands carry no cluster time and no
-// operation time, and both servers were checked to answer `insert`, `find`,
-// `count`, `distinct`, `update` and `delete` with the same fields, so there is
-// nothing here to mask but a session id.
+// Every case here is a raw command, because these options live at that layer:
+// the driver would rewrite or refuse several of them before they reached a
+// server. The reply is recorded whole, not projected: a standalone's replies to
+// these commands carry no cluster time and no operation time, and both servers
+// were checked to answer `insert`, `find`, `count`, `distinct`, `update` and
+// `delete` with the same fields, so only a session id needs masking.
 //
 //   node tests/spec/concerns/record.js --mongod-port 27098
 //
@@ -48,8 +47,8 @@ const COLL = 'coll';
 const SCHEMA_VERSION = '1.4';
 
 /// A session id is the one unpredictable value these commands return, and an
-/// ObjectId the one a document can pick up. Everything else -- a count, an
-/// `ok`, a cursor over an authored collection -- is decided by the input.
+/// ObjectId the one a document can pick up. Everything else (a count, an `ok`,
+/// a cursor over an authored collection) is decided by the input.
 function mask(value) {
     if (value instanceof ObjectId) return { $$type: 'objectId' };
     if (value instanceof Binary) return { $$type: 'binData' };
@@ -57,12 +56,11 @@ function mask(value) {
     if (value && typeof value === 'object' && value.constructor === Object) {
         const out = {};
         for (const [k, v] of Object.entries(value)) {
-            // A snapshot read reports the timestamp it read at. Masked rather
-            // than stripped, unlike the deployment fields below: *that* it
-            // answers one is the concern's behaviour, and only the value is
-            // unpredictable. Without this the corpus is irreproducible, which
-            // is how it was found -- two recordings a second apart disagreed
-            // on four cases and nothing else.
+            // A snapshot read reports the timestamp it read at. Masked, not
+            // stripped like the deployment fields below: the presence of the
+            // field is the concern's behaviour; only the value is
+            // unpredictable. Without this the corpus is irreproducible: two
+            // recordings a second apart disagreed on four cases.
             out[k] = k === 'atClusterTime' ? { $$type: 'timestamp' } : mask(v);
         }
         return out;
@@ -72,18 +70,16 @@ function mask(value) {
 
 /// What a deployment puts on every reply and a standalone puts on none:
 /// `$clusterTime`, `operationTime`, `electionId`, `opTime`. The same four
-/// `tests/spec/retryable/raw.js` strips, for the same reason and now for a
-/// second one.
+/// `tests/spec/retryable/raw.js` strips, for the same reasons.
 ///
 /// They carry a wall-clock timestamp, so recording them makes the corpus
-/// *irreproducible* -- two consecutive recordings disagree on every case. They
-/// are also not what this corpus is about: it asks what a read concern and a
-/// write concern do, and a timestamp is what the deployment is. The unified
+/// irreproducible: two consecutive recordings disagree on every case. They also
+/// describe the deployment, not what a read or write concern does. The unified
 /// matcher treats `expectResult` as a root document, so leaving them out of the
-/// expectation lets the real reply carry them and be matched anyway.
+/// expectation lets the real reply carry them and still match.
 ///
-/// This is why the recorder used to refuse a replica set outright. It no longer
-/// has to, and it no longer may: this server calls itself one.
+/// The recorder used to refuse a replica set for this reason. Now it must
+/// accept one, because this server advertises itself as one.
 const DEPLOYMENT_FIELDS = ['$clusterTime', 'operationTime', 'electionId', 'opTime'];
 
 function strip_deployment(reply) {
@@ -95,11 +91,11 @@ function strip_deployment(reply) {
     return out;
 }
 
-/// A cursor reply is kept whole -- dropping `id` and `ns` would not weaken the
-/// expectation, it would break it, since the matcher compares a nested
-/// document key for key. Only a *live* cursor id is masked: it is a handle
-/// this server has no reason to pick the same way, and the one case that
-/// leaves a cursor open is about batching rather than about concerns.
+/// A cursor reply is kept whole: dropping `id` and `ns` would break the
+/// expectation, since the matcher compares a nested document key for key. Only
+/// a live cursor id is masked: this server has no reason to pick the same
+/// handle, and the one case that leaves a cursor open is about batching, not
+/// concerns.
 function mask_cursor(reply) {
     if (!reply || typeof reply !== 'object' || !reply.cursor) return reply;
     const { cursor, ...rest } = reply;
@@ -119,10 +115,10 @@ async function main() {
     }
     const build = await client.db('admin').command({ buildInfo: 1 });
     const hello = await client.db('admin').command({ hello: 1 });
-    // Records against a *replica set* now, and refuses a standalone -- the
-    // exact reverse of what it did until M4.5. This server advertises a replica
-    // set, so a standalone's answers are no longer the ones it owes: three of
-    // them differ, and the corpus was passing on them for the wrong reason.
+    // Records against a replica set and refuses a standalone, the reverse of
+    // what it did until M4.5. This server advertises a replica set, so a
+    // standalone's answers no longer apply: three of them differ, and the
+    // corpus was passing on them for the wrong reason.
     if (!hello.setName) {
         console.error(`:${PORT} is a standalone. This corpus records what a replica set answers,\n` +
             'because that is what this server now calls itself. Start one with\n' +
@@ -135,10 +131,10 @@ async function main() {
         .filter((f) => !ONLY || f === ONLY || f === ONLY + '.json')
         .sort();
     for (const file of sources) {
-        // Plain JSON, like the index corpus, and with the same cost: a source
-        // cannot name a BSON type the JSON grammar has no syntax for. It bites
-        // once here -- `afterClusterTime` takes a timestamp, so it is measured
-        // in the design review and not in this corpus.
+        // Plain JSON, like the index corpus, with the same limit: a source
+        // cannot name a BSON type the JSON grammar has no syntax for. That
+        // matters once here: `afterClusterTime` takes a timestamp, so it is
+        // measured in the design review, not in this corpus.
         const src = JSON.parse(fs.readFileSync(path.join(SRC_DIR, file), 'utf8'));
         const name = path.basename(file, '.json');
         const out = await record(client, src);
@@ -156,8 +152,8 @@ async function record(client, src) {
     const tests = [];
 
     for (const c of src.cases) {
-        // Dropped rather than emptied: a case may drop the collection itself,
-        // and one may create an index the next must not inherit.
+        // Dropped, not emptied: a case may drop the collection itself, and one
+        // may create an index the next must not inherit.
         await coll.drop().catch(() => {});
         if (src.documents.length) await coll.insertMany(structuredClone(src.documents));
 
@@ -176,7 +172,7 @@ async function record(client, src) {
             } catch (e) {
                 // The code, not the message: mongod's write-concern messages
                 // name the deployment shape ("when a host is not replicated"),
-                // which is a sentence about mongod rather than about the rule.
+                // which describes mongod, not the rule.
                 delete rec.expectResult;
                 rec.expectError = { isError: true, errorCode: e.code };
                 operations.push(rec);
@@ -185,8 +181,8 @@ async function record(client, src) {
             operations.push(rec);
         }
 
-        // The read that proves a refusal happened *before* the write, not
-        // after it. Recorded for every case, not just the ones that refuse.
+        // This read shows that a refusal happened before the write, not after
+        // it. Recorded for every case, not only the ones that refuse.
         const after = await coll.find({}, { sort: { _id: 1 } }).toArray().catch(() => []);
         tests.push({
             description: c.description,

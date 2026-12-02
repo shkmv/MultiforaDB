@@ -1,4 +1,4 @@
-//! BSON — Binary JSON. The foundation of the MongoDB wire protocol and the
+//! BSON (Binary JSON). The foundation of the MongoDB wire protocol and the
 //! storage engine. Documents parse into an arena-backed value tree; the tree
 //! serializes back to canonical BSON bytes.
 
@@ -75,8 +75,8 @@ pub const Value = union(enum) {
     }
 
     /// The name mongod uses for this type in a TypeMismatch message ("is the
-    /// wrong type 'int', expected type 'object'"). Its own names, not Zig's:
-    /// a driver that matches on the text is matching on these.
+    /// wrong type 'int', expected type 'object'"). These are mongod's names, not
+    /// Zig's; a driver that matches on the text depends on them.
     pub fn type_name(self: Value) []const u8 {
         return switch (self) {
             .double => "double",
@@ -97,8 +97,8 @@ pub const Value = union(enum) {
             .decimal128 => "decimal",
             .min_key => "minKey",
             .max_key => "maxKey",
-            // An unparsed value keeps only its tag byte, and the tags this
-            // union does not name are the ones nothing here inspects.
+            // An unparsed value keeps only its tag byte. The tags this union does
+            // not name are ones nothing here inspects.
             .opaque_val => "unknown",
         };
     }
@@ -110,7 +110,7 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Numeric value widened to f128 — exact for i64 and f64.
+    /// Numeric value widened to f128, exact for i64 and f64.
     pub fn as_f128(self: Value) f128 {
         return switch (self) {
             .double => |d| @as(f128, @floatCast(d)),
@@ -122,12 +122,12 @@ pub const Value = union(enum) {
 };
 
 /// A parsed document owns everything it references via its arena. Not
-/// copyable — pass by pointer.
+/// copyable: pass by pointer.
 pub const Document = struct {
     arena: std.heap.ArenaAllocator,
     pairs: []const Pair,
     /// The length prefix of the bytes this was parsed from, 0 when built from
-    /// pairs. A capacity hint for re-serializing it, never its size: arrays are
+    /// pairs. A capacity hint for re-serializing it, not its size: arrays are
     /// renumbered on the way out.
     parsed_len: usize = 0,
     /// The bytes it was parsed from, when they are exactly what `write_doc`
@@ -144,8 +144,8 @@ pub const Document = struct {
     }
 
     /// Like `parse`, but keys and strings point into `bytes`, which must
-    /// outlive the document. For a request whose buffer is held until the
-    /// command is answered: a 16 KiB string copied made each document's arena
+    /// outlive the document. Used for a request whose buffer is held until the
+    /// command is answered. Copying a 16 KiB string made each document's arena
     /// map and unmap pages of its own.
     pub fn parse_borrowed(allocator: std.mem.Allocator, bytes: []const u8) !Document {
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -192,8 +192,8 @@ pub fn get_pair(pairs: []const Pair, key: []const u8) ?Value {
     return pairs[i].value;
 }
 
-/// Position of `key` in `pairs` — for callers that need to replace or remove
-/// the pair in place rather than just read it.
+/// Position of `key` in `pairs`, for callers that replace or remove the
+/// pair in place.
 pub fn get_pair_index(pairs: []const Pair, key: []const u8) ?usize {
     for (pairs, 0..) |p, i| {
         if (std.mem.eql(u8, p.key, key)) return i;
@@ -219,7 +219,7 @@ const Parser = struct {
     canonical: ?*bool = null,
     /// How many documents and arrays deep this parse currently is.
     ///
-    /// Carried on the parser rather than threaded through eight signatures
+    /// Carried on the parser instead of threaded through eight signatures,
     /// because the parser is already passed by value into every descent.
     depth: u32 = 0,
 
@@ -233,36 +233,32 @@ const Parser = struct {
 
 /// How deeply a document may nest before it is refused.
 ///
-/// **This parser is recursive over client input and was unbounded, which is a
-/// remote denial of service and was measured as one**: an `insert` whose
-/// document nests ~30,000 levels killed the server process outright -- no panic,
-/// no log line, every other connection gone with it, from one command any
-/// unauthenticated client could send. Nothing stored it, so nothing brought it
-/// back on reopen; what it cost was availability.
+/// This parser recurses over client input. It used to be unbounded, which was
+/// a measured remote denial of service: an `insert` whose document nested
+/// ~30,000 levels killed the server process with no panic and no log line,
+/// and every other connection went with it. Any unauthenticated client could
+/// send it. Nothing was stored, so a reopen recovered; the cost was
+/// availability.
 ///
-/// TigerStyle bans recursion and this file's parser is the repository's
-/// standing exception (AGENTS.md records it, and "bounding parser depth is
-/// tracked work"). A bound is what an exception owes, and it is what every other
-/// walk over client input here already has -- `query.zig`'s filter depth, the
-/// value collectors' 8.
+/// TigerStyle bans recursion, and this parser is the repository's standing
+/// exception (AGENTS.md records it: "bounding parser depth is tracked work").
+/// Every other walk over client input here already has a bound: `query.zig`'s
+/// filter depth, the value collectors' 8.
 ///
-/// **181, and the number is measured rather than chosen.** This comment used to
-/// say "200 rather than mongod's documented 100", which was the guess this bound
-/// was first written under; `c63d761` replaced it with a binary search run
-/// against mongod 8.3.7 and against this server. mongod accepts **178** levels
-/// under `{_id, v: ...}` and refuses 179 — its documented 100 is not what it
-/// enforces. 181 is the constant that puts this parser's boundary on 178
-/// exactly, verified by re-running the search rather than by arithmetic, so both
-/// servers accept and refuse the same documents. Changing it re-opens a
-/// divergence: re-run the search, do not adjust it by hand.
+/// The value 181 is measured. The bound was first written as 200, a guess
+/// made against mongod's documented 100. `c63d761` replaced it with a binary
+/// search run against mongod 8.3.7 and against this server. mongod accepts
+/// 178 levels under `{_id, v: ...}` and refuses 179; its documented 100 is
+/// not what it enforces. 181 puts this parser's boundary at exactly 178,
+/// verified by re-running the search, so both servers accept and refuse the
+/// same documents. To change it, re-run the search; do not adjust it by hand.
 pub const max_nesting_depth: u32 = 181;
 
-/// `BsonTooDeep` is its own member rather than another `InvalidBson`: the bytes
-/// are a perfectly good document, they are simply nested past what this parser
-/// will walk, and mongod answers the two differently -- Overflow (15) for the
-/// depth, InvalidBSON (22) for bytes it cannot read. A client that cannot tell
-/// them apart cannot tell "restructure your document" from "your driver is
-/// broken".
+/// `BsonTooDeep` is separate from `InvalidBson`: the bytes are a valid
+/// document, nested past what this parser walks. mongod answers the two
+/// differently: Overflow (15) for the depth, InvalidBSON (22) for bytes it
+/// cannot read. A client needs the difference to tell "restructure your
+/// document" from "your driver is broken".
 const ParseError = error{ InvalidBson, BsonTooDeep, OutOfMemory };
 
 fn parse_doc_into(
@@ -279,8 +275,8 @@ fn ensure_available(bytes: []const u8, idx: usize, n: usize) error{InvalidBson}!
     if (bytes.len -| idx < n) return error.InvalidBson;
 }
 
-/// Validate the length-prefixed frame starting at `start` — documents and
-/// arrays share it — and return the offset just past its terminating byte.
+/// Validate the length-prefixed frame starting at `start` (documents and
+/// arrays share it) and return the offset just past its terminating byte.
 fn doc_extent(p: Parser, start: usize) ParseError!usize {
     try ensure_available(p.bytes, start, 4);
     const total: u32 = std.mem.readInt(u32, p.bytes[start..][0..4], .little);
@@ -292,9 +288,9 @@ fn doc_extent(p: Parser, start: usize) ParseError!usize {
 }
 
 fn parse_doc_inner(p: Parser, idx: *usize) ParseError![]const Pair {
-    // Checked on entry rather than at each descent: an array descends through
-    // `parse_array` and a document through `parse_value`, and a check at one
-    // call site is a check the other can be added without.
+    // Checked on entry, not at each descent: an array descends through
+    // `parse_array` and a document through `parse_value`, and a check placed at
+    // one call site could be missing from the other.
     if (p.depth > max_nesting_depth) return error.BsonTooDeep;
     const start = idx.*;
     const end = try doc_extent(p, start);
@@ -387,12 +383,11 @@ fn parse_value(p: Parser, tag: u8, idx: *usize) ParseError!Value {
             break :blk .{ .datetime = v };
         },
         0x0A => .null,
-        // Zero-length values, and the two ends of the type order. They have
-        // always had a rank here -- `compare` puts them below and above
-        // everything -- and no way in: a document holding one answered
-        // InvalidBson, which drops the connection. A client sends them
-        // (`{a: {$gte: MinKey}}` is how you ask for "any type"), so they are
-        // values, not internal sentinels.
+        // Zero-length values, and the two ends of the type order. `compare` has
+        // always ranked them below and above everything, but the parser did not
+        // accept them: a document holding one answered InvalidBson, which drops the
+        // connection. Clients send them (`{a: {$gte: MinKey}}` asks for "any
+        // type"), so they are values, not internal sentinels.
         0x7F => .max_key,
         0xFF => .min_key,
         0x0B => .{ .regex = .{
@@ -447,9 +442,9 @@ fn parse_value(p: Parser, tag: u8, idx: *usize) ParseError!Value {
 }
 
 fn parse_array(p: Parser, idx: *usize) ParseError![]const Value {
-    // The same check as `parse_doc_inner`, and not redundant with it: an array
-    // of arrays never passes through a document, so a chain of `[[[...]]]`
-    // recurses here alone.
+    // The same check as `parse_doc_inner`, and still needed: an array of
+    // arrays never passes through a document, so a chain of `[[[...]]]`
+    // recurses only here.
     if (p.depth > max_nesting_depth) return error.BsonTooDeep;
     const start = idx.*;
     const end = try doc_extent(p, start);
@@ -483,7 +478,7 @@ fn parse_array(p: Parser, idx: *usize) ParseError![]const Value {
 // Slab-resident documents are stored as canonical BSON bytes; the tree
 // machinery needs a `[]const Pair` spine over them. `spine` parses one with
 // keys and leaf values pointing at the source bytes (valid while the bytes
-// live — the collection slab outlives any query). The byte-walking
+// live; the collection slab outlives any query). The byte-walking
 // primitives below let a matcher skip over fields it does not name instead
 // of materializing the whole document.
 
@@ -495,11 +490,11 @@ pub fn spine(
     bytes: []const u8,
 ) error{ InvalidBson, OutOfMemory }![]const Pair {
     var idx: usize = 0;
-    // The depth refusal is folded back into `InvalidBson` at this boundary and
-    // at `read_value`'s. Both are used deep inside the query and index paths,
-    // whose error sets are the narrow two, and a document *already stored* is
-    // one this parser accepted -- so the distinction only has to survive as far
-    // as the wire, which `Document.parse` is what serves.
+    // The depth refusal is folded back into `InvalidBson` here and in
+    // `read_value`. Both run deep inside the query and index paths, whose error
+    // sets are the narrow two, and a stored document was already accepted by
+    // this parser. The distinction only has to reach the wire, and
+    // `Document.parse` is what serves the wire.
     return parse_doc_into(allocator, bytes, &idx, true) catch |err| switch (err) {
         error.BsonTooDeep => error.InvalidBson,
         else => |e| e,
@@ -734,11 +729,10 @@ pub const SerializeError = error{
 
 /// A value as mongod prints it inside an error message: shell text, not BSON.
 ///
-/// Every rule here was read off mongod 8.3.7 rather than guessed, because there
-/// is no rule to derive -- the same server prints `{a: 7}` in one sentence and
-/// `{ key: { x: "bogus" } }` in another, and only measuring says which is which.
-/// What this renders is the first: a single element, no spaces inside the
-/// braces. Measured shapes:
+/// Every rule here was read off mongod 8.3.7. None can be derived: the same
+/// server prints `{a: 7}` in one message and `{ key: { x: "bogus" } }` in
+/// another. This renders the first form: a single element, no spaces inside
+/// the braces. Measured shapes:
 ///
 ///     int 7            -> {a: 7}
 ///     double 1.5       -> {a: 1.5}
@@ -750,9 +744,8 @@ pub const SerializeError = error{
 ///     date epoch       -> {a: new Date(0)}
 ///     ObjectId         -> {a: ObjectId('0123456789abcdef01234567')}
 ///
-/// The array spacing is not a typo and not this file's choice: mongod prints a
-/// document tight and an array loose, and a client matching on the text is
-/// matching on that.
+/// The array spacing is mongod's: it prints a document tight and an array
+/// spaced, and a client matching on the text depends on that.
 pub fn render_element(
     key: []const u8,
     value: Value,
@@ -764,8 +757,8 @@ pub fn render_element(
     try out.append(gpa, '}');
 }
 
-/// The same without the braces, which is a third shape the same server uses:
-/// `$bit`'s refusal names the document as `_id: 1` and not as `{_id: 1}`.
+/// The same without the braces, a third form mongod uses: `$bit`'s refusal
+/// names the document as `_id: 1`, not as `{_id: 1}`.
 pub fn render_pair(
     key: []const u8,
     value: Value,
@@ -777,14 +770,14 @@ pub fn render_pair(
     try render_value(value, gpa, out);
 }
 
-/// The *other* rendering, and the reason there are two.
+/// The spaced rendering.
 ///
 /// mongod prints a document tight inside an update's refusal (`{a: 7}`) and
-/// loose inside `createIndexes`' (`{ key: { x: "bogus" }, name: "x_1" }`) --
-/// same server, same release, one measurement apart. The spacing goes all the
-/// way down: the nested `{ x: "bogus" }` is spaced too, where the tight
-/// renderer's nested document is not. Neither is derivable from the other, so
-/// they are two functions over one value renderer rather than a flag.
+/// spaced inside `createIndexes`' (`{ key: { x: "bogus" }, name: "x_1" }`),
+/// in the same release. The spacing applies at every level: the nested
+/// `{ x: "bogus" }` is spaced too, where the tight renderer's is not. Neither
+/// form derives from the other, so they are two functions over one value
+/// renderer instead of a flag.
 pub fn render_doc_spaced(
     pairs: []const Pair,
     gpa: std.mem.Allocator,
@@ -814,8 +807,8 @@ pub fn render_value(
 ) SerializeError!void {
     switch (value) {
         .double => |d| {
-            // Whole doubles print without a fraction -- `1.0` is `1` -- which is
-            // what `{:d}` does and what mongod does.
+            // Whole doubles print without a fraction (`1.0` is `1`), as `{:d}` and
+            // mongod both do.
             try out.print(gpa, "{d}", .{d});
         },
         .string => |str| {
@@ -856,9 +849,9 @@ pub fn render_value(
             for (oid) |b| try out.print(gpa, "{x:0>2}", .{b});
             try out.appendSlice(gpa, "')");
         },
-        // Everything else is named rather than rendered: no sentence measured so
-        // far reaches one, and printing a shape nobody has compared against
-        // mongod is how a message becomes wrong in a way no test can see.
+        // Everything else is named, not rendered: no measured message reaches
+        // one, and a shape never compared against mongod could be wrong without
+        // any test noticing.
         else => try out.appendSlice(gpa, value.type_name()),
     }
 }
@@ -917,8 +910,7 @@ pub fn write_value(
         .decimal128 => |d| try out.appendSlice(gpa, &d),
         .opaque_val => |o| try out.appendSlice(gpa, o.data),
         // Both are a tag byte and nothing else, which `write_doc` has already
-        // written. Refusing to serialize them was the other half of their
-        // never being parsed.
+        // written. Serialization used to refuse them, as the parser did.
         .min_key, .max_key => {},
     }
 }
@@ -1003,7 +995,7 @@ fn write_array(
     try end_frame(gpa, out, len_pos);
 }
 
-/// Serialize a single value with its type byte (no key) — used for `_id`
+/// Serialize a single value with its type byte (no key). Used for `_id`
 /// map keys and index entries.
 pub fn serialize_value(gpa: std.mem.Allocator, v: Value) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -1097,19 +1089,19 @@ pub const ObjectIdGen = struct {
 // Canonical BSON comparison order
 // ---------------------------------------------------------------------------
 
-/// Whether two values sit in the same **type bracket**: the group MongoDB's
+/// Whether two values are in the same type bracket: the group MongoDB's
 /// comparison operators are confined to.
 ///
-/// `$lt`/`$lte`/`$gt`/`$gte` only ever match a value of the operand's own
-/// bracket -- `{a: {$lt: 5}}` does not match `{a: null}` or `{a: "x"}`, even
-/// though both sort below 5 in the canonical order. Equality and sorting are
-/// *not* bracketed and still use the whole order, which is why this is a
-/// question the matcher asks rather than a change to `compare`.
+/// `$lt`/`$lte`/`$gt`/`$gte` only match a value in the operand's bracket:
+/// `{a: {$lt: 5}}` does not match `{a: null}` or `{a: "x"}`, even though both
+/// sort below 5 in the canonical order. Equality and sorting are not
+/// bracketed and use the whole order, so the matcher asks this question and
+/// `compare` is unchanged.
 ///
 /// The brackets are the ranks: numbers are one (int32, int64 and double
-/// together), string and symbol and javascript are one, and the rest stand
-/// alone. `decimal128` ranks apart from the other numbers here, which is this
-/// file's pre-existing divergence and not the bracket rule's.
+/// together), string, symbol and javascript are one, and the rest stand
+/// alone. `decimal128` ranks apart from the other numbers here. That is a
+/// pre-existing divergence in this file, not part of the bracket rule.
 pub fn same_bracket(a: Value, b: Value) bool {
     return rank(a) == rank(b);
 }
@@ -1121,9 +1113,8 @@ pub fn is_nan(v: Value) bool {
 
 /// The canonical BSON type order, which `compare` sorts by before it compares
 /// values. Public because `$bucket` needs to know whether two boundaries are
-/// the *same kind* of thing, which is a coarser question than whether they are
-/// equal: measured, mongod refuses `[0, "a"]` as conflicting types rather than
-/// sorting them.
+/// the same kind of value, a coarser question than equality: mongod refuses
+/// `[0, "a"]` as conflicting types instead of sorting them (measured).
 pub fn rank(v: Value) u8 {
     return switch (v) {
         .min_key => 0,
@@ -1149,10 +1140,10 @@ pub fn rank(v: Value) u8 {
 // ---------------------------------------------------------------------------
 
 /// Encode `v` so that `std.mem.order(u8, encode(a), encode(b))` equals
-/// `compare(a, b)` for every pair of values. That equivalence is the whole
-/// point: it turns index keys into plain byte strings, so an index can
-/// binary-search, range-scan and be stored as bytes without carrying
-/// `Value` trees around and chasing pointers into per-document arenas.
+/// `compare(a, b)` for every pair of values. This turns index keys into plain
+/// byte strings, so an index can binary-search, range-scan and be stored as
+/// bytes without carrying `Value` trees around and chasing pointers into
+/// per-document arenas.
 ///
 /// Layout is `[rank + 1]` then a self-delimiting payload. The `+ 1` keeps
 /// `0x00` out of the tag space so it can terminate variable-length payloads
@@ -1170,7 +1161,7 @@ pub fn encode_key(v: Value, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged
         .double, .int32, .int64 => try encode_number(v.as_f128(), gpa, out),
 
         // One rank for all three, so "x" as a string and as a symbol encode
-        // identically — exactly as compare treats them.
+        // identically, as compare treats them.
         .string, .symbol, .code => try encode_escaped(as_str(v), gpa, out),
 
         // compare_docs: key, then value, then length. The terminator gives
@@ -1221,7 +1212,7 @@ pub fn encode_key(v: Value, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged
         },
 
         // compare ignores `kind` and orders the data lexicographically, so
-        // this escapes rather than length-prefixes.
+        // this escapes instead of length-prefixing.
         .opaque_val => |o| try encode_escaped(o.data, gpa, out),
     }
 }
@@ -1260,9 +1251,9 @@ fn encode_escaped(
 /// Map an f128 onto 16 bytes whose unsigned order is the numeric order.
 ///
 /// `compare` widens int32, int64 and double to f128 before comparing, and
-/// that widening is exact for all three. Encoding the widened value is what
-/// makes `int32 1`, `int64 1` and `double 1.0` produce identical bytes --
-/// the cross-type equality that index lookups on a numeric field depend on.
+/// the widening is exact for all three. Encoding the widened value makes
+/// `int32 1`, `int64 1` and `double 1.0` produce identical bytes. Index
+/// lookups on a numeric field depend on that cross-type equality.
 fn encode_number(x: f128, gpa: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
     // compare_f128 makes every NaN equal and greater than everything else.
     // All-ones is above any finite or infinite encoding below.
@@ -1380,10 +1371,9 @@ fn compare_binary(a: Binary, b: Binary) std.math.Order {
 const testing = std.testing;
 
 test "an element renders as mongod prints it in an error" {
-    // Every expectation here was read off mongod 8.3.7's own sentence --
-    // "Cannot create field 'b' in element {a: ...}" -- with the value on the
-    // left substituted. Nothing in it is derivable; the array spacing in
-    // particular is mongod's and not this file's taste.
+    // Every expectation here was read off mongod 8.3.7's message "Cannot
+    // create field 'b' in element {a: ...}", with the value on the left
+    // substituted. None of it is derivable; the array spacing is mongod's.
     const gpa = testing.allocator;
     const oid_bytes = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67 };
     const Case = struct { value: Value, want: []const u8 };
@@ -1401,7 +1391,7 @@ test "an element renders as mongod prints it in an error" {
         .{ .value = .{ .array = &.{} }, .want = "{a: []}" },
         .{ .value = .{ .doc = &.{.{ .key = "x", .value = .{ .int32 = 1 } }} }, .want = "{a: {x: 1}}" },
     };
-    // And the spaced one, which the same server uses in `createIndexes`.
+    // The spaced form, which the same server uses in `createIndexes`.
     {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(gpa);
@@ -1421,11 +1411,11 @@ test "an element renders as mongod prints it in an error" {
 }
 
 test "nesting is bounded, because the parser is recursive over client input" {
-    // Measured before the bound existed: an `insert` whose document nested
-    // ~30,000 levels killed the server process -- no panic, no log line, every
-    // other connection gone with it, from one command any client could send.
-    // TigerStyle bans recursion; this parser is the repository's standing
-    // exception, and a bound is what an exception owes.
+    // Before the bound existed, an `insert` whose document nested ~30,000
+    // levels killed the server process with no panic and no log line, and every
+    // other connection went with it. Any client could send it. TigerStyle bans
+    // recursion; this parser is the repository's standing exception, and the
+    // bound is what keeps it safe.
     const gpa = testing.allocator;
 
     // Build the bytes from the inside out: a document is int32(total) ++
@@ -1454,7 +1444,7 @@ test "nesting is bounded, because the parser is recursive over client input" {
         }
     }.go;
 
-    // Documents: at the bound, parsed; one past it, refused rather than fatal.
+    // Documents: at the bound, parsed; one past it, refused without a crash.
     {
         const ok_bytes = try nest(gpa, max_nesting_depth - 1, 0x03, "a");
         defer gpa.free(ok_bytes);
@@ -1468,16 +1458,16 @@ test "nesting is bounded, because the parser is recursive over client input" {
     }
 
     // Arrays, separately: a chain of `[[[...]]]` never passes through a
-    // document, so it recurses through `parse_array` alone and a check on the
-    // document path would not have seen it.
+    // document, so it recurses through `parse_array` alone, and a check on the
+    // document path would miss it.
     {
         const deep = try nest(gpa, max_nesting_depth + 2, 0x04, "0");
         defer gpa.free(deep);
         try testing.expectError(error.BsonTooDeep, Document.parse(gpa, deep));
     }
 
-    // And the depth that actually killed the server, which must now be an
-    // error and not a stack.
+    // The depth that killed the server must now return an error instead of
+    // overflowing the stack.
     {
         const absurd = try nest(gpa, 30_000, 0x03, "a");
         defer gpa.free(absurd);
@@ -1503,9 +1493,9 @@ test "document round-trip" {
         .{ .key = "sub", .value = .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} } },
         .{ .key = "ts", .value = .{ .timestamp = 42 } },
         .{ .key = "oid", .value = .{ .object_id = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 } } },
-        // Two tag bytes and no payload. Both had a rank in `compare` and no
-        // way through the parser, so a document holding one answered
-        // InvalidBson -- which the server turns into a dropped connection.
+        // Two tag bytes and no payload. Both had a rank in `compare`, but the
+        // parser rejected them, so a document holding one answered InvalidBson,
+        // which the server turns into a dropped connection.
         .{ .key = "lo", .value = .min_key },
         .{ .key = "hi", .value = .max_key },
     }, testing.allocator, &out);
@@ -1528,8 +1518,8 @@ test "document round-trip" {
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, &doc.get("oid").?.object_id);
     try testing.expect(doc.get("lo").? == .min_key);
     try testing.expect(doc.get("hi").? == .max_key);
-    // And the ranks they have always had, now reachable from the wire: below
-    // and above every other value, `null` included.
+    // Their ranks, now reachable from the wire: below and above every other
+    // value, `null` included.
     try testing.expectEqual(std.math.Order.lt, compare(.min_key, .null));
     try testing.expectEqual(std.math.Order.gt, compare(.max_key, .{ .string = "z" }));
 }
@@ -1602,8 +1592,8 @@ test "compare: NaN is greatest number" {
 }
 
 test "encode_key order matches bson.compare on every pair" {
-    // This equivalence is what the whole encoded-key index rests on: if it
-    // holds, byte comparison can replace value comparison everywhere.
+    // This equivalence is what the encoded-key index rests on: if it holds,
+    // byte comparison can replace value comparison everywhere.
     // Check it exhaustively over a corpus spanning every rank and the
     // boundaries inside them.
     const gpa = testing.allocator;
@@ -1643,7 +1633,7 @@ test "encode_key order matches bson.compare on every pair" {
         .{ .double = 1.5 },
         .{ .double = std.math.inf(f64) },
         .{ .double = std.math.nan(f64) },
-        // Strings, including embedded NUL and prefix relationships.
+        // Strings, including inner NUL bytes and prefix relationships.
         .{ .string = "" },
         .{ .string = "\x00" },
         .{ .string = "\x00b" },
@@ -1717,7 +1707,7 @@ test "encode_key order matches bson.compare on every pair" {
 }
 
 test "encode_key concatenates into unambiguous compound keys" {
-    // Multi-column index keys are just concatenated encodings, so a column
+    // Multi-column index keys are concatenated encodings, so a column
     // must never be able to run into the next one. Compare two-column keys
     // against the component-wise order they are supposed to reproduce.
     const gpa = testing.allocator;

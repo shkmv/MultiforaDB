@@ -7,10 +7,10 @@
 #
 # Zig cross-compiles the whole matrix from one host with no sysroot and no
 # emulation, and build.zig.zon has no dependencies, so a release is four
-# `zig build -Dtarget=...` invocations plus four uploads. That is why this is a
-# local script rather than a CI workflow: it needs nothing but a Zig and a login.
+# `zig build -Dtarget=...` invocations plus four uploads. So this is a local
+# script, not a CI workflow: it needs only Zig and a login.
 #
-# Windows is deliberately absent. src/pager.zig selects the `.mmap` backing for
+# Windows is absent. src/pager.zig selects the `.mmap` backing for
 # every non-wasm target and those arms call std.posix.mmap/munmap/msync, which do
 # not exist there; the only alternative backing holds the whole database in one
 # heap allocation and is documented as "not a deployment". A Win32
@@ -26,10 +26,10 @@ host=${MULTIFORADB_HOST:-https://github.com}
 owner=${MULTIFORADB_OWNER:-shkmv}
 repo=${MULTIFORADB_REPO:-MultiforaDB}
 
-# triple:os:arch -- os/arch are the spelling install.sh computes from `uname`,
-# so the asset name it builds and the one written here are the same string.
-# musl is named explicitly: the server module does not link libc, so these are
-# static either way, and pinning the ABI keeps that from resting on a default.
+# triple:os:arch. os/arch are spelled as install.sh computes them from `uname`,
+# so both produce the same asset name. musl is named explicitly: the server
+# module does not link libc, so these are static either way, and pinning the
+# ABI keeps that from depending on a default.
 targets='x86_64-linux-musl:linux:x86_64
 aarch64-linux-musl:linux:aarch64
 aarch64-macos:macos:aarch64
@@ -101,7 +101,7 @@ fi
 
 # The version lives in three places and nothing keeps them in step: the
 # wire-facing constant, the package manifest, and the tag this script creates.
-# The one moment they can diverge is here, so this is where it is caught.
+# Check here, before the tag is created.
 zon_version=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
     build.zig.zon | head -1)
 src_version=$(sed -n 's/^pub const multifora_version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -120,11 +120,10 @@ if [ "$zon_version" != "$version" ] || [ "$src_version" != "$version" ]; then
 fi
 note "version $version agrees across build.zig.zon, src/commands.zig and the argument"
 
-# Publishing binaries with no license terms is not a thing to do by accident.
-# This used to be a `[ -f LICENSE ] &&` further down that shipped the file when
-# it happened to exist and said nothing when it did not, so the first releases
-# went out with no terms at all. A gate rather than a conditional copy: the
-# tarball either carries terms or it is not built.
+# Refuse to publish binaries without license terms. This was once a
+# `[ -f LICENSE ] &&` further down that copied the file only if it existed, and
+# the first releases went out with no terms. Now the tarball carries terms or is
+# not built.
 [ -f LICENSE ] || die "no LICENSE in the repository; a release must carry terms"
 
 if [ "$dry_run" -eq 0 ]; then
@@ -163,20 +162,21 @@ for entry in $targets; do
     name="multiforadb-$version-$os-$arch"
     note "building $triple -> $name.tar.gz"
 
-    # ReleaseFast is build.zig's default, passed explicitly so a published
-    # artifact does not change if that default ever does.
+    # ReleaseFast is build.zig's default. Pass it explicitly so a published
+    # artifact does not change if the default does.
     zig build -Dtarget="$triple" -Doptimize=fast --prefix "$stage/build/$triple" \
         || die "build failed for $triple"
 
     [ -f "$stage/build/$triple/bin/multiforadb" ] \
         || die "$triple produced no bin/multiforadb"
 
-    # One directory prefix inside the tarball, so `tar xzf` never litters a CWD.
+    # One directory prefix inside the tarball, so `tar xzf` does not scatter
+    # files into the CWD.
     mkdir -p "$stage/$name"
     cp "$stage/build/$triple/bin/multiforadb" "$stage/$name/multiforadb"
     chmod 755 "$stage/$name/multiforadb"
     cp README.md "$stage/$name/README.md"
-    # Unconditional: the gate above refused to build without it.
+    # Unconditional: the gate above refuses to build without it.
     cp LICENSE "$stage/$name/LICENSE"
 
     ( cd "$stage" && tar czf "$name.tar.gz" "$name" && rm -rf "$name" )
@@ -197,12 +197,11 @@ sed 's/^/    /' "$stage/SHA256SUMS"
 # ---------------------------------------------------------------------------
 # Sign SHA256SUMS.
 #
-# **A checksum is integrity, a signature is authenticity, and only the second
-# survives a compromised forge.** SHA256SUMS is served by the same host as the
-# tarballs, so anyone who can replace one can replace the other; that has been
-# written in the README and in the distribution review since the first release
-# and it stayed a gap. This closes it, with one deliberate property: an unsigned
-# release is now a *choice somebody typed*, not a default nobody noticed.
+# A checksum gives integrity, a signature gives authenticity, and only the
+# signature survives a compromised forge. SHA256SUMS is served by the same host
+# as the tarballs, so anyone who can replace one can replace the other. The
+# README and the distribution review recorded this gap from the first release.
+# This step closes it: an unsigned release now requires an explicit option.
 #
 # An explicit SSH key selects SSHSIG with a release-specific namespace.
 # Otherwise prefer minisign, then GPG.
@@ -251,9 +250,9 @@ fi
 # Publish: tag, create the release, upload the assets.
 # ---------------------------------------------------------------------------
 
-# The tag is pushed from here rather than left to GitHub: a tag created server-side points at whatever the default branch was at
-# that moment, while this one is the commit that was actually built and gated,
-# and the local repository ends up holding it too.
+# Push the tag from here instead of leaving it to GitHub. A tag created
+# server-side points at whatever the default branch held at that moment. This
+# one is the commit that was built and gated, and the local repository has it.
 note "tagging v$version"
 git tag -a "v$version" -m "v$version"
 git push origin "v$version" || die "could not push tag v$version"

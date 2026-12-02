@@ -120,8 +120,8 @@ async function stopServer(sig = 'SIGKILL') {
   server = null;
 }
 // Synchronous on purpose. The async version sampled inside setInterval and a
-// short run could finish before any sample landed, reporting RSS 0 -- which reads
-// as "measured and tiny" rather than "not measured".
+// short run could finish before any sample landed, reporting RSS 0, which reads
+// as "measured and tiny" instead of "not measured".
 function rssMB() {
   if (!server) return 0;
   try {
@@ -218,7 +218,7 @@ async function main() {
   row('throughput', `${(bytes / 1e6 / (insertMs / 1000)).toFixed(1)} MB/s (${(inserted / (insertMs / 1000)).toFixed(0)} docs/s)`);
   row('rate curve (MB/s per chunk)', rates.join(' → ') || 'n/a');
 
-  // A shrinking log means a *checkpoint* now, not a compaction: the checkpoint
+  // A shrinking log now means a checkpoint, not a compaction: the checkpoint
   // publishes the data file and truncates the log to its header. Compaction
   // (which rewrites the data file) leaves no signature in the log's size, so
   // this counter cannot see it and must not claim to.
@@ -308,9 +308,9 @@ async function main() {
   await stopServer('SIGKILL');
   const reopenMs = await startServer();
   row('kill -9 then reopen', `${(reopenMs / 1000).toFixed(1)} s`);
-  // The point of the mmap work: what an open pays for is the working set, not
-  // the size of the database. Sampled right after the server answers its first
-  // ping, before any query has touched a document.
+  // With mmap, an open pays for the working set, not the size of the database.
+  // Sampled right after the server answers its first ping, before any query
+  // has touched a document.
   const rssAfterReopen = rssMB();
   row('RSS after reopen (working set)', `${rssAfterReopen} MB`);
   const c2 = new MongoClient(URL, { serverSelectionTimeoutMS: 10000 });

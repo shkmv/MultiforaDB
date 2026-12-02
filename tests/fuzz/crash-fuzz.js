@@ -461,7 +461,7 @@ async function runCycle(client, base, gen) {
       // Diagnostic: read the doc back and compare with the model. Pins down
       // whether a divergence is an execution bug (in-memory wrong) or a
       // log/replay bug (in-memory right, lost after reopen). Must run while
-      // the server is still alive -- after the stop below the query would
+      // the server is still alive; after the stop below the query would
       // fail with ECONNREFUSED.
       if (VERIFY_EXEC && op.kind === 'update') {
         const back = await coll.findOne({ _id: op.id });
@@ -498,8 +498,8 @@ async function verify(client, base, r, cycleNo) {
   const coll = db.collection('c');
   const dbDocs = await coll.find({}, { sort: { _id: 1 } }).toArray();
   const dbMap = new Map(dbDocs.map((d) => [d._id, d]));
-  // listIndexes on a nonexistent namespace answers NamespaceNotFound, as real
-  // MongoDB does too -- the expected state when a kill lands during the first
+  // listIndexes on a nonexistent namespace answers NamespaceNotFound, as
+  // MongoDB does. That is the expected state when a kill lands during the first
   // in-flight command on a fresh log. Treating it as a harness error made seeds
   // that crashed at prefix 0 abort instead of verifying.
   const dbIndexes = await coll.indexes().catch((e) => {
@@ -561,13 +561,12 @@ async function verify(client, base, r, cycleNo) {
       .map((d) => canon(d))
       .sort();
     if (got.length !== want.length || got.some((c, i) => c !== want[i])) {
-      // Decisive diagnostic: the same question asked without the index. `dbDocs`
-      // came from find({}) on this same reopened server, so filtering it here
-      // says whether the *documents* are wrong or only the index's answer about
-      // them. An index that returns fewer documents than a scan is the canonical
-      // under-approximation -- candidates are generated from the index and the
-      // full filter is only re-applied to those, so a missing entry is a
-      // silently missing result.
+      // Diagnostic: the same question asked without the index. `dbDocs` came
+      // from find({}) on this same reopened server, so filtering it here shows
+      // whether the documents are wrong or only the index's answer about them.
+      // An index that returns fewer documents than a scan under-approximates:
+      // candidates come from the index and the full filter is re-applied only
+      // to those, so a missing entry is a silently missing result.
       const scanGot = dbDocs.filter((d) => d.k === v).map((d) => canon(d)).sort();
       throw new Fail(`cycle ${cycleNo}: find({k:${v}}) mismatch at prefix ${matched}`, {
         cycleNo,

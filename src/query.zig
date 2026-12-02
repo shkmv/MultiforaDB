@@ -9,42 +9,41 @@ const bson = @import("bson.zig");
 // Filter matching
 // ---------------------------------------------------------------------------
 
-/// The byte matcher operates on stored (canonical, validated) bytes, so an
-/// InvalidBson from the walker means a storage bug rather than hostile
-/// input — but it must still be a possible error, not a panic.
-/// `RegexTooComplex`: a match ran past `regex_step_limit`. Refused rather than
-/// left to run, because nothing else would stop it.
+/// The byte matcher reads stored (canonical, validated) bytes, so InvalidBson
+/// from the walker means a storage bug, not hostile input. It is still an
+/// error, not a panic.
+/// `RegexTooComplex`: a match exceeded `regex_step_limit`. It is refused
+/// because nothing else would stop it.
 pub const QueryError = error{ OutOfMemory, InvalidBson, RegexTooComplex };
 
 // ---------------------------------------------------------------------------
 // Filter validation
 // ---------------------------------------------------------------------------
 
-/// What a refused filter was refused for, so the reply can say which operator
-/// and why. Borrowed from the filter document, which outlives the call.
+/// Why a filter was refused, so the reply can name the operator and the
+/// reason. Borrowed from the filter document, which outlives the call.
 pub const FilterDiagnostic = struct {
     operator: []const u8 = "",
-    /// The field the operator sits under, for the sentences that name it.
+    /// The field the operator is under, for messages that name it.
     field: []const u8 = "",
-    /// A name the sentence quotes back -- `$type`'s unknown alias.
+    /// A name the message quotes, such as `$type`'s unknown alias.
     detail: []const u8 = "",
-    /// A number the sentence quotes back -- `$type`'s invalid code.
+    /// A number the message quotes, such as `$type`'s invalid code.
     number: f64 = 0,
     kind: Kind = .unknown,
 
-    /// One per sentence mongod has, measured on 8.3.7. They are a kind rather
-    /// than an error set because they share a code (BadValue) and differ only
-    /// in what they say; `commands.zig` renders them beside its other
-    /// messages.
+    /// One per mongod error message, measured on 8.3.7. An enum instead of an
+    /// error set because most share a code (BadValue) and differ only in the
+    /// message; `commands.zig` renders them with its other messages.
     pub const Kind = enum {
-        /// A `$`-name that is no operator at all.
+        /// A `$`-name that is not an operator.
         unknown,
-        /// The same at the top level of a filter, where mongod's sentence is
-        /// longer and points at `$getField`.
+        /// The same at the top level of a filter, where mongod's message is
+        /// longer and mentions `$getField`.
         unknown_top_level,
         /// An operator mongod implements and this server does not. Refused
-        /// rather than answered, which is amendment A6's rule: a construct
-        /// the engine cannot honour must not come back as "no matches".
+        /// per amendment A6: an unsupported construct must not return
+        /// "no matches".
         unsupported,
         operand_not_array,
         operand_empty_array,
@@ -54,16 +53,16 @@ pub const FilterDiagnostic = struct {
         all_needs_array,
         size_needs_number,
         regex_needs_string,
-        /// A regex as the operand of `$lt`/`$lte`/`$gt`/`$gte`. There is no
-        /// order on patterns, so mongod refuses it rather than comparing the
-        /// pattern's text -- which is what this server did, silently.
+        /// A regex as the operand of `$lt`/`$lte`/`$gt`/`$gte`. Patterns have no
+        /// order, so mongod refuses it. This server used to compare the
+        /// pattern's text silently.
         regex_operand,
         /// A pattern using syntax the regex engine does not implement; the
-        /// construct is in `detail`. Refused rather than read some other way.
+        /// construct is in `detail`. Refused instead of being misread.
         regex_unsupported,
         /// Longer than mongod's 32764 bytes.
         regex_too_long,
-        /// `$type` and `$mod`, whose refusals mongod spells out one by one.
+        /// `$type` and `$mod`, for which mongod has a message per case.
         unknown_type_alias,
         invalid_type_code,
         invalid_type_code_zero,
@@ -90,18 +89,17 @@ pub const FilterDiagnostic = struct {
 
 pub const FilterError = error{ BadFilter, OutOfMemory };
 
-/// How deep a filter's logical operators may nest. Well past anything a
-/// driver sends, and a bound is what a walk over client input owes.
+/// How deep a filter's logical operators may nest. Far beyond what drivers
+/// send; any walk over client input needs a bound.
 const max_filter_depth = 32;
 
 /// Operators mongod implements at the top level of a filter and this server
-/// does not. Named rather than lumped in with the unknowns because the
-/// difference is real: a client using one of these wrote valid MongoDB.
-/// `$expr` is *not* here any more: it is compiled out of the filter by
-/// `commands.refuse_filter_ctx` before this validation runs, so one that reaches
-/// this list is one that was nested where the extraction could not reach --
-/// inside `$or` or `$nor`, where a clause pulled out would change what the
-/// filter means. That refusal is real and narrower than the old blanket one.
+/// does not. Listed separately from unknown operators because a client using
+/// one of these wrote valid MongoDB.
+/// `$expr` is usually compiled out of the filter by
+/// `commands.refuse_filter_ctx` before this validation runs. One that reaches
+/// this list was nested where extraction cannot reach it, inside `$or` or
+/// `$nor`, where pulling a clause out would change the filter's meaning.
 const unsupported_top_level = [_][]const u8{
     "$expr", "$where", "$text", "$jsonSchema", "$sampleRate", "$alwaysTrue", "$alwaysFalse",
 };
@@ -119,20 +117,19 @@ fn named_in(list: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Refuse every filter this engine cannot answer *as asked*, before it is run
-/// against a single document.
+/// Refuse every filter this engine cannot answer exactly, before it runs
+/// against any document.
 ///
-/// The bug this exists for: an operator the matcher did not recognise matched
-/// nothing, so `{x: {$bogus: 1}}` answered `ok: 1` with an empty result on
-/// `find`, `count`, `distinct` and `aggregate` alike — a typo, a malformed
-/// operand and a real MongoDB feature this server lacks were all reported as
-/// "no documents match", which is an answer a client cannot tell from the
-/// truth. mongod refuses all three, and refuses them at *parse* time: an
-/// unknown operator is an error over an empty collection too.
+/// Previously an operator the matcher did not recognise matched nothing, so
+/// `{x: {$bogus: 1}}` answered `ok: 1` with an empty result on `find`,
+/// `count`, `distinct` and `aggregate`. A typo, a malformed operand and an
+/// unsupported MongoDB feature all looked like "no documents match". mongod
+/// refuses all three at parse time, so an unknown operator is an error even
+/// on an empty collection.
 ///
-/// Judging it here rather than in the matcher is what keeps the hot path
-/// unchanged — `matches` still cannot fail on a filter that got this far —
-/// and it is the same shape `update.validate` has for update documents.
+/// Validating here instead of in the matcher keeps the hot path unchanged:
+/// `matches` cannot fail on a filter that passed. `update.validate` does the
+/// same for update documents.
 pub fn validate_filter(filter: []const bson.Pair, diag: *FilterDiagnostic) FilterError!void {
     return validate_filter_doc(filter, diag, 0);
 }
@@ -158,7 +155,7 @@ fn validate_filter_doc(
             }
             continue;
         }
-        // Carries no predicate and never has: mongod parses it and ignores it.
+        // Carries no predicate: mongod parses it and ignores it.
         if (std.mem.eql(u8, p.key, "$comment")) continue;
         if (named_in(&unsupported_top_level, p.key)) return refuse(diag, p.key, .unsupported);
         return refuse(diag, p.key, .unknown_top_level);
@@ -249,9 +246,8 @@ fn validate_operator(
 }
 
 /// `$type`'s operand: an alias, a numeric code, or an array of them. Every
-/// refusal here was measured on 8.3.7, and they do not share a code -- an
-/// empty array is FailedToParse, a bool is TypeMismatch, and the rest are
-/// BadValue.
+/// refusal here was measured on 8.3.7, and the codes differ: an empty array
+/// is FailedToParse, a bool is TypeMismatch, and the rest are BadValue.
 fn validate_type_operand(operand: bson.Value, diag: *FilterDiagnostic) FilterError!void {
     switch (operand) {
         .array => |members| {
@@ -259,7 +255,7 @@ fn validate_type_operand(operand: bson.Value, diag: *FilterDiagnostic) FilterErr
             for (members) |m| try validate_type_operand(m, diag);
         },
         .string => |name| {
-            // The one alias that is not a type: every numeric type at once.
+            // The only alias that is not a single type: all numeric types.
             if (std.mem.eql(u8, name, "number")) return;
             if (type_aliases.get(name) == null) {
                 diag.detail = name;
@@ -277,12 +273,12 @@ fn validate_type_operand(operand: bson.Value, diag: *FilterDiagnostic) FilterErr
     }
 }
 
-/// `$pull`'s condition, which is a query about one element and is parsed with
-/// **both** grammars at once: `{$gt: 5}` is a field-level operator applied to
-/// the element, `{$or: [...]}` is a top-level one applied to it as a document,
-/// and `{b: 1}` is a filter over its fields. All three measured on 8.3.7 --
-/// and an unknown name there gets the *top-level* sentence even though a
-/// field-level operator would have been accepted in the same position.
+/// `$pull`'s condition, a query about one element, parsed with both grammars
+/// at once: `{$gt: 5}` is a field-level operator applied to the element,
+/// `{$or: [...]}` is a top-level one applied to it as a document, and
+/// `{b: 1}` is a filter over its fields. All three measured on 8.3.7. An
+/// unknown name gets the top-level message even though a field-level operator
+/// is accepted in the same position.
 pub fn validate_pull_condition(condition: bson.Value, diag: *FilterDiagnostic) FilterError!void {
     const pairs = switch (condition) {
         .doc => |d| d,
@@ -312,9 +308,9 @@ pub fn validate_pull_condition(condition: bson.Value, diag: *FilterDiagnostic) F
     }
 }
 
-/// A logical operator's branches, with the three shapes mongod refuses
-/// refused. The same three sentences an `arrayFilters` entry gets, because it
-/// is the same parser there.
+/// A logical operator's branches. Refuses the three shapes mongod refuses,
+/// with the same messages an `arrayFilters` entry gets, since mongod uses the
+/// same parser there.
 fn logical_branches(p: bson.Pair, diag: *FilterDiagnostic) FilterError![]const bson.Value {
     const branches = switch (p.value) {
         .array => |a| a,
@@ -325,8 +321,8 @@ fn logical_branches(p: bson.Pair, diag: *FilterDiagnostic) FilterError![]const b
     return branches;
 }
 
-/// A pattern the regex engine would not answer exactly is refused here, before
-/// any document is read.
+/// Refuse a pattern the regex engine cannot match exactly, before any
+/// document is read.
 fn validate_regex(
     diag: *FilterDiagnostic,
     operator: []const u8,
@@ -387,9 +383,9 @@ fn match_top_level(
         }
         return want_and;
     }
-    // Carries no predicate: mongod parses it, ignores it, and matches. Reading
+    // Carries no predicate: mongod parses it, ignores it, and matches. Treating
     // it as an unknown top-level operator made `{a: 3, $comment: "x"}` match
-    // nothing at all.
+    // nothing.
     if (std.mem.eql(u8, op, "$comment")) return true;
     if (std.mem.eql(u8, op, "$nor")) {
         const filters = switch (value) {
@@ -408,15 +404,12 @@ fn match_top_level(
     return false;
 }
 
-/// True when every key is a `$`-prefixed operator. The one definition of
-/// what an operator document looks like — filters, $elemMatch, $pull and
-/// upsert-document construction all ask this question.
-/// True when every key is an operator this file matches *against a value* --
+/// True when every key is an operator this file matches against a value:
 /// `$gt`, `$in`, `$size` and the rest, but not `$and`/`$or`/`$nor`, which take
-/// whole filters and so are about a document rather than a value.
+/// whole filters and so apply to a document.
 ///
-/// `$pull` is the caller: its condition may be either, and which one it is
-/// decides whether the operators apply to the element itself or to its fields.
+/// Used by `$pull`: its condition may be either kind, which decides whether
+/// the operators apply to the element itself or to its fields.
 pub fn all_field_operator_keys(pairs: []const bson.Pair) bool {
     if (pairs.len == 0) return false;
     for (pairs) |p| {
@@ -426,6 +419,9 @@ pub fn all_field_operator_keys(pairs: []const bson.Pair) bool {
     return true;
 }
 
+/// True when every key is a `$`-prefixed operator. The single definition of an
+/// operator document, used by filters, $elemMatch, $pull and upsert-document
+/// construction.
 pub fn all_operator_keys(pairs: []const bson.Pair) bool {
     if (pairs.len == 0) return false;
     for (pairs) |p| {
@@ -434,35 +430,29 @@ pub fn all_operator_keys(pairs: []const bson.Pair) bool {
     return true;
 }
 
-/// The operator pairs of a `{$op: ...}` value, or null if it is not one. An
-/// empty document counts as an (vacuously satisfied) operator document.
 /// The operator document under a field, or null when the value is data.
 ///
-/// An **empty** document is data: `{a: {}}` asks for a field holding the empty
-/// document, and mongod answers it that way. Reading it as a vacuous operator
-/// list made it match every document in the collection, this file's most
-/// literal version of the bug this whole area had — no predicate, so nothing
-/// to fail.
+/// An empty document is data: `{a: {}}` asks for a field holding the empty
+/// document, as in mongod. Treating it as an empty operator list made it match
+/// every document in the collection.
 fn is_operator_doc(value: bson.Value) ?[]const bson.Pair {
     const pairs = switch (value) {
         .doc => |p| p,
         else => return null,
     };
-    // **The first key decides**, which is the rule an update document already
-    // follows here (`update.is_replacement`) and the rule mongod applies to a
-    // predicate: `{$gt: 1, b: 2}` is operators, and `b` is then an unknown one;
-    // `{b: 2, $gt: 1}` is a document to compare against, matching nothing.
-    // Requiring *every* key to be `$`-prefixed made the first of those a silent
-    // no-match instead of the error mongod answers.
+    // The first key decides, as for update documents (`update.is_replacement`)
+    // and as mongod does for a predicate: `{$gt: 1, b: 2}` is operators, with
+    // `b` an unknown one; `{b: 2, $gt: 1}` is a document to compare against
+    // and matches nothing. Requiring every key to be `$`-prefixed made the
+    // first case a silent no-match instead of mongod's error.
     if (pairs.len == 0 or pairs[0].key.len == 0 or pairs[0].key[0] != '$') return null;
     return pairs;
 }
 
-/// Values a path yields before spilling to the heap. A document almost
-/// always contributes exactly one value per field; arrays make it a
-/// handful. Collecting those on the stack removes an allocate/free pair per
-/// filter field per candidate document, which is the dominant cost of a
-/// collection scan.
+/// Values a path yields before spilling to the heap. A document almost always
+/// yields one value per field, and arrays a few. Collecting them on the stack
+/// removes an allocate/free pair per filter field per candidate document,
+/// which is the dominant cost of a collection scan.
 const inline_candidates = 8;
 
 fn field_matches(
@@ -479,11 +469,11 @@ fn field_matches(
     defer candidates.deinit(alloc);
     try collect_values(alloc, doc.pairs, path, &candidates, 0);
     try expand_arrays(alloc, &candidates);
-    // A dotted path is asked either way: it can distribute over an array where
-    // one element answers and another is missing, and then "nothing was
-    // collected" is false and the null is still owed. A single-segment path
-    // cannot distribute, so for it the empty case is still the only one that can
-    // change -- which is what keeps the second walk off the common path.
+    // A dotted path is always checked: it can distribute over an array where
+    // one element has a value and another is missing, so values were
+    // collected and the null is still needed. A single-segment path cannot
+    // distribute, so only the empty case matters, which keeps the second walk
+    // off the common path.
     const absent = (candidates.items.len == 0 or dotted(path)) and
         path_absent(doc.pairs, path, 0);
     return apply_expected(gpa, expected, candidates.items, absent);
@@ -499,8 +489,8 @@ fn field_matches_bytes(
     bytes: []const u8,
 ) QueryError!bool {
     // An arena, not a stack fallback: the byte walker materializes nested
-    // doc/array values (whole-array equality, embedded docs) into the
-    // allocator it is given, and those must be freed with it.
+    // doc/array values (whole-array equality, nested docs) into the given
+    // allocator, and they must be freed with it.
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -513,9 +503,9 @@ fn field_matches_bytes(
     return apply_expected(gpa, expected, candidates.items, absent);
 }
 
-/// MongoDB applies queries to array elements as well as the array itself.
-/// Index the snapshot length, re-reading items each iteration: appending
-/// may reallocate the buffer, which would invalidate a captured slice.
+/// MongoDB applies queries to array elements as well as to the array itself.
+/// Iterates up to the snapshot length and re-reads items each iteration:
+/// appending may reallocate the buffer and invalidate a captured slice.
 fn expand_arrays(
     alloc: std.mem.Allocator,
     candidates: *std.ArrayListUnmanaged(bson.Value),
@@ -539,8 +529,8 @@ fn apply_expected(
     absent: bool,
 ) QueryError!bool {
     if (is_operator_doc(expected)) |pairs| {
-        // $options modifies $regex wherever it appears in the document, so
-        // it has to be known before any operator runs.
+        // $options modifies $regex wherever it appears in the document, so it
+        // must be known before any operator runs.
         var options: []const u8 = "";
         for (pairs) |p| {
             if (parse_op(p.key) == .options and p.value == .string) options = p.value.string;
@@ -561,8 +551,8 @@ fn apply_expected(
         }
         return false;
     }
-    // Bare equality — matches if any candidate equals the expected value, and a
-    // path that is *missing* carries a null besides whatever it did yield.
+    // Bare equality: matches if any candidate equals the expected value. A
+    // missing path also contributes a null besides any values it yielded.
     for (candidates) |actual| {
         if (bson.compare(actual, expected) == .eq) return true;
     }
@@ -570,36 +560,34 @@ fn apply_expected(
     return false;
 }
 
-/// A path that yields nothing is null to the equality family, and to it
-/// alone.
+/// A missing path is null to the equality family, and only to it.
 ///
-/// `{a: null}` matches a document with no `a` at all, as well as one holding
-/// an explicit null. `{a: {$lt: 5}}` does not, even though null sorts below
-/// 5; `{a: {$exists: false}}` has to keep seeing that there is nothing there;
-/// `{a: {$type: "null"}}` stays false. So this substitutes a single null
-/// rather than collecting one, and only where equality can see it.
+/// `{a: null}` matches a document with no `a` as well as one with an explicit
+/// null. `{a: {$lt: 5}}` does not, even though null sorts below 5;
+/// `{a: {$exists: false}}` must still see that nothing is there;
+/// `{a: {$type: "null"}}` stays false. So this supplies a single null instead
+/// of collecting one, and only for equality operators.
 ///
-/// The other two layers have always agreed with this and only the matcher
-/// did not: `index.build_entries` stores a missing field as null under a
-/// non-sparse index, and the planner's sparse guard exists to stop exactly
-/// this query reading an index that skipped those documents. Without this the
-/// guard was defending a behaviour that did not exist.
+/// The index layer already agreed: `index.build_entries` stores a missing
+/// field as null in a non-sparse index, and the planner's sparse guard stops
+/// this query from reading an index that skipped those documents. Before this
+/// the matcher disagreed, and the guard protected behaviour that did not
+/// exist.
 const missing_as_null = [_]bson.Value{.null};
 
-/// The missing null is *added* to what the path yielded rather than substituted
-/// for nothing, and the difference is one measured document.
+/// The missing null is added to the values the path yielded, not used only
+/// when it yielded nothing. One measured document shows the difference.
 ///
 /// `{a: [{b: 1}, {}]}` under `{"a.b": null}` matches on mongod: the path
-/// distributes, the first element answers 1 and the second is missing `b`, and a
-/// missing value inside an array element is a null like any other. Substituting
-/// only when *nothing* was collected answered the empty and the scalar cases and
-/// missed this one, because the first element had already produced a candidate.
+/// distributes, the first element yields 1, the second is missing `b`, and a
+/// missing value inside an array element is a null. Substituting only when
+/// nothing was collected handled the empty and scalar cases and missed this
+/// one, because the first element had already produced a candidate.
 ///
-/// Applied by running the operator twice -- once over the values, once over a
-/// lone null -- and combining. The combination is not the same for every member
-/// of the family: `$eq`, `$in` and the four inequalities are satisfied by *any*
-/// candidate, while `$ne` and `$nin` are the negations and have to hold for
-/// *every* one, so a null that must be excluded excludes.
+/// Implemented by running the operator twice, once over the values and once
+/// over a lone null, and combining. `$eq`, `$in` and the four inequalities are
+/// satisfied by any candidate. `$ne` and `$nin` are negations and must hold for
+/// every candidate, so a null that must be excluded excludes the document.
 fn absent_null_combines(op: Op) enum { any, all } {
     return switch (op) {
         .ne, .nin => .all,
@@ -611,22 +599,20 @@ fn dotted(path: []const u8) bool {
     return std.mem.indexOfScalar(u8, path, '.') != null;
 }
 
-/// Whether a path that yielded no values is *missing* rather than *present and
-/// empty*, which is the difference between `{a: 7}` and `{a: []}` under
-/// `{"a.b": null}`.
+/// Whether a path is missing, as opposed to present and empty: the difference
+/// between `{a: 7}` and `{a: []}` under `{"a.b": null}`.
 ///
 /// Measured: mongod matches the first and not the second. Both yield no values
-/// here, so "nothing collected" cannot be the test -- an array on the path
-/// *distributes*, and an array with no document to descend into has no values
-/// rather than a missing field. A path that never had to distribute, or that
-/// distributed onto an element genuinely missing the rest of the path, is
-/// missing and reads as null to the equality family.
+/// here, so "nothing collected" cannot be the test. An array on the path
+/// distributes, and an array with no document to descend into has no values
+/// but no missing field either. A path that never distributed, or that
+/// distributed onto an element missing the rest of the path, is missing and
+/// reads as null to the equality family.
 ///
-/// Walked separately instead of reported by the collector, and only when the
-/// collector came back empty: threading it through both collectors would put a
-/// second out-parameter on the hot path of every filter field of every scanned
-/// document, to answer a question that only matters when there is nothing to
-/// answer it about.
+/// Computed by a separate walk, not by the collectors, and only when needed
+/// (see `field_matches`). Reporting it from both collectors would add a second
+/// out-parameter to the hot path of every filter field of every scanned
+/// document.
 fn path_absent(pairs: []const bson.Pair, path: []const u8, depth: usize) bool {
     if (depth > 8) return false;
     var it = std.mem.splitScalar(u8, path, '.');
@@ -636,8 +622,8 @@ fn path_absent(pairs: []const bson.Pair, path: []const u8, depth: usize) bool {
     for (pairs) |p| {
         if (!std.mem.eql(u8, p.key, first)) continue;
         found = true;
-        // The field is here and it is the whole path, so it produced a value
-        // and this function should not have been called.
+        // The field exists and is the whole path, so it produced a value and
+        // this function should not have been called.
         if (rest.len == 0) return false;
         if (value_absent(p.value, rest, depth + 1)) return true;
     }
@@ -650,7 +636,7 @@ fn value_absent(v: bson.Value, path: []const u8, depth: usize) bool {
         .doc => |pairs| return path_absent(pairs, path, depth),
         .array => |items| {
             // A numeric segment addresses one element; past the end is missing,
-            // exactly as a missing field is.
+            // like a missing field.
             var pit = std.mem.splitScalar(u8, path, '.');
             const seg = pit.next() orelse return false;
             if (std.fmt.parseInt(usize, seg, 10)) |idx| {
@@ -659,10 +645,9 @@ fn value_absent(v: bson.Value, path: []const u8, depth: usize) bool {
                 if (rest.len == 0) return false;
                 return value_absent(items[idx], rest, depth + 1);
             } else |_| {}
-            // Distributing. Only a document element can be *missing* the rest
-            // of the path; a scalar element contributes nothing at all, and an
-            // array with no document elements is where this whole function
-            // earns its place.
+            // Distributing. Only a document element can be missing the rest of
+            // the path; a scalar element contributes nothing, so an array with
+            // no document elements is not missing.
             for (items) |item| {
                 if (item == .doc and path_absent(item.doc, path, depth)) return true;
             }
@@ -673,8 +658,8 @@ fn value_absent(v: bson.Value, path: []const u8, depth: usize) bool {
     }
 }
 
-/// The byte counterpart, kept beside it: the two collectors disagreeing about
-/// a path is the bug class this file's header warns about.
+/// The byte counterpart, kept next to it: the two collectors must agree about
+/// every path.
 fn path_absent_bytes(bytes: []const u8, path: []const u8, depth: usize) bool {
     if (depth > 8) return false;
     var it = std.mem.splitScalar(u8, path, '.');
@@ -731,7 +716,7 @@ fn value_absent_bytes(bytes: []const u8, idx: *usize, tag: u8, path: []const u8,
                     bson.skip_value(bytes, &a, atag) catch return false;
                     e += 1;
                 }
-                // Past the end of the array, which is missing.
+                // Past the end of the array: missing.
                 return true;
             } else |_| {}
             var a = start + 4;
@@ -751,21 +736,17 @@ fn value_absent_bytes(bytes: []const u8, idx: *usize, tag: u8, path: []const u8,
     }
 }
 
-/// Whether `op` compares for equality, which is what decides that a missing
-/// field is null. `$ne` and `$nin` are in it because they are the negations:
-/// `{a: {$ne: null}}` has to *exclude* a document with no `a`.
-/// Which operators read a *missing* field as a null rather than as no value
-/// at all.
+/// Which operators read a missing field as null instead of as no value.
+/// `$ne` and `$nin` are included because they are negations:
+/// `{a: {$ne: null}}` must exclude a document with no `a`.
 ///
-/// `{a: null}` matching a document with no `a` was fixed for `$eq` and `$in`
-/// and their negations; measuring the comparison operators says the four
-/// inequalities belong here too. `{a: {$lte: null}}` and `{a: {$gte: null}}`
-/// match a missing field on mongod, and so does `{a: {$gte: MinKey()}}` --
-/// which is the whole of "give me every document, whatever the type" and
-/// silently skipped the documents that had no field at all.
+/// The four inequalities are included too, as measured on mongod:
+/// `{a: {$lte: null}}`, `{a: {$gte: null}}` and `{a: {$gte: MinKey()}}` match
+/// a missing field. The last means "every document, any type", and it used
+/// to skip documents without the field.
 ///
-/// It costs nothing on the strict ones: `$lt: null` and `$gt: null` still
-/// match nothing, because null is not less or greater than itself.
+/// The strict ones are unaffected: `$lt: null` and `$gt: null` still match
+/// nothing, because null is neither less nor greater than itself.
 fn equality_family(op: Op) bool {
     return switch (op) {
         .eq, .ne, .in, .nin, .gt, .gte, .lt, .lte => true,
@@ -773,10 +754,9 @@ fn equality_family(op: Op) bool {
     };
 }
 
-/// Whether a stored document (canonical BSON bytes) matches `filter` — the
-/// byte-matcher counterpart of `matches`, used by scans. Same semantics,
-/// different collection: fields the filter does not name are skipped by
-/// length instead of materialized.
+/// Whether a stored document (canonical BSON bytes) matches `filter`. The
+/// byte counterpart of `matches`, used by scans. Same semantics, but fields
+/// the filter does not name are skipped by length instead of materialized.
 pub fn matches_bytes(
     gpa: std.mem.Allocator,
     filter: []const bson.Pair,
@@ -815,9 +795,8 @@ fn match_top_level_bytes(
         }
         return want_and;
     }
-    // Ignored, as above: the two matchers have to agree about it or a filter
-    // holding one would answer differently through an index than through a
-    // scan.
+    // Ignored, as in `matches`: if the two matchers disagreed, a filter with
+    // `$comment` would answer differently through an index and a scan.
     if (std.mem.eql(u8, op, "$comment")) return true;
     if (std.mem.eql(u8, op, "$nor")) {
         const filters = switch (value) {
@@ -836,9 +815,9 @@ fn match_top_level_bytes(
     return false;
 }
 
-/// Collect values reachable at `path` from a document's canonical bytes —
-/// the byte counterpart of `collect_values`, with the same traversal, the
-/// same order and the same multikey semantics. Appends into `out`.
+/// Collect values reachable at `path` from a document's canonical bytes. The
+/// byte counterpart of `collect_values`: same traversal, same order, same
+/// multikey semantics. Appends into `out`.
 pub fn collect_values_bytes(
     gpa: std.mem.Allocator,
     bytes: []const u8,
@@ -920,7 +899,7 @@ fn collect_from_value_bytes(
                     e += 1;
                 }
             } else |_| {
-                // Multikey semantics: descend into embedded documents.
+                // Multikey semantics: descend into nested documents.
                 var a = start + 4;
                 while (a < array_end - 1 and bytes[a] != 0) {
                     const atag = bytes[a];
@@ -959,7 +938,7 @@ const Op = enum {
     elem_match,
     type,
     mod,
-    /// Not an operator we implement; matches nothing, as before.
+    /// Not an implemented operator; matches nothing.
     unknown,
 };
 
@@ -983,9 +962,9 @@ const op_names = std.StaticStringMap(Op).initComptime(.{
     .{ "$mod", .mod },
 });
 
-/// The BSON type a `$type` alias names. mongod's own table, and the numbers
-/// *are* the tag bytes -- `minKey` is -1, which is the 0xFF this file already
-/// writes for it, and `maxKey` is 127.
+/// The BSON type a `$type` alias names. mongod's table; the numbers are the
+/// tag bytes. `minKey` is -1, which this file stores as 0xFF, and `maxKey` is
+/// 127.
 const type_aliases = std.StaticStringMap(i32).initComptime(.{
     .{ "minKey", -1 },              .{ "double", 1 },      .{ "string", 2 },
     .{ "object", 3 },               .{ "array", 4 },       .{ "binData", 5 },
@@ -996,8 +975,8 @@ const type_aliases = std.StaticStringMap(i32).initComptime(.{
     .{ "long", 18 },                .{ "decimal", 19 },    .{ "maxKey", 127 },
 });
 
-/// `"number"` is the one alias that is not a type: it stands for every numeric
-/// type at once, decimal included.
+/// `"number"` is the only alias that is not a single type: it stands for every
+/// numeric type, decimal included.
 const numeric_type_codes = [_]i32{ 1, 16, 18, 19 };
 
 fn type_code_valid(code: i32) bool {
@@ -1005,8 +984,8 @@ fn type_code_valid(code: i32) bool {
     return code >= 1 and code <= 19;
 }
 
-/// Whether a value is of the BSON type `code`. The tag byte is the code, with
-/// the two ends of the order signed.
+/// Whether a value is of the BSON type `code`. The tag byte is the code, read
+/// as signed so MinKey is -1.
 fn value_has_type(v: bson.Value, code: i32) bool {
     const tag: i32 = switch (v.type_tag()) {
         0xFF => -1,
@@ -1016,8 +995,8 @@ fn value_has_type(v: bson.Value, code: i32) bool {
 }
 
 /// Every type an operand names: one alias, one code, or an array of either.
-/// `matches_any_type` reads it back the same way the validator walked it, so a
-/// `$type` that got past validation cannot be misread here.
+/// Reads the operand the same way the validator walked it, so a `$type` that
+/// passed validation cannot be misread here.
 fn matches_any_type(operand: bson.Value, v: bson.Value) bool {
     switch (operand) {
         .array => |members| {
@@ -1070,23 +1049,21 @@ fn match_operator(
         return true;
     }
     if (op == .gt or op == .gte or op == .lt or op == .lte) {
-        // MinKey and MaxKey are the ends of the order rather than members of
-        // it: mongod compares them against every type, which is what makes
-        // `{a: {$gte: MinKey()}}` the way to ask for "a field of any type".
+        // MinKey and MaxKey bound the order instead of belonging to a type
+        // bracket: mongod compares them against every type, so
+        // `{a: {$gte: MinKey()}}` means "a field of any type".
         const bracketed = !(value == .min_key or value == .max_key);
         const operand_nan = bson.is_nan(value);
         for (actuals) |a| {
-            // A comparison is confined to the operand's type bracket. Without
-            // this `{a: {$lt: 5}}` matched `{a: null}` and `{a: []}`, and
-            // `{a: {$lte: null}}` matched almost everything -- the canonical
-            // order is a total order over *all* types, and the operators are
-            // not.
+            // A comparison is limited to the operand's type bracket. Without
+            // this, `{a: {$lt: 5}}` matched `{a: null}` and `{a: []}`, and
+            // `{a: {$lte: null}}` matched almost everything: the canonical order
+            // is total over all types, and the operators are not.
             if (bracketed and !bson.same_bracket(a, value)) continue;
-            // IEEE semantics, not the canonical order's: every inequality
-            // against NaN is false, and only `$lte`/`$gte` match a stored NaN
-            // because they include equality. `compare` ranks NaN as a number
-            // (this file's order puts it above the rest), so the test has to
-            // be here.
+            // IEEE semantics, not the canonical order: every inequality against
+            // NaN is false, and only `$lte`/`$gte` match a stored NaN because
+            // they include equality. `compare` ranks NaN as a number (above
+            // the rest in this file's order), so the check must be here.
             if (operand_nan or bson.is_nan(a)) {
                 if ((op == .lte or op == .gte) and operand_nan and bson.is_nan(a)) return true;
                 continue;
@@ -1109,17 +1086,16 @@ fn match_operator(
     }
     if (op == .mod) {
         // Validated: exactly two numbers, divisor non-zero. Both sides are
-        // *truncated* toward zero first -- mongod matches `1.5` against
-        // `[2, 1]` -- and the remainder takes the sign of the dividend, which
-        // is C's `%` and Zig's `@rem`.
+        // truncated toward zero first (mongod matches `1.5` against `[2, 1]`),
+        // and the remainder takes the sign of the dividend, as C's `%` and
+        // Zig's `@rem` do.
         const divisor: i64 = @intFromFloat(@trunc(value.array[0].as_f128()));
         const remainder: i64 = @intFromFloat(@trunc(value.array[1].as_f128()));
         for (actuals) |a| {
             if (!a.is_number()) continue;
             const f = a.as_f128();
-            // Outside i64 a truncation would be meaningless, and nothing this
-            // file could do with such a value would agree with mongod, so it
-            // simply does not match.
+            // Outside i64, truncation is meaningless and no result here would
+            // agree with mongod, so the value does not match.
             if (!(f > -9.2e18 and f < 9.2e18)) continue;
             const n: i64 = @intFromFloat(@trunc(f));
             if (@rem(n, divisor) == remainder) return true;
@@ -1135,7 +1111,7 @@ fn match_operator(
         for (actuals) |a| {
             for (members) |m| {
                 if (bson.compare(a, m) == .eq) return want_in;
-                // A regex member matches by pattern, as mongod's does.
+                // A regex member matches by pattern, as in mongod.
                 if (m == .regex and a == .string) {
                     const r = m.regex;
                     if (try regex_match(gpa, r.pattern, r.options, a.string)) return want_in;
@@ -1152,8 +1128,8 @@ fn match_operator(
         return (actuals.len > 0) == want;
     }
     if (op == .regex) {
-        // A driver sends `{$regex: /x/i}` as a BSON regular expression, which
-        // carries its own flags; `$options` beside it, when present, wins.
+        // A driver sends `{$regex: /x/i}` as a BSON regular expression with
+        // its own flags; a `$options` next to it takes precedence.
         var flags = regex_options;
         const pattern = switch (value) {
             .string => |s| s,
@@ -1177,8 +1153,8 @@ fn match_operator(
     }
     if (op == .not) {
         const pairs = is_operator_doc(value) orelse {
-            // $not with a bare value means $ne-ish semantics; treat as
-            // "not equal to this regex or value".
+            // $not with a bare value behaves like $ne: "not equal to this
+            // regex or value".
             if (value == .string) {
                 for (actuals) |a| {
                     if (a != .string) continue;
@@ -1257,9 +1233,9 @@ fn match_operator(
 
 /// Collect values reachable at `path` (dot-separated), descending into
 /// documents and, per MongoDB multikey semantics, into arrays of documents.
-/// Appends into `out`; on OOM, collection stops early (the engine is
-/// already failing at that point). Public because index entry generation
-/// must mirror field_matches exactly (src/index.zig).
+/// Appends into `out`; returns OutOfMemory if the allocator fails. Public
+/// because index entry generation must mirror field_matches exactly
+/// (src/index.zig).
 pub fn collect_values(
     gpa: std.mem.Allocator,
     pairs: []const bson.Pair,
@@ -1308,7 +1284,7 @@ fn collect_from_value(
                 }
                 return;
             } else |_| {}
-            // Multikey semantics: descend into embedded documents of the array.
+            // Multikey semantics: descend into nested documents of the array.
             for (items) |item| {
                 switch (item) {
                     .doc => try collect_values(gpa, item.doc, path, out, depth),
@@ -1326,24 +1302,25 @@ fn collect_from_value(
 //
 // Literals, `.`, `[...]` (ranges, negation, escapes), `\d \w \s \D \W \S`,
 // `\t \n \r \f \v`, escaped punctuation, `^` and `$`, groups with `|` at any
-// level, and `* + ?` on any atom (their lazy forms too: a yes/no match cannot
+// level, and `* + ?` on any atom, including lazy forms (a yes/no match cannot
 // tell them apart). Options `i`, `m`, `s` and `u`. Anything else is refused by
-// `regex_refusal` before a filter runs -- amendment A6. It used to be read as
-// literal bytes, so `/\d+/` matched "ddd" and `/cat|dog/` matched nothing.
+// `regex_refusal` before a filter runs (amendment A6). Unsupported syntax used
+// to be read as literal bytes, so `/\d+/` matched "ddd" and `/cat|dog/`
+// matched nothing.
 //
-// The match runs every path at once, one pass over the text carrying the set
-// of live program positions (a Pike VM). Nothing backtracks, so a match costs
-// at most text x program steps and the stack does not grow with the pattern:
-// the backtracking matcher it replaces took seconds on a 27-byte string and a
-// 200 KB pattern overflowed the stack and took the server down.
+// The matcher is a Pike VM: one pass over the text, carrying the set of live
+// program positions. Nothing backtracks, so a match costs at most
+// text x program steps and the stack does not grow with the pattern. The
+// backtracking matcher it replaced took seconds on a 27-byte string, and a
+// 200 KB pattern overflowed the stack and crashed the server.
 
 /// mongod's limit on a pattern's length.
 pub const regex_max_len = 32764;
-/// Thread steps one match may take: microseconds for any ordinary pattern and
-/// text, and the bound on a 32 KB pattern against a 16 MB string, which would
-/// otherwise take hours. PCRE stops at the same order of work.
+/// Thread steps one match may take. Ordinary patterns finish in microseconds;
+/// the limit stops a 32 KB pattern against a 16 MB string, which would
+/// otherwise take hours. PCRE stops at a similar amount of work.
 pub const regex_step_limit = 10_000_000;
-/// Groups nest at most this deep: compiling them is the one recursion here.
+/// Maximum group nesting depth: compiling groups is the only recursion here.
 const regex_max_depth = 256;
 
 const RegexInst = union(enum) {
@@ -1634,8 +1611,8 @@ fn escaped_byte(e: u8) ?u8 {
     };
 }
 
-/// Null when this engine answers `pattern` exactly; otherwise the construct it
-/// does not implement, which the filter is refused over.
+/// Null when this engine matches `pattern` exactly; otherwise the
+/// unsupported construct, which the filter is refused for.
 pub fn regex_refusal(pattern: []const u8, options: []const u8) ?[]const u8 {
     if (pattern.len > regex_max_len) return "a pattern longer than 32764 bytes";
     const flags = regex_flags(options) orelse return "an option other than i, m, s and u";
@@ -1645,7 +1622,7 @@ pub fn regex_refusal(pattern: []const u8, options: []const u8) ?[]const u8 {
 }
 
 /// Whether `pattern` matches anywhere in `text`. A pattern `regex_refusal`
-/// refuses matches nothing; validation keeps one from getting this far.
+/// rejects matches nothing; validation stops such patterns earlier.
 pub fn regex_match(
     gpa: std.mem.Allocator,
     pattern: []const u8,
@@ -1658,7 +1635,7 @@ pub fn regex_match(
     sizing.compile() catch return false;
     const n: usize = sizing.inst_count;
 
-    // Small programs -- nearly all of them -- never touch the allocator.
+    // Small programs, nearly all of them, never use the allocator.
     var stack_bytes: [16 * 1024]u8 align(16) = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&stack_bytes);
     const need = n * @sizeOf(RegexInst) + sizing.set_count * @sizeOf(ByteSet) +
@@ -1787,8 +1764,8 @@ const RegexVm = struct {
         return pos == 0 or (vm.flags.multiline and vm.text[pos - 1] == '\n');
     }
 
-    /// PCRE's `$`: the end, or a newline that ends the text -- or, under `m`,
-    /// any newline.
+    /// PCRE's `$`: the end, a newline that ends the text, or, under `m`, any
+    /// newline.
     fn at_line_end(vm: *const RegexVm, pos: usize) bool {
         const text = vm.text;
         if (pos == text.len) return true;
@@ -1812,11 +1789,11 @@ pub const SortKey = struct {
 };
 
 /// The first value `collect_values` would append at `path`, or null when it
-/// would append none. Same traversal in the same order, same depth cutoff —
-/// it just stops at the first hit instead of building a list.
+/// would append none. Same traversal, order and depth cutoff, but it stops at
+/// the first hit instead of building a list.
 ///
-/// Sorting only ever reads element 0 of the collected list, so materializing
-/// the rest cost one allocation per document per sort key.
+/// Sorting reads only element 0 of the collected list, so building the whole
+/// list cost one allocation per document per sort key.
 pub fn first_value_at(pairs: []const bson.Pair, path: []const u8, depth: usize) ?bson.Value {
     var it = std.mem.splitScalar(u8, path, '.');
     const first = it.next() orelse return null;
@@ -1911,13 +1888,13 @@ pub fn sort_docs(
 }
 
 /// Place the `k` smallest documents by `keys`, in order, at the front of
-/// `docs`. **`docs[k..]` is left in an unspecified order** — callers must
-/// only read the first `k`.
+/// `docs`. `docs[k..]` is left in unspecified order; callers must read only
+/// the first `k`.
 ///
-/// A query that sorts a whole collection to return one page pays
-/// n log n comparisons to discard almost all of the result. This keeps a
-/// k-element max-heap instead: one comparison against the heap root per
-/// document, and only the survivors are ever ordered.
+/// Sorting a whole collection to return one page costs n log n comparisons
+/// and discards almost all of the result. This keeps a k-element max-heap
+/// instead: one comparison against the root per document, and only the
+/// kept documents are ordered.
 pub fn sort_docs_top_k(
     arena: std.mem.Allocator,
     docs: []*const bson.Document,
@@ -1931,20 +1908,20 @@ pub fn sort_docs_top_k(
     const entries = try decorate(arena, docs, keys);
     const ctx = SortCtx{ .keys = keys };
 
-    // Max-heap over the first k: the root is the worst of the best-so-far.
+    // Max-heap over the first k: the root is the worst of the best so far.
     var i = k / 2;
     while (i > 0) {
         i -= 1;
         sift_down(entries[0..k], i, ctx);
     }
-    // Anything better than the root replaces it; anything worse is dropped
-    // after a single comparison.
+    // A document better than the root replaces it; a worse one is dropped
+    // after one comparison.
     for (entries[k..]) |e| {
         if (!ctx.less(e, entries[0])) continue;
         entries[0] = e;
         sift_down(entries[0..k], 0, ctx);
     }
-    // Drain the heap back-to-front, which leaves entries[0..k] ascending.
+    // Drain the heap back to front, which leaves entries[0..k] ascending.
     var end = k;
     while (end > 1) {
         end -= 1;
@@ -1981,8 +1958,8 @@ fn sift_down(heap: []SortedDoc, root: usize, ctx: SortCtx) void {
 
 pub const ProjectionError = std.mem.Allocator.Error;
 
-/// Apply a projection document, writing resulting pairs into `out` (which
-/// should use the caller's arena so strings are owned).
+/// Apply a projection document, writing the resulting pairs into `out`, which
+/// should use the caller's arena so strings are owned.
 pub fn project(
     arena: std.mem.Allocator,
     doc: *const bson.Document,
@@ -1998,12 +1975,11 @@ pub fn project(
         inclusion = if (inclusion == null) flag else inclusion;
     }
 
-    // With no other field named, `_id`'s own flag decides which kind of
-    // projection this is: `{_id: 0}` drops it and keeps everything else,
-    // `{_id: 1}` keeps *only* it. Reading the second as an exclusion -- which
-    // is what "no non-`_id` field, so exclusion" did -- returned every field
-    // except the one that was asked for, exactly inverting it. An empty
-    // projection stays an exclusion of nothing, which is the whole document.
+    // With no other field named, `_id`'s flag decides the projection kind:
+    // `{_id: 0}` drops `_id` and keeps everything else, `{_id: 1}` keeps only
+    // `_id`. The old rule ("no non-`_id` field means exclusion") read the
+    // second as an exclusion and returned every field except `_id`. An empty
+    // projection excludes nothing and returns the whole document.
     const include = blk: {
         if (non_id_count > 0) break :blk (inclusion orelse true);
         if (bson.get_pair(proj.pairs, "_id")) |idv| break :blk truthy(idv);
@@ -2142,10 +2118,10 @@ fn doc_of(pairs: []const bson.Pair) bson.Document {
 }
 
 test "a filter this engine cannot answer is refused, not answered with nothing" {
-    // The bug in one table: every row used to be `ok: 1` with an empty result,
-    // through `find`, `count`, `distinct`, `delete`, `update` and `$match`
-    // alike -- a typo, a malformed operand and a real MongoDB operator this
-    // server lacks all reported themselves as "no documents match".
+    // Every row here used to return `ok: 1` with an empty result through
+    // `find`, `count`, `distinct`, `delete`, `update` and `$match`: a typo, a
+    // malformed operand and an unsupported MongoDB operator all looked like
+    // "no documents match".
     //
     // Mutation check: drop the `validate_filter` call from `refuse_filter` and
     // 22 cases of `tests/spec/operators/filters.json` go red.
@@ -2157,16 +2133,16 @@ test "a filter this engine cannot answer is refused, not answered with nothing" 
         .{ .what = "$bogus at the top", .kind = .unknown_top_level, .filter = &.{
             .{ .key = "$bogus", .value = .{ .int32 = 1 } },
         } },
-        // A field name among the operators is an unknown operator: the *first*
-        // key decides what the document is, exactly as it does for an update.
+        // A field name among the operators is an unknown operator: the first
+        // key decides what the document is, as for an update.
         .{ .what = "a field among operators", .kind = .unknown, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{
                 .{ .key = "$gt", .value = .{ .int32 = 1 } },
                 .{ .key = "b", .value = .{ .int32 = 2 } },
             } } },
         } },
-        // `$mod` and `$type` are implemented now, so what is refused is the
-        // operand rather than the operator.
+        // `$mod` and `$type` are implemented, so the operand is refused, not
+        // the operator.
         .{ .what = "$mod with one element", .kind = .mod_too_few, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{
                 .{ .key = "$mod", .value = .{ .array = &.{.{ .int32 = 2 }} } },
@@ -2221,13 +2197,13 @@ test "a filter this engine cannot answer is refused, not answered with nothing" 
         .{ .what = "$regex: 5", .kind = .regex_needs_string, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .int32 = 5 } }} } },
         } },
-        // No order on patterns, so there is nothing for a comparison to mean.
+        // Patterns have no order, so the comparison has no meaning.
         .{ .what = "$lt: /re/", .kind = .regex_operand, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{
                 .{ .key = "$lt", .value = .{ .regex = .{ .pattern = "x", .options = "" } } },
             } } },
         } },
-        // Nesting: the refusal has to reach through the logical operators.
+        // Nesting: the refusal must reach through the logical operators.
         .{ .what = "$bogus inside $or", .kind = .unknown, .filter = &.{
             .{ .key = "$or", .value = .{ .array = &.{
                 .{ .doc = &.{.{ .key = "a", .value = .{ .doc = &.{
@@ -2253,8 +2229,8 @@ test "a filter this engine cannot answer is refused, not answered with nothing" 
         try testing.expectEqual(c.kind, diag.kind);
     }
 
-    // And the shapes that are legal stay legal, including the two that look
-    // like operators and are not.
+    // Legal shapes stay legal, including two that look like operators and
+    // are not.
     const ok = [_][]const bson.Pair{
         &.{.{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 1 } }} } }},
         // An empty document is a value to compare against.
@@ -2264,7 +2240,7 @@ test "a filter this engine cannot answer is refused, not answered with nothing" 
             .{ .key = "b", .value = .{ .int32 = 2 } },
             .{ .key = "$gt", .value = .{ .int32 = 1 } },
         } } }},
-        // Carries no predicate, and mongod ignores it.
+        // Carries no predicate; mongod ignores it.
         &.{.{ .key = "$comment", .value = .{ .string = "why" } }},
         &.{.{ .key = "$and", .value = .{ .array = &.{
             .{ .doc = &.{.{ .key = "a", .value = .{ .int32 = 1 } }} },
@@ -2279,9 +2255,8 @@ test "a filter this engine cannot answer is refused, not answered with nothing" 
 test "a $pull condition is judged with both grammars" {
     // Measured on mongod 8.3.7: `{$gt: 5}` is a field-level operator applied to
     // the element, `{$or: [...]}` is a top-level one applied to it as a
-    // document, `{b: 1}` is a filter over its fields -- and an unknown name
-    // gets the *top-level* sentence even where a field-level operator would
-    // have been accepted.
+    // document, and `{b: 1}` is a filter over its fields. An unknown name gets
+    // the top-level message even where a field-level operator is accepted.
     const gt: bson.Value = .{ .doc = &.{.{ .key = "$gt", .value = .{ .int32 = 5 } }} };
     const or_: bson.Value = .{ .doc = &.{.{ .key = "$or", .value = .{ .array = &.{
         .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} },
@@ -2324,8 +2299,8 @@ test "regex filter" {
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "^X" } }} } }}), &d));
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "sm[i]th$" } }} } }}), &d));
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .string = "th$" } }} } }}), &d));
-    // The same operator with a BSON regular expression operand, which is what
-    // a driver sends for `{$regex: /^al/}`; it matched nothing until this.
+    // The same operator with a BSON regular expression operand, which a driver
+    // sends for `{$regex: /^al/}`. This used to match nothing.
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .regex = .{ .pattern = "^Al", .options = "" } } }} } }}), &d));
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .regex = .{ .pattern = "^AL", .options = "i" } } }} } }}), &d));
     try testing.expect(!try matches(testing.allocator, &doc_of(&.{.{ .key = "name", .value = .{ .doc = &.{.{ .key = "$regex", .value = .{ .regex = .{ .pattern = "^AL", .options = "" } } }} } }}), &d));
@@ -2353,12 +2328,12 @@ test "regex engine basics" {
 
 test "regex hostile input does not crash" {
     // Escaped paren inside a group used to underflow the alternation scan.
-    // Pattern is: "(" ++ "\" ++ "))" — a group containing an escaped ')'.
+    // Pattern is: "(" ++ "\" ++ "))", a group containing an escaped ')'.
     const hostile = "(" ++ "\\" ++ "))";
     try testing.expect(try regex_match(testing.allocator, hostile, "", ")"));
     try testing.expect(!try regex_match(testing.allocator, hostile, "", "x"));
     try testing.expect(try regex_match(testing.allocator, "a" ++ "\\" ++ "|b", "", "a|b"));
-    // Deeply nested groups must be rejected, not blow the stack.
+    // Deeply nested groups must be rejected, not overflow the stack.
     const deep = @as([300]u8, @splat('(')) ++ "x" ++ @as([300]u8, @splat(')'));
     try testing.expect(!try regex_match(testing.allocator, deep, "", "x"));
 }
@@ -2410,12 +2385,12 @@ test "regex: no input costs exponential time or a deep stack" {
     try testing.expect(try regex_match(gpa, &nasty, "", &text));
     text[39] = 'b';
     try testing.expect(!try regex_match(gpa, &nasty, "", &text));
-    // 100,000 `a*` overflowed the stack and took the server down.
+    // 100,000 `a*` overflowed the stack and crashed the server.
     const many = try gpa.alloc(u8, 16000 * 2);
     defer gpa.free(many);
     for (0..16000) |i| many[2 * i ..][0..2].* = "a*".*;
     try testing.expect(try regex_match(gpa, many, "", "aaaa"));
-    // Program x text is the cost, and past the budget the query is refused.
+    // The cost is program x text; past the budget the query is refused.
     const literal: [regex_max_len]u8 = @splat('a');
     try testing.expectError(error.RegexTooComplex, regex_match(gpa, &literal, "", &literal));
     try testing.expect(try regex_match(gpa, literal[0..100], "", &literal));
@@ -2430,9 +2405,9 @@ test "long array values are not truncated" {
 }
 
 test "multikey path with several array candidates does not use-after-free" {
-    // Two array candidates at the path; flattening the first appends past
-    // the initial capacity, which used to realloc the buffer while a
-    // captured slice was still being iterated.
+    // Two array candidates at the path. Flattening the first appends past the
+    // initial capacity, which used to reallocate the buffer while a captured
+    // slice was still being iterated.
     var big: [20]bson.Value = undefined;
     for (0..20) |j| big[j] = .{ .int32 = @intCast(j) };
     const d = doc_of(&.{.{ .key = "items", .value = .{ .array = &.{
@@ -2440,15 +2415,14 @@ test "multikey path with several array candidates does not use-after-free" {
         .{ .doc = &.{.{ .key = "tags", .value = .{ .array = &.{.{ .string = "needle" }} } }} },
     } } }});
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "items.tags", .value = .{ .string = "needle" } }}), &d));
-    // And the flattened long array is searched, not just the first element.
+    // The whole flattened array is searched, not just the first element.
     try testing.expect(try matches(testing.allocator, &doc_of(&.{.{ .key = "items.tags", .value = .{ .int32 = 19 } }}), &d));
 }
 
 test "OOM during value collection propagates, not a false match" {
-    // Candidate collection failing must surface as an error rather than
-    // leaving an empty candidate list, which would make negating operators
-    // like $ne and $exists:false report a match — a wrong answer, not a
-    // failed one.
+    // A failed candidate collection must return an error, not an empty
+    // candidate list. An empty list would make negating operators like $ne
+    // and $exists:false report a match: a wrong answer instead of an error.
     //
     // Collection only reaches the allocator once a path yields more than
     // `inline_candidates` values, so use an array long enough to spill.
@@ -2466,10 +2440,10 @@ test "OOM during value collection propagates, not a false match" {
 }
 
 test "the common single-value match needs no allocator at all" {
-    // The counterpart to the test above: a field yielding a handful of
-    // values is collected on the stack, so a scan does not allocate per
-    // filter field per document. A failing allocator must therefore still
-    // produce the correct answer rather than an error.
+    // The counterpart of the test above: a field yielding a few values is
+    // collected on the stack, so a scan does not allocate per filter field per
+    // document. A failing allocator must still give the correct answer, not
+    // an error.
     const d = doc_of(&.{
         .{ .key = "x", .value = .{ .int32 = 5 } },
         .{ .key = "s", .value = .{ .string = "hi" } },
@@ -2536,10 +2510,10 @@ test "array index dot path and bare regex value" {
 
 test "a path that distributes over an array with nothing to descend into is not a missing field" {
     const gpa = testing.allocator;
-    // The rule `path_absent` exists for, measured against mongod and recorded
-    // in PLAN §6: `{"a.b": null}` matches a document whose path is *missing*
-    // and not one whose path *distributed onto nothing*. Both yield no values,
-    // which is why "nothing collected" cannot be the test.
+    // The rule behind `path_absent`, measured against mongod and recorded in
+    // PLAN §6: `{"a.b": null}` matches a document whose path is missing, not
+    // one whose path distributed onto nothing. Both yield no values, so
+    // "nothing collected" cannot be the test.
     const Case = struct { what: []const u8, doc: []const bson.Pair, want: bool };
     const cases = [_]Case{
         // Missing: nothing on the path, or a path that descends into a scalar.
@@ -2549,24 +2523,24 @@ test "a path that distributes over an array with nothing to descend into is not 
         .{ .what = "{a: [{}]}", .want = true, .doc = &.{
             .{ .key = "a", .value = .{ .array = &.{.{ .doc = &.{} }} } },
         } },
-        // Distributed onto nothing: no document to be missing anything.
+        // Distributed onto nothing: no document that could be missing `b`.
         .{ .what = "{a: []}", .want = false, .doc = &.{
             .{ .key = "a", .value = .{ .array = &.{} } },
         } },
         .{ .what = "{a: [1, 2]}", .want = false, .doc = &.{
             .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
         } },
-        // **One element answers and another is missing it.** Measured against
-        // mongod 8.3.7: this matches. It is the case a rule that substitutes
-        // only when *nothing* was collected gets wrong, because the first
-        // element already produced a candidate.
+        // One element has `b` and another is missing it. Measured against
+        // mongod 8.3.7: this matches. A rule that substitutes only when nothing
+        // was collected gets this wrong, because the first element already
+        // produced a candidate.
         .{ .what = "{a: [{b: 1}, {}]}", .want = true, .doc = &.{
             .{ .key = "a", .value = .{ .array = &.{
                 .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} },
                 .{ .doc = &.{} },
             } } },
         } },
-        // And with no element missing it, there is no null to add.
+        // With no element missing `b`, there is no null to add.
         .{ .what = "{a: [{b: 1}, {b: 2}]}", .want = false, .doc = &.{
             .{ .key = "a", .value = .{ .array = &.{
                 .{ .doc = &.{.{ .key = "b", .value = .{ .int32 = 1 } }} },
@@ -2583,8 +2557,8 @@ test "a path that distributes over an array with nothing to descend into is not 
     };
 
     const filter: []const bson.Pair = &.{.{ .key = "a.b", .value = .null }};
-    // Both matchers, for the reason the test below gives: a rule in one and not
-    // the other is a filter that changes its mind after a checkpoint.
+    // Both matchers, for the reason given in the test below: a rule in one and
+    // not the other makes a filter answer differently after a checkpoint.
     for (cases) |c| {
         errdefer std.debug.print("case: {s}\n", .{c.what});
         const d = doc_of(c.doc);
@@ -2595,9 +2569,9 @@ test "a path that distributes over an array with nothing to descend into is not 
         try testing.expectEqual(c.want, try matches_bytes(gpa, filter, bytes.items));
     }
 
-    // `$exists` is not in the equality family and must not have moved: an
-    // empty array still has no `a.b`, which is a different question from
-    // whether that counts as a null.
+    // `$exists` is not in the equality family and must not change: an empty
+    // array still has no `a.b`, which is separate from whether it counts as
+    // null.
     const exists_false: []const bson.Pair = &.{
         .{ .key = "a.b", .value = .{ .doc = &.{.{ .key = "$exists", .value = .{ .bool = false } }} } },
     };
@@ -2608,8 +2582,8 @@ test "a path that distributes over an array with nothing to descend into is not 
     try testing.expect(try matches(gpa, &doc_of(exists_false), &empty));
     try testing.expect(try matches_bytes(gpa, exists_false, eb.items));
 
-    // An index past the end of an array is missing, exactly as a missing field
-    // is -- the numeric segment addresses one element rather than distributing.
+    // An index past the end of an array is missing, like a missing field: the
+    // numeric segment addresses one element instead of distributing.
     const past: []const bson.Pair = &.{.{ .key = "a.5", .value = .null }};
     const two = doc_of(&.{
         .{ .key = "a", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
@@ -2623,14 +2597,14 @@ test "a path that distributes over an array with nothing to descend into is not 
 
 test "a missing field is null to equality and to the inequalities that include it" {
     const gpa = testing.allocator;
-    // No `a` at all. The index layer has always stored this document under
-    // null in a non-sparse index; the matcher used to disagree, so
-    // `find({a: null})` answered nothing here and two documents on mongod.
+    // No `a` at all. The index layer stores this document under null in a
+    // non-sparse index. The matcher used to disagree, so `find({a: null})`
+    // returned nothing here and two documents on mongod.
     const d = doc_of(&.{ .{ .key = "_id", .value = .{ .int32 = 1 } }, .{ .key = "z", .value = .{ .int32 = 1 } } });
 
     // A table of static filters: `&.{...}` inside a `const` initializer is a
-    // comptime constant, where the same thing returned from a helper would be
-    // a pointer into that helper's dead frame.
+    // comptime constant, while the same value returned from a helper would
+    // point into that helper's dead frame.
     const Case = struct { what: []const u8, filter: []const bson.Pair, want: bool };
     const cases = [_]Case{
         // The equality family sees a null...
@@ -2650,8 +2624,8 @@ test "a missing field is null to equality and to the inequalities that include i
         .{ .what = "{a.b: null}", .want = true, .filter = &.{
             .{ .key = "a.b", .value = .null },
         } },
-        // ...and the negations exclude it, which is the half that a bare
-        // "true when there are no candidates" would get backwards.
+        // ...and the negations exclude it, which a plain "true when there are
+        // no candidates" rule would get backwards.
         .{ .what = "$ne null", .want = false, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$ne", .value = .null }} } },
         } },
@@ -2665,11 +2639,10 @@ test "a missing field is null to equality and to the inequalities that include i
         .{ .what = "$ne 1", .want = true, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$ne", .value = .{ .int32 = 1 } }} } },
         } },
-        // The comparison operators see it too, which is the half this test
-        // originally had backwards: measured on mongod 8.3.7, `{a: {$gte:
-        // null}}` and `{a: {$lte: null}}` both match a document with no `a`.
-        // The strict two do not, because null is neither below nor above
-        // itself -- so the rule costs nothing there.
+        // The comparison operators see it too; this test originally had it
+        // backwards. Measured on mongod 8.3.7, `{a: {$gte: null}}` and
+        // `{a: {$lte: null}}` both match a document with no `a`. The strict
+        // two do not, because null is neither below nor above itself.
         .{ .what = "$gte null", .want = true, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .null }} } },
         } },
@@ -2682,15 +2655,14 @@ test "a missing field is null to equality and to the inequalities that include i
         .{ .what = "$lt null", .want = false, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lt", .value = .null }} } },
         } },
-        // And `{$gte: MinKey()}` -- "a field of any type at all" -- which is
-        // the shape that made the narrow rule visibly wrong: it skipped
-        // exactly the documents that had no field.
+        // `{$gte: MinKey()}` ("a field of any type") showed the narrower rule
+        // was wrong: it skipped the documents that had no field.
         .{ .what = "$gte MinKey", .want = true, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$gte", .value = .min_key }} } },
         } },
-        // A bracketed comparison against a *value* still finds nothing: null
-        // is not in the number bracket. Mutation check: drop the bracket test
-        // in `match_operator` and this flips.
+        // A bracketed comparison against a value still finds nothing: null is
+        // not in the number bracket. Mutation check: remove the bracket test in
+        // `match_operator` and this fails.
         .{ .what = "$lt 5", .want = false, .filter = &.{
             .{ .key = "a", .value = .{ .doc = &.{.{ .key = "$lt", .value = .{ .int32 = 5 } }} } },
         } },
@@ -2705,9 +2677,9 @@ test "a missing field is null to equality and to the inequalities that include i
         } },
     };
 
-    // The byte matcher answers scans and the tree matcher answers everything
-    // else, so both are run over every case: a rule in one and not the other
-    // would show up as a filter that changes its mind after a checkpoint.
+    // The byte matcher serves scans and the tree matcher everything else, so
+    // both run over every case: a rule in one and not the other would make a
+    // filter answer differently after a checkpoint.
     var bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer bytes.deinit(gpa);
     try bson.write_doc(d.pairs, gpa, &bytes);
@@ -2753,10 +2725,10 @@ test "sort compares by BSON order" {
 }
 
 test "first_value_at agrees with collect_values on its first element" {
-    // This equivalence is the entire correctness argument for the sort
-    // decorate pass, so exercise the traversal shapes that differ:
-    // dotted paths, arrays of documents (multikey), numeric element
-    // addressing, repeated keys, and the depth cutoff.
+    // The sort decorate pass is correct only if this equivalence holds, so
+    // exercise the traversal shapes that differ: dotted paths, arrays of
+    // documents (multikey), numeric element addressing, repeated keys, and
+    // the depth cutoff.
     const gpa = testing.allocator;
 
     const inner = [_]bson.Pair{
@@ -2857,8 +2829,8 @@ test "top-k selection matches a full sort on the leading page" {
 
             const page = @min(k, n);
             for (0..page) |i| {
-                // Ties make document identity ambiguous, so compare the
-                // sort keys rather than the pointers.
+                // Ties make document identity ambiguous, so compare the sort
+                // keys instead of the pointers.
                 for (keys) |sk| {
                     const want = first_value_at(full[i].pairs, sk.path, 0) orelse bson.Value.null;
                     const got = first_value_at(topk[i].pairs, sk.path, 0) orelse bson.Value.null;
@@ -2951,9 +2923,9 @@ test "and/or filters" {
 test "byte matcher agrees with the tree matcher on a corpus" {
     // The scan path matches stored documents as canonical BSON bytes,
     // skipping fields by length; the tree path walks materialized pairs.
-    // They must agree exactly, so the byte matcher is checked against the
-    // existing matcher over a corpus that exercises scalars, operators,
-    // dot paths, multikey arrays, nested docs, $and/$or and missing fields.
+    // They must agree exactly, so the byte matcher is checked against the tree
+    // matcher over a corpus of scalars, operators, dot paths, multikey arrays,
+    // nested docs, $and/$or and missing fields.
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xB17E_7E);
     const rand = prng.random();

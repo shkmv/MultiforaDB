@@ -10,8 +10,8 @@ Before: narrow gate restricted to CPU 0 timed out (exit 124 after 12 seconds).
 After: same narrow gate restricted to CPU 0 passed, including all 600 writes.
 Concurrency gates now use Group.concurrent, with async_limit=nothing to expose
   accidental eager dispatch even on hosts with many available CPUs.
-Readers count writer lifetimes, including failure, rather than acknowledged
-  documents; a failing writer cannot leave the readers spinning forever.
+Readers count writer lifetimes, including failure, not acknowledged
+  documents. A failing writer cannot leave the readers spinning forever.
 
 ReleaseFast: 353 passed, 1 architecture skip, 0 failed; 11/11 build steps.
 ReleaseSafe: 353 passed, 1 architecture skip, 0 failed; 11/11 build steps.

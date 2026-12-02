@@ -4,8 +4,7 @@
 # downloading the compiler, before any tests ran. Keep downloads bounded and
 # retry transient failures; do not hide test failures.
 #
-# It runs what a person is expected to run by hand, in the same order, so a
-# green pipeline means the same thing a green laptop does.
+# It runs the same checks, in the same order, that a developer runs by hand.
 
 name: CI
 on:
@@ -42,9 +41,8 @@ jobs:
           test "$("$ZIG_DIR/zig" version)" = "$ZIG_VERSION"
           echo "$ZIG_DIR" >> "$GITHUB_PATH"
 
-      # `zig build test` includes the `zig fmt --check` gate, but running it
-      # first makes a formatting failure say so instead of hiding behind a
-      # compile error.
+      # `zig build test` includes the `zig fmt --check` gate. Running it first
+      # reports a formatting failure as such, not behind a compile error.
       - name: Format
         run: zig fmt --check src tools build.zig
 
@@ -60,8 +58,8 @@ jobs:
         timeout-minutes: 30
         run: zig build test -Dtest-verbose=true --summary all
 
-      # The second mode is not redundant: safety checks catch what ReleaseFast
-      # lets past, and the discipline in AGENTS.md is both every time.
+      # Safety checks catch what ReleaseFast misses; AGENTS.md requires both
+      # modes every time.
       - name: Unit tests (ReleaseSafe)
         timeout-minutes: 30
         run: zig build test -Doptimize=safe -Dtest-verbose=true --summary all
@@ -84,10 +82,10 @@ jobs:
         working-directory: tests/e2e
         run: npm ci
 
-      # The deterministic simulator's fixed seeds, each run twice to prove the
+      # The deterministic simulator's fixed seeds, each run twice to check the
       # run is reproducible (tests/sim/README.md). Random seeds run on the
-      # schedule in vopr.yml. Building the module also keeps the wasm target
-      # compiling, which nothing else here did -- it was broken for a week.
+      # schedule in vopr.yml. Building the module also checks that the wasm
+      # target compiles; nothing else did, and it was once broken for a week.
       - name: Simulator smoke (VOPR)
         timeout-minutes: 10
         run: |
@@ -137,8 +135,7 @@ jobs:
           node tests/e2e/cluster-snapshot-retention.js
           node tests/e2e/cluster-checkpoint.js
 
-      # The rest need a server on 27020, which is what the recipes in AGENTS.md
-      # say too.
+      # The rest need a server on 27020, as in the AGENTS.md recipes.
       - name: e2e (against a running server)
         run: |
           set -eu
@@ -155,9 +152,9 @@ jobs:
           node tests/e2e/e2e4.js
           node tests/e2e/e2e5.js
 
-      # The crash pair is its own step because it kills the server on purpose,
-      # and it reuses 27020 because `e2e2.js` hardcodes that port -- it takes no
-      # environment override, which is worth knowing before assuming one.
+      # The crash pair is its own step because it kills the server on purpose.
+      # It reuses 27020 because `e2e2.js` hardcodes that port and has no
+      # environment override.
       - name: Crash recovery
         run: |
           set -eu
@@ -169,8 +166,8 @@ jobs:
           node tests/e2e/e2e2.js crash-a
           kill -9 $SRV
           wait "$SRV" 2>/dev/null || true
-          # The whole point: the same data directory, opened by a new process
-          # after an unclean stop.
+          # The same data directory, opened by a new process after an unclean
+          # stop.
           ./zig-out/bin/multiforadb --port 27020 --db "$DB" &
           SRV=$!
           sleep 2

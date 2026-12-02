@@ -2,8 +2,7 @@
 //
 // Spawns its own multiforadb servers, because cursor behaviour is only
 // observable with non-default flags (a short idle timeout, a tiny registry) and
-// with raw `runCommand` — the driver hides `cursor.id`, which is the thing under
-// test.
+// with raw `runCommand`: the driver hides `cursor.id`, which is under test.
 //
 //   node tests/e2e/e2e7.js
 //
@@ -11,12 +10,12 @@
 //       MFDB_BIN   server binary (default ../../zig-out/bin/multiforadb)
 //       E2E7_KEEP  keep the log files after the run
 //
-// The one rule most of this file is about: **never look ahead.** A batch ends
-// either because it reached its target — cursor stays open — or because the
-// source reported EOF, and only then does the cursor close with `id: 0`. So four
+// Most of this file tests one rule: never look ahead. A batch ends either
+// because it reached its target (the cursor stays open) or because the source
+// reported EOF, and only then does the cursor close with `id: 0`. So four
 // documents at `batchSize: 2` require a third command answering an empty
-// `nextBatch` with `id: 0`. That empty terminal batch is correct, and it is what
-// real mongod does (measured, not assumed — see checks 5 and 6).
+// `nextBatch` with `id: 0`. That empty terminal batch is correct, and mongod
+// does the same (measured; see checks 5 and 6).
 const { MongoClient, Long } = require('mongodb');
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -112,7 +111,7 @@ async function stopServer(sig = 'SIGTERM') {
 }
 
 // ---------------------------------------------------------------------------
-// Phase A — batching, lifecycle and errors, on default flags
+// Phase A: batching, lifecycle and errors, on default flags
 // ---------------------------------------------------------------------------
 
 async function phaseA(db) {
@@ -120,7 +119,7 @@ async function phaseA(db) {
   await col.deleteMany({});
   await col.insertMany([...Array(250)].map((_, i) => ({ _id: i + 1, x: i })));
 
-  // 1. A cursor is a real cursor: nonzero id, a namespace with both parts.
+  // 1. A cursor has a nonzero id and a namespace with both parts.
   let r = await db.command({ find: 'c', filter: {}, batchSize: 2 });
   eq('1 batchSize 2 returns 2', r.cursor.firstBatch.length, 2);
   check('1 cursor id is nonzero', r.cursor.id > 0, r.cursor.id);
@@ -174,7 +173,7 @@ async function phaseA(db) {
   g = await db.command({ getMore: r.cursor.id, collection: 'c', batchSize: 3 });
   eq('7 skip not re-applied on getMore', g.cursor.nextBatch.map((d) => d._id), [24, 25, 26]);
 
-  // 8. batchSize 0 is a real request for an empty batch with a live cursor, not
+  // 8. batchSize 0 requests an empty batch with a live cursor; it does not mean
   //    "unbounded". Drivers use it to obtain a cursor cheaply. Nothing may be
   //    consumed.
   r = await db.command({ find: 'c', filter: {}, batchSize: 0 });
@@ -197,8 +196,8 @@ async function phaseA(db) {
   await other.close();
 
   // 11. A getMore naming the wrong collection is Unauthorized (13), not 43, and
-  //     leaves the cursor alive — the request is wrong, not the cursor.
-  //     Measured against mongod, which answers exactly this code.
+  //     leaves the cursor alive: the request is wrong, not the cursor.
+  //     Measured against mongod, which answers this code.
   const live = (await db.command({ find: 'c', filter: {}, batchSize: 2 })).cursor.id;
   eq('11 wrong collection is Unauthorized 13', await codeOf(() => db.command({ getMore: live, collection: 'four' })), 13);
   eq('11 the cursor survived it', (await db.command({ getMore: live, collection: 'c', batchSize: 1 })).cursor.nextBatch.length, 1);
@@ -222,18 +221,18 @@ async function phaseA(db) {
   // This asserted BadValue 2 until the three shapes were measured side by side.
   // `collection` is a named IDL field, so an absent one is IDLFailedToParse, a
   // non-string one is TypeMismatch, and only the empty string reaches the
-  // namespace check -- three answers where this server sent one.
+  // namespace check. This server used to send one answer for all three.
   eq('13 a missing collection is IDLFailedToParse 40414', await codeOf(() => db.command({ getMore: Long.fromNumber(1) })), 40414);
   eq('13 a non-string collection is TypeMismatch 14', await codeOf(() => db.command({ getMore: Long.fromNumber(1), collection: 1 })), 14);
   eq('13 an empty collection is InvalidNamespace 73', await codeOf(() => db.command({ getMore: Long.fromNumber(1), collection: '' })), 73);
 
-  // 14. tailable is refused, which is parity: mongod rejects it on a non-capped
-  //     collection and this engine has none. Ignoring it would make a driver's
-  //     tail loop exit, which the application reads as data loss.
+  // 14. tailable is refused, as in mongod, which rejects it on a non-capped
+  //     collection; this engine has no capped ones. Ignoring it would make a
+  //     driver's tail loop exit, which the application reads as data loss.
   eq('14 tailable is BadValue 2', await codeOf(() => db.command({ find: 'c', filter: {}, tailable: true })), 2);
   eq('14 awaitData alone is BadValue 2', await codeOf(() => db.command({ find: 'c', filter: {}, awaitData: true })), 2);
 
-  // 15. The driver's own iteration, which is the point of all of the above.
+  // 15. The driver's own iteration, which relies on all of the above.
   const ids = (await col.find({}).batchSize(7).toArray()).map((d) => d._id);
   eq('15 driver drains 250 at batchSize 7', ids.length, 250);
   eq('15 no duplicates and no gaps', [new Set(ids).size, Math.min(...ids), Math.max(...ids)], [250, 1, 250]);
@@ -243,7 +242,7 @@ async function phaseA(db) {
 }
 
 // ---------------------------------------------------------------------------
-// Phase B — streaming cursors: resume across writes, and what survives a rebuild
+// Phase B: streaming cursors, resume across writes, and what survives a rebuild
 // ---------------------------------------------------------------------------
 
 async function phaseB(db) {
@@ -252,8 +251,8 @@ async function phaseB(db) {
   await col.insertMany([...Array(300)].map((_, i) => ({ _id: i + 1, a: i % 5, pad: 'q'.repeat(200) })));
 
   // 16. A whole-index walk holds a key, not a list, so it resumes across writes
-  //     that move documents. The bug this caught: an update rewrites a document
-  //     to a new offset, and resuming by band position returned it twice.
+  //     that move documents. Bug it caught: an update rewrites a document to a
+  //     new offset, and resuming by band position returned it twice.
   let r = await db.command({ find: 's', filter: {}, batchSize: 10 });
   const seen = new Set(r.cursor.firstBatch.map((d) => d._id));
   let dupes = 0;
@@ -291,8 +290,8 @@ async function phaseB(db) {
   eq('17 a secondary-index sort drains', bya.length, 300);
   check('17 and in the index order', bya.every((d, i) => i === 0 || bya[i - 1].a <= d.a));
 
-  // 18. Dropping the index a stream is following cannot be resumed — the walk
-  //     has nothing left to walk. That must be a clean error, not garbage.
+  // 18. A stream whose index was dropped cannot resume: there is nothing left
+  //     to walk. That must be a clean error, not garbage.
   await col.createIndex({ b: 1 });
   const onb = (await db.command({ find: 's', filter: {}, sort: { b: 1 }, batchSize: 3 })).cursor.id;
   await col.dropIndex('b_1');
@@ -306,7 +305,7 @@ async function phaseB(db) {
 }
 
 // ---------------------------------------------------------------------------
-// Phase C — aggregate, the listing commands, and count
+// Phase C: aggregate, the listing commands, and count
 // ---------------------------------------------------------------------------
 
 async function phaseC(db) {
@@ -328,8 +327,8 @@ async function phaseC(db) {
   eq('20 $count stage', await col.aggregate([{ $count: 'total' }]).toArray(), [{ total: 250 }]);
 
   // 21. listCollections' namespace. It used to be "<db>." with an empty
-  //     collection part, and the driver throws client-side on a namespace like
-  //     that — so the moment the cursor stopped being id 0 it would have broken.
+  //     collection part, and the driver throws client-side on such a namespace,
+  //     so it would have broken once the cursor id stopped being 0.
   for (let i = 0; i < 12; i++) await db.createCollection('k' + i);
   r = await db.command({ listCollections: 1, cursor: { batchSize: 4 } });
   eq('21 listCollections ns has a collection part', r.cursor.ns, 'e2e7.$cmd.listCollections');
@@ -373,7 +372,7 @@ async function phaseC(db) {
 }
 
 // ---------------------------------------------------------------------------
-// Phase D — expiry, capacity, and what a restart does
+// Phase D: expiry, capacity, and what a restart does
 // ---------------------------------------------------------------------------
 
 async function phaseD(db) {
@@ -392,7 +391,7 @@ async function phaseD(db) {
   const k = await db.command({ killCursors: 'e', cursors: [immortal] });
   eq('25 but is still killable', k.cursorsKilled.map(String), [String(immortal)]);
 
-  // 26. A full registry evicts the least recently used cursor rather than
+  // 26. A full registry evicts the least recently used cursor instead of
   //     refusing the new one. The victim sees the same 43 an idle timeout gives,
   //     which every driver already handles.
   const ids = [];
@@ -404,16 +403,16 @@ async function phaseD(db) {
 }
 
 async function phaseE(db, staleId) {
-  // 27. Cursors do not survive a restart, and a stale id must be a clean 43 —
-  //     not a hang, and not an empty batch claiming the result ended.
+  // 27. Cursors do not survive a restart. A stale id must be a clean 43, not a
+  //     hang and not an empty batch claiming the result ended.
   eq('27 a cursor from before the restart is 43', await codeOf(() => db.command({ getMore: staleId, collection: 'e', batchSize: 1 })), 43);
   const fresh = await db.command({ find: 'e', filter: {}, batchSize: 2 });
   check('27 and new cursors work after a restart', fresh.cursor.id > 0);
 }
 
 async function main() {
-  // The same guard e2e6.js and big.js carry: without it a missing binary
-  // surfaces as a generic spawn error instead of saying what to do about it.
+  // The same guard e2e6.js and big.js have: without it a missing binary shows
+  // up as a generic spawn error instead of saying what to do.
   if (!fs.existsSync(BIN)) {
     console.error(`E2E7_FAIL server binary not found: ${BIN}\n  run: zig build`);
     process.exit(1);

@@ -6,7 +6,7 @@
 //! Partitions come in two kinds, chosen by the harness per seed: `reset`
 //! breaks every connection across the cut at once (a fast failure), and
 //! `blackhole` holds every byte sent across it until the cut heals (TCP over a
-//! dead link -- only the members' own timeouts get them out).
+//! dead link; only the members' own timeouts end the wait).
 
 const std = @import("std");
 const Io = std.Io;
@@ -383,8 +383,8 @@ pub fn read(s: *sim.SimIo, fd: i32, data: [][]u8) (Io.Operation.NetRead.Error ||
     }
 }
 
-/// Copy at most a random share of the first ready segment: short reads are
-/// legal and a reader that assumes otherwise is a bug worth finding.
+/// Copy at most a random share of the first ready segment. Short reads are
+/// legal, and this finds readers that assume otherwise.
 fn take(s: *sim.SimIo, st: *Stream, data: [][]u8) usize {
     const seg = st.inbox.items[0];
     const left = seg.bytes[st.consumed..];

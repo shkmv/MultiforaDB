@@ -4,24 +4,24 @@
 //! disk. The cluster VOPR (`src/vopr_cluster.zig`) runs whole replica sets on
 //! it with the same code a deployment runs; tests/sim/README.md has the design.
 //!
-//! **What is simulated and what is passed through.** The userdata is a real
-//! `std.Io.Threaded`, and the vtable starts as a copy of its vtable: everything
+//! Simulated and passed-through calls. The userdata is a real
+//! `std.Io.Threaded`, and the vtable starts as a copy of its vtable. Everything
 //! that touches scheduling, time, randomness, files or sockets is overridden
-//! here, and what remains (stderr locking, terminal queries) is real and
-//! harmless. A file or socket call this file does not override would reach the
-//! real OS and break determinism, so each family is overridden whole and the
-//! rest of the vtable is listed in `unsupported`, which panics.
+//! here; the rest (stderr locking, terminal queries) is real and harmless. A
+//! file or socket call this file does not override would reach the real OS and
+//! break determinism, so each family is overridden whole and the remaining
+//! entries are listed in `unsupported`, which panics.
 //!
-//! **Scheduling.** Cooperative: a task runs until it blocks in an Io call
+//! Scheduling is cooperative: a task runs until it blocks in an Io call
 //! (futex, sleep, a socket read, joining a task) or yields at a fault point.
 //! Among runnable tasks the PRNG picks. When nothing is runnable the clock
 //! jumps to the next deadline. Each switch also advances the clock by a little,
 //! so work takes time and timeouts can fire while a machine is busy.
 //!
-//! **Machines.** A task belongs to the machine whose task spawned it. `crash`
-//! deletes a machine's tasks without running anything of theirs -- no `defer`,
-//! no `errdefer`, exactly what a power loss runs -- drops its connections,
-//! reverts its files to what was synced, and frees its memory.
+//! Machines: a task belongs to the machine whose task spawned it. `crash`
+//! deletes a machine's tasks without running any of their code (no `defer`, no
+//! `errdefer`, as in a power loss), drops its connections, reverts its files to
+//! what was synced, and frees its memory.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -336,7 +336,7 @@ pub const SimIo = struct {
     }
 
     /// Park the current task until something wakes it, its deadline passes,
-    /// or -- if `cancelable` and unprotected -- it is canceled.
+    /// or (if `cancelable` and unprotected) it is canceled.
     pub fn block(self: *SimIo, wait: Task.Wait, deadline_ns: ?u64, cancelable: bool) WakeReason {
         const task = self.current_task();
         if (cancelable and task.cancel_requested and task.protection == .unblocked) return .canceled;
@@ -826,8 +826,8 @@ pub const SimIo = struct {
     }
 
     /// Everything that would reach the OS for a process, a path or a file the
-    /// simulation does not model. Panics name the entry, so a new caller is a
-    /// loud failure rather than a silent escape from determinism.
+    /// simulation does not model. Panics name the entry, so a new caller fails
+    /// loudly instead of silently breaking determinism.
     fn unsupported(v: *Io.VTable) void {
         const names = .{
             "processExecutableOpen",  "processExecutablePath",   "processSetCurrentDir",

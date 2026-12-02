@@ -2,18 +2,17 @@
 //
 // Both live in the accept loop and in `serverStatus`, which no unit test
 // reaches: `src/server.zig`'s loop needs a real listener and real sockets, and
-// the gauge only means anything once a connection has actually closed. So this
-// is a gate, it drives raw sockets rather than the driver, and it asserts.
+// the gauge is only meaningful once a connection has closed. So this is a gate:
+// it drives raw sockets and asserts.
 //
 //   node tests/e2e/limits.js
 //
 // It spawns its own server on a fresh database with a deliberately tiny
 // `--max-connections`, so it needs nothing running.
 //
-// Raw sockets rather than the official driver, on purpose: a driver owns a
-// connection *pool* and reconnects on its own, so "the 5th connection is
-// refused" is not a thing it can be asked. A socket either stays open or it
-// does not.
+// Raw sockets instead of the official driver: a driver owns a connection pool
+// and reconnects on its own, so it cannot test "the 5th connection is refused".
+// A socket either stays open or it does not.
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -36,9 +35,9 @@ function ok(label, cond, detail) {
 }
 
 // Opens a TCP connection and reports whether the server kept it. A refused
-// connection is accepted at the TCP layer and then closed with no reply, which
-// is what mongod does at maxIncomingConnections -- so "refused" here means the
-// socket died shortly after connecting, not that connect() failed.
+// connection is accepted at the TCP layer and then closed with no reply, as
+// mongod does at maxIncomingConnections. So "refused" here means the socket
+// died shortly after connecting, not that connect() failed.
 function open(port) {
     return new Promise((resolve) => {
         const s = net.connect(port, '127.0.0.1');
@@ -91,7 +90,7 @@ function open(port) {
     ok('the connection past the ceiling is refused', !over.kept);
 
     // ---- and the gauge comes back down -----------------------------------
-    // This is the half that only ever rising would hide.
+    // A gauge that only ever rose would fail here.
     const atCap = (await probe.db('admin').command({ serverStatus: 1 })).connections;
     ok('current rose to the ceiling', atCap.current === CAP, JSON.stringify(atCap));
     ok('available fell to zero', atCap.available === 0, JSON.stringify(atCap));
@@ -104,8 +103,8 @@ function open(port) {
         `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
     ok('totalCreated did not fall', after.totalCreated >= atCap.totalCreated);
 
-    // And the server serves again once there is room, which proves the refusal
-    // released its slot rather than leaking one.
+    // The server serves again once there is room, so the refusal released its
+    // slot instead of leaking one.
     const again = await open(PORT);
     ok('a connection is served again once there is room', again.kept);
     again.sock.destroy();
@@ -144,9 +143,9 @@ function open(port) {
     await sleep(2500);
     ok('a silent connection is closed past its budget', silent.destroyed);
 
-    // And the driver's pooled connection, which has spoken and is now idle for
-    // longer than the budget, is left alone. This is the half that would break
-    // every real client if the reaper timed idleness instead of the handshake.
+    // The driver's pooled connection, which has spoken and is now idle for
+    // longer than the budget, is left alone. If the reaper timed idleness
+    // instead of the handshake, this would break every real client.
     ok('an idle connection that has spoken survives',
         (await probe2.db('admin').command({ ping: 1 })).ok === 1);
 
@@ -157,7 +156,7 @@ function open(port) {
 
     // ---- maxTimeMS --------------------------------------------------------
     // Needs a collection big enough that a scan can be made to overrun a 1 ms
-    // budget, so it runs on its own server rather than the ceiling-limited one.
+    // budget, so it runs on its own server, not the ceiling-limited one.
     const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'limits-mt-'));
     const PORT3 = PORT + 300;
     const srv3 = spawn(BIN, ['--port', String(PORT3), '--db', path.join(dir3, 'm.log')],
@@ -186,8 +185,8 @@ function open(port) {
         try { await client.db(dbName).command(cmd); return null; } catch (e) { return e.code; }
     }
 
-    // Validation. Every expectation recorded from mongod 8.3.7 -- three
-    // different codes, which is why a single "invalid argument" would be wrong.
+    // Validation. Every expectation is recorded from mongod 8.3.7, which uses
+    // three different codes here.
     ok('maxTimeMS -1 is BadValue',        (await codeOf({ find: 'big', filter: {}, limit: 1, maxTimeMS: -1 })) === 2);
     ok('maxTimeMS "abc" is TypeMismatch', (await codeOf({ find: 'big', filter: {}, limit: 1, maxTimeMS: 'abc' })) === 14);
     ok('maxTimeMS 5.5 is FailedToParse',  (await codeOf({ find: 'big', filter: {}, limit: 1, maxTimeMS: 5.5 })) === 9);
@@ -195,9 +194,8 @@ function open(port) {
     ok('maxTimeMS 0 means no limit',      (await codeOf({ find: 'big', filter: {}, limit: 1, maxTimeMS: 0 })) === null);
     ok('maxTimeMS null means no limit',   (await codeOf({ find: 'big', filter: {}, limit: 1, maxTimeMS: null })) === null);
 
-    // And it fires. A filter matching nothing forces a full scan before the
-    // first batch can be produced, which is the shape that slipped past an
-    // earlier version of this check.
+    // It fires. A filter matching nothing forces a full scan before the first
+    // batch can be produced; an earlier version of this check missed that shape.
     const none = { $expr: { $lt: [{ $add: ['$v', 0] }, -1] } };
     const all = { $expr: { $gt: [{ $add: ['$v', 0] }, -1] } };
     ok('find overruns its budget',      (await codeOf({ find: 'big', filter: none, maxTimeMS: 1 })) === 50);
@@ -212,8 +210,7 @@ function open(port) {
     ok('$lookup overruns its budget',
         (await codeOf({ aggregate: 'big', pipeline: [{ $lookup: { from: 'big', localField: 'v', foreignField: 'v', as: 'j' } }], cursor: {}, maxTimeMS: 1 })) === 50);
 
-    // The other direction, which is the half that would pass against a server
-    // that simply refused everything.
+    // The other direction: a server that refused everything would fail this.
     ok('a generous budget does not fire',
         (await codeOf({ aggregate: 'big', pipeline: [{ $group: { _id: '$v', n: { $sum: 1 } } }], cursor: {}, maxTimeMS: 60000 })) === null);
     ok('a cheap query under a tiny budget does not fire',
@@ -239,13 +236,13 @@ function open(port) {
         (await codeOf2(adminC, 'admin', { killOp: 1 })) === 4);
     ok('killOp with a string op is TypeMismatch',
         (await codeOf2(adminC, 'admin', { killOp: 1, op: 'abc' })) === 14);
-    // An id matching nothing still answers ok -- "attempting" is the whole of
-    // what a kill promises, and reporting not-found would invite a retry of
-    // something that had already finished.
+    // An id matching nothing still answers ok. A kill only promises to attempt,
+    // and reporting not-found would invite a retry of something that had
+    // already finished.
     const bogus = await adm.command({ killOp: 1, op: 999999999 });
     ok('killOp with an unknown op is ok', bogus.ok === 1 && bogus.info === 'attempting to kill op');
 
-    // The real thing: start something slow, see it, kill it, watch it die.
+    // Start something slow, see it, kill it, and check that it stops.
     const victimC = new MongoClient(`mongodb://127.0.0.1:${PORT3}/?directConnection=true`,
         { serverSelectionTimeoutMS: 5000, maxPoolSize: 1 });
     await victimC.connect();
@@ -265,17 +262,16 @@ function open(port) {
         ok('the row names the command', o.command && Object.keys(o.command)[0] === 'aggregate');
         ok('the row names the namespace', o.ns === 't.big', o.ns);
         ok('the row carries a client address', typeof o.client === 'string' && o.client.length > 0);
-        // int32 like mongod's, which is what keeps it representable in every
-        // tool that reads it as a JSON number.
+        // int32 like mongod's, so every tool that reads it as a JSON number can
+        // represent it.
         ok('opid is an int32', Number.isSafeInteger(o.opid) && Math.abs(o.opid) <= 2147483647, String(o.opid));
         ok('the row has a running time', typeof o.secs_running === 'number');
 
         const k = await adm.command({ killOp: 1, op: o.opid });
         ok('killOp accepts the opid', k.ok === 1);
-        // Bounded, because the failure being guarded against is precisely an
-        // operation that does *not* stop: without this, a regression here hangs
-        // the gate instead of failing it, and a hang reads as infrastructure
-        // trouble rather than as the bug it is.
+        // Bounded, because the failure guarded against is an operation that
+        // does not stop. Without this, a regression hangs the gate instead of
+        // failing it, and a hang looks like infrastructure trouble.
         await Promise.race([victim, sleep(20000)]);
         // 11601/Interrupted, measured from mongod against the same shape.
         ok('the killed operation answers Interrupted', victimCode === 11601, String(victimCode));
@@ -309,8 +305,8 @@ function open(port) {
     ok('an unknown log level is refused',
         (await startExits(['--port', String(logBase + 2), '--log-level', 'shout'])).code === 1);
 
-    // --log-file, and that a second run appends rather than truncating: a log
-    // that loses yesterday on restart is not a log.
+    // --log-file, and that a second run appends instead of truncating, so a
+    // restart does not lose earlier entries.
     const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'limits-log-'));
     const logPath = path.join(logDir, 'server.log');
     const toFile = await startExits(['--port', String(logBase + 3), '--log-file', logPath]);
@@ -324,8 +320,7 @@ function open(port) {
 
     // ---- config file -------------------------------------------------------
     // Its lines are the flags exactly as typed, parsed by the same parser, so
-    // what this pins is the *ordering*: the file first, the command line over
-    // the top.
+    // this checks the ordering: the file first, then the command line overrides.
     const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'limits-cfg-'));
     const cfgPort = PORT + 500;
     const cfgPath = path.join(cfgDir, 'multifora.conf');
@@ -383,12 +378,12 @@ function open(port) {
         const logBefore = fs.statSync(sdDb).size;
         await sdc.close();
 
-        // **An idle pooled connection must not hold the drain.** Every driver
-        // keeps authenticated sockets open and idle, so a drain that waits for
+        // An idle pooled connection must not hold the drain. Every driver keeps
+        // authenticated sockets open and idle, so a drain that waits for
         // connections waits out its whole deadline on a healthy server. This
-        // holds one open across the SIGTERM and requires the stop to be quick
-        // anyway -- e2e6 found this the hard way, its own five-second patience
-        // being shorter than a ten-second drain.
+        // holds one open across the SIGTERM and still requires a quick stop.
+        // e2e6 hit this: its five-second wait was shorter than a ten-second
+        // drain.
         const idle = await new MongoClient(`mongodb://127.0.0.1:${sdPort}/?directConnection=true`,
             { serverSelectionTimeoutMS: 4000, maxPoolSize: 1 }).connect();
         await idle.db('t').command({ ping: 1 });
@@ -402,13 +397,13 @@ function open(port) {
         await idle.close().catch(() => {});
         ok('shutdown is announced', /shutdown complete/.test(sdOut), sdOut.slice(-160));
 
-        // The whole point: a checkpoint ran, so the next start replays nothing
-        // instead of replaying everything since the last armed checkpoint.
+        // A checkpoint ran, so the next start replays nothing instead of
+        // everything since the last armed checkpoint.
         const logAfter = fs.statSync(sdDb).size;
         ok('the shutdown checkpointed and truncated the log', logAfter < logBefore / 10,
             `${logBefore} -> ${logAfter}`);
 
-        // And it is a *clean* shutdown, not a fast one: the data is all there.
+        // The shutdown is clean, not only fast: all the data is there.
         const again = spawn(BIN, ['--port', String(sdPort), '--db', sdDb], { stdio: 'ignore' });
         await sleep(1500);
         try {
@@ -428,11 +423,11 @@ function open(port) {
 
     // ---- the startup gate ------------------------------------------------
     // `--auth` with no users used to let a loopback client create the first
-    // account without credentials -- and behind a TLS gateway on the same host
+    // account without credentials, and behind a TLS gateway on the same host
     // every client is loopback. So the first user is named at startup with
     // `--bootstrap-user`, and `--auth` with no users and no bootstrap user is
-    // refused on any bind. Both directions, because only testing the refusal
-    // would pass against a server that refuses to start at all.
+    // refused on any bind. Both directions are tested: a server that never
+    // started would pass the refusal alone.
     const base = PORT + 200;
     const refused = await startExits(['--port', String(base), '--bind', '0.0.0.0', '--auth']);
     ok('--auth with no users refuses a network bind', refused.code === 1);
@@ -447,9 +442,8 @@ function open(port) {
     ok('--bootstrap-user without its password refuses to start', noPassword.code === 1 &&
         /MULTIFORADB_BOOTSTRAP_PASSWORD/.test(noPassword.out), noPassword.out.slice(0, 120));
 
-    // A network bind is the *recommended* shape behind a gateway, so it starts
-    // -- but it has to say what crosses in clear, because a supported
-    // configuration is only supported if the operator knows they are in it.
+    // A network bind is the recommended setup behind a gateway, so it starts,
+    // but it must warn that traffic crosses in clear so the operator knows.
     const netBind = await startExits(['--port', String(base + 2), '--bind', '0.0.0.0']);
     ok('a network bind without --auth starts', netBind.code === 'running');
     ok('a network bind warns about cleartext', /no TLS/.test(netBind.out), netBind.out.slice(0, 160));

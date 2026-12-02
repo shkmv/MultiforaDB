@@ -1,124 +1,118 @@
-# C API design review — the last row in PLAN §3
+# C API design review: the last row in PLAN §3
 
-Every other row is closed. This is the row PLAN D1 has been holding a seam open
-for since the beginning: "in-process server now, architected as a library + C
-API later". D8 says a deferred design is written down and grilled before it is
-relied on, and this is that write-up — before any code, as the seven reviews
-before it were.
+Every other row is closed. PLAN D1 has kept a seam open for this row from the
+start: "in-process server now, architected as a library + C API later". D8 says
+a deferred design is written down and reviewed before anything relies on it.
+This is that write-up. Like the seven reviews before it, it was written before
+any code.
 
-Its first job is to say what is already true, because more of this row is built
-than the row's one-line scope suggests: `src/wasm.zig` is the same surface
-reached early, and amendment A8 called it "a *preview* of the C API row at the
-end of §3, deliberately shaped so that row can reuse it — a handle, bytes in,
-bytes out."
+Much of this row already exists. `src/wasm.zig` exposes the same surface, and
+amendment A8 called it a *preview* of the C API row at the end of §3, shaped
+so that row can reuse it: a handle, bytes in, bytes out.
 
 ---
 
 ## 1. The two decisions taken before this was written
 
 **The surface takes a BSON command document, not a wire frame.** `wasm.zig`
-takes a whole OP_MSG frame because its host is JavaScript, which was already
-building frames for the byte-for-byte diff against TCP. A C caller has no such
-reason, and making one hand-roll a 21-byte header to say `{ping: 1}` is a worse
-API than the wire protocol it hides. So:
+takes a whole OP_MSG frame because its host is JavaScript, which already built
+frames for the byte-for-byte diff against TCP. A C caller has no such reason.
+Requiring it to build a 21-byte header to send `{ping: 1}` would be a worse API
+than the wire protocol it hides. So:
 
 ```c
 int64_t n = mfdb_command(h, doc, doc_len);   /* doc is BSON, reply is BSON */
 ```
 
-**A handle is single-threaded and the caller serialises.** One `std.Io`, no
-fibers, calls on a handle are not reentrant, and the reply is borrowed until the
-next call on that handle. A host that wants concurrency opens more handles or
-puts its own mutex in front of one. The precise contract, which is stronger than
-"do not call concurrently": the caller must establish *happens-before* between
-two calls on one handle — any mutex or thread join does — because
-`std.Io.Threaded.global_single_threaded` "does not support concurrency or
-cancelation" (Threaded.zig:1703) and its primitives are therefore not fences.
+**A handle is single-threaded and the caller serialises.** There is one
+`std.Io` and no fibers. Calls on a handle are not reentrant. The reply is
+borrowed until the next call on that handle. A host that wants concurrency opens
+more handles or puts its own mutex in front of one. The exact contract is
+stronger than "do not call concurrently": the caller must establish
+*happens-before* between two calls on one handle. Any mutex or thread join does
+this. The reason is that `std.Io.Threaded.global_single_threaded` "does not
+support concurrency or cancelation" (Threaded.zig:1703), so its primitives are
+not fences.
 
-The rest of this review is what those two choices force, and it is mostly forced
-rather than chosen.
+The rest of this review follows from those two choices. Most of it is forced,
+not chosen.
 
 ## 2. The facts in the source that decide the rest
 
-**The seam is real and it is two functions.** `commands.execute(&ctx, &msg,
-&reply)` and `wire.finish(...)` are what `server.zig`'s `handle_connection`
-calls, and what `wasm.zig` calls. Nothing under `execute` knows what a socket
-is. A third front-end is `Context` + those two calls, and A8 already proved that
-by diffing 24 commands byte-for-byte against a live TCP server
-(`tests/wasm/wire-diff.js`).
+**The seam exists and it is two functions.** `server.zig`'s `handle_connection`
+calls `commands.execute(&ctx, &msg, &reply)` and `wire.finish(...)`, and so does
+`wasm.zig`. Nothing under `execute` knows what a socket is. A third front-end is
+`Context` plus those two calls. A8 already showed this by diffing 24 commands
+byte-for-byte against a live TCP server (`tests/wasm/wire-diff.js`).
 
-**A `Message` needs no frame.** `wire.Message` is a struct — `arena`,
-`request_id`, `flags`, `op_code`, `body`, `seqs` (wire.zig:144) — and
-`Message.parse` exists to *fill* it from bytes. Given a BSON document the C
-layer can build one directly: `op_code = op_code_msg`, `flags = 0`, `seqs =
-&.{}`, `body` = the parsed document. So the bare-document surface costs one
-parse and no synthesised header, and it does not go near `parse_msg`'s section
-loop.
+**A `Message` needs no frame.** `wire.Message` is a struct with `arena`,
+`request_id`, `flags`, `op_code`, `body` and `seqs` (wire.zig:144).
+`Message.parse` fills it from bytes. Given a BSON document, the C layer can build
+one directly: `op_code = op_code_msg`, `flags = 0`, `seqs = &.{}`, `body` = the
+parsed document. The bare-document surface costs one parse and no synthesised
+header, and it does not touch `parse_msg`'s section loop.
 
-**The reply is where a third rendering path would appear, and the gate has to
-answer for it.** `wire.finish` produces a *framed* reply; this API owes a bare
-body document, which is `bson.write_doc(reply.pairs.items, ...)` — the same
-pairs `Reply.build` frames, rendered one step earlier. That is a divergence
-risk of exactly the kind A8's comment says a second front-end must never
-introduce, and it is not answerable by reading the code. §6's gate below is
-therefore a body-for-body diff against a real TCP reply, not a smoke test that
-the call returns `ok: 1`.
+**The reply adds a third rendering path, and the gate must cover it.**
+`wire.finish` produces a *framed* reply. This API returns a bare body document,
+which is `bson.write_doc(reply.pairs.items, ...)`: the same pairs `Reply.build`
+frames, rendered one step earlier. A8's comment says a second front-end must
+never introduce this kind of divergence, and reading the code cannot rule it
+out. The gate in §5 is therefore a body-for-body diff against a real TCP reply,
+not a smoke test that the call returns `ok: 1`.
 
-**Kind-1 sequence sections become unreachable, and it costs nothing.** A driver
-may move `documents`/`updates`/`deletes` out of the body into a kind-1 section;
-it is an optimisation, and every command is expressible with them inline. What
-the caller loses is the 48 MiB message budget for one insert batch: an inlined
-`documents` array lives inside one BSON document and BSON's own limit is
-`maxInt(i32)`, with mongod's 16 MiB `maxBsonObjectSize` the number a client
-should believe. Named rather than discovered: a host batching 20 MiB of
-documents through one call must split it.
+**Kind-1 sequence sections become unreachable, at no cost.** A driver may move
+`documents`/`updates`/`deletes` out of the body into a kind-1 section. This is an
+optimisation, and every command can be written with them inline. The caller
+loses the 48 MiB message budget for one insert batch. An inlined `documents`
+array lives inside one BSON document. BSON's own limit is `maxInt(i32)`, and
+mongod's 16 MiB `maxBsonObjectSize` is the number a client should rely on. A
+host batching 20 MiB of documents through one call must split it.
 
-**`moreToCome` becomes unreachable, and that is right here.** The flag exists
-because a reply nobody reads desynchronises a *socket* (§3's third harness bug).
-There is no socket, so an unacknowledged write can simply be acknowledged, and
-`{w: 0}` behaves as `{w: 1}` — the concern is judged either way, since M4 made
-`writeConcern` a verdict rather than a decoration.
+**`moreToCome` becomes unreachable, which is correct here.** The flag exists
+because an unread reply desynchronises a *socket* (§3's third harness bug).
+There is no socket, so an unacknowledged write is acknowledged, and `{w: 0}`
+behaves as `{w: 1}`. The concern is judged either way, because since M4
+`writeConcern` is validated, not ignored.
 
-**The monitors belong to `server.zig`, and this is the one real gap.** `ttl_sweep`
+**The monitors belong to `server.zig`. This is the one real gap.** `ttl_sweep`
 and the cursor sweep are fibers spawned into the connection group
 (server.zig:70, :76), not engine state. With `global_single_threaded` there are
-no fibers, so a C API that says nothing about it silently ships a database where
-**TTL indexes never expire and idle cursors are never reclaimed**. Two of those
-are M1 and M3 features. The honest answer is to hand them to the host:
+no fibers. A C API that ignores this ships a database where **TTL indexes never
+expire and idle cursors are never reclaimed**. Both are M1 and M3 features. The
+fix is to hand them to the host:
 
 ```c
 int32_t mfdb_sweep_ttl(int32_t h);       /* documents expired, or -1 */
 int32_t mfdb_sweep_cursors(int32_t h);
 ```
 
-which is also the more embeddable shape — a library that spawns threads behind
-its host's back is a library an embedder has to fight.
+This is also easier for a host application. A library that spawns threads
+without its host knowing is one the host has to work around.
 
-**Neither takes a `now_ms`, and the first draft of this review had both taking
-one.** A host-supplied clock is the more testable shape and it is the one thing
-on this surface that could make a front-end delete documents the server would
-have kept. The engine's `ttl_sweep(now_ms)` keeps its parameter — the unit tests
-need it — and the front-end reads the same clock line the monitor reads.
+**Neither takes a `now_ms`. The first draft of this review had both taking
+one.** A host-supplied clock is easier to test, but it is the one thing on this
+surface that could make a front-end delete documents the server would have
+kept. The engine's `ttl_sweep(now_ms)` keeps its parameter because the unit
+tests need it. The front-end reads the same clock the monitor reads.
 
-**`wasm.zig` had the identical gap and it is closed** (`mfdb_sweep_ttl`,
-`mfdb_sweep_cursors`, and the host driving them once per snippet in
-`web/src/worker.js`, since removed with the tutorial), so the shape above is not a proposal any more: it is the
-one already running, and this row's job is to put a header on it. The gap was
-worth the finding — `tests/wasm/smoke.js` now creates a TTL index, watches the
-document survive, sweeps, and watches it go, and mutation-checking it (return
-`0` without sweeping) reds exactly those two lines.
+**`wasm.zig` had the same gap and it is closed** (`mfdb_sweep_ttl`,
+`mfdb_sweep_cursors`, and the host calling them once per snippet in
+`web/src/worker.js`, since removed with the tutorial). The shape above is
+therefore already running, and this row only adds a header for it. `tests/wasm/smoke.js` now creates a TTL index, checks
+that the document survives, sweeps, and checks that it is gone. Mutation check:
+returning `0` without sweeping makes exactly those two lines fail.
 
 **The reply buffer's lifetime is `Reply.reset`, not the next `mfdb_command`.**
-`reset` resets the arena `retain_capacity` and drops the pairs buffer
-(wire.zig:437), so "valid until the next call on this handle" is exact, and it is
-the contract `wasm.zig` already documents for `reply_bytes`. Stating it in the
-header is not enough on its own — see the gate.
+`reset` resets the arena with `retain_capacity` and drops the pairs buffer
+(wire.zig:437). "Valid until the next call on this handle" is therefore exact,
+and `wasm.zig` already documents the same contract for `reply_bytes`. Stating it
+in the header is not enough; see the gate.
 
-**A native path may be relative.** `mfdb_open`'s WASI rule (absolute only,
-because WASI has preopened descriptors and no cwd) does not apply here:
+**A native path may be relative.** `mfdb_open`'s WASI rule (absolute paths only,
+because WASI has preopened descriptors and no cwd) does not apply here.
 `storage.Log.open_mode` and `Pager.open` both resolve a relative path against
-the working directory on a native target. So the C API accepts both and the
-refusal `wasm.zig` carries is not copied.
+the working directory on a native target. The C API accepts both, and the
+refusal in `wasm.zig` is not copied.
 
 ## 3. The surface
 
@@ -139,7 +133,7 @@ int32_t     mfdb_sweep_ttl(int32_t h);
 int32_t     mfdb_sweep_cursors(int32_t h);
 int32_t     mfdb_checkpoint(int32_t h);
 
-/* The server's --max-open-cursors and --cursor-timeout-ms, which an embedder
+/* The server's --max-open-cursors and --cursor-timeout-ms, which a host application
    has no command line to pass. Added while answering the options-struct
    question below; legal only before the first cursor is opened. */
 int32_t     mfdb_configure_cursors(int32_t h, uint32_t capacity, int64_t idle_timeout_ms);
@@ -148,125 +142,130 @@ int32_t     mfdb_configure_cursors(int32_t h, uint32_t capacity, int64_t idle_ti
 const char *mfdb_version(void);
 ```
 
-Ten functions. Cursors are *not* in it, and §6's C API line — "open/close,
-command exec, cursor iteration, error reporting" — is overruled on that one
-word: a cursor here is a `getMore` command, and a typed iterator beside
-`mfdb_command` would be a second command layer to keep in step with the first,
-which is the thing D1's seam exists to avoid. Error reporting splits in two and
-that split is the design: a *MongoDB* error is `ok: 0` with a code inside the
-reply document, exactly as it is over the wire, and `mfdb_error` reports only the
-failures that have no reply — a bad handle, a malformed document, an engine that
-could not open.
+Ten functions. Cursors are *not* included. §6's C API line lists "open/close,
+command exec, cursor iteration, error reporting"; this review overrules the
+cursor part. A cursor here is a `getMore` command. A typed iterator beside
+`mfdb_command` would be a second command layer to keep in sync with the first,
+which D1's seam exists to avoid.
 
-## 4. Refused rather than half-implemented
+Error reporting is split in two, by design:
 
-- **`mfdb_kill`** — `wasm.zig` has it so a browser lesson can perform a crash.
-  In a C library, abandoning the engine without `deinit` is a leak an embedder
-  cannot want, and `_exit(2)` is the honest way to produce the same event.
-- **A typed cursor, a typed CRUD layer, and a BSON builder.** Three things a
-  host can do better than this library can guess, and each is a second surface
-  that would drift from `dispatch`.
-- **Anything that hands out engine internals.** `mfdb_stats` in `wasm.zig`
-  reports `slab_stats` because a tutorial teaches the storage layer;
+- A *MongoDB* error is `ok: 0` with a code inside the reply document, as over
+  the wire.
+- `mfdb_error` reports only failures that have no reply: a bad handle, a
+  malformed document, an engine that could not open.
+
+## 4. Refused, not half-implemented
+
+- **`mfdb_kill`.** `wasm.zig` has it so a browser lesson can simulate a crash.
+  In a C library, abandoning the engine without `deinit` is a leak no host application
+  wants, and `_exit(2)` produces the same event.
+- **A typed cursor, a typed CRUD layer, and a BSON builder.** A host can do all
+  three better than this library can guess, and each would be a second surface
+  that drifts from `dispatch`.
+- **Anything that exposes engine internals.** `mfdb_stats` in `wasm.zig`
+  reports `slab_stats` because a tutorial teaches the storage layer.
   `serverStatus`, `dbStats` and `collStats` are commands, and a C host reaches
   them through `mfdb_command` like every other client.
-- **A thread-safe handle.** Named in §1 and declined for one reason worth
-  keeping: making it safe means the reply can no longer be borrowed, which turns
-  every call into an allocation the caller must free, and that is a different API
-  rather than the same one with a mutex.
+- **A thread-safe handle.** Mentioned in §1 and declined for one reason: making
+  it safe means the reply can no longer be borrowed. Every call then becomes an
+  allocation the caller must free. That is a different API, not the same one
+  with a mutex.
 
 ## 5. The gate
 
-`C smoke tests` is what §3's row says, and a smoke test is not enough for the
-one risk this row actually carries — a body rendered one step earlier than
-`wire.finish` renders it. So the gate is two things:
+§3's row says `C smoke tests`. A smoke test does not cover the one real risk in
+this row: a body rendered one step earlier than `wire.finish` renders it. The
+gate is two things:
 
-1. **`tests/capi/diff.c`** — the shape of `tests/wasm/wire-diff.js`, in C: send
-   the same command documents through `mfdb_command` and to
-   `zig-out/bin/multiforadb` over a socket, and compare the reply **body**
-   byte-for-byte, masking `cursor.id` while asserting it differs. The command
+1. **`tests/capi/diff.c`**, the C equivalent of `tests/wasm/wire-diff.js`. It
+   sends the same command documents through `mfdb_command` and to
+   `zig-out/bin/multiforadb` over a socket, and compares the reply **body**
+   byte-for-byte. It masks `cursor.id` and asserts that it differs. The command
    list is A8's 24 plus the rows this API adds: an insert with an inlined
    `documents` array, a `find`/`getMore` pair, a `w: 0` write, and an error
    reply.
-2. **`tests/capi/smoke.c`** — lifecycle and the contracts a diff cannot see: a
-   handle survives close/reopen with its documents, `mfdb_reply` is invalidated
-   by the next call (checked by keeping a copy), a TTL index expires only after
-   `mfdb_sweep_ttl`, and `mfdb_error` names the failure for a bad handle and a
-   truncated document. `tests/wasm/smoke.js`'s TTL block is the shape to port;
-   the cursor half of it can only assert that a live cursor is *not* reaped
-   until the options question below is settled, since reaching the reaping path
-   needs an idle timeout the host can shorten.
+2. **`tests/capi/smoke.c`**, for lifecycle and the contracts a diff cannot see:
+   - a handle survives close/reopen with its documents;
+   - `mfdb_reply` is invalidated by the next call (checked by keeping a copy);
+   - a TTL index expires only after `mfdb_sweep_ttl`;
+   - `mfdb_error` names the failure for a bad handle and a truncated document.
 
-Both compiled by `build.zig` against the installed header and run by
-`zig build test`, on the pattern the wasm step already establishes: a module of
-its own so the C root cannot reach `server.zig`, and a step that depends on the
-library artifact so a stale one is unrepresentable.
+   `tests/wasm/smoke.js`'s TTL block is the model to port. Until the options
+   question below is settled, the cursor half can only assert that a live cursor
+   is *not* reaped, because reaching the reaping path needs an idle timeout the
+   host can shorten.
+
+`build.zig` compiles both against the installed header and `zig build test`
+runs them, following the pattern of the wasm step: a module of its own, so the C
+root cannot reach `server.zig`, and a step that depends on the library artifact,
+so a stale library cannot be tested.
 
 Mutation checks, per ground rule 2: remove the `Reply.reset` between commands
-and the diff must go red on the second command; drop `mfdb_sweep_ttl`'s call
-into the engine and the smoke test's TTL case must fail rather than pass on a
-sweep that happened for another reason.
+and the diff must fail on the second command. Drop `mfdb_sweep_ttl`'s call into
+the engine and the smoke test's TTL case must fail, instead of passing on a sweep
+that happened for another reason.
 
-## 6. What this review does not settle — answered on the way through
+## 6. What this review does not settle: answered on the way through
 
-*Written before the code, as D8 requires; this section is what building it
-settled, appended rather than folded in, so the four open questions still read
-as open questions and the answers as answers.*
+*Written before the code, as D8 requires. The answers below were found while
+building it. They are appended instead of folded in, so the four open questions
+still read as questions.*
 
 - **Linkage and distribution.** Static, shared, or both, and whether the header
-  is generated or hand-written. Hand-written is the recommendation — ten
-  functions, and a generated header would be the only generated file in the
-  repository — but it is a maintenance claim rather than a measurement.
-- **Whether `mfdb_open` grows an options struct.** `--ttl-sweep-secs` and the
-  cursor bounds are `main.zig`'s CLI today and the engine's defaults otherwise;
-  a host that wants `--max-open-cursors` has no way to say so. An options struct
-  is an ABI commitment, which is exactly the kind of thing to decide once.
-- **What `mfdb_version` reports** — the repository version, the wire version, or
+  is generated or hand-written. Hand-written is the recommendation: there are
+  ten functions, and a generated header would be the only generated file in the
+  repository. This is a maintenance judgement, not a measurement.
+- **Whether `mfdb_open` gets an options struct.** `--ttl-sweep-secs` and the
+  cursor bounds are `main.zig`'s CLI today and the engine's defaults otherwise.
+  A host that wants `--max-open-cursors` has no way to set it. An options struct
+  is an ABI commitment, so it should be decided once.
+- **What `mfdb_version` reports**: the repository version, the wire version, or
   the reported MongoDB version (4.4.0). A host refusing an incompatible library
-  needs the first; a host deciding which commands to send needs the third.
-- **Whether the reported version should stay 4.4.0 here.** Over TCP it is what
-  makes drivers skip features this server lacks. An embedder has no driver doing
-  that reasoning for it.
+  needs the first. A host deciding which commands to send needs the third.
+- **Whether the reported version should stay 4.4.0 here.** Over TCP it makes
+  drivers skip features this server lacks. A C library caller has no driver doing that
+  for it.
 
 ### The answers
 
-- **Linkage:** static, header hand-written. An embedded database is linked into
-  its host rather than shipped beside it, and the recommendation above held.
+- **Linkage:** static, header hand-written. The library is linked into
+  its host, not shipped beside it, and the recommendation above held.
   `zig build capi` produces `zig-out/lib/libmultiforadb.a` and installs
-  `include/multiforadb.h`; `zig build` is unchanged and still produces only the
+  `include/multiforadb.h`. `zig build` is unchanged and still produces only the
   server.
-- **The options struct: no**, and this is the one answered differently from
-  either option offered. `mfdb_configure_cursors(h, capacity, idle_timeout_ms)`
-  is the narrower shape — it covers the pair a host actually needs, commits to no
-  struct layout in the ABI, and can be joined by a second call later without
-  breaking the first. It also earns its place in the gate: with the timeout set
-  to a millisecond, `tests/capi/smoke.c` reaches the reaping half of
-  `mfdb_sweep_cursors`, which no other harness in this repository can.
+- **The options struct: no.** This question was answered with neither of the
+  options offered. `mfdb_configure_cursors(h, capacity, idle_timeout_ms)` is
+  narrower. It covers the pair a host needs, commits to no struct layout in the
+  ABI, and a second call can be added later without breaking it. It also helps
+  the gate: with the timeout set to one millisecond, `tests/capi/smoke.c`
+  reaches the reaping half of `mfdb_sweep_cursors`, which no other harness in
+  this repository does.
 
-  It refuses with `CursorsOpen` rather than calling `reconfigure_cursors` with a
-  cursor live. **Mutation-checked, and it is the sharpest check here**: remove
-  the guard and the gate does not fail, it *dies* — the engine's always-on assert
-  aborts the host process. A library that aborts its host over an argument is not
-  an acceptable answer, and an assert is exactly what an embedder cannot catch.
+  It refuses with `CursorsOpen` instead of calling `reconfigure_cursors` while a
+  cursor is live. **Mutation-checked, and this is the strongest check here**:
+  without the guard the gate does not fail, it *crashes*. The engine's always-on
+  assert aborts the host process. A library must not abort its host over an
+  argument, and a host application cannot catch an assert.
 - **`mfdb_version` reports the library's version.** A host refusing a library it
-  was not built against needs that one; a host deciding which commands to send
-  asks `buildInfo`, like every other client. Answering both with one string is
-  how a host ends up comparing the wrong one.
-- **4.4.0 stays.** It is what makes a driver skip features this engine lacks, the
-  three front-ends must not disagree about what the engine is, and an embedder
-  that wants to reason about it has `buildInfo`. Changing it is a decision about
-  the engine and not about this row.
+  was not built against needs that. A host deciding which commands to send asks
+  `buildInfo`, like every other client. One string for both would lead a host to
+  compare the wrong one.
+- **4.4.0 stays.** It makes a driver skip features this engine lacks. The three
+  front-ends must agree about what the engine is. A host application that wants to
+  reason about it has `buildInfo`. Changing it is a decision about the engine,
+  not about this row.
 
-### And what the gate cost on its first run
+### Problems found on the gate's first run
 
-**The server defaults to `--repl-set multifora`.** `tests/capi/diff.c` spawned it
-with no flag, so every reply carried `$clusterTime` and `operationTime`, and all
-24 comparisons came out exactly 125 bytes apart. Both sides run standalone now —
-which is not a way of making the test easier: `add_cluster_time` returns early
-with no set name, so there is then nothing volatile in a reply at all and the
-comparison is against the bytes rather than against a mask. `tests/wasm/wire-diff.js`
-passes `--repl-set ""` for the same reason and its comment says so; reading it
-first would have saved a run.
+**The server defaults to `--repl-set multifora`.** `tests/capi/diff.c` started
+it with no flag, so every reply carried `$clusterTime` and `operationTime`, and
+all 24 comparisons differed by exactly 125 bytes. Both sides now run standalone.
+This does not weaken the test: `add_cluster_time` returns early when there is no
+set name, so no reply contains anything volatile, and the comparison is on raw
+bytes with no mask. `tests/wasm/wire-diff.js` passes `--repl-set ""` for the same
+reason and its comment says so.
 
-24 commands, every reply body byte-identical, one `cursor.id` masked and asserted
-to differ. Mutation-checked: render the body from `pairs[1..]` and all 24 red.
+Result: 24 commands, every reply body byte-identical, one `cursor.id` masked and
+asserted to differ. Mutation check: render the body from `pairs[1..]` and all 24
+fail.

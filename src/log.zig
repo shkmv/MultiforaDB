@@ -1,52 +1,48 @@
 //! Server logging: levels, timestamps, and somewhere to send them.
 //!
-//! **What this replaces.** Every message this server produced went to stderr
-//! through `std.debug.print`, and there were 117 of them: no levels, so a
-//! routine checkpoint note and a corruption warning looked identical; no
-//! timestamps, so nothing could be correlated with anything; no way to quiet
-//! it, and no way to send it to a file. A supervisor could capture the stream
-//! and that was the whole of the operator's story.
+//! Before this module, all 117 of the server's messages went to stderr through
+//! `std.debug.print`. There were no levels, so a routine checkpoint note and a
+//! corruption warning looked the same; no timestamps, so nothing could be
+//! correlated; no way to quiet it and no way to send it to a file. The only
+//! option was a supervisor capturing the stream.
 //!
-//! It is built on `std.log` rather than beside it, because `std.log` is where a
-//! Zig library is expected to write and an embedder already knows how to
-//! intercept it -- `capi.zig`'s host can install its own `logFn` and route
-//! these lines wherever its own logs go.
+//! It is built on `std.log`, because that is where a Zig library is expected to
+//! write and where a program that links it already knows how to intercept it:
+//! `capi.zig`'s host can install its own `logFn` and route these lines to its
+//! own logs.
 //!
-//! **The level is a runtime value even though `std.Options` is comptime.**
-//! `--log-level` has to work on an installed binary, so the compile-time
-//! `log_level` stays at `.debug` (letting everything reach the function) and
+//! The level is a runtime value even though `std.Options` is comptime.
+//! `--log-level` must work on an installed binary, so the compile-time
+//! `log_level` stays at `.debug` (everything reaches the function) and
 //! `min_level` filters. The cost is that a suppressed message still formats its
-//! arguments; the alternative is a build flag, which is not a thing an operator
-//! at 3am can change.
+//! arguments. The alternative, a build flag, cannot be changed by an operator
+//! without a rebuild.
 //!
-//! **The clock is a global**, and that is `std.log`'s shape rather than a
-//! choice: `logFn` takes a level, a scope and a format, and no `std.Io`. Zig
-//! 0.16 has no ambient wall clock either -- `std.time` is constants now, and
-//! the real clock is `std.Io.Timestamp.now(io, .real)`. So `main` hands one
-//! over at startup and a line logged before that has no timestamp rather than a
-//! wrong one.
+//! The clock is a global because of `std.log`'s interface: `logFn` takes a
+//! level, a scope and a format, and no `std.Io`. Zig 0.16 has no ambient wall
+//! clock either: `std.time` holds only constants, and the real clock is
+//! `std.Io.Timestamp.now(io, .real)`. So `main` passes one in at startup, and a
+//! line logged before that has no timestamp instead of a wrong one.
 
 const std = @import("std");
 
 /// Everything below this is dropped. Read on every line, written once at
-/// startup, hence atomic rather than plain.
+/// startup, hence atomic.
 var min_level: std.atomic.Value(u8) = .init(@backingInt(std.log.Level.info));
 
-/// The clock, handed over by `main`. Null until then, and a line logged with no
-/// clock is written without a timestamp -- absent rather than zero, because a
-/// log line stamped `1970-01-01` is worse than one stamped nothing.
+/// The clock, set by `main`. Null until then. A line logged with no clock has
+/// no timestamp; a line stamped `1970-01-01` would be misleading.
 var clock_io: ?std.Io = null;
 
 /// Where lines go, as a raw descriptor. Null means stderr.
 ///
-/// **Opened with `O_APPEND` through `std.posix` rather than `std.Io`**, and the
-/// reason is the flag rather than a preference: `std.Io.Dir.CreateFileOptions`
-/// has no append mode and `std.Io.File` has no seek, so an `std.Io` log file
-/// would write from offset zero and overwrite itself. `O_APPEND` also makes
-/// each write land at the current end atomically, which is what keeps a line
-/// intact when `logrotate --copytruncate` moves the file underneath the
-/// process. Fourth reach for a raw syscall in this project, same obligation to
-/// say why as the three in `server.zig` and the one in `pager.zig`.
+/// Opened with `O_APPEND` through `std.posix`, not `std.Io`, because of the
+/// flag: `std.Io.Dir.CreateFileOptions` has no append mode and `std.Io.File`
+/// has no seek, so an `std.Io` log file would write from offset zero and
+/// overwrite itself. `O_APPEND` also makes each write land at the current end
+/// atomically, which keeps a line intact when `logrotate --copytruncate`
+/// truncates the file under the process. This is one of the project's few raw
+/// syscalls, with the three in `server.zig` and the one in `pager.zig`.
 var sink: ?std.posix.fd_t = null;
 
 pub const Level = std.log.Level;
@@ -64,9 +60,8 @@ pub fn set_clock(io: std.Io) void {
 }
 
 /// Send lines to `path` instead of stderr, appending. The file stays open for
-/// the life of the process: there is no rotation here, and a log that rotates
-/// itself is a decision this has not made -- `logrotate` with `copytruncate`,
-/// or a supervisor capturing stderr, are both better than a half-rotation.
+/// the life of the process. There is no built-in rotation: use `logrotate`
+/// with `copytruncate`, or a supervisor capturing stderr.
 pub fn set_file(io: std.Io, path: []const u8) !void {
     _ = io;
     // `openat` relative to the cwd: 0.16's posix layer has no bare `open`.
@@ -122,8 +117,8 @@ pub fn log_fn(
     if (scope != .default) {
         w += (std.fmt.bufPrint(buf[w..], "[{s}] ", .{@tagName(scope)}) catch return).len;
     }
-    // A message longer than the buffer is truncated rather than dropped: half a
-    // warning still tells an operator something, and nothing tells them nothing.
+    // A message longer than the buffer is truncated, not dropped: part of a
+    // warning is still useful.
     const rest = std.fmt.bufPrint(buf[w..], format, args) catch blk: {
         const tail = " ...[truncated]\n";
         if (buf.len - w > tail.len) {
@@ -166,8 +161,8 @@ fn stamp(out: []u8) usize {
     return s.len;
 }
 
-/// Best effort by design. A server must not die because it could not describe
-/// itself, and there is nowhere to report a failed report to.
+/// Best effort. A server must not die because it could not write a log line,
+/// and there is nowhere to report that failure.
 fn write_out(bytes: []const u8) void {
     if (sink) |fd| {
         var off: usize = 0;
@@ -195,9 +190,9 @@ test "levels filter, and the filter is runtime" {
 
     set_level(.warn);
     try testing.expectEqual(Level.warn, level());
-    // Nothing to assert on the output without capturing stderr; what this pins
-    // is that the switch is a runtime value at all, which is the property
-    // `--log-level` on an installed binary depends on.
+    // The output cannot be checked without capturing stderr. This checks that
+    // the level is a runtime value, which `--log-level` on an installed binary
+    // depends on.
     set_level(.debug);
     try testing.expectEqual(Level.debug, level());
 }
@@ -207,8 +202,8 @@ test "parse_level accepts exactly the four names" {
     try testing.expectEqual(Level.info, parse_level("info").?);
     try testing.expectEqual(Level.warn, parse_level("warn").?);
     try testing.expectEqual(Level.err, parse_level("error").?);
-    // `err` is the Zig name and `error` is the one an operator types; only the
-    // second is accepted, so a typo is refused rather than silently ignored.
+    // `err` is the Zig name and `error` is the one an operator types. Only the
+    // second is accepted, and anything else is refused, not ignored.
     try testing.expectEqual(@as(?Level, null), parse_level("err"));
     try testing.expectEqual(@as(?Level, null), parse_level("WARN"));
     try testing.expectEqual(@as(?Level, null), parse_level(""));

@@ -1,21 +1,20 @@
 // A WASI preview1 shim: exactly the 28 imports the module asks for, and no more.
 //
-// The import list is not guessed. It comes from the module itself --
-// `WebAssembly.Module.imports()` on zig-out/sim/multiforadb.wasm -- so this file
-// implements a measured set rather than a plausible one. Anything the engine does
-// not actually call is still present, because a missing import is a link error,
-// but it fails loudly through `unsupported()` instead of quietly returning 0. A
+// The import list comes from the module itself
+// (`WebAssembly.Module.imports()` on zig-out/sim/multiforadb.wasm). Imports the
+// engine does not call are still present, because a missing import is a link
+// error, but they fail loudly through `unsupported()` instead of returning 0. A
 // silent stub here would surface later as a corrupt database.
 //
 // Two facts about this module shape the whole file:
 //
-//   * `std.Io.Dir.cwd()` on WASI is the fixed handle 3 (std/Io/Dir.zig:91) and
-//     nothing ever discovers a preopen table -- there is no fd_prestat_get import
-//     at all, because the reactor entry point does none of Zig's WASI startup. So
-//     fd 3 is simply "the root", and every path the engine passes is absolute
-//     (mfdb_open refuses a relative one). Paths are therefore used as given.
-//   * Every call must answer synchronously. The wasm module is mid-call; there is
-//     nowhere to await. That is why the file system interface is synchronous, and
+//   * `std.Io.Dir.cwd()` on WASI is the fixed handle 3 (std/Io/Dir.zig:91), and
+//     nothing discovers a preopen table: there is no fd_prestat_get import,
+//     because the reactor entry point does none of Zig's WASI startup. So fd 3
+//     is the root, and every path the engine passes is absolute (mfdb_open
+//     refuses a relative one). Paths are used as given.
+//   * Every call must answer synchronously. The wasm module is mid-call and
+//     cannot await. That is why the file system interface is synchronous, and
 //     why the OPFS backend needs a Worker and sync access handles.
 
 /// errno values, from the preview1 definition. Only the ones this file returns.
@@ -55,17 +54,17 @@ export class WASI {
         this.memory = null; // set by attach(), after instantiation
         this.fds = new Map([[ROOT_FD, { kind: 'dir', path: '/' }]]);
         this.next_fd = FIRST_FD;
-        /// Every import the engine turned out not to need, so a test can assert the
-        /// list is empty rather than trusting the comment on the stubs below.
+        /// Every unneeded import the engine called, so a test can assert the list
+        /// is empty instead of trusting the comment on the stubs below.
         this.unsupported_calls = [];
     }
 
     /// Bind to the instantiated module and run whatever startup this host needs.
     ///
-    /// The reactor entry point is a formality here -- nothing gates on it, since
-    /// this shim answers imports from the moment it has a memory -- but calling it
-    /// keeps every host's `attach` responsible for its own startup, which is what
-    /// lets `Engine.instantiate` stay ignorant of which one it has.
+    /// Nothing here depends on the reactor entry point, since this shim answers
+    /// imports as soon as it has a memory. Calling it keeps every host's `attach`
+    /// responsible for its own startup, so `Engine.instantiate` does not need to
+    /// know which host it has.
     attach(instance) {
         this.memory = instance.exports.memory;
         instance.exports._initialize?.();
@@ -108,7 +107,7 @@ export class WASI {
     /// Read from `path` at `at` into an iovec array, returning the byte count.
     ///
     /// `fd_read` and `fd_pread` differ only in whether the file's cursor moves
-    /// afterwards, so that is all their callers do; the read itself is one shape.
+    /// afterwards; their callers handle that, and share this read.
     #read_into(path, at, iovs, iovs_len) {
         const view = this.#view();
         const mem = this.#u8();
@@ -131,8 +130,7 @@ export class WASI {
     }
 
     /// A `filestat` is 64 bytes: dev, ino, filetype+pad, nlink, size, then three
-    /// timestamps. The engine reads `size` and `filetype`; the rest is zeroed
-    /// rather than invented.
+    /// timestamps. The engine reads `size` and `filetype`; the rest is zeroed.
     #write_filestat(ptr, filetype, size) {
         const view = this.#view();
         this.#u8().fill(0, ptr, ptr + 64);
@@ -205,8 +203,8 @@ export class WASI {
                 if (!exists && !(oflags & O_CREAT)) return E.NOENT;
                 if (exists && oflags & O_EXCL) return E.EXIST;
                 if (!exists) self.fs.create(path);
-                // TRUNC is how the log's `create` discards a leftover rewrite --
-                // see the "Log.create discards a leftover file" test. Getting this
+                // TRUNC is how the log's `create` discards a leftover rewrite (see
+                // the "Log.create discards a leftover file" test). Getting this
                 // wrong would let stale, hash-correct records replay as live ones.
                 else if (oflags & O_TRUNC) self.fs.truncate(path, 0);
 
@@ -287,9 +285,9 @@ export class WASI {
             fd_sync(fd) {
                 const f = self.#file(fd);
                 if (!f) return E.BADF;
-                // The commit point. Under the memory backend there is nothing
-                // below to push to, but the OPFS backend makes this a real flush,
-                // which is what the durability lessons turn on.
+                // The commit point. The memory backend has nothing below to push
+                // to; the OPFS backend makes this a real flush, which the
+                // durability lessons depend on.
                 self.fs.flush(f.path);
                 return E.SUCCESS;
             },
@@ -319,8 +317,8 @@ export class WASI {
             fd_filestat_set_size(fd, size) {
                 const f = self.#file(fd);
                 if (!f) return E.BADF;
-                // How the pager grows the data file, and it must happen *before*
-                // the range is mapped -- see grow_to's comment on write-then-extend.
+                // How the pager grows the data file. It must happen before the
+                // range is mapped; see grow_to's comment on write-then-extend.
                 self.fs.truncate(f.path, Number(size));
                 return E.SUCCESS;
             },
@@ -352,18 +350,17 @@ export class WASI {
 
             /// Linked since P4: `repl_node.zig` exits the process when a member
             /// cannot continue. A module has no process to end, so the call
-            /// unwinds out of wasm instead -- the instance is dead either way.
+            /// unwinds out of wasm instead; the instance is dead either way.
             proc_exit(code) {
                 throw new Error(`the engine exited with code ${code}`);
             },
 
             // -- present because the linker needs them, unused by the engine ---
             //
-            // Verified rather than assumed: the engine has no file rename at all
-            // (the only "rename" in src/ is the $rename update operator), no
-            // symlinks, and never lists a directory. Each of these records itself
-            // in `unsupported_calls`, so if one ever fires the smoke test says so
-            // instead of the database quietly misbehaving.
+            // Checked in src/: the engine has no file rename (the only "rename"
+            // is the $rename update operator), no symlinks, and never lists a
+            // directory. Each of these records itself in `unsupported_calls`, so
+            // if one fires the smoke test reports it.
 
             fd_filestat_set_times() {
                 return self.unsupported('fd_filestat_set_times');
@@ -386,23 +383,22 @@ export class WASI {
             path_remove_directory() {
                 return self.unsupported('path_remove_directory');
             },
-            /// The engine waits here, and it is reached by exactly one thing: a
-            /// change stream's `getMore` with nothing new to report. `maxAwaitTimeMS`
-            /// says wait rather than answer empty, so the engine sleeps and looks
-            /// again, up to a hundred times.
+            /// The engine waits here in exactly one case: a change stream's
+            /// `getMore` with nothing new to report. `maxAwaitTimeMS` says wait
+            /// instead of answering empty, so the engine sleeps and looks again,
+            /// up to a hundred times.
             ///
-            /// This used to be a stub, which cost 100 `unsupported` warnings per
+            /// This used to be a stub. It cost 100 `unsupported` warnings per
             /// idle poll and turned a wait into a busy-spin against an errno. It
-            /// also went unnoticed because `shim-test.js` never polled an idle
-            /// stream -- its claim that no unsupported import is ever called was
-            /// true only of the paths it walked.
+            /// went unnoticed because `shim-test.js` never polled an idle stream,
+            /// so its check that no unsupported import is called covered only the
+            /// paths it walked.
             ///
-            /// The honest answer for a browser is "the timer already fired". A
+            /// In a browser this reports that the timer already fired. A
             /// single-threaded tab cannot produce an event while the module holds
-            /// the thread, so there is nothing to wait *for*: sleeping would freeze
-            /// the page for the whole await and still find nothing. Reporting the
-            /// clock as elapsed lets the engine finish its look and answer an empty
-            /// batch, which is the truth.
+            /// the thread, so sleeping would freeze the page for the whole await
+            /// and still find nothing. Reporting the clock as elapsed lets the
+            /// engine look once more and answer an empty batch.
             ///
             /// A subscription is 48 bytes (userdata, then a tagged union) and an
             /// event is 32 (userdata, error, type, then fd_readwrite). Only the

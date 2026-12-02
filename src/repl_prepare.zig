@@ -1,5 +1,5 @@
 //! Prepared document effects. Caller owns Engine write/catalog/checkpoint/session locks.
-//! Live DDL/security publication is deliberately not enabled. MVCC versions and
+//! Live DDL/security publication is not enabled, on purpose. MVCC versions and
 //! change events are published only when `Options.changes` asks for them.
 const std = @import("std");
 const db = @import("db.zig");
@@ -56,7 +56,7 @@ pub const Options = struct {
     /// Publish one change event per operation and each changed document's
     /// prior version, as an Engine write does, so change streams and snapshot
     /// reads see an applied entry the way they see a local write. Both
-    /// histories drop rather than fail on allocation, so publication still
+    /// histories drop an item instead of failing on allocation, so publication
     /// cannot fail part way.
     changes: bool = false,
 };
@@ -234,7 +234,7 @@ pub const Plan = struct {
         if (operation.action == .update) {
             self.engine.build_update_description(doc.post, operation.post_image, &description) catch |err| {
                 // As an Engine write does: an event without a description
-                // rather than no write. Only exhaustion is worth a retry.
+                // instead of no write. Only exhaustion is worth a retry.
                 if (err == error.OutOfMemory) return err;
                 description.clearRetainingCapacity();
             };

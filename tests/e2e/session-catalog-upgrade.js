@@ -79,7 +79,7 @@ function client(auth = false) {
 }
 
 // Quiescent, clean fixture only. The servers independently validate watermark
-// and catalog checksums on reopen; this inspects the version they actually wrote.
+// and catalog checksums on reopen; this inspects the version they wrote.
 function catalog_version() {
   const fd = fs.openSync(database + '.data', 'r');
   try {

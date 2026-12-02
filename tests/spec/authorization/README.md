@@ -38,12 +38,13 @@ the driver overwrites client-supplied `lsid`. UID matches MongoDB's SHA-256 of
 MultiforaDB scopes its existing 16-byte session key with a domain-separated hash
 of UID and the client UUID, preserving the WAL/catalog framing.
 
-The replica-set runner passes `--multiforadb-policy` for four explicit divergences:
+The replica-set runner passes `--multiforadb-policy` for four explicit divergences.
 mongod committed an already-open transaction after role revocation and inserted
-its document. The approved P2 design requires a fresh permission check; this
-server answers 13 and leaves the document absent. The gate asserts both the saved
-reference outcome and that stricter policy. They are disclosed separately from
-the 27 reference matches, never counted as MongoDB parity passes. Empty reads
+its document. The approved P2 design requires a fresh permission check, so this
+server answers 13 and does not insert the document. The gate asserts both the
+saved reference outcome and the stricter policy. These four are reported
+separately from the 27 reference matches and are not counted as MongoDB parity
+passes. Empty reads
 also retain their namespace permission predicate. Each session holds at most 128
 fixed, deduplicated predicates: database plus the complete allowed-role mask for
 these five built-ins. No growing allocation is added to transaction reads. This
@@ -60,7 +61,7 @@ Supported user administration is `createUser`, `updateUser`, `dropUser`,
 refused. `showPrivileges`, custom data, authentication restrictions and mechanism
 overrides are unsupported. `usersInfo` never returns credential material. Direct access to
 `admin.system.users`/`admin.system.roles`, including pipelines, is refused with
-115 instead of a fictitious empty collection. Pipeline traversal is bounded to
+115 instead of returning an empty collection. Pipeline traversal is bounded to
 128 branches. New/changed passwords require nonempty printable ASCII until
 Unicode SASLprep is implemented; existing credentials retain their verification
 behavior. SCRAM username escaping and missing-account rejection are exercised.

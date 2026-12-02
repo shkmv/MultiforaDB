@@ -1,23 +1,22 @@
 /*
  * The C API's replies against a real TCP server's, body for body.
  *
- * This is the gate the design review aimed at one specific risk. `wire.finish`
- * frames a reply; `capi.zig` writes the same `reply.pairs` as a bare document,
- * one step earlier. That is a second rendering of the same thing, and a second
- * rendering is exactly the drift `wasm.zig`'s header forbids -- it had already
- * happened once, when the two front-ends were copies of the same thirty
- * statements and had diverged on the internal-error text.
+ * The design review set this gate for one risk. `wire.finish` frames a reply;
+ * `capi.zig` writes the same `reply.pairs` as a bare document, one step
+ * earlier. That is a second rendering of the same data, the kind of drift
+ * `wasm.zig`'s header forbids. It happened once already: the two front-ends
+ * were copies of the same thirty statements and diverged on the
+ * internal-error text.
  *
- * Comparing decoded fields would not settle it: two renderings can agree on
- * `{ok: 1}` and disagree about field order, integer widths, or a field one of
- * them forgot. Comparing the bytes does.
+ * Comparing decoded fields would not catch it: two renderings can agree on
+ * `{ok: 1}` and differ in field order, integer widths, or a missing field.
+ * Comparing the bytes does.
  *
- * The shape is tests/wasm/wire-diff.js, which does the same job for the wasm
- * front-end, and the command list is deliberately the same one: every command
- * deterministic, explicit `_id`s so no ObjectId is ever generated, and nothing
- * that reports a clock or an uptime. Both sides run as standalones, so no
- * `$clusterTime` or `operationTime` rides along and there is nothing to mask but
- * the one field that must differ.
+ * Modelled on tests/wasm/wire-diff.js, which does the same for the wasm
+ * front-end, with the same command list: every command deterministic, explicit
+ * `_id`s so no ObjectId is generated, and nothing that reports a clock or an
+ * uptime. Both sides run as standalones, so no `$clusterTime` or
+ * `operationTime` is added and only the one field that must differ is masked.
  *
  * Run: zig build && zig build capi-diff
  */
@@ -58,16 +57,14 @@ static pid_t spawn_server(const char *db_path) {
         char port[16];
         snprintf(port, sizeof port, "%d", PORT);
         /* The server's own logging would interleave with this test's output and
-         * says nothing about a reply. */
+         * is irrelevant to replies. */
         freopen("/dev/null", "w", stdout);
         freopen("/dev/null", "w", stderr);
-        /* `--repl-set ""` is load-bearing, and it cost this test its first run:
-         * the server *defaults* to `multifora`, so every reply carried
-         * `$clusterTime` and `operationTime` and every comparison was 125 bytes
-         * apart. Both sides standalone is not a way of making the test easier --
-         * `add_cluster_time` returns early with no set name, so there is then
-         * nothing volatile in a reply at all, and the comparison is against the
-         * bytes rather than against a mask. */
+        /* `--repl-set ""` is required: the server defaults to `multifora`, so
+         * without it every reply carried `$clusterTime` and `operationTime` and
+         * every comparison was 125 bytes apart (this failed the first run). With
+         * no set name `add_cluster_time` returns early, so a reply has nothing
+         * volatile and the comparison is against the bytes, not a mask. */
         execl(SERVER_BIN, SERVER_BIN, "--port", port, "--db", db_path,
               "--repl-set", "", "--ttl-sweep-secs", "0", (char *)NULL);
         _exit(127);
@@ -113,8 +110,8 @@ static int read_exactly(int fd, uint8_t *into, size_t n) {
 }
 
 /*
- * One OP_MSG round trip, returning the reply's *body* -- the bytes this API
- * hands back directly. Header is 16 bytes, then a 4-byte flag word, then one
+ * One OP_MSG round trip, returning the reply's body: the bytes this API hands
+ * back directly. Header is 16 bytes, then a 4-byte flag word, then one
  * section whose kind byte is 0 and whose payload is the document.
  */
 static int tcp_command(int fd, const bson_buf *cmd, uint8_t *body, size_t body_cap) {
@@ -151,9 +148,9 @@ static int tcp_command(int fd, const bson_buf *cmd, uint8_t *body, size_t body_c
  *
  * `cursor.Store.init` seeds a random nonce and mixes it into every id, because
  * without it a stale `getMore` addressing a recycled slot reads another client's
- * cursor. Two separate processes agreeing on a nonzero cursor id would mean that
- * nonce was not random -- so this is the one field where identical bytes would
- * be the bug, and the caller asserts they differed.
+ * cursor. Two processes agreeing on a nonzero cursor id would mean the nonce
+ * was not random, so here identical bytes would be a bug, and the caller
+ * asserts they differed.
  */
 static int64_t mask_cursor_id(uint8_t *doc) {
     uint8_t type = 0;
@@ -196,9 +193,9 @@ static void find_sorted(bson_buf *b) {
 }
 
 /*
- * The command list, built per side because one entry -- `getMore` -- has to
- * name the cursor id that side opened. The two requests differ there, which is
- * the point: the replies must still match.
+ * The command list, built per side because one entry (`getMore`) must name the
+ * cursor id that side opened. The two requests differ there, and the replies
+ * must still match.
  *
  * Returns 0 when `i` is past the end.
  */
@@ -579,8 +576,8 @@ int main(void) {
             printf("\n");
             continue;
         }
-        /* Identical ids would mean the nonce is not random, which is the one
-         * way this comparison can pass and still be reporting a bug. */
+        /* Identical ids would mean the nonce is not random: the one way this
+         * comparison can pass while there is a bug. */
         if (has_id && lib_id == srv_id) {
             failures++;
             printf("FAIL  %s: both sides answered cursor id %lld\n", label, (long long)lib_id);

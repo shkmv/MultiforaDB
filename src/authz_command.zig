@@ -124,8 +124,8 @@ fn full_namespace(value: ?bson.Value) ?Namespace {
 }
 
 /// The authentication table is not an ordinary collection in this engine.
-/// Serving its reserved MongoDB namespace as an empty collection would lie
-/// about existing users. User administration is available through commands.
+/// Serving its reserved MongoDB namespace as an empty collection would hide
+/// existing users. User administration is available through commands.
 pub fn catalog_refused(msg: *const wire.Message, name: []const u8) bool {
     const database = msg.db_name() orelse "";
     const field = if (eql(name, "getMore")) "collection" else name;
