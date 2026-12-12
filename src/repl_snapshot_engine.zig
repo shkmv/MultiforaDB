@@ -239,7 +239,7 @@ pub fn restore(engine: *db.Engine, reader: *archive.Reader, scratch: []u8) !void
     engine.applied = reader.descriptor.base;
     engine.seq = reader.descriptor.engine_seq;
     if (!engine.log.snapshot_builder) engine.committed_seq = engine.seq;
-    engine.last_write_seq = engine.seq;
+    engine.feed.continue_after(engine.io, engine.seq);
     engine.clock.advance(engine.io, reader.descriptor.cluster_time);
     assert(engine.applied.position.index > 0);
 }

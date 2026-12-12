@@ -352,7 +352,7 @@ pub const Plan = struct {
         const engine = self.engine;
         const wall_ms = std.Io.Timestamp.now(engine.io, .real).toMilliseconds();
         for (self.changes.items) |*change| {
-            const seq = engine.feed.publish(engine.io, .{
+            change.seq = engine.feed.publish(engine.io, .{
                 .verb = change.verb,
                 .db = change.db,
                 .coll = change.coll,
@@ -362,9 +362,6 @@ pub const Plan = struct {
                 .cluster_time = change.cluster_time,
                 .wall_ms = wall_ms,
             });
-            // A dropped event (0) leaves the write sequence where it was.
-            if (seq != 0) engine.last_write_seq = seq;
-            change.seq = engine.last_write_seq;
         }
         for (self.documents.items) |doc| {
             if (!doc.changed()) continue;

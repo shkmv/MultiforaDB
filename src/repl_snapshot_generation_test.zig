@@ -594,7 +594,7 @@ test "snapshot generation live adoption switches handles and serves the complete
         defer node.deinit();
         const raw = if (node.config) |config| config.raw.ptr else null;
         if (existing) {
-            node.points[17] = .{ .index = 3, .seq = engine.last_write_seq, .time = 2 };
+            node.points[17] = .{ .index = 3, .seq = engine.write_sequence(), .time = 2 };
             node.point_head = 17;
         }
         var value = try env.receive(&candidate);

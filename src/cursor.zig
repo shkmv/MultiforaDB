@@ -275,7 +275,7 @@ pub const Cursor = struct {
     /// A `readConcern: "snapshot"` cursor keeps it so every batch comes from
     /// one point in time. Only `getMore` batches need it: one command already
     /// scans under the collection lock.
-    snapshot: u64 = 0,
+    snapshot: ?u64 = null,
     /// A request is using this cursor now. Concurrent use is rejected, not
     /// queued: queueing would let one client turn a single cursor into a
     /// connection-count denial of service.
@@ -315,7 +315,7 @@ pub const OpenSpec = struct {
     batch_size: ?u32 = null,
     no_timeout: bool = false,
     /// See `Cursor.snapshot`.
-    snapshot: u64 = 0,
+    snapshot: ?u64 = null,
     source: Source,
 };
 

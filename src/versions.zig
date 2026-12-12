@@ -58,6 +58,17 @@ pub const Resolved = union(enum) {
     too_old,
 };
 
+/// Current offsets a snapshot must skip and predecessor offsets it must examine.
+pub const Candidates = struct {
+    skip: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    prior: std.ArrayListUnmanaged(u64) = .empty,
+
+    pub fn deinit(self: *Candidates, gpa: std.mem.Allocator) void {
+        self.skip.deinit(gpa);
+        self.prior.deinit(gpa);
+    }
+};
+
 pub const Index = struct {
     gpa: std.mem.Allocator,
     /// A leaf lock, like the clock's and the feed's: nothing else is taken while
@@ -71,6 +82,7 @@ pub const Index = struct {
     /// The oldest write sequence the index can speak for. A snapshot below it
     /// is `too_old`.
     horizon: u64 = 0,
+    newest: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Index {
         return .{ .gpa = gpa };
@@ -110,6 +122,7 @@ pub const Index = struct {
     ) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        self.newest = @max(self.newest, seq);
         const k = self.key(db, coll, id) catch return self.forget(seq);
         const got = self.map.getOrPut(self.gpa, k) catch {
             self.gpa.free(k);
@@ -177,31 +190,6 @@ pub const Index = struct {
         if (seq > self.horizon) self.horizon = seq;
     }
 
-    /// Forget a document's history entirely: its namespace is gone.
-    pub fn forget_namespace(self: *Index, io: std.Io, db: []const u8, coll: []const u8) void {
-        self.mutex.lock(io) catch return;
-        defer self.mutex.unlock(io);
-        var it = self.map.iterator();
-        var doomed: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer doomed.deinit(self.gpa);
-        while (it.next()) |e| {
-            const k = e.key_ptr.*;
-            const db_end = std.mem.indexOfScalar(u8, k, 0) orelse continue;
-            if (!std.mem.eql(u8, k[0..db_end], db)) continue;
-            const rest = k[db_end + 1 ..];
-            const coll_end = std.mem.indexOfScalar(u8, rest, 0) orelse continue;
-            if (!std.mem.eql(u8, rest[0..coll_end], coll)) continue;
-            doomed.append(self.gpa, k) catch continue;
-        }
-        for (doomed.items) |k| {
-            if (self.map.fetchRemove(k)) |kv| {
-                var list = kv.value;
-                list.deinit(self.gpa);
-                self.gpa.free(kv.key);
-            }
-        }
-    }
-
     /// The offsets no snapshot at or above `horizon` may lose: every superseded
     /// version a reader below the newest write could still be sent to.
     ///
@@ -216,8 +204,9 @@ pub const Index = struct {
         horizon: u64,
         out: *std.ArrayListUnmanaged(u64),
     ) !void {
-        self.mutex.lock(io) catch return;
+        try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        if (self.newest <= horizon) return;
         var it = self.map.valueIterator();
         while (it.next()) |list| {
             for (list.items) |v| {
@@ -233,11 +222,9 @@ pub const Index = struct {
     /// horizon as well as by its two caps, so a server with no open
     /// transactions does not keep versions forever.
     pub fn trim_below(self: *Index, io: std.Io, horizon: u64) void {
-        self.mutex.lock(io) catch return;
+        self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var it = self.map.iterator();
-        var emptied: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer emptied.deinit(self.gpa);
         while (it.next()) |e| {
             const list = e.value_ptr;
             var w: usize = 0;
@@ -247,16 +234,52 @@ pub const Index = struct {
                 w += 1;
             }
             list.shrinkRetainingCapacity(w);
-            if (w == 0) emptied.append(self.gpa, e.key_ptr.*) catch {};
-        }
-        for (emptied.items) |k| {
-            if (self.map.fetchRemove(k)) |kv| {
-                var list = kv.value;
+            if (w == 0) {
+                self.gpa.free(e.key_ptr.*);
                 list.deinit(self.gpa);
-                self.gpa.free(kv.key);
+                self.map.removeByPtr(e.key_ptr);
             }
         }
         if (horizon > self.horizon) self.horizon = horizon;
+    }
+
+    pub fn check_snapshot(self: *Index, io: std.Io, seq: u64) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (seq < self.horizon) return error.SnapshotTooOld;
+    }
+
+    /// The caller holds the collection lock, so its primary index and offsets are stable.
+    pub fn candidates(
+        self: *Index,
+        io: std.Io,
+        db: []const u8,
+        coll: []const u8,
+        primary: ?*const @import("index.zig").Index,
+        snapshot: u64,
+        result: *Candidates,
+    ) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (snapshot < self.horizon) return error.SnapshotTooOld;
+        if (snapshot >= self.newest) return;
+        const tree = primary orelse return;
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            const history = entry.value_ptr.items;
+            if (history.len == 0 or history[history.len - 1].seq <= snapshot) continue;
+            var key_bytes = entry.key_ptr.*;
+            key_bytes = std.mem.cutPrefix(u8, key_bytes, db) orelse continue;
+            key_bytes = std.mem.cutPrefix(u8, key_bytes, "\x00") orelse continue;
+            key_bytes = std.mem.cutPrefix(u8, key_bytes, coll) orelse continue;
+            const id = std.mem.cutPrefix(u8, key_bytes, "\x00") orelse continue;
+            for (history) |v| {
+                if (v.seq <= snapshot) continue;
+                if (tree.lookup_exact(id)) |current| try result.skip.put(self.gpa, current, {});
+                if (v.off) |old| try result.prior.append(self.gpa, old);
+                break;
+            }
+        }
     }
 
     /// Which version of this document a reader at `snapshot` should see.
@@ -328,8 +351,8 @@ test "a snapshot reads the version that was current when it was taken" {
     // A document nobody has written to since the window began.
     try std.testing.expectEqual(Resolved.current, idx.as_of(io, "d", "c", "other", 1));
     // A namespace that is gone takes its history with it.
-    idx.forget_namespace(io, "d", "c");
-    try std.testing.expectEqual(Resolved.current, idx.as_of(io, "d", "c", "id1", 4));
+    idx.trim_below(io, 12);
+    try std.testing.expectEqual(Resolved.too_old, idx.as_of(io, "d", "c", "id1", 4));
 }
 
 test "a chain longer than the bound raises the horizon rather than growing" {

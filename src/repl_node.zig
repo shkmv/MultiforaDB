@@ -1019,7 +1019,7 @@ pub const Node = struct {
         };
     }
 
-    fn publish_own(self: *Node, anchor: journal.Anchor, time: clock.Time) void {
+    pub fn publish_own(self: *Node, anchor: journal.Anchor, time: clock.Time) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.note_applied_locked(anchor.position.index, time);
@@ -1087,7 +1087,7 @@ pub const Node = struct {
         self.point_head = (self.point_head + 1) % point_count;
         self.points[self.point_head] = .{
             .index = index,
-            .seq = self.engine.last_write_seq,
+            .seq = self.engine.write_sequence(),
             .time = self.applied_time,
         };
         self.refresh_commit_time_locked();

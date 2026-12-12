@@ -174,7 +174,6 @@ pub const Context = struct {
             return error.JournalChangedDuringRecovery;
         }
         assert(engine.applied.position.index == self.durable.index);
-        engine.last_write_seq = engine.seq;
         engine.feed.continue_after(engine.io, engine.seq);
         if (self.options.snapshot_builder) _ = try engine.recycle_snapshot_pages(true);
     }
@@ -324,7 +323,7 @@ pub const Context = struct {
         engine.applied = anchor;
         // A running Engine's write sequence is the feed's, advanced by each
         // publication; startup has no feed events and tracks the WAL instead.
-        if (engine.restoring) engine.last_write_seq = engine.seq;
+        if (engine.restoring) engine.feed.continue_after(engine.io, engine.seq);
     }
 
     fn reconstruct(
@@ -378,7 +377,7 @@ fn publish_session_update(
     }
     engine.clock.advance(engine.io, update.cluster_time);
     engine.applied = anchor;
-    if (engine.restoring) engine.last_write_seq = engine.seq;
+    if (engine.restoring) engine.feed.continue_after(engine.io, engine.seq);
     assert(std.meta.eql(engine.applied, anchor));
 }
 

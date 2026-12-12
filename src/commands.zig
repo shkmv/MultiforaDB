@@ -12,6 +12,7 @@ const query = @import("query.zig");
 const update = @import("update.zig");
 const index = @import("index.zig");
 const cursor = @import("cursor.zig");
+const versions = @import("versions.zig");
 const op_mod = @import("op.zig");
 const feed_mod = @import("feed.zig");
 const auth_mod = @import("auth.zig");
@@ -111,8 +112,6 @@ pub const Context = struct {
         /// write sequence, and a client compares the cluster time with the
         /// `operationTime` it was given.
         at: u64,
-        db: []const u8,
-        coll: []const u8,
     } = null,
     /// What an aggregation's last stage asked to be written, and where.
     ///
@@ -1573,7 +1572,6 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 // The read-concern check ran before the namespace was resolved,
                 // so it could only record the database. The version index is
                 // keyed by both.
-                if (ctx.read_snapshot) |*snap| snap.coll = coll_name;
             }
         }
     }
@@ -2904,7 +2902,7 @@ fn transaction_step(
             // transaction straddle a commit, and the transaction's own first
             // write already fixes what it must not see. Recorded in PLAN §6 as
             // the narrower choice.
-            s.txn_snapshot = ctx.engine.last_write_seq;
+            s.txn_snapshot = try ctx.engine.begin_snapshot();
         },
     }
 
@@ -3710,7 +3708,7 @@ fn cmd_server_status(ctx: *Context, _: *wire.Message, reply: *wire.Reply) !void 
     mf[8] = .{ .key = "reclamationHeld", .value = .{ .bool = oldest != null } };
     mf[9] = .{
         .key = "oldestSnapshotWritesBehind",
-        .value = .{ .int64 = if (oldest) |at| @intCast(ctx.engine.last_write_seq -| at) else 0 },
+        .value = .{ .int64 = if (oldest) |at| @intCast(ctx.engine.write_sequence() -| at) else 0 },
     };
     // A full operation registry is a gauge, not a failure, so it must be
     // visible somewhere. Otherwise its consequence (a `currentOp` that cannot
@@ -4158,13 +4156,11 @@ fn reject_bad_read_concern(
     // than the retained history answers SnapshotTooOld.
     if (want == .snapshot) {
         ctx.read_snapshot = .{
-            .seq = ctx.engine.last_write_seq,
+            .seq = try ctx.engine.begin_snapshot(),
             .at = ctx.engine.clock.read(ctx.io),
-            .db = msg.db_name() orelse "",
-            .coll = "",
         };
     }
-    if (ctx.node) |node| return judge_cluster_read_concern(ctx, node, msg, reply, cmd, want);
+    if (ctx.node) |node| return judge_cluster_read_concern(ctx, node, reply, cmd, want);
     return false;
 }
 
@@ -4173,7 +4169,6 @@ fn reject_bad_read_concern(
 fn judge_cluster_read_concern(
     ctx: *Context,
     node: *repl_node.Node,
-    msg: *wire.Message,
     reply: *wire.Reply,
     cmd: *const Command,
     want: ReadLevel,
@@ -4185,7 +4180,7 @@ fn judge_cluster_read_concern(
             // The version index serves the commands that can read a snapshot;
             // the others wait for the commit point to reach what is applied.
             .snapshot => |seq| if (std.mem.eql(u8, cmd.name, "find")) {
-                ctx.read_snapshot = .{ .seq = seq, .at = 0, .db = msg.db_name() orelse "", .coll = "" };
+                ctx.read_snapshot = .{ .seq = seq, .at = 0 };
             } else if (!node.wait_committed_applied(deadline)) return error.MaxTimeMSExpired,
             .behind => if (!node.wait_committed_applied(deadline)) return error.MaxTimeMSExpired,
         },
@@ -7290,31 +7285,7 @@ fn transaction_view(
         for (matched) |off| {
             const bytes = try c.doc_bytes(off);
             const id = try encoded_id(arena, bytes) orelse continue;
-            // What this document was when the transaction began. The scan found
-            // the current version; a transaction must see its own snapshot, so
-            // a document written after the snapshot resolves to the version
-            // before that write, or to nothing if the write was its insert.
-            // That is why a second transaction's read still finds nothing after
-            // the first one commits.
-            switch (ctx.engine.doc_versions.as_of(
-                ctx.io,
-                db_name,
-                coll_name,
-                id,
-                claim.session.txn_snapshot,
-            )) {
-                .current => try out.append(arena, .{ .id = id, .bytes = bytes, .committed = true }),
-                .older => |old_off| try out.append(arena, .{
-                    .id = id,
-                    .bytes = try c.doc_bytes(old_off),
-                    .committed = true,
-                }),
-                // It did not exist yet, so it is not in this transaction's view.
-                .absent => {},
-                // The history this read needed is gone. Refused instead of
-                // answered from the present; that is what the horizon is for.
-                .too_old => return error.SnapshotTooOld,
-            }
+            try out.append(arena, .{ .id = id, .bytes = bytes, .committed = true });
         }
     }
 
@@ -7484,14 +7455,53 @@ fn scan_planned(
     prebuilt: ?*const index.Plan,
 ) !usize {
     if (sorted) |flag| flag.* = false;
-    // Stopping early is only meaningful when the candidates come out in the
-    // order the caller asked for. Without a sort any subset of that size is
-    // a valid page; with one, the limit is honoured only if an index turns
-    // out to supply the ordering.
-    var lim: usize = if (sort.len == 0) limit else 0;
-    const coll = ctx.engine.get_collection(db_name, coll_name) orelse return 0;
+    const coll = ctx.engine.get_collection(db_name, coll_name);
+    var changed: versions.Candidates = .{};
+    defer changed.deinit(ctx.engine.gpa);
+    if (snapshot_seq(ctx)) |seq| {
+        try ctx.engine.doc_versions.candidates(
+            ctx.io,
+            db_name,
+            coll_name,
+            if (coll) |c| &c.id_index else null,
+            seq,
+            &changed,
+        );
+    }
+    const c = coll orelse return 0;
+    // A transaction's overlay can remove an early match or introduce a new one.
+    const ceiling = if (ctx.txn == null) limit else 0;
     var n: usize = 0;
+    for (changed.prior.items) |off| {
+        try ctx.check_deadline();
+        if (!try doc_matches(ctx, filter, try c.doc_bytes(off))) continue;
+        if (out) |list| try list.append(ctx.gpa, off);
+        n += 1;
+        if (sort.len == 0 and n == ceiling) return n;
+    }
+    return scan_current(ctx, c, filter, ceiling, out, sort, sorted, prebuilt, &changed, n);
+}
 
+fn snapshot_seq(ctx: *const Context) ?u64 {
+    if (ctx.txn) |claim| return claim.session.txn_snapshot;
+    if (ctx.read_snapshot) |snap| return snap.seq;
+    return null;
+}
+
+fn scan_current(
+    ctx: *Context,
+    coll: *Collection,
+    filter: []const bson.Pair,
+    limit: usize,
+    out: ?*std.ArrayListUnmanaged(u64),
+    sort: []const query.SortKey,
+    sorted: ?*bool,
+    prebuilt: ?*const index.Plan,
+    changed: *const versions.Candidates,
+    previous: usize,
+) !usize {
+    var lim: usize = if (sort.len == 0) limit else 0;
+    var n = previous;
     // Index plan (the implicit _id_ index first, then the secondaries):
     // candidates in index order, re-filtered. A candidate is a slab offset
     // now, so the map lookup that used to translate an id into one is gone,
@@ -7518,8 +7528,9 @@ fn scan_planned(
     const plan_opt: ?*const index.Plan = prebuilt orelse if (owned_plan) |*p| p else null;
 
     if (plan_opt) |plan| {
-        if (sorted) |flag| flag.* = plan.provides_sort;
-        if (plan.provides_sort) lim = limit;
+        const ordered = plan.provides_sort and previous == 0;
+        if (sorted) |flag| flag.* = ordered;
+        if (ordered) lim = limit;
         if (plan.full_scan()) {
             cands = if (plan.backward)
                 .{ .scan_rev = plan.index.iter_reverse() }
@@ -7542,6 +7553,7 @@ fn scan_planned(
         // update, delete and findAndModify all reach the collection through
         // this point, so one check covers all six.
         try ctx.check_deadline();
+        if (changed.skip.count() != 0 and changed.skip.contains(off)) continue;
         if (!try doc_matches(ctx, filter, try coll.doc_bytes(off))) continue;
         if (out) |list| try list.append(ctx.gpa, off);
         n += 1;
@@ -7734,27 +7746,7 @@ fn peek_bytes(
                 // iterations. Measured at 13 ms against a 1 ms budget before
                 // this line was added.
                 try ctx.check_deadline();
-                var bytes = try c.doc_bytes(o.items[o.next]);
-                // Under a snapshot the scan's answer is only a candidate: this
-                // reader should see the document as it was at its instant. A
-                // document written since resolves to its earlier version, and
-                // one inserted since is not there at all, which is why the
-                // filter runs on the resolved bytes instead of the current ones.
-                if (ctx.read_snapshot) |snap| {
-                    var id_arena = std.heap.ArenaAllocator.init(ctx.gpa);
-                    defer id_arena.deinit();
-                    if (try encoded_id(id_arena.allocator(), bytes)) |id| {
-                        switch (ctx.engine.doc_versions.as_of(ctx.io, snap.db, snap.coll, id, snap.seq)) {
-                            .current => {},
-                            .older => |off| bytes = try c.doc_bytes(off),
-                            .absent => {
-                                o.next += 1;
-                                continue;
-                            },
-                            .too_old => return error.SnapshotTooOld,
-                        }
-                    }
-                }
+                const bytes = try c.doc_bytes(o.items[o.next]);
                 if (try doc_matches(ctx, filter, bytes)) return bytes;
                 o.next += 1;
             }
@@ -9241,10 +9233,7 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
 
     // An absent collection, or database, is an empty set, not an error.
     // Measured, and the same answer `aggregate` gives.
-    const coll = ctx.engine.get_collection(db_name, coll_name) orelse {
-        try reply.put("values", .{ .array = &.{} });
-        return reply.put_ok();
-    };
+    const coll = ctx.engine.get_collection(db_name, coll_name);
     var offs: std.ArrayListUnmanaged(u64) = .empty;
     defer offs.deinit(ctx.gpa);
     _ = try scan_matching(ctx, db_name, coll_name, filter, 0, &offs);
@@ -9261,8 +9250,8 @@ fn cmd_distinct(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
         try transaction_view(ctx, claim, arena, db_name, coll_name, filter, offs.items, coll, &view);
         for (view.items) |d| try sources.append(arena, d.bytes);
-    } else {
-        for (offs.items) |off| try sources.append(arena, try coll.doc_bytes(off));
+    } else if (coll) |c| {
+        for (offs.items) |off| try sources.append(arena, try c.doc_bytes(off));
     }
     var values: std.ArrayListUnmanaged(bson.Value) = .empty;
     var at_key: std.ArrayListUnmanaged(bson.Value) = .empty;
@@ -9923,7 +9912,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // n: {$sum: 1}}}]. The general path would materialize every matching
     // document and then discard them all, so this shape is recognized and
     // answered from a counting scan instead.
-    if (try count_only_pipeline(reply, stages)) |shape| {
+    if (if (ctx.txn == null) try count_only_pipeline(reply, stages) else null) |shape| {
         // The fast path answers the filter without going through the branch
         // below that validates one, so it validates its own: countDocuments()
         // is how a driver sends `count`, and a `$bogus` in it must not answer
@@ -10068,6 +10057,8 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         // `$match` excluded.
         pushed_down = filter;
         stages = stages[1..];
+    } else if (snapshot_seq(ctx) != null) {
+        _ = try scan_matching(ctx, db_name, coll_name, &.{}, 0, &offs);
     } else {
         // Every document, in _id order. A pipeline materializes its stream
         // anyway (stages need random access to the window), so this stays a
@@ -10229,10 +10220,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
             // A missing collection contributes nothing (measured), the same
             // rule `$lookup` follows.
-            if (ctx.engine.get_collection(db_name, other.coll)) |target| {
+            const target = ctx.engine.get_collection(db_name, other.coll);
+            if (target != null or snapshot_seq(ctx) != null) {
                 var input: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-                var it = target.id_index.iter();
-                while (it.next()) |e| try input.append(arena, try doc_tree(arena, target, e.off));
+                var it = try ForeignInput.init(ctx, arena, db_name, other.coll, target);
+                while (try it.next()) |bytes| try input.append(arena, try doc_tree_bytes(arena, bytes));
                 // The sub-pipeline runs over the other collection through the
                 // same runner `$facet` uses, so a stage this server refuses is
                 // refused there too instead of being skipped.
@@ -15317,6 +15309,55 @@ fn expand_arrays(arena: std.mem.Allocator, values: *std.ArrayListUnmanaged(bson.
     }
 }
 
+/// A join or union reads its foreign collection at the same instant as its input.
+const ForeignInput = union(enum) {
+    live: struct { coll: *Collection, iter: index.Index.Iter },
+    snapshot: []const []const u8,
+
+    fn init(
+        ctx: *Context,
+        arena: std.mem.Allocator,
+        db_name: []const u8,
+        name: []const u8,
+        coll: ?*Collection,
+    ) !ForeignInput {
+        if (snapshot_seq(ctx) == null) {
+            if (coll) |c| return .{ .live = .{ .coll = c, .iter = c.id_index.iter() } };
+            return .{ .snapshot = &.{} };
+        }
+        var offsets: std.ArrayListUnmanaged(u64) = .empty;
+        defer offsets.deinit(ctx.gpa);
+        // No predicate on the foreign scan. The outer collection owns ctx.exprs.
+        const saved = ctx.exprs;
+        ctx.exprs = &.{};
+        defer ctx.exprs = saved;
+        _ = try scan_matching(ctx, db_name, name, &.{}, 0, &offsets);
+        var bytes: std.ArrayListUnmanaged([]const u8) = .empty;
+        if (ctx.txn) |claim| {
+            var view: std.ArrayListUnmanaged(ViewDoc) = .empty;
+            try transaction_view(ctx, claim, arena, db_name, name, &.{}, offsets.items, coll, &view);
+            for (view.items) |doc| try bytes.append(arena, doc.bytes);
+        } else if (coll) |c| {
+            for (offsets.items) |off| try bytes.append(arena, try c.doc_bytes(off));
+        }
+        return .{ .snapshot = bytes.items };
+    }
+
+    fn next(self: *ForeignInput) !?[]const u8 {
+        switch (self.*) {
+            .live => |*live| {
+                const e = live.iter.next() orelse return null;
+                return try live.coll.doc_bytes(e.off);
+            },
+            .snapshot => |rows| {
+                if (rows.len == 0) return null;
+                self.snapshot = rows[1..];
+                return rows[0];
+            },
+        }
+    }
+};
+
 /// `$lookup`, equality form. Null on a refusal already written.
 ///
 /// The foreign collection is already locked: `cmd_aggregate` took every
@@ -15413,6 +15454,7 @@ fn run_lookup(
     // A collection that does not exist joins to nothing, as in mongod: an
     // empty array, not an error.
     const foreign_coll = ctx.engine.get_collection(db_name, from_name);
+    const foreign_input = try ForeignInput.init(ctx, arena, db_name, from_name, foreign_coll);
     var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
     for (input) |doc| {
         // The worst case in the pipeline. No index is used on the foreign
@@ -15422,7 +15464,7 @@ fn run_lookup(
         // of it is already a full foreign scan.
         try ctx.check_deadline_now();
         var matched: std.ArrayListUnmanaged(bson.Value) = .empty;
-        if (foreign_coll) |fc| {
+        {
             // The values on the left, where the array semantics live: an array
             // `localField` matches on any element, and a path that is missing
             // contributes `null`, so a missing local field joins to foreign
@@ -15432,10 +15474,9 @@ fn run_lookup(
             try expand_arrays(arena, &locals);
             if (locals.items.len == 0) try locals.append(arena, .null);
 
-            var it = fc.id_index.iter();
-            while (it.next()) |e| {
+            var it = foreign_input;
+            while (try it.next()) |bytes| {
                 try ctx.check_deadline();
-                const bytes = try fc.doc_bytes(e.off);
                 var theirs: std.ArrayListUnmanaged(bson.Value) = .empty;
                 try query.collect_values_bytes(arena, bytes, foreign_path, &theirs, 0);
                 try expand_arrays(arena, &theirs);
@@ -16057,13 +16098,9 @@ fn cmd_get_more(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
     // The cursor's own instant, restored before anything reads through it, so
     // every batch of a snapshot cursor comes from the point in time the first
     // one did.
-    if (c.snapshot != 0) {
-        ctx.read_snapshot = .{
-            .seq = c.snapshot,
-            .at = ctx.engine.clock.read(ctx.io),
-            .db = db_name,
-            .coll = coll_name,
-        };
+    if (c.snapshot) |seq| {
+        if (c.source == .offsets) try ctx.engine.doc_versions.check_snapshot(ctx.io, seq);
+        ctx.read_snapshot = .{ .seq = seq, .at = ctx.engine.clock.read(ctx.io) };
     }
 
     const coll = ctx.engine.get_collection(db_name, coll_name);

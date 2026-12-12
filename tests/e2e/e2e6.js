@@ -115,6 +115,35 @@ async function expectCode(fn, code, name) {
   check(name, err && err.code === code, err ? `code ${err.code}: ${err.message}` : 'no error');
 }
 
+async function snapshotCandidates(client, db) {
+  const c = db.collection('snapshot_candidates');
+  await c.createIndex({ k: 1 });
+  await c.insertMany([{ _id: 1, k: 'old' }, { _id: 2, k: 'old' }]);
+  const session = client.startSession();
+  try {
+    session.startTransaction({ readConcern: { level: 'snapshot' } });
+    const oldIds = () => c.find({ k: 'old' }, { session }).sort({ _id: 1 }).map(d => d._id).toArray();
+    check('indexed predicate opens snapshot', String(await oldIds()) === '1,2');
+    await c.updateOne({ _id: 1 }, { $set: { k: 'new' } });
+    await c.deleteOne({ _id: 2 });
+    await c.insertOne({ _id: 3, k: 'old' });
+    check('snapshot includes replaced and deleted keys, excludes new matches',
+      String(await oldIds()) === '1,2');
+    await c.deleteOne({ _id: 1 }, { session });
+    const first = await c.find({ k: 'old' }, { session }).sort({ _id: 1 }).limit(1).toArray();
+    check('limit follows snapshot and own writes', first.length === 1 && first[0]._id === 2);
+    check('snapshot count includes own writes', await c.countDocuments({ k: 'old' }, { session }) === 1);
+    const joined = await c.aggregate([{ $lookup: { from: c.collectionName, localField: 'k',
+      foreignField: 'k', as: 'others' } }], { session }).toArray();
+    check('lookup reads both sides at the transaction snapshot',
+      joined.length === 1 && String(joined[0].others.map(d => d._id)) === '2');
+  } finally {
+    if (session.inTransaction()) await session.abortTransaction();
+    await session.endSession();
+    await c.drop();
+  }
+}
+
 async function phase1(client, db) {
   const users = db.collection('users');
   await users.drop().catch(() => {});
@@ -412,6 +441,7 @@ async function main() {
   await client.connect();
   const db = client.db('e2e6');
 
+  await snapshotCandidates(client, db);
   console.log('phase 1: feature surface');
   const state = await phase1(client, db);
   console.log('phase 2: compaction + graceful restart');

@@ -810,18 +810,18 @@ test "durable apply: received entries apply in order with change events and vers
     try testing.expectError(error.RedoGap, apply_received(&gate, &env2, 3));
     var key = try id_key();
     defer key.deinit(gpa);
-    const before = engine.last_write_seq;
+    const before = engine.write_sequence();
     try apply_received(&gate, &env2, 2);
     // One event per operation, and a snapshot from before the entry sees neither insert.
     try testing.expectEqual(2, engine.feed.entries.items.len);
-    try testing.expectEqual(before + 2, engine.last_write_seq);
+    try testing.expectEqual(before + 2, engine.write_sequence());
     try testing.expectEqual(.absent, engine.doc_versions.as_of(env2.io, "d", "a", key.items, before));
-    const inserted = engine.last_write_seq;
+    const inserted = engine.write_sequence();
     const post7_off = engine.get_collection("d", "a").?.id_index.lookup_exact(key.items).?;
     try apply_received(&gate, &env2, 3);
     try apply_received(&gate, &env2, 4);
     try testing.expectEqual(4, engine.feed.entries.items.len);
-    try testing.expectEqual(inserted + 2, engine.last_write_seq);
+    try testing.expectEqual(inserted + 2, engine.write_sequence());
     const older = engine.doc_versions.as_of(env2.io, "d", "a", key.items, inserted);
     try testing.expectEqual(post7_off, older.older);
     try history(&engine);

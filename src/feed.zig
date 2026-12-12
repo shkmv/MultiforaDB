@@ -135,6 +135,7 @@ pub const Feed = struct {
     /// of the window. That case answers ChangeStreamHistoryLost instead of
     /// silently restarting from now.
     oldest_seq: u64 = 1,
+    lost_seq: u64 = 0,
     /// Drawn once per process, so a token from a previous run is rejected
     /// instead of accidentally valid. The seq space restarts at 1 on every
     /// open; without a generation, a stale token would name a real position in
@@ -188,35 +189,33 @@ pub const Feed = struct {
     /// describes: a feed that cannot allocate drops the oldest history, which
     /// costs a slow reader its resume point and costs the writer nothing.
     ///
-    /// Returns the sequence the event was given, or 0 if it was dropped. The
-    /// caller keeps it, because it identifies the write outside the feed too:
-    /// the MVCC version index is keyed by it, and `fullDocument: "updateLookup"`
-    /// means the document as of this seq. One counter serves both so the two
-    /// never need to be proved equal at each write.
+    /// MVCC uses this sequence even when allocating the change event fails.
     pub fn publish(self: *Feed, io: std.Io, change: Change) u64 {
-        self.mutex.lock(io) catch {
-            // Cancellation on the write path. The write has already happened,
-            // and not publishing would hide it from every watcher forever, the
-            // failure this module exists to prevent. So the event is dropped only
-            // here, where the reader recovers through its resume token falling
-            // out of the window (HistoryLost).
-            return 0;
-        };
+        self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-
         const seq = self.next_seq;
-        const stamp = if (self.cluster_tag != null) stamp_of(self.stamp_index, self.stamp_ordinal) else 0;
-        var doc = self.build(if (self.cluster_tag != null) stamp else seq, change) catch return 0;
-        const db_copy = self.gpa.dupe(u8, change.db) catch {
-            doc.deinit(self.gpa);
-            return 0;
+        self.next_seq += 1;
+        const stamp = if (self.cluster_tag != null)
+            stamp_of(self.stamp_index, self.stamp_ordinal)
+        else
+            0;
+        if (self.cluster_tag != null) self.stamp_ordinal += 1;
+        self.append_event(seq, stamp, change) catch {
+            self.lost_seq = seq;
+            self.dropped_stamp = @max(self.dropped_stamp, stamp);
         };
-        const coll_copy = self.gpa.dupe(u8, change.coll) catch {
-            doc.deinit(self.gpa);
-            self.gpa.free(db_copy);
-            return 0;
-        };
-        var entry: Entry = .{
+        self.ready.broadcast(io);
+        return seq;
+    }
+
+    fn append_event(self: *Feed, seq: u64, stamp: u64, change: Change) !void {
+        var doc = try self.build(if (self.cluster_tag != null) stamp else seq, change);
+        errdefer doc.deinit(self.gpa);
+        const db_copy = try self.gpa.dupe(u8, change.db);
+        errdefer self.gpa.free(db_copy);
+        const coll_copy = try self.gpa.dupe(u8, change.coll);
+        errdefer self.gpa.free(coll_copy);
+        const entry: Entry = .{
             .seq = seq,
             .stamp = stamp,
             .invalidate = change.verb == .invalidate,
@@ -225,13 +224,8 @@ pub const Feed = struct {
             .bytes = doc.items,
             .allocation = doc.allocatedSlice(),
         };
-        if (self.cluster_tag != null) self.stamp_ordinal += 1;
-
         if (self.entries.items.len < self.capacity) {
-            self.entries.append(self.gpa, entry) catch {
-                entry.deinit(self.gpa);
-                return 0;
-            };
+            try self.entries.append(self.gpa, entry);
         } else {
             // The ring is full: drop the oldest entry and move `oldest_seq`
             // with it. This is how the history window advances.
@@ -243,11 +237,8 @@ pub const Feed = struct {
             self.head = (self.head + 1) % self.capacity;
         }
         self.bytes += entry.bytes.len;
-        self.next_seq = seq + 1;
         self.trim();
         self.oldest_seq = self.oldest_in_ring();
-        self.ready.broadcast(io);
-        return seq;
     }
 
     /// Drop from the oldest end until the byte bound holds.
@@ -339,6 +330,7 @@ pub const Feed = struct {
         if (self.cluster_tag != null) return self.read_clustered(arena, from, scope, limit);
         // `from + 1 < oldest_seq`, not `from < oldest_seq`: a reader positioned
         // at the oldest event's predecessor has lost nothing.
+        if (from < self.lost_seq) return error.HistoryLost;
         if (from + 1 < self.oldest_seq and self.entries.items.len > 0) return error.HistoryLost;
         var docs: std.ArrayListUnmanaged([]const u8) = .empty;
         var next = if (from + 1 > self.next_seq) self.next_seq else from;
@@ -409,10 +401,7 @@ pub const Feed = struct {
         self.cluster_tag = tag;
     }
 
-    /// Number the next event after `seq`. An Engine opened from its log has
-    /// already counted that many writes into `last_write_seq`, and later
-    /// snapshots and versions are compared against the numbers this feed hands
-    /// out. Restarting them at 1 would put new writes below old snapshots.
+    /// Resume after the restored sequence so new writes sort above old snapshots.
     pub fn continue_after(self: *Feed, io: std.Io, seq: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);

@@ -881,8 +881,7 @@ pub const Engine = struct {
     /// `upsert`, `remove`, `replace`, `update_in_place` and their callers
     /// would add a parameter nothing else reads to a dozen signatures.
     ///
-    /// Safe as ambient state for the same reason `last_write_seq` is: a write
-    /// command holds its collection lock exclusively for its whole duration, so
+    /// A write command holds its collection lock exclusively for its whole duration, so
     /// there is one write in flight per collection, and the key is set
     /// immediately before the write it describes. `Command.claim_stmt` is the
     /// only setter and it clears the key on the way out, so a write outside a
@@ -998,19 +997,6 @@ pub const Engine = struct {
     /// event silently, and those paths are not all in the handlers
     /// (`docs/M5_CHANGE_STREAMS_DESIGN_REVIEW.md` §5).
     feed: feed_mod.Feed = undefined,
-    /// The sequence of the most recent write this engine published. It is the
-    /// same counter the change feed stamps events with, on purpose: one number
-    /// instead of two that would have to be proved equal at every write. A
-    /// snapshot is taken at it, and versions in the index designed in
-    /// `docs/M4_5_MVCC_DESIGN_REVIEW.md` are keyed by it.
-    ///
-    /// Zero until the first write, which is the seq a reader gets for "before
-    /// anything happened".
-    last_write_seq: u64 = 0,
-    /// Slab offsets a live snapshot may still read, for the duration of one
-    /// reclamation pass. Empty otherwise, so on the ordinary path a window
-    /// check compares against nothing.
-    pinned_offsets: []const u64 = &.{},
     /// Which version of a document a snapshot should read. Filled by the write
     /// paths below and read by nothing yet: slice 2 of
     /// `docs/M4_5_MVCC_DESIGN_REVIEW.md`, additive on purpose.
@@ -1124,6 +1110,24 @@ pub const Engine = struct {
     /// CLI replaces it through `reconfigure_cursors`.
     fn default_cursor_store(gpa: std.mem.Allocator, io: std.Io) !cursor.Store {
         return cursor.Store.init(gpa, io, cursor.default_capacity, cursor.default_idle_timeout_ms);
+    }
+
+    pub fn write_sequence(self: *Engine) u64 {
+        self.feed.mutex.lockUncancelable(self.io);
+        defer self.feed.mutex.unlock(self.io);
+        return self.feed.next_seq - 1;
+    }
+
+    /// A prepared transaction publishes all its versions under the exclusive catalog.
+    pub fn begin_snapshot(self: *Engine) !u64 {
+        try self.lock_catalog(false);
+        defer self.unlock_catalog(false);
+        return self.write_sequence();
+    }
+
+    /// Catalog replacement makes the previous namespace's slab offsets unusable.
+    pub fn invalidate_snapshots(self: *Engine) void {
+        self.doc_versions.trim_below(self.io, self.write_sequence());
     }
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Engine {
@@ -2564,7 +2568,7 @@ pub const Engine = struct {
             if (item.old_copy) |old| {
                 self.build_update_description(old, item.bytes, &desc) catch desc.clearRetainingCapacity();
             }
-            self.last_write_seq = self.feed.publish(self.io, .{
+            const write_seq = self.feed.publish(self.io, .{
                 .verb = item.mode,
                 .db = db_name,
                 .coll = coll_name,
@@ -2574,7 +2578,7 @@ pub const Engine = struct {
                 .cluster_time = self.clock.read(self.io),
                 .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
             });
-            self.doc_versions.note(self.io, db_name, coll_name, item.id_enc, self.last_write_seq, item.prev_off);
+            self.doc_versions.note(self.io, db_name, coll_name, item.id_enc, write_seq, item.prev_off);
         }
         self.note_compact();
         self.note_checkpoint();
@@ -2814,7 +2818,7 @@ pub const Engine = struct {
         // Kept: this is the write's identity for the version index the MVCC
         // review designs, and the engine is where a reader will ask for it.
         // Recorded now so that slice 2 has nothing to thread through.
-        self.last_write_seq = self.feed.publish(self.io, .{
+        const write_seq = self.feed.publish(self.io, .{
             // The verb is the command's, not the engine's: an update whose
             // operators produced these bytes and a replacement that produced
             // the same bytes are one write here and two different events to a
@@ -2828,7 +2832,7 @@ pub const Engine = struct {
             .cluster_time = self.clock.read(self.io),
             .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         });
-        self.doc_versions.note(self.io, db_name, coll_name, id_enc, self.last_write_seq, prev_off);
+        self.doc_versions.note(self.io, db_name, coll_name, id_enc, write_seq, prev_off);
         return .modified;
     }
 
@@ -2894,7 +2898,7 @@ pub const Engine = struct {
             self.evict_doc(coll, id_enc);
             return true;
         }
-        self.last_write_seq = self.feed.publish(self.io, .{
+        const write_seq = self.feed.publish(self.io, .{
             .verb = .delete,
             .db = db_name,
             .coll = coll_name,
@@ -2902,7 +2906,7 @@ pub const Engine = struct {
             .cluster_time = self.clock.read(self.io),
             .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         });
-        self.doc_versions.note(self.io, db_name, coll_name, id_enc, self.last_write_seq, removed_off);
+        self.doc_versions.note(self.io, db_name, coll_name, id_enc, write_seq, removed_off);
         self.evict_doc(coll, id_enc);
         // Deletes grow the log too. Without this a delete-heavy workload
         // never compacts, because only upsert and ttl_sweep used to check.
@@ -3050,7 +3054,6 @@ pub const Engine = struct {
         // empty batch. The version index is keyed by name too, and a snapshot
         // of a namespace that no longer exists is meaningless.
         _ = self.cursors.kill_namespace(self.io, from_db, from_coll);
-        self.doc_versions.forget_namespace(self.io, from_db, from_coll);
         if (self.replaying_outcome and self.restoring) return;
 
         const ct = self.clock.read(self.io);
@@ -3059,7 +3062,7 @@ pub const Engine = struct {
         // is the same pair a drop publishes, because to a watcher of the old
         // namespace a rename is a disappearance. `to` tells it where the
         // documents went.
-        self.last_write_seq = self.feed.publish(self.io, .{
+        _ = self.feed.publish(self.io, .{
             .verb = .rename,
             .db = from_db,
             .coll = from_coll,
@@ -3068,13 +3071,14 @@ pub const Engine = struct {
             .cluster_time = ct,
             .wall_ms = wall,
         });
-        self.last_write_seq = self.feed.publish(self.io, .{
+        _ = self.feed.publish(self.io, .{
             .verb = .invalidate,
             .db = from_db,
             .coll = from_coll,
             .cluster_time = ct,
             .wall_ms = wall,
         });
+        self.invalidate_snapshots();
         self.note_compact();
     }
 
@@ -3138,6 +3142,11 @@ pub const Engine = struct {
         self.free_collection(removed.value);
         self.gpa.free(removed.key);
         if (self.replaying_outcome and self.restoring) return true;
+        self.publish_collection_drop(db_name, coll_name);
+        return true;
+    }
+
+    fn publish_collection_drop(self: *Engine, db_name: []const u8, coll_name: []const u8) void {
         // Two events, and the second one closes every stream on this
         // namespace. `drop` carries an `ns` and no `documentKey`; `invalidate`
         // carries neither. Measured against mongod; nothing about the two
@@ -3148,27 +3157,26 @@ pub const Engine = struct {
         // mechanism as delivering a document to it.
         const ct = self.clock.read(self.io);
         const wall = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        self.last_write_seq = self.feed.publish(self.io, .{
+        _ = self.feed.publish(self.io, .{
             .verb = .drop,
             .db = db_name,
             .coll = coll_name,
             .cluster_time = ct,
             .wall_ms = wall,
         });
-        self.doc_versions.forget_namespace(self.io, db_name, coll_name);
-        self.last_write_seq = self.feed.publish(self.io, .{
+        _ = self.feed.publish(self.io, .{
             .verb = .invalidate,
             .db = db_name,
             .coll = coll_name,
             .cluster_time = ct,
             .wall_ms = wall,
         });
+        self.invalidate_snapshots();
         // A cursor on this namespace is already safe (it holds names, so its
         // next getMore finds nothing to lock), but reaping here frees the slots
         // now instead of at the idle timeout, and keeps the open-cursor metric
         // counting only cursors that can still return something.
         _ = self.cursors.kill_namespace(self.io, db_name, coll_name);
-        return true;
     }
 
     /// The parts of a drop that differ for replay: no log record (the record
@@ -3196,6 +3204,16 @@ pub const Engine = struct {
         var removed = self.dbs.fetchRemove(db_name) orelse return false;
         self.free_db(&removed.value);
         self.gpa.free(removed.key);
+        if (!self.restoring) {
+            _ = self.feed.publish(self.io, .{
+                .verb = .drop_database,
+                .db = db_name,
+                .coll = "",
+                .cluster_time = self.clock.read(self.io),
+                .wall_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+            });
+            self.invalidate_snapshots();
+        }
         _ = self.cursors.kill_namespace(self.io, db_name, null);
         return true;
     }
@@ -3815,6 +3833,10 @@ pub const Engine = struct {
         try coll.lock.lock(self.io);
         defer coll.lock.unlock(self.io);
         if (!wants_rebuild(coll)) return;
+        // A transaction can open while compact is checkpointing or walking other collections.
+        const before_move = self.write_sequence();
+        if (self.snapshot_floor() != null) return;
+        self.doc_versions.trim_below(self.io, before_move);
 
         var old_extents = try self.gpa.alloc(pgr.Extent, coll.slab_runs.items.len);
         defer self.gpa.free(old_extents);
@@ -4978,30 +5000,26 @@ pub const Engine = struct {
         //
         // With no snapshot open there is nothing to pin, so the version index
         // is trimmed to empty: nobody can ask for that history.
+        const current = self.write_sequence();
+        const horizon = self.snapshot_floor() orelse current;
+        self.doc_versions.trim_below(self.io, horizon);
         var pinned: std.ArrayListUnmanaged(u64) = .empty;
         defer pinned.deinit(self.gpa);
-        if (self.snapshot_floor()) |horizon| {
-            self.doc_versions.trim_below(self.io, horizon);
-            self.doc_versions.pinned_offsets(self.io, self.gpa, horizon, &pinned) catch {
-                // Could not enumerate what to keep, so keep everything: the
-                // coarse behaviour, reached only when an allocation fails.
-                return;
-            };
-        } else {
-            self.doc_versions.trim_below(self.io, self.last_write_seq);
-        }
-        self.pinned_offsets = pinned.items;
-        defer self.pinned_offsets = &.{};
         self.catalog_lock.lockSharedUncancelable(self.io);
         defer self.catalog_lock.unlockShared(self.io);
         var db_it = self.dbs.iterator();
         while (db_it.next()) |db_entry| {
             var coll_it = db_entry.value_ptr.collections.iterator();
-            while (coll_it.next()) |ce| self.reclaim_collection(ce.value_ptr.*);
+            while (coll_it.next()) |ce| self.reclaim_collection(ce.value_ptr.*, horizon, &pinned);
         }
     }
 
-    fn reclaim_collection(self: *Engine, coll: *Collection) void {
+    fn reclaim_collection(
+        self: *Engine,
+        coll: *Collection,
+        horizon: u64,
+        pinned: *std.ArrayListUnmanaged(u64),
+    ) void {
         coll.lock.lockUncancelable(self.io);
         defer coll.lock.unlock(self.io);
         // The common case, and why this is affordable at every checkpoint: a
@@ -5009,7 +5027,11 @@ pub const Engine = struct {
         if (coll.full_windows == 0) return;
         // Out of memory here means the garbage stays where it is. Nothing is
         // lost and the next checkpoint tries again.
-        const freed = coll.reclaim_windows(self.gpa, self.pinned_offsets) catch return;
+        // A writer can retire another window after the checkpoint sampled the horizon.
+        // Collect its historical offsets while this collection is stable.
+        pinned.clearRetainingCapacity();
+        self.doc_versions.pinned_offsets(self.io, self.gpa, horizon, pinned) catch return;
+        const freed = coll.reclaim_windows(self.gpa, pinned.items) catch return;
         if (freed == 0) return;
         self.counter_lock.lockUncancelable(self.io);
         assert_msg(self.dead_bytes >= freed, "reclaiming more slab than the engine counts as dead");
@@ -5645,7 +5667,7 @@ test "a rebuild waits while a snapshot can still read old versions" {
         .{ .key = "v", .value = .{ .int32 = 1 } },
     } };
     try engine.insert("d", "c", &v1, &gen);
-    const live = engine.last_write_seq;
+    const live = engine.write_sequence();
     var s = try engine.sessions.checkout(io, @as([16]u8, @splat(0xE2)), 1, now_ms_for_test(io));
     s.txn_state = .open;
     s.txn_snapshot = live;
@@ -5698,7 +5720,7 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
         .{ .key = "v", .value = .{ .int32 = 1 } },
     } };
     try engine.insert("d", "c", &v1, &gen);
-    const snapshot = engine.last_write_seq;
+    const snapshot = engine.write_sequence();
 
     // Rewrite it many times, so its earlier versions become garbage the
     // reclamation would like to have.
@@ -5739,7 +5761,7 @@ test "reclamation keeps what a snapshot reads and frees the rest" {
         .{ .key = "v", .value = .{ .int32 = 1 } },
     } };
     try engine.insert("d", "c", &v2, &gen);
-    const live = engine.last_write_seq;
+    const live = engine.write_sequence();
     var s = try engine.sessions.checkout(io, @as([16]u8, @splat(0xE1)), 1, now_ms_for_test(io));
     s.txn_state = .open;
     s.txn_snapshot = live;
@@ -6091,7 +6113,7 @@ test "a rename moves the catalog, survives a reopen, and tells the watchers" {
             .{ .key = "name", .value = .{ .string = "x_1" } },
         } };
         _ = try engine.create_index("d", "from", &spec);
-        seq_before = engine.last_write_seq;
+        seq_before = engine.write_sequence();
 
         try engine.rename_collection("d", "from", "d", "to", false);
 
@@ -6157,7 +6179,7 @@ test "a snapshot taken before a write still reads the document it saw" {
         .{ .key = "v", .value = .{ .int32 = 1 } },
     } };
     try engine.insert("d", "c", &v1, &gen);
-    const after_insert = engine.last_write_seq;
+    const after_insert = engine.write_sequence();
 
     const v2 = bson.Document{ .arena = undefined, .pairs = &.{
         .{ .key = "_id", .value = .{ .int32 = 1 } },
@@ -6191,7 +6213,7 @@ test "a snapshot taken before a write still reads the document it saw" {
     // A reader as of now needs no older version at all.
     try std.testing.expectEqual(
         versions_mod.Resolved.current,
-        engine.doc_versions.as_of(io, "d", "c", id_enc.items, engine.last_write_seq),
+        engine.doc_versions.as_of(io, "d", "c", id_enc.items, engine.write_sequence()),
     );
 }
 
@@ -6217,15 +6239,15 @@ test "the write sequence is the engine's, and it is the feed's own" {
     var gen = bson.ObjectIdGen.init(io);
 
     // Before anything happened.
-    try std.testing.expectEqual(@as(u64, 0), engine.last_write_seq);
+    try std.testing.expectEqual(@as(u64, 0), engine.write_sequence());
 
     const doc = bson.Document{ .arena = undefined, .pairs = &.{
         .{ .key = "_id", .value = .{ .int32 = 1 } },
     } };
     try engine.insert("d", "c", &doc, &gen);
-    try std.testing.expectEqual(@as(u64, 1), engine.last_write_seq);
+    try std.testing.expectEqual(@as(u64, 1), engine.write_sequence());
     try std.testing.expect(try engine.remove_by_id("d", "c", .{ .int32 = 1 }));
-    try std.testing.expectEqual(@as(u64, 2), engine.last_write_seq);
+    try std.testing.expectEqual(@as(u64, 2), engine.write_sequence());
 
     // And it is the same number the event carries: a resume token built from
     // the feed's seq and a snapshot taken at the engine's refer to the same
@@ -6234,7 +6256,7 @@ test "the write sequence is the engine's, and it is the feed's own" {
     defer arena.deinit();
     const batch = try engine.feed.read(io, arena.allocator(), 1, .{}, 10);
     try std.testing.expectEqual(@as(usize, 1), batch.docs.len);
-    try std.testing.expectEqual(engine.last_write_seq, batch.next);
+    try std.testing.expectEqual(engine.write_sequence(), batch.next);
 }
 
 test "updateDescription dots into subdocuments and reports only the leaves that moved" {
