@@ -417,12 +417,12 @@ pub const Index = struct {
             .promo = undefined,
         };
         self.name = try gpa.dupe(u8, name);
+        errdefer gpa.free(self.name);
         const owned_keys = try gpa.alloc(IndexKey, keys.len);
         var n: usize = 0;
         errdefer {
             for (owned_keys[0..n]) |k| gpa.free(k.path);
             gpa.free(owned_keys);
-            gpa.free(self.name);
         }
         while (n < keys.len) : (n += 1) {
             owned_keys[n] = .{
@@ -443,6 +443,7 @@ pub const Index = struct {
         // Slot 0 is a dummy (0 is the null node id); the root is one empty
         // leaf, so a fresh index is always a valid tree.
         try self.node_pages.ensureUnusedCapacity(gpa, 2);
+        errdefer self.node_pages.deinit(gpa);
         try pager.reserve_pages(&self.hold, 2);
         self.node_pages.appendAssumeCapacity(pager.alloc_pages_assume_reserved(&self.hold, 1));
         self.node_pages.appendAssumeCapacity(pager.alloc_pages_assume_reserved(&self.hold, 1));
