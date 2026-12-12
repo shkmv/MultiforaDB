@@ -339,9 +339,11 @@ fail, and the whole corpus from 194/97/196 to 201/90/196. The seven that moved
 are the seven identified as reachable above, and the six that remain are the six
 attributed to M2.5, M4 and M8.
 
-**The durability question is documented, not solved.** `$out` is *not* atomic
-here. It drops the target and then inserts, so a crash in between leaves part of
-the new output where mongod would leave all of the old. The fix is
-write-to-temp-and-rename, and this server has no rename command. This is also
-recorded in `apply_pending_write`'s comment, since that is where someone will be
-looking when it matters.
+**Durability follow-up.** The M2 implementation dropped the target before
+inserting the replacement documents. The current epilogue prepares a private
+replacement with the target's index definitions while holding the catalog
+exclusively. It validates all output and persists the drop, create, index and
+document operations together before publishing the replacement. A rejected
+output leaves the old target and indexes visible. Larger standalone writes use
+a WAL publication marker across multiple blocks. The Raft frame limit is
+documented in [README.md](../README.md).

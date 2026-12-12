@@ -74,6 +74,7 @@ pub const record_type_user: u8 = 9;
 /// Experimental format only: namespace creation with a persistent collection UUID.
 pub const record_type_collection_identity: u8 = 10;
 pub const record_type_redo: u8 = 11;
+pub const record_type_create_collection: u8 = 12;
 
 pub const header_len: usize = 24; // per-record: len + hash + seq + type + flags + reserved
 
@@ -516,6 +517,10 @@ pub const Log = struct {
         if (n == 0) return null; // clean end
         if (n < block_header_len) return null; // torn tail: partial block header
         const total: u32 = std.mem.readInt(u32, hdr[0..4], .little);
+        // An unfinished multi-block command leaves its length byte zero.
+        if (total == 0 and std.mem.readInt(u64, hdr[4..12], .little) == record_hash("")) {
+            return null;
+        }
         if (total < block_header_len or total - block_header_len > max_block_payload) {
             std.log.warn("corrupt block length {d} at {d}", .{ total, pos });
             return null; // torn tail: impossible length, nothing to validate
@@ -823,7 +828,93 @@ pub const Log = struct {
         seq: u64,
         stmt_key: ?StmtKey,
     ) !void {
+        const len = try record_length(db, coll, doc, stmt_key);
         if (self.snapshot_builder) return error.SnapshotBuilderOnly;
+        if (self.block.items.len > 0 and self.block.items.len + len > block_target) {
+            try self.seal_block();
+        }
+        try self.block.ensureUnusedCapacity(self.gpa, len);
+        self.frame(rtype, db, coll, doc, seq, stmt_key, len);
+    }
+
+    pub const AtomicRecord = struct {
+        kind: u8,
+        db: []const u8,
+        coll: []const u8,
+        doc: []const u8,
+    };
+
+    /// One block checksum covers small groups. Larger groups publish behind one empty block.
+    pub fn append_atomic(self: *Log, records: []const AtomicRecord, base_seq: u64) !void {
+        if (self.snapshot_builder or self.redo_enabled) return error.InvalidLog;
+        var bytes: usize = 0;
+        for (records) |rec| {
+            const len = try record_length(rec.db, rec.coll, rec.doc, null);
+            bytes = try std.math.add(usize, bytes, len);
+        }
+        if (bytes > max_block_payload) return self.append_atomic_multi(records, base_seq);
+        try self.reserve_room(bytes);
+        try self.seal_block();
+        try self.block.ensureTotalCapacity(self.gpa, bytes);
+        const start = self.end_pos;
+        const data = self.data_bytes;
+        const log = self.log_bytes;
+        errdefer self.rollback_atomic_tail(start, data, log);
+        for (records, 1..) |rec, n| {
+            const len = header_len + rec.db.len + rec.coll.len + rec.doc.len + 2;
+            self.frame(rec.kind, rec.db, rec.coll, rec.doc, base_seq + n, null, len);
+        }
+        try self.sync();
+    }
+
+    /// Before publication the first block has length zero. Recovery stops at that block and
+    /// truncates the entire suffix. The final one-byte write turns its length into 16, which
+    /// makes it a valid empty raw block and exposes the already-durable blocks behind it.
+    fn append_atomic_multi(self: *Log, records: []const AtomicRecord, base_seq: u64) !void {
+        try self.seal_block();
+        const start = self.end_pos;
+        const length = try self.file.length(self.io);
+        if (length < start) return error.InvalidLog;
+        if (length > start) {
+            try self.file.setLength(self.io, start);
+            self.allocated_end = start;
+        }
+        // A stale torn suffix must have disappeared durably before any new blocks can reach disk.
+        try self.sync_file();
+        const data = self.data_bytes;
+        const log = self.log_bytes;
+        errdefer self.rollback_atomic_tail(start, data, log);
+        var stop: [block_header_len]u8 = @splat(0);
+        std.mem.writeInt(u64, stop[4..12], record_hash(""), .little);
+        try self.file.writePositionalAll(self.io, &stop, start);
+        self.end_pos += stop.len;
+        self.log_bytes += stop.len;
+        for (records, 1..) |rec, n| {
+            try self.append(rec.kind, rec.db, rec.coll, rec.doc, base_seq + n);
+        }
+        try self.sync();
+        try self.file.writePositionalAll(self.io, &.{@intCast(stop.len)}, start);
+        try self.sync_file();
+    }
+
+    fn rollback_atomic_tail(self: *Log, start: u64, data: u64, log: u64) void {
+        self.block.clearRetainingCapacity();
+        self.data_bytes = data;
+        self.log_bytes = log;
+        self.end_pos = start;
+        self.allocated_end = start;
+        // An I/O error can follow a completed write. A normal rejection promises recovery
+        // will also see no effect. If this cannot be established, fence the process.
+        self.file.setLength(self.io, start) catch @panic("could not retract a failed WAL append");
+        self.file.sync(self.io) catch @panic("could not durably retract a failed WAL append");
+    }
+
+    fn record_length(
+        db: []const u8,
+        coll: []const u8,
+        doc: []const u8,
+        stmt_key: ?StmtKey,
+    ) !usize {
         if (std.mem.indexOfScalar(u8, db, 0) != null or std.mem.indexOfScalar(u8, coll, 0) != null) {
             return error.NulInName;
         }
@@ -832,14 +923,22 @@ pub const Log = struct {
         // Never write a record that replay would refuse: one past this bound
         // made the next open fail.
         if (len - 4 > max_record_payload) return error.LogTooLarge;
-        // Seal the current block when the next record would push it past the
-        // target; a single oversized record keeps its own block.
-        if (self.block.items.len > 0 and self.block.items.len + len > block_target) {
-            try self.seal_block();
-        }
+        return len;
+    }
+
+    fn frame(
+        self: *Log,
+        rtype: u8,
+        db: []const u8,
+        coll: []const u8,
+        doc: []const u8,
+        seq: u64,
+        stmt_key: ?StmtKey,
+        len: usize,
+    ) void {
         // Framed in place at the end of the block, to avoid the second copy of
         // every document that building it in `scratch` used to cost.
-        const rec = try self.block.addManyAsSlice(self.gpa, len);
+        const rec = self.block.addManyAsSliceAssumeCapacity(len);
         @memset(rec[0..header_len], 0);
         std.mem.writeInt(u32, rec[0..4], @intCast(len), .little);
         std.mem.writeInt(u64, rec[12..20], seq, .little);
@@ -1341,6 +1440,167 @@ test "append, replay, torn tail" {
     try log.replay(@ptrCast(&ctx), Ctx.apply, 0);
 
     try testing.expectEqualSlices(u8, &[_]u8{ record_type_upsert, 1, record_type_delete, 2 }, seen.items);
+}
+
+test "a torn atomic WAL block exposes none of its records" {
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    const data = try gpa.alloc(u8, block_target);
+    defer gpa.free(data);
+    @memset(data, 42);
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try bson.write_doc(&.{.{ .key = "payload", .value = .{
+        .binary = .{ .subtype = 0, .data = data },
+    } }}, gpa, &bytes);
+    const record: Log.AtomicRecord = .{
+        .kind = record_type_upsert,
+        .db = "d",
+        .coll = "c",
+        .doc = bytes.items,
+    };
+    {
+        var log = try Log.open(gpa, io, tmp.path);
+        defer log.close();
+        try log.append_upsert("d", "c", &.{ 5, 0, 0, 0, 0 }, 1, null);
+        try log.append_atomic(&.{ record, record }, 1);
+        try log.file.setLength(io, log.end_pos - 1);
+    }
+    var reopened = try Log.open(gpa, io, tmp.path);
+    defer reopened.close();
+    var last: u64 = 0;
+    const Visitor = struct {
+        fn apply(ctx: *anyopaque, rec: Record, doc: *bson.Document) anyerror!void {
+            const seq: *u64 = @ptrCast(@alignCast(ctx));
+            seq.* = rec.seq;
+            doc.deinit();
+            testing.allocator.destroy(doc);
+        }
+    };
+    try reopened.replay(&last, Visitor.apply, 0);
+    try testing.expectEqual(@as(u64, 1), last);
+}
+
+const AtomicWalTest = struct {
+    var io: std.Io = undefined;
+    var phase: u32 = 0;
+    var fail_at: u32 = 0;
+    var marker: u64 = 0;
+    var staged: std.Io.File = undefined;
+    var clean_prefix: bool = false;
+    var seen: [2]u8 = undefined;
+
+    fn sync(_: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        phase += 1;
+        try file.sync(io);
+        if (phase == 1) clean_prefix = (file.length(io) catch return error.InputOutput) == marker;
+        if (phase == 2 or phase == 3) {
+            const pos = phase - 2;
+            _ = file.readPositionalAll(io, seen[pos..][0..1], marker) catch return error.InputOutput;
+        }
+        if (phase == 2) capture(file) catch return error.InputOutput;
+        if (phase == fail_at) return error.InputOutput;
+    }
+
+    // Model a stop directly after the data fsync, before publication.
+    fn capture(file: std.Io.File) !void {
+        const len = try file.length(io);
+        var buf: [4096]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < len) {
+            const part = buf[0..@min(buf.len, len - offset)];
+            if (try file.readPositionalAll(io, part, offset) != part.len) return error.ShortRead;
+            try staged.writePositionalAll(io, part, offset);
+            offset += part.len;
+        }
+        try staged.setLength(io, len);
+    }
+
+    fn apply(count: *anyopaque, rec: Record, doc: *bson.Document) anyerror!void {
+        defer testing.allocator.destroy(doc);
+        defer doc.deinit();
+        const seq: *u64 = @ptrCast(@alignCast(count));
+        seq.* += 1;
+        try testing.expectEqual(seq.*, rec.seq);
+    }
+
+    fn last(gpa: std.mem.Allocator, path: []const u8) !u64 {
+        var reopened = try Log.open(gpa, io, path);
+        defer reopened.close();
+        var count: u64 = 0;
+        try reopened.replay(&count, apply, 0);
+        return count;
+    }
+};
+
+test "large atomic WAL groups recover whole at each publication phase" {
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    AtomicWalTest.io = io;
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    var stopped = try TmpLog.init(gpa);
+    defer stopped.deinit(gpa);
+    AtomicWalTest.staged = try std.Io.Dir.cwd().createFile(io, stopped.path, .{ .read = true });
+    defer AtomicWalTest.staged.close(io);
+    const data = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(data);
+    @memset(data, 42);
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try bson.write_doc(&.{.{ .key = "payload", .value = .{
+        .binary = .{ .subtype = 0, .data = data },
+    } }}, gpa, &bytes);
+    const records: [18]Log.AtomicRecord = @splat(.{
+        .kind = record_type_upsert,
+        .db = "d",
+        .coll = "c",
+        .doc = bytes.items,
+    });
+    for ([_]u32{ 2, 3, 0 }, 0..) |fail, i| {
+        var log = try Log.open(gpa, io, tmp.path);
+        defer log.close();
+        var prefix: u64 = 0;
+        try log.replay(&prefix, AtomicWalTest.apply, 0);
+        if (i == 0) {
+            try log.append_upsert("d", "c", &.{ 5, 0, 0, 0, 0 }, 1, null);
+            try log.sync();
+        } else try testing.expectEqual(@as(u64, 1), prefix);
+        const original = try log.file.stat(io);
+        AtomicWalTest.marker = log.end_pos;
+        if (i == 0) {
+            // Leftover bytes after a failed device write must be gone before staging any blocks.
+            try log.file.writePositionalAll(io, "old bytes", log.end_pos + block_header_len);
+        }
+        AtomicWalTest.clean_prefix = false;
+        AtomicWalTest.phase = 0;
+        AtomicWalTest.fail_at = fail;
+        AtomicWalTest.seen = @splat(255);
+        var vtable = io.vtable.*;
+        vtable.fileSync = AtomicWalTest.sync;
+        log.io.vtable = &vtable;
+        const appended = log.append_atomic(&records, 1);
+        log.io = io;
+        if (fail != 0) {
+            try testing.expectError(error.InputOutput, appended);
+        } else {
+            try appended;
+            try testing.expectEqual(original.inode, (try log.file.stat(io)).inode);
+            try log.append_upsert("d", "c", &.{ 5, 0, 0, 0, 0 }, 20, null);
+            try log.sync();
+        }
+        try testing.expect(AtomicWalTest.clean_prefix);
+        try testing.expectEqual(@as(u8, 0), AtomicWalTest.seen[0]);
+        if (fail != 2) try testing.expectEqual(@as(u8, block_header_len), AtomicWalTest.seen[1]);
+        try testing.expectEqual(@as(u64, 1), try AtomicWalTest.last(gpa, stopped.path));
+    }
+    try testing.expectEqual(@as(u64, 20), try AtomicWalTest.last(gpa, tmp.path));
 }
 
 test "record larger than the read chunk replays" {

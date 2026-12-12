@@ -124,6 +124,24 @@ pub const Plan = struct {
         return self;
     }
 
+    /// The command owns the catalog exclusively and has staged its new namespaces.
+    pub fn local(engine: *db.Engine, operations: []const outcome.Operation) !Plan {
+        var self: Plan = .{
+            .gpa = engine.gpa,
+            .engine = engine,
+            .options = .{ .exclusive_sessions = false, .changes = true },
+        };
+        errdefer self.deinit();
+        for (operations) |operation| switch (operation.action) {
+            .insert, .replace, .delete => try self.prepare_operation(operation),
+            .create_collection, .create_index, .drop_collection => {},
+            else => unreachable,
+        };
+        try self.collect();
+        try self.reserve();
+        return self;
+    }
+
     pub fn deinit(self: *Plan) void {
         for (self.groups.values()) |*group| {
             group.ix.prepared_cow = false;
@@ -155,7 +173,10 @@ pub const Plan = struct {
     fn resolve_document(self: *Plan, operation: outcome.Operation) !usize {
         const coll = self.engine.get_collection(operation.ns.db, operation.ns.coll) orelse
             return error.ReplicationCollectionMissing;
-        const uuid = coll.uuid orelse return error.InvalidCollectionIdentity;
+        const uuid = coll.uuid orelse if (self.engine.log.identity == null)
+            @as([16]u8, @splat(0))
+        else
+            return error.InvalidCollectionIdentity;
         if (!std.mem.eql(u8, &uuid, &operation.collection_id)) {
             return error.CollectionIdentityMismatch;
         }

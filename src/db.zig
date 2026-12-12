@@ -3445,16 +3445,123 @@ pub const Engine = struct {
         }
     }
 
+    /// The caller holds the catalog exclusively until its atomic command publishes or rolls back.
+    pub fn stage_collection(
+        self: *Engine,
+        db_name: []const u8,
+        coll_name: []const u8,
+    ) !*Collection {
+        assert(self.catalog_guarded());
+        assert(self.get_collection(db_name, coll_name) == null);
+        const coll = try self.ensure_collection(db_name, coll_name, false);
+        if (self.log.identity != null) {
+            var uuid: [16]u8 = undefined;
+            self.io.random(&uuid);
+            errdefer _ = self.drop_collection_replay(db_name, coll_name);
+            if (!materialization.uuid_valid(uuid)) return error.InvalidCollectionIdentity;
+            try self.check_collection_identity(uuid);
+            coll.uuid = uuid;
+        }
+        return coll;
+    }
+
+    /// The namespace key stays in the catalog while the writer stages a replacement.
+    pub fn stage_replacement(self: *Engine, name: []const u8, coll: []const u8) !*Collection {
+        assert(self.catalog_guarded());
+        const slot = self.dbs.getPtr(name).?.collections.getPtr(coll).?;
+        const old = slot.*;
+        const fresh = try self.gpa.create(Collection);
+        errdefer self.gpa.destroy(fresh);
+        self.layout_epoch_seq += 1;
+        fresh.* = try Collection.init(self.gpa, self.pager, self.layout_epoch_seq);
+        errdefer fresh.id_index.deinit(self.gpa);
+        if (self.log.identity != null) {
+            var uuid: [16]u8 = undefined;
+            self.io.random(&uuid);
+            if (!materialization.uuid_valid(uuid)) return error.InvalidCollectionIdentity;
+            try self.check_collection_identity(uuid);
+            fresh.uuid = uuid;
+        }
+        slot.* = fresh;
+        return old;
+    }
+
+    pub fn restore_replacement(
+        self: *Engine,
+        name: []const u8,
+        coll: []const u8,
+        old: *Collection,
+    ) void {
+        const slot = self.dbs.getPtr(name).?.collections.getPtr(coll).?;
+        self.free_collection(slot.*);
+        slot.* = old;
+    }
+
+    pub fn publish_replacement(
+        self: *Engine,
+        name: []const u8,
+        coll: []const u8,
+        old: *Collection,
+    ) void {
+        self.free_collection(old);
+        self.publish_collection_drop(name, coll);
+    }
+
+    pub fn unstage_collection(self: *Engine, db_name: []const u8, coll_name: []const u8) void {
+        assert(self.drop_collection_replay(db_name, coll_name));
+    }
+
+    pub fn unstage_empty_db(self: *Engine, name: []const u8) void {
+        if (self.dbs.get(name)) |database| {
+            assert(database.collections.count() == 0);
+            _ = self.drop_database_replay(name);
+        }
+    }
+
+    pub fn stage_index(self: *Engine, coll: *Collection, spec: *const bson.Document) !void {
+        assert(coll.doc_count == 0);
+        if (spec.get("name")) |name| if (name == .string and coll.find_index(name.string) != null) {
+            var candidate = try index.parse_spec(self.gpa, self.pager, spec);
+            defer candidate.deinit(self.gpa);
+            if (!index.Index.spec_equal(coll.find_index(name.string).?, &candidate)) {
+                return error.IndexOptionsConflict;
+            }
+            return;
+        };
+        _ = try self.register_index_from_spec(coll, spec);
+    }
+
+    pub fn persist_atomic(self: *Engine, records: []const storage.Log.AtomicRecord) !void {
+        try self.commit_lock.lock(self.io);
+        defer self.commit_lock.unlock(self.io);
+        while (self.committing) try self.commit_done.wait(self.io, &self.commit_lock);
+        try self.log_lock.lock(self.io);
+        defer self.log_lock.unlock(self.io);
+        const end = try std.math.add(u64, self.seq, records.len);
+        try self.log.append_atomic(records, self.seq);
+        self.seq = end;
+        self.committed_seq = end;
+    }
+
     pub fn get_or_create_collection(
         self: *Engine,
         db_name: []const u8,
         coll_name: []const u8,
     ) !*Collection {
+        return self.ensure_collection(db_name, coll_name, true);
+    }
+
+    fn ensure_collection(
+        self: *Engine,
+        db_name: []const u8,
+        coll_name: []const u8,
+        persist_identity: bool,
+    ) !*Collection {
         if (self.log.snapshot_builder and !self.replaying_outcome) return error.SnapshotBuilderOnly;
         if (self.log.redo_enabled and !self.restoring and !self.replaying_outcome and
             self.capture == null and
             self.get_collection(db_name, coll_name) == null) return error.UnjournaledMutation;
-        const db = self.dbs.getPtr(db_name) orelse {
+        const db = self.dbs.getPtr(db_name) orelse blk: {
             // Creating, so the rule `drop_collection` states applies: the maps
             // may only be mutated by a fiber holding the catalog exclusively. A
             // lookup that finds what it wanted is fine under the shared lock
@@ -3463,8 +3570,10 @@ pub const Engine = struct {
             assert_msg(self.catalog_guarded(), "created a database without the catalog lock");
             const db_key = try self.gpa.dupe(u8, db_name);
             errdefer self.gpa.free(db_key);
-            try self.dbs.put(self.gpa, db_key, .{ .collections = .empty });
-            return self.get_or_create_collection(db_name, coll_name);
+            const row = try self.dbs.getOrPut(self.gpa, db_key);
+            assert(!row.found_existing);
+            row.value_ptr.* = .{ .collections = .empty };
+            break :blk row.value_ptr;
         };
         if (db.collections.get(coll_name)) |coll| return coll;
         assert_msg(self.catalog_guarded(), "created a collection without the catalog lock");
@@ -3476,7 +3585,9 @@ pub const Engine = struct {
         new_coll.* = try Collection.init(self.gpa, self.pager, self.layout_epoch_seq);
         errdefer new_coll.id_index.deinit(self.gpa);
         try db.collections.ensureUnusedCapacity(self.gpa, 1);
-        if (self.log.identity != null and !self.restoring and !self.replaying_outcome) {
+        if (persist_identity and self.log.identity != null and
+            !self.restoring and !self.replaying_outcome)
+        {
             try self.assign_collection_identity(db_name, coll_name, new_coll);
         }
         // No allocation or other fallible work after the identity WAL append.
@@ -5275,7 +5386,7 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
         self.gpa.destroy(doc);
     }
 
-    if (self.log.identity != null) self.seq = @max(self.seq, record.seq);
+    self.seq = @max(self.seq, record.seq);
     if (record.type == storage.record_type_collection_identity) {
         try self.restore_collection_identity(record, doc);
         return;
@@ -5326,12 +5437,14 @@ fn apply_record(ctx: *anyopaque, record: storage.Record, doc: *bson.Document) an
     // registers indexes empty; Engine.open builds them from the live docs
     // after replay completes.
     switch (record.type) {
+        storage.record_type_create_collection => return,
         storage.record_type_index_create => {
             const coll = coll_optional orelse return error.InvalidCollectionIdentity;
             const registered = self.register_index_from_spec(coll, doc) catch |err| {
                 std.log.warn("index create record failed to apply: {s}", .{
                     @errorName(err),
                 });
+                if (err == error.OutOfMemory or err == error.NoSpaceLeft) return err;
                 return;
             };
             // A checkpointed open replays only what the watermark does not
@@ -5531,7 +5644,7 @@ fn validate_materialized_data(io: std.Io, path: []const u8, fresh: bool) !void {
 /// User/drop/rename records must not create phantom collections during replay.
 fn replay_collection(self: *Engine, record: storage.Record) !?*Collection {
     if (self.log.identity == null) {
-        return self.get_or_create_collection(record.db, record.coll) catch null;
+        return try self.get_or_create_collection(record.db, record.coll);
     }
     switch (record.type) {
         storage.record_type_user,

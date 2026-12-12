@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const bson = @import("bson.zig");
+const atomic_write = @import("atomic_write.zig");
 const xxh3 = @import("xxh3.zig");
 const wire = @import("wire.zig");
 const db = @import("db.zig");
@@ -299,7 +300,7 @@ pub const PendingWrite = struct {
     db: []const u8,
     coll: []const u8,
     /// Documents in the reply's arena, which outlives the epilogue.
-    docs: []const *const bson.Document,
+    docs: []const []const u8,
     mode: enum {
         /// `$out`: the target holds the pipeline's output and nothing else.
         replace,
@@ -1766,7 +1767,7 @@ pub fn dispatch(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 .{ pending.db, pending.coll, @errorName(err) },
             );
             reply.pairs.clearRetainingCapacity();
-            try reply.put_error(@backingInt(ErrorCode.operation_failed), "OperationFailed", detail);
+            try atomic_write_error(reply, err, detail);
         };
         if (out_gated) {
             out_gated = false;
@@ -2835,15 +2836,11 @@ fn transaction_step(
                             "the transaction could not be applied: {s}",
                             .{@errorName(err)},
                         );
-                        try reply.put_error(
-                            @backingInt(ErrorCode.operation_failed),
-                            "OperationFailed",
-                            text,
-                        );
+                        try atomic_write_error(reply, err, text);
                         return true;
                     };
                     if (gated) {
-                        try ctx.node.?.capture.record_commit(s.id, claim.number, now_ms(ctx), &commit_ok_reply);
+                        ctx.engine.sessions.mark_canonical(ctx.io, s.id);
                         // Publish the same reply followers restore, while the
                         // gate still excludes a checkpoint of this session.
                         ctx.engine.sessions.record_commit(ctx.io, s, &commit_ok_reply);
@@ -2985,69 +2982,45 @@ fn not_in_transaction(reply: *wire.Reply, name: []const u8) !bool {
     return true;
 }
 
-/// Apply everything an open transaction buffered, under the collection locks
-/// `Engine.LockSet` orders, or refuse the whole transaction.
-///
-/// This is the all-or-nothing step: the locks are taken together, every
-/// buffered write is applied, and only then are they released. A failure
-/// partway through is the one case this cannot make atomic yet (the writes
-/// already applied stay), so it is reported as such instead of as a clean
-/// abort. `tests/spec/transactions/` has the case.
-fn apply_transaction(ctx: *Context, s: *session.Session) !void {
-    // A transaction that wrote nothing has nothing to validate: no write
-    // depended on what it read, so a document that changed underneath changes
-    // no outcome. mongod commits these too (it does not validate reads at
-    // all), so the cheap answer and the compatible one agree.
-    if (s.txn_write_count == 0) return;
-    var set = db.Engine.LockSet.init(ctx.engine, true);
-    var it = s.txn_iter();
-    while (it.next()) |e| try set.add(e.db, e.coll);
+fn atomic_write_error(reply: *wire.Reply, err: anyerror, detail: []const u8) !void {
+    switch (err) {
+        error.DuplicateKeyIndex, error.ReplicationDocumentExists => try reply.put_error(@backingInt(ErrorCode.duplicate_key), "DuplicateKey", detail),
+        error.LogTooLarge, error.OutcomeTooLarge, error.BufferTooSmall, error.AtomicWriteTooLarge => try reply.put_error(10334, "BSONObjectTooLarge", "atomic write exceeds the storage frame limit"),
+        else => try reply.put_error(@backingInt(ErrorCode.operation_failed), "OperationFailed", detail),
+    }
+}
 
+/// Publish the prepared documents and their indexes only after the complete WAL block
+/// or replica-set transaction outcome is durable.
+fn apply_transaction(ctx: *Context, s: *session.Session) !void {
+    if (s.txn_write_count == 0 and ctx.node == null) return;
+    try ctx.engine.checkpoint_lock.lock(ctx.io);
+    defer ctx.engine.checkpoint_lock.unlock(ctx.io);
     try ctx.engine.lock_catalog(true);
     defer ctx.engine.unlock_catalog(true);
-    // Create every namespace the transaction writes to before acquiring the
-    // set: `acquire` skips a namespace that does not exist, and a buffered
-    // insert into a new collection needs one.
-    var mk = s.txn_iter();
-    while (mk.next()) |e| _ = try ctx.engine.get_or_create_collection(e.db, e.coll);
-
-    try set.acquire();
-    defer set.release();
-    // Validate before applying anything, under the locks: nothing else may
-    // commit between the check and the write, so the answer still holds when
-    // the write lands. This is the optimistic half from §5: the transaction
-    // took no lock while it ran, so its reads are validated here.
-    var reads = s.read_iter();
-    while (reads.next()) |e| {
-        const now = ctx.engine.get_doc(e.db, e.coll, e.id);
-        const unchanged = now != null and xxh3.hash(0, now.?) == e.hash;
-        if (!unchanged) return error.WriteConflict;
-    }
-    var apply = s.txn_iter();
-    while (apply.next()) |e| {
-        switch (e.op) {
-            .insert => {
-                var doc = try bson.Document.parse(ctx.gpa, e.doc);
-                defer doc.deinit();
-                try ctx.engine.insert(e.db, e.coll, &doc, ctx.oid_gen);
-            },
-            .replace => {
-                var doc = try bson.Document.parse(ctx.gpa, e.doc);
-                defer doc.deinit();
-                _ = try ctx.engine.replace(e.db, e.coll, &doc, ctx.oid_gen);
-            },
-            .remove => _ = try ctx.engine.remove_by_id_key(e.db, e.coll, e.id),
-            // Already created by the loop above, which creates every namespace
-            // the transaction touched before the locks are taken. This arm lets
-            // a `create` with no writes still create.
-            .create => {},
-            .create_index => {
-                var spec = try bson.Document.parse(ctx.gpa, e.doc);
-                defer spec.deinit();
-                _ = try ctx.engine.create_index(e.db, e.coll, &spec);
-            },
+    if (s.txn_write_count > 0) {
+        var reads = s.read_iter();
+        while (reads.next()) |e| {
+            const now = ctx.engine.get_doc(e.db, e.coll, e.id) orelse return error.WriteConflict;
+            if (xxh3.hash(0, now) != e.hash) return error.WriteConflict;
         }
     }
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    var batch: atomic_write.Batch = .{
+        .engine = ctx.engine,
+        .node = ctx.node,
+        .arena = arena.allocator(),
+    };
+    errdefer batch.rollback();
+    try batch.transaction(s);
+    ctx.cluster_index = try batch.publish(if (ctx.node != null) .{
+        .mode = .transaction,
+        .session_id = s.id,
+        .txn_number = ctx.txn.?.number,
+        .last_use_ms = now_ms(ctx),
+        .commit_reply = &commit_ok_reply,
+    } else null);
 }
 
 fn txn_committed(reply: *wire.Reply, number: i64) !void {
@@ -7177,7 +7150,7 @@ fn transaction_delete(
             db_name,
             coll_name,
             d.id,
-            "",
+            try atomic_write.id_document(arena, d.bytes),
         );
     }
     return @intCast(limit);
@@ -7242,7 +7215,7 @@ fn buffer_txn_write(
         db_name,
         coll_name,
         id,
-        if (op == .remove) "" else bytes,
+        if (op == .remove) try atomic_write.id_document(id_arena.allocator(), bytes) else bytes,
     );
 }
 
@@ -10466,11 +10439,12 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             }
             const target = (try write_stage_target(reply, db_name, stage[0].value, is_out)) orelse return;
             const arena = reply.arena_alloc();
-            var out_docs: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-            if (in_trees) {
-                for (trees.items[start..end]) |d| try out_docs.append(arena, d);
-            } else {
-                for (offs.items[start..end]) |off| try out_docs.append(arena, try doc_tree(arena, coll.?, off));
+            const out_docs = try arena.alloc([]const u8, end - start);
+            for (out_docs, start..) |*owned, n| {
+                const doc = if (in_trees) trees.items[n] else try doc_tree(arena, coll.?, offs.items[n]);
+                const bytes = try ctx.engine.serialize_with_id(doc, ctx.oid_gen);
+                defer ctx.gpa.free(bytes);
+                owned.* = try arena.dupe(u8, bytes);
             }
             // Handed to the epilogue instead of written here: see
             // `Context.pending_write`. The documents live in the reply's arena,
@@ -10478,7 +10452,7 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             ctx.pending_write = .{
                 .db = target.db,
                 .coll = target.coll,
-                .docs = out_docs.items,
+                .docs = out_docs,
                 .mode = if (is_out) .replace else .merge,
             };
             // Both stages answer an empty cursor, as mongod does: the output
@@ -10708,49 +10682,28 @@ fn write_stage_target(
     }
 }
 
-/// Apply what an aggregation's last stage asked for. The caller holds no lock.
-///
-/// Not atomic. mongod replaces an `$out` target atomically, and this engine
-/// has no cross-collection atomicity and no rename to build it from. A crash
-/// between the drop and the last insert leaves the target holding part of the
-/// new output, where MongoDB would leave all of the old. Recorded in
-/// `docs/M2_DESIGN_REVIEW.md` as the open half of this decision: the fix is
-/// write-to-temp-and-rename, and this server has no rename command.
+/// The pipeline owns its BSON across the handoff from source locks to the destination catalog.
 fn apply_pending_write(ctx: *Context, pending: PendingWrite) !void {
-    // The catalog lock, exclusively. This used to be `engine.lock()`, the
-    // legacy whole-engine lock, which per `db.zig`'s field comment only the
-    // unit tests take, so it excluded nobody. This code drops a collection
-    // (freeing a `*Collection` other fibers hold pointers to) and then creates
-    // and writes one, all of which mutate the maps every other command reads
-    // under the catalog lock. An `$out` concurrent with a `drop`, a `create`,
-    // or a write to the target was the same use-after-free `drop` itself had
-    // at `a7a08a4`, reachable from any pipeline.
-    //
-    // Holding the catalog exclusively is enough, without a collection lock, for the
-    // reason `cmd_drop` gives: every collection lock in the engine is taken
-    // while holding the catalog at least shared, so holding it exclusively
-    // keeps all of them out.
-    //
-    // This is not a second lock: the epilogue released the command's own locks
-    // two statements earlier, so this is a fresh acquisition in the declared
-    // order (session -> catalog -> collection -> log).
+    if (pending.mode == .replace) try ctx.engine.checkpoint_lock.lock(ctx.io);
+    defer if (pending.mode == .replace) ctx.engine.checkpoint_lock.unlock(ctx.io);
     try ctx.engine.lock_catalog(true);
     defer ctx.engine.unlock_catalog(true);
     if (pending.mode == .replace) {
-        // `$out` means "the target holds this and nothing else". A missing
-        // target is not an error here (`drop_collection` returns false), and
-        // the drop is logged now, so an `$out` that replaced a collection
-        // survives the next open as it survives this one.
-        _ = try ctx.engine.drop_collection(pending.db, pending.coll);
+        var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+        defer arena.deinit();
+        var batch: atomic_write.Batch = .{
+            .engine = ctx.engine,
+            .node = ctx.node,
+            .arena = arena.allocator(),
+        };
+        errdefer batch.rollback();
+        try batch.output(.{ .db = pending.db, .coll = pending.coll }, pending.docs);
+        ctx.cluster_index = try batch.publish(null);
+        return;
     }
-    for (pending.docs) |d| {
-        // The pairs belong to the reply's arena; this Document only carries
-        // them, so its own arena is empty and frees nothing that matters.
-        var doc: bson.Document = .{ .arena = std.heap.ArenaAllocator.init(ctx.gpa), .pairs = d.pairs };
-        defer doc.arena.deinit();
-        // `$out` writes into a collection it just emptied, so every write is
-        // an insert. `$merge`'s default pair is "replace the document with this
-        // `_id`, or insert it", which is what `replace` already does.
+    for (pending.docs) |bytes| {
+        var doc = try bson.Document.parse(ctx.gpa, bytes);
+        defer doc.deinit();
         _ = try ctx.engine.replace(pending.db, pending.coll, &doc, ctx.oid_gen);
     }
 }

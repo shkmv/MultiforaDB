@@ -925,6 +925,32 @@ pub const Node = struct {
         return self.applied_index_now();
     }
 
+    /// Journal the entire prepared command before publication under the caller's write gate.
+    pub fn persist_prepared(
+        self: *Node,
+        operations: []const outcome.Operation,
+        history: ?outcome.History,
+        time: clock.Time,
+    ) !journal.Anchor {
+        assert(self.capture.empty());
+        const kind: journal.Kind = if (history != null) .transaction else .outcome;
+        if (operations.len > outcome.count_max) return error.AtomicWriteTooLarge;
+        const bytes = try outcome.encode(self.out_buf, self.scratch, .{
+            .kind = kind,
+            .operations = operations,
+            .history = history,
+            .cluster_time = time,
+            .wall_ms = now_ms(self.io),
+            .explicit_retirement = self.capture.explicit_retirement,
+        });
+        if (bytes.len > self.ledger.journal.payload_bytes_max) return error.AtomicWriteTooLarge;
+        try self.engine.reserve_redo(bytes.len + @import("repl_redo.zig").header_len);
+        const anchor = try self.append_own_journal(kind, bytes);
+        self.applier.record_applied(self.engine, anchor, kind, bytes) catch |err|
+            self.fatal("redo record", err);
+        return anchor;
+    }
+
     fn next_index(self: *Node) u64 {
         self.ledger_lock.lockUncancelable(self.io);
         defer self.ledger_lock.unlock(self.io);

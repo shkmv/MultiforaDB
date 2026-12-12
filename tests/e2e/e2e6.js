@@ -144,6 +144,43 @@ async function snapshotCandidates(client, db) {
   }
 }
 
+async function atomicWrites(client, db) {
+  const accounts = db.collection('atomic_accounts');
+  const source = db.collection('atomic_source');
+  await accounts.createIndex({ email: 1 }, { unique: true });
+  await accounts.insertOne({ _id: 0, email: 'original' });
+  const session = client.startSession();
+  try {
+    session.startTransaction();
+    await db.collection('atomic_new').insertOne({ _id: 1 }, { session });
+    await accounts.insertMany([{ _id: 1, email: 'dup' }, { _id: 2, email: 'dup' }], { session });
+    await expectCode(() => session.commitTransaction(), 11000, 'transaction rejects duplicate');
+    check('failed commit preserves old contents', await accounts.countDocuments() === 1);
+    check('failed commit removes its staged namespace',
+      !(await db.listCollections().toArray()).some(c => c.name === 'atomic_new'));
+    session.startTransaction();
+    await accounts.updateOne({ _id: 0 }, { $set: { email: 'updated' } }, { session });
+    await db.collection('atomic_new').insertOne({ _id: 1 }, { session });
+    await session.commitTransaction();
+    check('successful commit publishes both namespaces',
+      (await accounts.findOne({ _id: 0 })).email === 'updated' &&
+      !!await db.collection('atomic_new').findOne({ _id: 1 }));
+  } finally {
+    await session.endSession();
+  }
+  await source.insertMany([{ _id: 10, email: 'dup' }, { _id: 11, email: 'dup' }]);
+  const output = () => source.aggregate([{ $out: accounts.collectionName }]).toArray();
+  await expectCode(output, 11000, 'output rejects duplicate against copied index');
+  check('failed output preserves old document and index',
+    (await accounts.findOne({ _id: 0 })).email === 'updated' &&
+    (await accounts.indexes()).some(index => index.name === 'email_1' && index.unique));
+  await source.updateOne({ _id: 11 }, { $set: { email: 'different' } });
+  await output();
+  check('successful output replaces contents and preserves index',
+    String(await accounts.find().sort({ _id: 1 }).map(d => d._id).toArray()) === '10,11' &&
+    (await accounts.indexes()).some(index => index.name === 'email_1' && index.unique));
+}
+
 async function phase1(client, db) {
   const users = db.collection('users');
   await users.drop().catch(() => {});
@@ -423,6 +460,10 @@ async function phase3(client) {
   const db3 = c3.db('e2e6');
 
   const n = await db3.collection('crash').countDocuments({});
+  const replaced = db3.collection('atomic_accounts');
+  check('atomic output and unique index survive restart',
+    String(await replaced.find().sort({ _id: 1 }).map(d => d._id).toArray()) === '10,11' &&
+    (await replaced.indexes()).some(index => index.name === 'email_1' && index.unique));
   check('crash recovery: all committed docs survived kill -9', n === 150, n);
   check('crash recovery: last doc intact', (await db3.collection('crash').findOne({ _id: 150 })).seq === 150);
   check('crash recovery: pre-crash data intact', (await db3.collection('users').countDocuments({})) === 4);
@@ -441,6 +482,7 @@ async function main() {
   await client.connect();
   const db = client.db('e2e6');
 
+  await atomicWrites(client, db);
   await snapshotCandidates(client, db);
   console.log('phase 1: feature surface');
   const state = await phase1(client, db);

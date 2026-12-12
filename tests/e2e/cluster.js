@@ -240,6 +240,21 @@ async function main() {
     const c = await cl.client();
     await c.db('t').collection('a').insertOne({ _id: 0 }, { writeConcern: { w: 'majority' } });
     await c.db('t').collection('b').insertOne({ _id: 0 }, { writeConcern: { w: 'majority' } });
+    const target = c.db('t').collection('output');
+    await target.createIndex({ k: 1 }, { unique: true });
+    const rejected = c.startSession();
+    try {
+      rejected.startTransaction();
+      await target.insertMany([{ _id: 3, k: 9 }, { _id: 4, k: 9 }], { session: rejected });
+      await gate.throws(() => rejected.commitTransaction(), e => e.code === 96 || e.code === 11000,
+        'conflicting keys reject the entire transaction');
+    } finally {
+      await rejected.endSession();
+    }
+    await c.db('t').collection('input').insertOne({ _id: 7, k: 1 });
+    await c.db('t').collection('input').aggregate([{ $out: 'output' }], {
+      writeConcern: { w: 'majority' },
+    }).toArray();
     const committed = newLsid();
     const open = newLsid();
     const t = (doc, lsid) => ({ ...doc, lsid, autocommit: false, txnNumber: Long.fromNumber(1) });
@@ -252,6 +267,10 @@ async function main() {
     const p2 = await cl.waitPrimary(20000, p);
     const again = await cl.raw(p2, 'admin', commit);
     gate.ok(again.ok === 1, 'a committed transaction commits again on the new primary');
+    const rows = await target.find().toArray();
+    const indexes = await target.listIndexes().toArray();
+    gate.ok(rows.length === 1 && rows[0]._id === 7, 'replacement survives failover');
+    gate.ok(indexes.some(ix => ix.name === 'k_1' && ix.unique), 'replacement preserves unique on failover');
     const a = await c.db('t').collection('a').find().toArray();
     const b = await c.db('t').collection('b').find().toArray();
     gate.ok(a.length === 2 && b.length === 2, 'both of its collections hold its writes', { a, b });

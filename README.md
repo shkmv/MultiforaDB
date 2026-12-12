@@ -725,6 +725,15 @@ returned empty results.
   - `count` inside a transaction is refused, as mongod refuses it;
     `atClusterTime` is refused, since this server cannot reconstruct an
     arbitrary past instant.
+- **Transaction commit and `$out` publish the complete command together.** A
+  failed transaction leaves its writes unapplied. A failed `$out` preserves the
+  previous collection and its indexes, including unique constraints. A standalone
+  engine appends small commands in one checksummed WAL block. Larger commands
+  span ordinary blocks and become visible through a one-byte publication marker
+  after all their data is durable. A Raft member carries the command in one
+  journal entry, up to 16 MiB + 64 KiB and 100,000 operations including namespace,
+  index and transaction-history metadata. A command above that Raft limit
+  returns code 10334 before publication.
 - Collation beyond the `simple` locale. `{locale: "simple"}` is accepted
   because it is the byte comparison every read already uses. Every other locale
   is **refused**, as is any other collation field (`strength`, `caseLevel`,
