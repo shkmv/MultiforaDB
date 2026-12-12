@@ -113,7 +113,7 @@ performance** on ordinary machines.
   zlib compression. Snappy and zstd are still refused.
 - Multi-process access to one data directory. As in MongoDB, access is
   single-process: the server takes an exclusive lock on `<db>.lock` and refuses
-  to start when another process holds it. The C API does not take the lock.
+  to start when another process holds it. The C API holds the same lock for the lifetime of its handle.
 - GridFS needs no engine work. It is client-side and works over the wire
   protocol once cursors and aggregation are in place.
 

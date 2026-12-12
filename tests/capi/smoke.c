@@ -76,6 +76,22 @@ int main(void) {
     check("mfdb_open handle is the first slot", h, 0);
     check_str("mfdb_error is empty after a success", mfdb_error(), "");
 
+    int32_t duplicate = mfdb_open(path, NULL);
+    check("second open of the same database is refused", duplicate, -1);
+    check_str("second open reports the file owner", mfdb_error(), "DatabaseInUse");
+    if (duplicate >= 0) mfdb_close(duplicate);
+
+    char alias[256], alias_lock[272];
+    snprintf(alias, sizeof alias, "%s/alias.log", dir);
+    if (symlink(path, alias) != 0) return 1;
+    int32_t aliased = mfdb_open(alias, NULL);
+    check("WAL symlink shares the existing owner's lock", aliased, -1);
+    check_str("aliased open reports the file owner", mfdb_error(), "DatabaseInUse");
+    if (aliased >= 0) mfdb_close(aliased);
+    unlink(alias);
+    snprintf(alias_lock, sizeof alias_lock, "%s.lock", alias);
+    unlink(alias_lock);
+
     /* Before any cursor exists, so the registry may still be replaced. A one
      * millisecond idle timeout makes mfdb_sweep_cursors observable; the
      * default is ten minutes and a test cannot wait for it. */

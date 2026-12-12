@@ -115,27 +115,6 @@ const usage =
 /// date, no target triple).
 const version_line = "multiforadb " ++ mongo.commands.multifora_version ++ "\n";
 
-/// Take `<db>.lock` exclusively or refuse to start. A sidecar file instead of
-/// the log itself, because compaction renames the log and a lock on the renamed
-/// inode would no longer guard the path.
-fn lock_database(io: std.Io, db_path: []const u8) void {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&buf, "{s}.lock", .{db_path}) catch {
-        open_failed(error.NameTooLong, db_path);
-    };
-    const file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch |err| {
-        open_failed(err, db_path);
-    };
-    const held = file.tryLock(io, .exclusive) catch |err| open_failed(err, db_path);
-    if (!held) {
-        std.debug.print(
-            "multiforadb: cannot open database '{s}': another process holds '{s}'\n",
-            .{ db_path, path },
-        );
-        std.process.exit(1);
-    }
-}
-
 /// `Engine.open` failures used to reach the user as a bare error name. The
 /// common one, `--db ~/multifora/data.log` without `~/multifora` (the command
 /// install.sh prints), answered `error: FileNotFound` without naming the path or
@@ -149,6 +128,9 @@ fn open_failed(err: anyerror, db_path: []const u8) noreturn {
         db_path,
         @errorName(err),
     });
+    if (err == error.DatabaseInUse) {
+        std.debug.print("another process holds '{s}.lock'\n", .{db_path});
+    }
     // A format mismatch and a corrupt file return the same error, and only the
     // mismatch has a remedy. `pager.zig` checks its version byte for strict
     // equality and returns `InvalidDataFile` either way, so without this check
@@ -296,7 +278,14 @@ pub fn main(init: std.process.Init) !void {
 
     // Held until exit, which releases it. A second process on the same files
     // would interleave two writers in one log and one mmap'd data file.
-    lock_database(init.io, opts.db_path);
+    const db_lock = mongo.storage.lock_database(
+        init.io,
+        opts.db_path,
+        opts.key_file == null,
+    ) catch |err| {
+        open_failed(err, opts.db_path);
+    };
+    defer db_lock.close(init.io);
 
     const oid_gen = mongo.bson.ObjectIdGen.init(init.io);
     // Cluster mode opens its Engine itself (once it has a config, and again

@@ -333,8 +333,8 @@ mfdb_close(h);
 
 The header states three rules:
 
-- A handle is single-threaded. For concurrency, open more handles; do not share
-  one across threads.
+- Each handle exclusively owns one database path. Serialize calls on that
+  handle. A second open of the same path returns `DatabaseInUse`.
 - A MongoDB error comes back as an ordinary reply with `ok: 0`, not through
   `mfdb_error`.
 - **The host drives TTL expiry and idle-cursor reaping.** The server runs them

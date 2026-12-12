@@ -45,6 +45,8 @@ extern "C" {
  * or "" for a standalone. A name makes `hello` advertise a replica set, which
  * enables retryable writes and transactions in a client.
  *
+ * Each handle exclusively locks its database until mfdb_close(). Opening a path
+ * held by a server or another handle returns -1 with DatabaseInUse.
  * At most 16 handles may be open in one process.
  */
 int32_t mfdb_open(const char *path, const char *repl_set);
@@ -76,7 +78,7 @@ const uint8_t *mfdb_reply(int32_t handle);
 
 /*
  * The most recent failure's name, NUL-terminated, or "" if the last call
- * succeeded. Valid until the next call on any handle.
+ * succeeded. Valid until the next call on this thread.
  */
 const char *mfdb_error(void);
 

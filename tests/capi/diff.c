@@ -518,6 +518,12 @@ int main(void) {
         return 1;
     }
 
+    int32_t duplicate = mfdb_open(srv_path, NULL);
+    if (duplicate >= 0 || strcmp(mfdb_error(), "DatabaseInUse") != 0) {
+        printf("FAIL  C API must refuse the running server's database\n");
+        failures++;
+    }
+    if (duplicate >= 0) mfdb_close(duplicate);
     int32_t h = mfdb_open(lib_path, NULL);
     if (h < 0) {
         printf("FAIL  mfdb_open: %s\n", mfdb_error());

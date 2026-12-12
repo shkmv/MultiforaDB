@@ -17,10 +17,10 @@
 //! directly. `Message` is a struct, so this costs one parse and no synthesized
 //! header.
 //!
-//! A handle is single-threaded and the caller serialises calls. There is one
-//! `std.Io` and no fibers. Calls on one handle are not reentrant, and the reply
+//! A handle is single-threaded and the caller serialises calls. Each handle
+//! owns a single-threaded `std.Io`. Calls on one handle are not reentrant, and the reply
 //! is borrowed until the next call on that handle. The caller must also provide
-//! happens-before between two calls, because `Threaded.global_single_threaded`
+//! happens-before between two calls, because the single-threaded I/O implementation
 //! "does not support concurrency or cancelation" and its primitives are not
 //! fences. Any mutex or thread join the caller already has is enough.
 //!
@@ -47,14 +47,6 @@ const wire = @import("wire.zig");
 /// request and per collection, so it needs a general-purpose allocator.
 const gpa = std.heap.c_allocator;
 
-/// One `std.Io` for the whole library, per the threading contract above. A
-/// single-threaded instance makes every concurrency primitive a no-op, which is
-/// correct for one caller and wrong for two. A host that wants two opens two
-/// handles.
-fn engine_io() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
-}
-
 /// How many databases one process may hold open at once.
 ///
 /// A fixed table, not a growable one: the handle is an `int32` the C caller
@@ -71,7 +63,9 @@ const advertised = "127.0.0.1:27017";
 
 /// Everything `server.zig` keeps per connection, minus the connection.
 const Instance = struct {
+    threaded: std.Io.Threaded,
     engine: *db.Engine,
+    db_lock: @import("storage.zig").DatabaseLock,
     oid_gen: bson.ObjectIdGen,
     server_start: std.Io.Timestamp,
     /// Owned. Empty means standalone, exactly as `--repl-set ""` does.
@@ -88,14 +82,16 @@ const Instance = struct {
     reply_bytes: []const u8,
 };
 
-var instances: [max_instances]?*Instance = @splat(null);
+const Slot = std.atomic.Value(?*Instance);
+var instances: [max_instances]Slot = @splat(Slot.init(null));
+var opening: Instance = undefined; // Address-only marker while a slot is reserved.
 
 /// The most recent failure, NUL-terminated for C.
 ///
 /// A fixed buffer instead of a pointer into `@errorName`'s table, so the
 /// pointer stays readable regardless of how the compiler lays out error names.
 /// Truncation is silent and bounded; no engine error name is this long.
-var error_buf: [128]u8 = @splat(0);
+threadlocal var error_buf: [128]u8 = @splat(0);
 
 fn set_error(name: []const u8) void {
     const n = @min(name.len, error_buf.len - 1);
@@ -123,12 +119,13 @@ fn clear_error() void {
 /// driver and adds `$clusterTime` to every reply.
 export fn mfdb_open(path: [*:0]const u8, repl_set: ?[*:0]const u8) i32 {
     clear_error();
-    const slot = free_slot() orelse {
+    const slot = reserve_slot() orelse {
         set_error("TooManyInstances");
         return -1;
     };
     const repl: []const u8 = if (repl_set) |r| std.mem.span(r) else "";
     open_instance(slot, std.mem.span(path), repl) catch |err| {
+        instances[slot].store(null, .release);
         set_error(@errorName(err));
         return -1;
     };
@@ -138,26 +135,30 @@ export fn mfdb_open(path: [*:0]const u8, repl_set: ?[*:0]const u8) i32 {
 fn open_instance(slot: usize, path: []const u8, repl_set: []const u8) !void {
     const inst = try gpa.create(Instance);
     errdefer gpa.destroy(inst);
+    inst.threaded = .init_single_threaded;
+    errdefer inst.threaded.deinit();
+    const io = inst.threaded.io();
+    const db_lock = try @import("storage.zig").lock_database(io, path, true);
+    errdefer db_lock.close(io);
 
     const engine_box = try gpa.create(db.Engine);
     errdefer gpa.destroy(engine_box);
-    engine_box.* = try db.Engine.open(gpa, engine_io(), path);
+    engine_box.* = try db.Engine.open(gpa, io, path);
     errdefer engine_box.deinit();
 
     const repl_owned = try gpa.dupe(u8, repl_set);
     errdefer gpa.free(repl_owned);
 
-    inst.* = .{
-        .engine = engine_box,
-        .oid_gen = bson.ObjectIdGen.init(engine_io()),
-        .server_start = std.Io.Timestamp.now(engine_io(), .real),
-        .repl_set = repl_owned,
-        .reply_request_id = 1,
-        .reply = wire.Reply.init(gpa),
-        .out = .empty,
-        .reply_bytes = &.{},
-    };
-    instances[slot] = inst;
+    inst.engine = engine_box;
+    inst.db_lock = db_lock;
+    inst.oid_gen = bson.ObjectIdGen.init(io);
+    inst.server_start = std.Io.Timestamp.now(io, .real);
+    inst.repl_set = repl_owned;
+    inst.reply_request_id = 1;
+    inst.reply = wire.Reply.init(gpa);
+    inst.out = .empty;
+    inst.reply_bytes = &.{};
+    instances[slot].store(inst, .release);
 }
 
 /// Close cleanly: the engine's `deinit` runs, so the log is flushed and closed
@@ -166,24 +167,27 @@ fn open_instance(slot: usize, path: []const u8, repl_set: []const u8) !void {
 export fn mfdb_close(handle: i32) void {
     const inst = lookup(handle) orelse return;
     inst.engine.deinit();
+    inst.db_lock.close(inst.threaded.io());
+    inst.threaded.deinit();
     gpa.destroy(inst.engine);
     inst.reply.deinit();
     inst.out.deinit(gpa);
     gpa.free(inst.repl_set);
     gpa.destroy(inst);
-    instances[@intCast(handle)] = null;
+    instances[@intCast(handle)].store(null, .release);
 }
 
-fn free_slot() ?usize {
-    for (instances, 0..) |inst, i| {
-        if (inst == null) return i;
+fn reserve_slot() ?usize {
+    for (&instances, 0..) |*slot, i| {
+        if (slot.cmpxchgStrong(null, &opening, .acq_rel, .monotonic) == null) return i;
     }
     return null;
 }
 
 fn lookup(handle: i32) ?*Instance {
     if (handle < 0 or handle >= max_instances) return null;
-    return instances[@intCast(handle)];
+    const inst = instances[@intCast(handle)].load(.acquire);
+    return if (inst == &opening) null else inst;
 }
 
 /// Begin a call: clear what the last one left behind and resolve the handle.
@@ -232,7 +236,7 @@ export fn mfdb_reply(handle: i32) ?[*]const u8 {
 }
 
 /// The name of the most recent failure, or an empty string. NUL-terminated, and
-/// valid until the next call on any handle.
+/// valid until the next call on this thread.
 export fn mfdb_error() [*:0]const u8 {
     return @ptrCast(&error_buf);
 }
@@ -240,7 +244,7 @@ export fn mfdb_error() [*:0]const u8 {
 fn run_command(inst: *Instance, request: []const u8) ![]const u8 {
     var ctx = commands.Context{
         .gpa = gpa,
-        .io = engine_io(),
+        .io = inst.engine.io,
         .oid_gen = &inst.oid_gen,
         .connection_id = 1,
         .client_desc = "in-process",
@@ -301,7 +305,7 @@ fn run_command(inst: *Instance, request: []const u8) ![]const u8 {
 /// would have kept.
 export fn mfdb_sweep_ttl(handle: i32) i32 {
     const inst = enter(handle) orelse return -1;
-    const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
+    const now_ms = std.Io.Timestamp.now(inst.engine.io, .real).toMilliseconds();
     const deleted = inst.engine.ttl_sweep(now_ms) catch |err| {
         set_error(@errorName(err));
         return -1;
@@ -314,8 +318,8 @@ export fn mfdb_sweep_ttl(handle: i32) i32 {
 /// many were reclaimed, or -1. Zero is a valid result: no cursor was idle.
 export fn mfdb_sweep_cursors(handle: i32) i32 {
     const inst = enter(handle) orelse return -1;
-    const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
-    const reaped = inst.engine.cursors.sweep(engine_io(), now_ms);
+    const now_ms = std.Io.Timestamp.now(inst.engine.io, .real).toMilliseconds();
+    const reaped = inst.engine.cursors.sweep(inst.engine.io, now_ms);
     return @intCast(@min(reaped, std.math.maxInt(i32)));
 }
 
@@ -330,9 +334,9 @@ export fn mfdb_sweep_cursors(handle: i32) i32 {
 /// `mfdb_sweep_cursors`. Once a minute is enough: the limit is sixty seconds.
 export fn mfdb_sweep_sessions(handle: i32) i32 {
     const inst = enter(handle) orelse return -1;
-    const now_ms = std.Io.Timestamp.now(engine_io(), .real).toMilliseconds();
-    const aborted = inst.engine.sessions.abort_expired_transactions(engine_io(), now_ms);
-    _ = inst.engine.sessions.sweep(engine_io(), now_ms);
+    const now_ms = std.Io.Timestamp.now(inst.engine.io, .real).toMilliseconds();
+    const aborted = inst.engine.sessions.abort_expired_transactions(inst.engine.io, now_ms);
+    _ = inst.engine.sessions.sweep(inst.engine.io, now_ms);
     return @intCast(@min(aborted, std.math.maxInt(i32)));
 }
 

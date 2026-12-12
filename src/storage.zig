@@ -173,6 +173,32 @@ pub const RawReplayFn = *const fn (
     bytes: []const u8,
 ) anyerror!void;
 
+pub const DatabaseLock = struct {
+    sidecar: std.Io.File,
+    wal: ?std.Io.File = null,
+
+    pub fn close(self: DatabaseLock, io: std.Io) void {
+        if (self.wal) |file| file.close(io);
+        self.sidecar.close(io);
+    }
+};
+
+/// The sidecar also excludes older servers. The WAL lock covers aliases of the same inode.
+/// A clustered member checks for standalone files at startup, so never create one for it.
+pub fn lock_database(io: std.Io, db_path: []const u8, has_standalone_wal: bool) !DatabaseLock {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}.lock", .{db_path}) catch return error.NameTooLong;
+    const dir = std.Io.Dir.cwd();
+    const sidecar = try dir.createFile(io, path, .{ .truncate = false });
+    errdefer sidecar.close(io);
+    if (!try sidecar.tryLock(io, .exclusive)) return error.DatabaseInUse;
+    if (!has_standalone_wal) return .{ .sidecar = sidecar };
+    const wal = try dir.createFile(io, db_path, .{ .read = true, .truncate = false });
+    errdefer wal.close(io);
+    if (!try wal.tryLock(io, .exclusive)) return error.DatabaseInUse;
+    return .{ .sidecar = sidecar, .wal = wal };
+}
+
 pub const Log = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
