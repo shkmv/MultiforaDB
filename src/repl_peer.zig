@@ -208,10 +208,13 @@ fn connect_bounded(address: std.Io.net.IpAddress, timeout_ms: i64) !std.posix.fd
     if (posix.errno(opened) != .SUCCESS) return error.PeerUnreachable;
     const fd: posix.fd_t = @intCast(opened);
     errdefer _ = sys.close(fd);
-    const nonblock: usize = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
-    const flags = sys.fcntl(fd, posix.F.GETFL, 0);
-    if (posix.errno(flags) != .SUCCESS) return error.PeerUnreachable;
-    if (posix.errno(sys.fcntl(fd, posix.F.SETFL, flags | nonblock)) != .SUCCESS) return error.PeerUnreachable;
+    const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    const result = sys.fcntl(fd, posix.F.GETFL, @as(u32, 0));
+    if (posix.errno(result) != .SUCCESS) return error.PeerUnreachable;
+    const flags: u32 = @intCast(result);
+    if (posix.errno(sys.fcntl(fd, posix.F.SETFL, flags | nonblock)) != .SUCCESS) {
+        return error.PeerUnreachable;
+    }
     switch (posix.errno(sys.connect(fd, @ptrCast(&storage), len))) {
         .SUCCESS => {},
         .INPROGRESS => {
@@ -229,7 +232,9 @@ fn connect_bounded(address: std.Io.net.IpAddress, timeout_ms: i64) !std.posix.fd
         },
         else => return error.PeerUnreachable,
     }
-    if (posix.errno(sys.fcntl(fd, posix.F.SETFL, flags & ~nonblock)) != .SUCCESS) return error.PeerUnreachable;
+    if (posix.errno(sys.fcntl(fd, posix.F.SETFL, flags & ~nonblock)) != .SUCCESS) {
+        return error.PeerUnreachable;
+    }
     const one: i32 = 1;
     posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
     return fd;

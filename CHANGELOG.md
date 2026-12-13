@@ -16,8 +16,7 @@ does not implement.
 ## [0.1.0-rc.1] - unreleased
 
 Release candidate for v0.1.0, the first version meant to be deployed (PLAN §3).
-The first release published on GitHub. If nothing turns up, the same commit
-is promoted to 0.1.0.
+This candidate is intended for the first GitHub release.
 
 ### Added
 - Document checksums. Every document in the slab carries an xxh3 trailer,
@@ -43,13 +42,6 @@ is promoted to 0.1.0.
   (`tests/sim/viz.html`). It shows members by role, term, log and commit, the
   bytes each link carried, crashes, partitions and every client operation on a
   scrubbable timeline. Recording does not change the run.
-
-### Removed
-- The Russian translation of the site (`site/ru/`) and its language switcher; the
-  project's documentation is English only.
-- The browser tutorial (`web/`, `zig build tutorial`, `zig build wasm`,
-  `tools/serve.zig`). The wasm module stays as the single-node simulator's
-  engine (`zig build sim`); its WASI host moved to `tests/wasm/`.
 - Replica sets of MultiforaDB members (P4). `--repl-set NAME --key-file FILE`
   makes a server a member and `replSetInitiate` creates the set: Raft elections
   over a retained replication journal, authenticated peer replication, rollback
@@ -68,7 +60,24 @@ is promoted to 0.1.0.
 - `tests/e2e/cluster.js`, the replica set gate, and `--topology replicaset` in
   the spec runner.
 
+### Removed
+- The Russian translation of the site (`site/ru/`) and its language switcher; the
+  project's documentation is English only.
+- The browser tutorial (`web/`, `zig build tutorial`, `zig build wasm`,
+  `tools/serve.zig`). The wasm module stays as the single-node simulator's
+  engine (`zig build sim`); its WASI host moved to `tests/wasm/`.
+
 ### Fixed
+- Transaction commit and `$out` publish all their changes together. A failed
+  `$out` preserves the old target and its indexes. On a Raft member the encoded
+  command must fit in one journal entry (16 MiB + 64 KiB, up to 100,000
+  operations). Larger commands return error 10334 before publication.
+- Indexed snapshot reads see documents deleted or moved to another index key
+  after the snapshot opened.
+- The C library and standalone server share the database lock. A second open of
+  the same database returns `DatabaseInUse`.
+- Restore macOS release builds by passing typed file-status flags when a replica
+  set member opens an outbound peer connection.
 - The reply to a legacy `OP_QUERY` handshake carried opcode 2001, which is
   `OP_UPDATE`, instead of `OP_REPLY` (1). The Go driver v2 checks it and could
   not connect (`cannot decode result from OP_UPDATE`); Node and PyMongo did not
