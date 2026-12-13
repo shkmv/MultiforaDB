@@ -4732,11 +4732,8 @@ pub const Engine = struct {
                     const boxed = try self.gpa.create(index.Index);
                     errdefer self.gpa.destroy(boxed);
                     boxed.* = try index.Index.init(self.gpa, self.pager, "", &.{}, false, false, null);
-                    read_index_catalog(self.gpa, &r, boxed) catch |err| {
-                        boxed.deinit(self.gpa);
-                        self.gpa.destroy(boxed);
-                        return err;
-                    };
+                    errdefer boxed.deinit(self.gpa);
+                    try read_index_catalog(self.gpa, &r, boxed);
                     try coll.indexes.append(self.gpa, boxed);
                 }
                 // Nothing else to rebuild. The `_id_` tree is the lookup and it
@@ -4985,17 +4982,14 @@ pub const Engine = struct {
         const ttl_raw: i64 = @bitCast(try r.read_u64());
         // Read in the order it was written, and before the identity swap
         // below: a corrupt filter has to fail with the index untouched.
-        var partial_doc: ?bson.Document = null;
+        var partial_doc: ?bson.Document = if (flags & 16 != 0)
+            try bson.Document.parse(gpa, try r.read_bytes())
+        else
+            null;
         errdefer if (partial_doc) |*d| d.deinit();
-        var partial_pairs: ?[]const bson.Pair = null;
-        if (flags & 16 != 0) {
-            partial_doc = try bson.Document.parse(gpa, try r.read_bytes());
-            partial_pairs = partial_doc.?.pairs;
-        }
-        defer if (partial_doc) |*d| d.deinit();
-
         const new_name = try gpa.dupe(u8, name);
         errdefer gpa.free(new_name);
+        try read_index_tree(gpa, r, ix);
 
         // Swap in the published identity, freeing what init made.
         for (ix.keys) |k| gpa.free(k.path);
@@ -5007,7 +5001,11 @@ pub const Engine = struct {
         ix.sparse = flags & 2 != 0;
         ix.multikey = flags & 4 != 0;
         ix.ttl = if (flags & 8 != 0) ttl_raw else null;
-        if (flags & 16 != 0) try ix.set_partial(gpa, partial_pairs.?);
+        if (ix.partial) |*d| d.deinit();
+        ix.partial = partial_doc;
+    }
+
+    fn read_index_tree(gpa: std.mem.Allocator, r: *Reader, ix: *index.Index) !void {
         ix.root = try r.read_u32();
         ix.first_leaf = try r.read_u32();
         ix.leaf_count = try r.read_u32();
@@ -9848,6 +9846,30 @@ test "the epochs that invalidate a cursor move exactly when they must" {
     try coll.id_index.reset_tree(gpa);
     try testing.expect(coll.id_index.epoch != index_before);
     engine.unlock();
+}
+
+fn reopen_partial_index(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    var engine = try Engine.open_single_fiber(gpa, io, path);
+    defer engine.deinit();
+    const ix = engine.get_collection("app", "acct").?.find_index("a_1").?;
+    try testing.expect(ix.partial != null);
+}
+
+test "checkpoint index recovery cleans up every failed allocation" {
+    const gpa = testing.allocator;
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    var tmp = try TmpLog.init(gpa);
+    defer tmp.deinit(gpa);
+    {
+        var engine = try Engine.open_single_fiber(gpa, threaded.io(), tmp.path);
+        defer engine.deinit();
+        var spec = try partial_index_spec(gpa, "a", "a_1", false, "t", .{ .bool = true });
+        defer spec.deinit();
+        _ = try engine.create_index("app", "acct", &spec);
+        try engine.checkpoint();
+    }
+    try testing.checkAllAllocationFailures(gpa, reopen_partial_index, .{ threaded.io(), tmp.path });
 }
 
 /// An index spec with a `partialFilterExpression`, which `index_spec` has no

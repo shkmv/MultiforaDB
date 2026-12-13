@@ -478,9 +478,9 @@ pub const Pager = struct {
             .dirty_lock = if (track_dirty) .init else {},
             .protect_ok = false,
         };
-        // The bit set is the only heap allocation `self` owns before `deinit` is
-        // reachable: a rejected header returns from the middle of this function.
         errdefer self.unpublished.deinit(gpa);
+        errdefer self.free_ready.deinit(gpa);
+        errdefer if (track_dirty) self.dirty.deinit(gpa);
         // Sized for the whole reservation now and never resized. `is_unpublished`
         // reads it without a lock from every writer. Growing it while another
         // collection's writer grew the file freed the masks under the reader and
