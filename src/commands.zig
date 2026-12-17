@@ -2423,6 +2423,23 @@ fn execute_local(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) ?anyerro
                     " bytes, and this server cannot sort externally; add an index on the sort " ++
                     "keys or a limit",
             ) catch {};
+        } else if (err == error.ResultDocumentTooLarge) {
+            reply.put_error(
+                10334,
+                "BSONObjectTooLarge",
+                "a result document exceeds the maximum BSON size of " ++
+                    std.fmt.comptimePrint("{d}", .{result_document_bytes_max}) ++
+                    " bytes; reduce it in a later stage (e.g. $unwind or $project)",
+            ) catch {};
+        } else if (err == error.GraphLookupMemoryLimit) {
+            reply.put_error(
+                292,
+                "QueryExceededMemoryLimitNoDiskUseAllowed",
+                "$graphLookup exceeded its memory limit of " ++
+                    std.fmt.comptimePrint("{d}", .{graph_lookup_max_bytes}) ++
+                    " bytes, and this server cannot spill to disk; restrict the search " ++
+                    "(maxDepth, restrictSearchWithMatch) or the input",
+            ) catch {};
         } else if (err == error.RegexTooComplex) {
             bad_value(
                 reply,
@@ -8362,7 +8379,15 @@ fn buffered_source(
     docs: []const *const bson.Document,
 ) !cursor.Source {
     const out = try arena.alloc([]const u8, docs.len);
-    for (docs, 0..) |d, i| out[i] = try serialize_pairs(arena, d.pairs);
+    for (docs, 0..) |d, i| {
+        out[i] = try serialize_pairs(arena, d.pairs);
+        // A stage may build a document past the BSON limit (`$graphLookup`'s
+        // `as`, `$group`'s `$push`), and a later stage may shrink it again, so
+        // the limit is applied here, to what is answered, as mongod applies
+        // it (measured: 10334, and the same stage followed by a `$project` of
+        // the array's size is answered).
+        if (out[i].len > result_document_bytes_max) return error.ResultDocumentTooLarge;
+    }
     return .{ .buffered = .{ .docs = out } };
 }
 
@@ -9823,7 +9848,17 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             .doc => |d| d,
             else => continue,
         };
-        if (stage.len != 1) continue;
+        if (stage.len != 1) {
+            // mongod's answer, in this early pass and in pipeline order
+            // (measured on 8.3.7, `{}` included). It must be here: the walk
+            // reads `stage[0]`, so a stage this loop skipped read a `from`
+            // nobody had locked, and its other fields were dropped unread.
+            return reply.put_error(
+                @backingInt(ErrorCode.location_stage_needs_one_field),
+                "Location40323",
+                "A pipeline stage specification object must contain exactly one field.",
+            );
+        }
         // Every collection the pipeline reads, not only `$lookup`'s.
         // `$unionWith` reads a second one too, and it was missing from this
         // set: the stage read a collection whose lock nobody held, the same
@@ -9834,6 +9869,11 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
             if (std.mem.eql(u8, stage[0].key, "$lookup")) {
                 const spec = doc_arg(stage[0].value) orelse break :blk null;
                 break :blk str_arg(bson.get_pair(spec, "from"));
+            }
+            if (std.mem.eql(u8, stage[0].key, "$graphLookup")) {
+                // Its lite parse, which mongod runs over the whole pipeline
+                // before parsing any stage, so its refusals come first.
+                break :blk try graph_lookup_lite(reply, db_name, stage[0].value) orelse return;
             }
             if (std.mem.eql(u8, stage[0].key, "$unionWith")) {
                 if (stage[0].value == .string) break :blk stage[0].value.string;
@@ -10293,6 +10333,29 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 }
             }
             const joined = try run_lookup(ctx, reply, db_name, spec, materialized.items) orelse return;
+            offs.deinit(ctx.gpa);
+            offs = .empty;
+            trees.deinit(ctx.gpa);
+            trees = .empty;
+            try trees.appendSlice(ctx.gpa, joined);
+            in_trees = true;
+            start = 0;
+            end = trees.items.len;
+        } else if (std.mem.eql(u8, stage_name, "$graphLookup")) {
+            // Parsed before the window is read, so a malformed stage over an
+            // empty input is refused as mongod refuses it.
+            const arena = reply.arena_alloc();
+            const g = try parse_graph_lookup(reply, arena, db_name, stage[0].value) orelse return;
+            var materialized: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            if (in_trees) {
+                try materialized.appendSlice(arena, trees.items[start..end]);
+            } else {
+                for (offs.items[start..end]) |off| {
+                    try materialized.append(arena, try doc_tree(arena, coll.?, off));
+                }
+            }
+            const joined = try run_graph_lookup(ctx, reply, db_name, &g, materialized.items) orelse
+                return;
             offs.deinit(ctx.gpa);
             offs = .empty;
             trees.deinit(ctx.gpa);
@@ -15942,6 +16005,814 @@ fn run_lookup(
     return out.items;
 }
 
+/// `$graphLookup`'s bound on what one stage holds (`GraphHeld`): what it
+/// allocates in the reply, the found documents' trees included, the stored
+/// bytes those trees point into, and the scratch of the search in progress.
+/// mongod's limit is the same 100 MiB
+/// (`internalDocumentSourceGraphLookupMaxMemoryBytes`) per search; past it
+/// mongod spills to disk, or refuses with 292 under `allowDiskUse: false`
+/// (both measured on 8.3.7). This server cannot spill and keeps every stage's
+/// output, so the bound covers the whole stage and is a refusal (292), never a
+/// shorter `as` array (A6).
+pub const graph_lookup_max_bytes: usize = 100 * 1024 * 1024;
+
+/// The longest `connectFromField`/`connectToField` the stage takes. Past eight
+/// parts `query.collect_values_bytes` skips the value, so a longer path would
+/// connect nothing without saying so. Refused instead; mongod allows 200.
+const graph_lookup_path_parts_max: usize = 8;
+
+/// Frontier values per index search: `index.plan` gives up on a longer `$in`.
+const graph_lookup_chunk_max: usize = index.max_combos;
+
+/// How deep a `$graphLookup` result may nest, in README's units (a top-level
+/// field's value is level 0): `$redact`'s bound, for the same reason. The stage
+/// puts every found document at the level of `as`'s last part plus one, and
+/// `depthField` and the stored document nest further from there. mongod builds
+/// such a tree and refuses with Overflow (15) only when it serializes a result
+/// past 200 levels (measured on 8.3.7: an `as` of 198 parts holding a document
+/// is answered, 199 is refused, and 199 followed by `{$project: {_id: 1}}` is
+/// answered). This server refuses with the same code past 178, when the
+/// document is found, before anything copies or serializes the tree: stricter,
+/// and a refusal, never a different answer (A6).
+const graph_lookup_nesting_max: u32 = redact_nesting_max;
+
+/// mongod's `BSONObjMaxInternalSize`, the largest document it serializes into
+/// a reply: 16 MiB and 16 KiB (measured on 8.3.7, "Size 20972241 exceeds
+/// maximum 16793600", BSONObjectTooLarge, 10334).
+const result_document_bytes_max: usize = @as(usize, wire.max_bson_object_size) + 16 * 1024;
+
+/// A parsed `$graphLookup`.
+const GraphLookup = struct {
+    from: []const u8,
+    as: []const u8 = "",
+    start_with: Expr = undefined,
+    connect_from: []const u8 = "",
+    connect_to: []const u8 = "",
+    depth_field: ?[]const u8 = null,
+    max_depth: ?u64 = null,
+    restrict: []const bson.Pair = &.{},
+    restrict_exprs: []const Expr = &.{},
+    /// `graph_lookup_max_bytes`, a field so a unit test can reach the refusal
+    /// without 100 MiB of documents.
+    bytes_max: usize = graph_lookup_max_bytes,
+};
+
+const GraphLookupField = enum {
+    from,
+    as,
+    start_with,
+    connect_from,
+    connect_to,
+    depth_field,
+    max_depth,
+    restrict,
+};
+
+const graph_lookup_fields = std.StaticStringMap(GraphLookupField).initComptime(.{
+    .{ "from", .from },
+    .{ "as", .as },
+    .{ "startWith", .start_with },
+    .{ "connectFromField", .connect_from },
+    .{ "connectToField", .connect_to },
+    .{ "depthField", .depth_field },
+    .{ "maxDepth", .max_depth },
+    .{ "restrictSearchWithMatch", .restrict },
+});
+
+/// The part of `$graphLookup` mongod checks before it parses any stage: the
+/// specification is a document and its first `from` names a collection. It
+/// runs over the whole pipeline first (measured: `[{$match: {$bogus: 1}},
+/// {$graphLookup: 1}]` answers the `$graphLookup` error), so `cmd_aggregate`
+/// calls this while it builds the lock set. Null on a refusal already written.
+fn graph_lookup_lite(reply: *wire.Reply, db_name: []const u8, value: bson.Value) !?[]const u8 {
+    const arena = reply.arena_alloc();
+    const spec = doc_arg(value) orelse {
+        try failed_to_parse(reply, try std.fmt.allocPrint(
+            arena,
+            "the $graphLookup stage specification must be an object, but found {s}",
+            .{value.type_name()},
+        ));
+        return null;
+    };
+    const from = bson.get_pair(spec, "from") orelse {
+        try failed_to_parse(reply, "missing 'from' option to $graphLookup stage specification");
+        return null;
+    };
+    const name = str_arg(from) orelse {
+        try failed_to_parse(reply, try std.fmt.allocPrint(
+            arena,
+            "$graphLookup 'from' field must be a string, but found {s}",
+            .{from.type_name()},
+        ));
+        return null;
+    };
+    if (name.len == 0) {
+        try reply.put_error(
+            @backingInt(ErrorCode.invalid_namespace),
+            "InvalidNamespace",
+            try std.fmt.allocPrint(arena, "invalid $graphLookup namespace: {s}", .{db_name}),
+        );
+        return null;
+    }
+    return name;
+}
+
+/// Parse a `$graphLookup` in mongod's order, measured against 8.3.7: the lite
+/// checks, then each field where it stands (an unknown name is 40104; a second
+/// occurrence of a known one is 12735700 before its value is read, which is
+/// what keeps a second `from` from naming a collection authorization and the
+/// lock set never saw), then the required fields (40105, where an empty string
+/// counts as missing), then the paths of `as`, `connectFromField` and
+/// `connectToField`, in that order. Null on a refusal already written.
+fn parse_graph_lookup(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    db_name: []const u8,
+    value: bson.Value,
+) !?GraphLookup {
+    const from = try graph_lookup_lite(reply, db_name, value) orelse return null;
+    var g: GraphLookup = .{ .from = from };
+    var start_with: ?Expr = null;
+    var seen: std.EnumSet(GraphLookupField) = .empty;
+    for (value.doc) |pair| {
+        const field = graph_lookup_fields.get(pair.key) orelse {
+            try reply.put_error(40104, "Location40104", try std.fmt.allocPrint(
+                arena,
+                "Unknown argument to $graphLookup: {s}",
+                .{pair.key},
+            ));
+            return null;
+        };
+        if (seen.contains(field)) {
+            try reply.put_error(12735700, "Location12735700", try std.fmt.allocPrint(
+                arena,
+                "Duplicate field '{s}' in $graphLookup stage",
+                .{pair.key},
+            ));
+            return null;
+        }
+        seen.insert(field);
+        switch (field) {
+            .from => {},
+            .start_with => {
+                const what = "startWith";
+                start_with = try compile_expr(reply, arena, pair.value, what, &.{}) orelse
+                    return null;
+            },
+            .max_depth => {
+                g.max_depth = try graph_lookup_max_depth(reply, pair.value) orelse return null;
+            },
+            .restrict => if (!try graph_lookup_restrict(reply, arena, pair.value, &g)) return null,
+            .as, .connect_from, .connect_to, .depth_field => {
+                if (!try graph_lookup_string(reply, field, pair, &g)) return null;
+            },
+        }
+    }
+    if (g.as.len == 0 or start_with == null or g.connect_from.len == 0 or g.connect_to.len == 0) {
+        try reply.put_error(
+            40105,
+            "Location40105",
+            "$graphLookup requires 'from', 'as', 'startWith', 'connectFromField', and " ++
+                "'connectToField' to be specified.",
+        );
+        return null;
+    }
+    g.start_with = start_with.?;
+    for ([_][]const u8{ g.as, g.connect_from, g.connect_to }) |path| {
+        if (try field_path_refusal(reply, path, 0)) return null;
+    }
+    for ([_][]const u8{ g.connect_from, g.connect_to }) |path| {
+        if (std.mem.count(u8, path, ".") + 1 <= graph_lookup_path_parts_max) continue;
+        try bad_value(reply, std.fmt.comptimePrint(
+            "a $graphLookup connectFromField or connectToField of more than {d} parts is not " ++
+                "implemented by this server; it is refused rather than connecting nothing",
+            .{graph_lookup_path_parts_max},
+        ));
+        return null;
+    }
+    return g;
+}
+
+/// `as`, `connectFromField`, `connectToField` and `depthField`: strings (40103).
+/// `depthField`'s path is checked here, where it stands (measured: a bad
+/// `depthField` before a bad `as` is the one reported, and an empty one is
+/// 40352, not 40105).
+fn graph_lookup_string(
+    reply: *wire.Reply,
+    field: GraphLookupField,
+    pair: bson.Pair,
+    g: *GraphLookup,
+) !bool {
+    const text = str_arg(pair.value) orelse {
+        try reply.put_error(40103, "Location40103", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "expected string as argument for {s}, found: {s}",
+            .{ pair.key, pair.value.type_name() },
+        ));
+        return false;
+    };
+    switch (field) {
+        .as => g.as = text,
+        .connect_from => g.connect_from = text,
+        .connect_to => g.connect_to = text,
+        .depth_field => {
+            if (text.len == 0) {
+                try reply.put_error(
+                    40352,
+                    "Location40352",
+                    "FieldPath cannot be constructed with empty string",
+                );
+                return false;
+            }
+            if (try field_path_refusal(reply, text, 0)) return false;
+            g.depth_field = text;
+        },
+        else => unreachable,
+    }
+    return true;
+}
+
+/// `maxDepth`, read as mongod reads it: any number, made a long the way
+/// `safeNumberLong` makes one, then refused if negative (40101) or if the long
+/// is not the number given (40102: 1.5, NaN, infinity). A decimal is refused
+/// here because this server does not decode decimal128; mongod accepts one.
+fn graph_lookup_max_depth(reply: *wire.Reply, v: bson.Value) !?u64 {
+    const arena = reply.arena_alloc();
+    const n: i64 = switch (v) {
+        .int32 => |i| i,
+        .int64 => |i| i,
+        .double => |d| safe_number_long(d),
+        .decimal128 => {
+            try bad_value(
+                reply,
+                "a decimal128 maxDepth is not supported: this server stores decimal128 but " ++
+                    "does not decode it",
+            );
+            return null;
+        },
+        else => {
+            try reply.put_error(40100, "Location40100", try std.fmt.allocPrint(
+                arena,
+                "maxDepth must be numeric, found type: {s}",
+                .{v.type_name()},
+            ));
+            return null;
+        },
+    };
+    if (n < 0) {
+        try reply.put_error(40101, "Location40101", try std.fmt.allocPrint(
+            arena,
+            "maxDepth requires a nonnegative argument, found: {d}",
+            .{n},
+        ));
+        return null;
+    }
+    if (v == .double and @as(f64, @floatFromInt(n)) != v.double) {
+        try reply.put_error(40102, "Location40102", try std.fmt.allocPrint(
+            arena,
+            "maxDepth could not be represented as a long long: {d}",
+            .{n},
+        ));
+        return null;
+    }
+    return @intCast(n);
+}
+
+/// mongod's `safeNumberLong` over a double: NaN is 0, a value past either end
+/// of the range saturates there, and anything else truncates toward zero.
+fn safe_number_long(d: f64) i64 {
+    if (std.math.isNan(d)) return 0;
+    if (d >= 0x1p63) return std.math.maxInt(i64);
+    if (d <= -0x1p63) return std.math.minInt(i64);
+    return @intFromFloat(d);
+}
+
+/// `restrictSearchWithMatch`: a filter (40185 otherwise), validated when the
+/// stage is parsed, over an empty input too. Its `$expr` clauses are compiled
+/// here and applied to every candidate beside the rest of the filter.
+fn graph_lookup_restrict(
+    reply: *wire.Reply,
+    arena: std.mem.Allocator,
+    v: bson.Value,
+    g: *GraphLookup,
+) !bool {
+    const filter = doc_arg(v) orelse {
+        try reply.put_error(40185, "Location40185", try std.fmt.allocPrint(
+            arena,
+            "restrictSearchWithMatch must be an object, found {s}",
+            .{v.type_name()},
+        ));
+        return false;
+    };
+    var exprs: std.ArrayListUnmanaged(Expr) = .empty;
+    const kept = (try extract_exprs(reply, arena, filter, &exprs)) orelse return false;
+    if (try refuse_filter(reply, kept)) return false;
+    g.restrict = kept;
+    g.restrict_exprs = exprs.items;
+    return true;
+}
+
+/// Where a `$graphLookup` reads `from`, fixed once per stage. Outside a
+/// snapshot it is the live collection, read level by level through an index on
+/// `connectToField` when there is one; the lock set holds it. Under a snapshot
+/// read or in a transaction it is `ForeignInput`'s list, taken once for the
+/// whole stage, because the version index answers a scan and not a key lookup.
+const GraphSource = union(enum) {
+    missing,
+    live: *Collection,
+    snapshot: []const []const u8,
+
+    fn init(
+        ctx: *Context,
+        arena: std.mem.Allocator,
+        db_name: []const u8,
+        name: []const u8,
+    ) !GraphSource {
+        const coll = ctx.engine.get_collection(db_name, name);
+        if (snapshot_seq(ctx) == null) {
+            return if (coll) |c| .{ .live = c } else .missing;
+        }
+        const input = try ForeignInput.init(ctx, arena, db_name, name, coll);
+        assert(input == .snapshot);
+        return .{ .snapshot = input.snapshot };
+    }
+};
+
+/// An allocator that counts what it hands out. Gross: growth is counted and
+/// nothing is subtracted on a free or a shrink, because the arenas it wraps
+/// keep that memory until they end.
+const CountingAllocator = struct {
+    child: std.mem.Allocator,
+    bytes: usize = 0,
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
+        const out = self.child.rawAlloc(len, alignment, ret) orelse return null;
+        self.bytes += len;
+        return out;
+    }
+
+    fn resize(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret: usize,
+    ) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
+        if (!self.child.rawResize(memory, alignment, new_len, ret)) return false;
+        self.bytes += new_len -| memory.len;
+        return true;
+    }
+
+    fn remap(
+        ptr: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret: usize,
+    ) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
+        const out = self.child.rawRemap(memory, alignment, new_len, ret) orelse return null;
+        self.bytes += if (out == memory.ptr) new_len -| memory.len else new_len;
+        return out;
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
+        self.child.rawFree(memory, alignment, ret);
+    }
+};
+
+/// What one `$graphLookup` stage holds, against `GraphLookup.bytes_max`.
+const GraphHeld = struct {
+    /// Everything the stage allocates in the reply arena: the found documents'
+    /// spines, `depthField`, the `as` arrays, the joined documents' new spines
+    /// and `startWith`'s value. Counted as allocated.
+    out: CountingAllocator,
+    /// The stored bytes the found documents' spines point into. The reply
+    /// serializes them, so they count as held although they are not copied.
+    borrowed: usize = 0,
+};
+
+/// Whether `pairs` holds a container nested past `graph_lookup_nesting_max`,
+/// where the values of `pairs` are at level `base`. Iterative, with a stack
+/// bounded by the limit: the walk stops at the first container past it.
+fn graph_nesting_exceeds(pairs: []const bson.Pair, base: u32) bool {
+    const Frame = struct {
+        body: union(enum) { doc: []const bson.Pair, array: []const bson.Value },
+        next: usize = 0,
+    };
+    var stack: [graph_lookup_nesting_max + 2]Frame = undefined;
+    stack[0] = .{ .body = .{ .doc = pairs } };
+    var depth: usize = 1;
+    while (depth > 0) {
+        const top = &stack[depth - 1];
+        const child: bson.Value = switch (top.body) {
+            .doc => |p| if (top.next < p.len) p[top.next].value else null,
+            .array => |a| if (top.next < a.len) a[top.next] else null,
+        } orelse {
+            depth -= 1;
+            continue;
+        };
+        top.next += 1;
+        // The child's level: the values of the frame at depth `d` are at
+        // `base + d - 1`.
+        const level = base + depth - 1;
+        const frame: Frame = switch (child) {
+            .doc => |p| .{ .body = .{ .doc = p } },
+            .array => |a| .{ .body = .{ .array = a } },
+            else => continue,
+        };
+        if (level > graph_lookup_nesting_max) return true;
+        assert(depth < stack.len);
+        stack[depth] = frame;
+        depth += 1;
+    }
+    return false;
+}
+
+/// One input document's breadth-first search. Iterative: a list per level, not
+/// a call per edge. Everything but the documents found lives in `scratch` and
+/// goes when the search ends; the documents go to the reply's arena.
+const GraphSearch = struct {
+    ctx: *Context,
+    g: *const GraphLookup,
+    source: GraphSource,
+    /// Counted by `scratch_count`, which goes with the search.
+    scratch: std.mem.Allocator,
+    scratch_count: *const CountingAllocator,
+    /// `held.out`'s allocator: the reply's arena, counted for the stage.
+    arena: std.mem.Allocator,
+    /// Reset per candidate: reading an `_id` must not grow `scratch` once per
+    /// document of a scan.
+    probe: std.heap.ArenaAllocator,
+    /// What the whole stage holds, shared by its searches.
+    held: *GraphHeld,
+    /// The level a found document sits at in the result: `as`'s last part is
+    /// the array one level up.
+    found_level: u32,
+    /// `connectFromField`'s values in one found document, cleared per document.
+    values: std.ArrayListUnmanaged(bson.Value) = .empty,
+    /// Encoded `_id`s found, so a cycle or a diamond adds a document once, at
+    /// the first and therefore smallest depth the search reaches it.
+    visited: std.StringHashMapUnmanaged(void) = .empty,
+    /// Encoded values that have been in a frontier, so a value reached twice is
+    /// searched for once. Equal values encode alike (`1` and `1.0`).
+    queried: std.StringHashMapUnmanaged(void) = .empty,
+    frontier: std.ArrayListUnmanaged(bson.Value) = .empty,
+    next: std.ArrayListUnmanaged(bson.Value) = .empty,
+    found: std.ArrayListUnmanaged(bson.Value) = .empty,
+    key: std.ArrayListUnmanaged(u8) = .empty,
+    depth: u64 = 0,
+    /// Whether this level's documents feed the next: false at `maxDepth`.
+    expand: bool = true,
+
+    fn deinit(self: *GraphSearch) void {
+        self.values.deinit(self.ctx.gpa);
+        self.key.deinit(self.ctx.gpa);
+        self.probe.deinit();
+    }
+
+    /// False when a refusal was written.
+    fn run(self: *GraphSearch, reply: *wire.Reply, start: ?bson.Value) !bool {
+        if (start) |v| try self.push_spread(&self.frontier, v);
+        while (self.frontier.items.len > 0) {
+            try self.ctx.check_deadline_now();
+            if (try graph_frontier_refusal(reply, self.source, self.frontier.items)) return false;
+            self.expand = if (self.g.max_depth) |m| self.depth < m else true;
+            try self.level();
+            try self.check();
+            std.mem.swap(std.ArrayListUnmanaged(bson.Value), &self.frontier, &self.next);
+            self.next.clearRetainingCapacity();
+            self.depth += 1;
+        }
+        return true;
+    }
+
+    fn level(self: *GraphSearch) !void {
+        const saved = self.ctx.exprs;
+        self.ctx.exprs = self.g.restrict_exprs;
+        defer self.ctx.exprs = saved;
+        switch (self.source) {
+            .missing => {},
+            .snapshot => |rows| {
+                const filter = try self.level_filter(self.frontier.items);
+                for (rows) |bytes| {
+                    try self.ctx.check_deadline();
+                    try self.consider(filter, bytes);
+                }
+            },
+            .live => |coll| {
+                if (try self.level_indexed(coll)) return;
+                const filter = try self.level_filter(self.frontier.items);
+                var it = coll.id_index.iter();
+                while (it.next()) |e| {
+                    try self.ctx.check_deadline();
+                    try self.consider(filter, try coll.doc_bytes(e.off));
+                }
+            },
+        }
+    }
+
+    /// The level through an index: a `$in` of at most `graph_lookup_chunk_max`
+    /// values per search, every candidate re-checked (the index invariant).
+    /// False when a chunk has no narrowing plan (no index on `connectToField`,
+    /// a regex value, null against a sparse index), and the caller scans with
+    /// the whole frontier; what earlier chunks found stays found.
+    fn level_indexed(self: *GraphSearch, coll: *Collection) !bool {
+        const gpa = self.ctx.gpa;
+        var offs: std.ArrayListUnmanaged(u64) = .empty;
+        defer offs.deinit(gpa);
+        var rest = self.frontier.items;
+        while (rest.len > 0) {
+            const chunk = rest[0..@min(rest.len, graph_lookup_chunk_max)];
+            rest = rest[chunk.len..];
+            const in = try self.in_clause(chunk);
+            var plan = (try index.plan(gpa, &coll.id_index, coll.indexes.items, in, &.{})) orelse
+                return false;
+            defer plan.deinit(gpa);
+            if (plan.full_scan()) return false;
+            offs.clearRetainingCapacity();
+            try plan.search(gpa, &offs, self.ctx.index_deadline());
+            const filter = try self.level_filter(chunk);
+            for (offs.items) |off| {
+                try self.ctx.check_deadline();
+                try self.consider(filter, try coll.doc_bytes(off));
+            }
+        }
+        return true;
+    }
+
+    fn in_clause(self: *GraphSearch, values: []const bson.Value) ![]const bson.Pair {
+        const op = try self.scratch.alloc(bson.Pair, 1);
+        op[0] = .{ .key = "$in", .value = .{ .array = values } };
+        const clause = try self.scratch.alloc(bson.Pair, 1);
+        clause[0] = .{ .key = self.g.connect_to, .value = .{ .doc = op } };
+        return clause;
+    }
+
+    /// The exact test for a candidate: `connectToField` `$in` the values, and
+    /// the restriction (its `$expr` part is on `ctx.exprs`). A null value
+    /// matches a null, never a missing field, which is `$exists: true` beside
+    /// the `$in` (measured: for `n.k`, `{n: {}}` and `{n: [{}, {}]}` are not
+    /// reached by null, and `{n: [{k: 1}, {}]}` is).
+    fn level_filter(self: *GraphSearch, values: []const bson.Value) ![]const bson.Pair {
+        var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+        try pairs.appendSlice(self.scratch, try self.in_clause(values));
+        for (values) |v| {
+            if (v != .null) continue;
+            const exists = try self.scratch.alloc(bson.Pair, 1);
+            exists[0] = .{ .key = "$exists", .value = .{ .bool = true } };
+            const clause: bson.Pair = .{ .key = self.g.connect_to, .value = .{ .doc = exists } };
+            try pairs.append(self.scratch, clause);
+            break;
+        }
+        try pairs.appendSlice(self.scratch, self.g.restrict);
+        return pairs.items;
+    }
+
+    fn consider(self: *GraphSearch, filter: []const bson.Pair, bytes: []const u8) !void {
+        _ = self.probe.reset(.retain_capacity);
+        const id = (try bson.get_at(self.probe.allocator(), bytes, "_id")) orelse bson.Value.null;
+        self.key.clearRetainingCapacity();
+        try bson.encode_key(id, self.ctx.gpa, &self.key);
+        if (self.visited.contains(self.key.items)) return;
+        if (!try doc_matches(self.ctx, filter, bytes)) return;
+        const owned = try self.scratch.dupe(u8, self.key.items);
+        try self.visited.put(self.scratch, owned, {});
+        // A borrowed spine: keys and leaves point into `bytes`, which stay put
+        // for the command (the lock set holds `from`, and a snapshot's rows
+        // live in the reply's arena), as `$unionWith`'s and the walk's do.
+        // What it allocates is counted on `held.out`, the bytes it points
+        // into on `held.borrowed`.
+        self.held.borrowed += bytes.len;
+        var pairs = try bson.spine(self.arena, bytes);
+        if (self.g.depth_field) |path| {
+            const depth: bson.Value = .{ .int64 = @intCast(self.depth) };
+            pairs = try set_nested_field(self.arena, pairs, path, depth);
+        }
+        // Before the document is kept, so nothing copies, serializes or
+        // compares a tree past the bound.
+        if (self.found_level > graph_lookup_nesting_max or
+            graph_nesting_exceeds(pairs, self.found_level + 1))
+        {
+            return error.GraphLookupTooDeep;
+        }
+        try self.found.append(self.arena, .{ .doc = pairs });
+        try self.check();
+        if (!self.expand) return;
+        // `connectFromField` read as mongod reads it (measured): from the
+        // document with `depthField` already set, so a `depthField` naming the
+        // same field walks on the depth; through documents inside arrays but
+        // not arrays inside arrays; and a terminal array gives its elements,
+        // not itself.
+        self.values.clearRetainingCapacity();
+        try query.collect_values(self.ctx.gpa, pairs, self.g.connect_from, &self.values, 0);
+        for (self.values.items) |v| try self.push_spread(&self.next, v);
+    }
+
+    /// An array contributes its elements, one level deep, and a missing value
+    /// nothing. Null is a value (measured: it reaches `{k: null}`).
+    fn push_spread(
+        self: *GraphSearch,
+        list: *std.ArrayListUnmanaged(bson.Value),
+        v: bson.Value,
+    ) !void {
+        switch (v) {
+            .array => |items| for (items) |item| try self.push(list, item),
+            else => try self.push(list, v),
+        }
+    }
+
+    fn push(self: *GraphSearch, list: *std.ArrayListUnmanaged(bson.Value), v: bson.Value) !void {
+        self.key.clearRetainingCapacity();
+        try bson.encode_key(v, self.ctx.gpa, &self.key);
+        if (self.queried.contains(self.key.items)) return;
+        const owned = try self.scratch.dupe(u8, self.key.items);
+        try self.queried.put(self.scratch, owned, {});
+        try list.append(self.scratch, v);
+        try self.check();
+    }
+
+    /// The stage's bound over what it holds: its allocations in the reply's
+    /// arena, the stored bytes they point into, and this search's scratch
+    /// (keys, frontiers, filters).
+    fn check(self: *const GraphSearch) error{GraphLookupMemoryLimit}!void {
+        const held = self.held.out.bytes + self.held.borrowed + self.scratch_count.bytes;
+        if (held > self.g.bytes_max) return error.GraphLookupMemoryLimit;
+    }
+};
+
+/// mongod builds `{connectToField: {$in: [frontier]}}` and refuses a value that
+/// is a document whose first field starts with `$` as it parses that (measured:
+/// BadValue, "cannot nest $ under $in"), at the level that would search for it,
+/// so a value past `maxDepth` is never refused. Without this the matcher would
+/// read such a value as operators.
+///
+/// A regex in that `$in` matches by pattern (measured: from `startWith` and
+/// from `connectFromField` alike), and the matcher answers "no match" for a
+/// pattern this server's engine cannot run exactly, so such a frontier would
+/// answer a shorter `as` array than mongod's. It is refused here, with the
+/// filter path's refusal, before any document is read (A6). Not over a missing
+/// `from`, where nothing can match on either server.
+fn graph_frontier_refusal(
+    reply: *wire.Reply,
+    source: GraphSource,
+    values: []const bson.Value,
+) !bool {
+    for (values) |v| switch (v) {
+        .regex => |r| {
+            if (source == .missing) continue;
+            const detail = query.regex_refusal(r.pattern, r.options) orelse continue;
+            const too_long = r.pattern.len > query.regex_max_len;
+            try filter_refusal(reply, .{
+                .operator = "$in",
+                .detail = detail,
+                .kind = if (too_long) .regex_too_long else .regex_unsupported,
+            });
+            return true;
+        },
+        .doc => |pairs| {
+            if (pairs.len == 0) continue;
+            const first = pairs[0].key;
+            if (first.len == 0 or first[0] != '$') continue;
+            try bad_value(reply, "cannot nest $ under $in");
+            return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+/// `$graphLookup`: for each input document, every document of `from` reachable
+/// from `startWith` by following `connectFromField` to `connectToField`,
+/// breadth first, as an array at `as`, in the order found (mongod's order is
+/// unspecified). Null on a refusal already written. `from` is in the lock set
+/// `cmd_aggregate` built from the pipeline.
+fn run_graph_lookup(
+    ctx: *Context,
+    reply: *wire.Reply,
+    db_name: []const u8,
+    g: *const GraphLookup,
+    input: []const *const bson.Document,
+) !?[]const *const bson.Document {
+    const source = try GraphSource.init(ctx, reply.arena_alloc(), db_name, g.from);
+    var held: GraphHeld = .{ .out = .{ .child = reply.arena_alloc() } };
+    const arena = held.out.allocator();
+    // The `as` array's level; the documents in it are one deeper.
+    const as_level: u32 = @intCast(std.mem.count(u8, g.as, "."));
+    // An empty `as` array past the bound, which no found document checks.
+    if (input.len > 0 and as_level > graph_lookup_nesting_max) return try graph_too_deep(reply);
+    var out: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+    for (input) |doc| {
+        try ctx.check_deadline_now();
+        const ec: EvalCtx = .{
+            .arena = arena,
+            .coll = null,
+            .src = .{ .docs = (&doc)[0..1] },
+            .i = 0,
+            .diag = &ctx.expr_diag,
+        };
+        const start = eval_expr(ec, g.start_with) catch |err| {
+            try report_eval(ctx, reply, err);
+            return null;
+        };
+        var scratch_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+        defer scratch_arena.deinit();
+        var scratch: CountingAllocator = .{ .child = scratch_arena.allocator() };
+        var search: GraphSearch = .{
+            .ctx = ctx,
+            .g = g,
+            .source = source,
+            .scratch = scratch.allocator(),
+            .scratch_count = &scratch,
+            .arena = arena,
+            .probe = std.heap.ArenaAllocator.init(ctx.gpa),
+            .held = &held,
+            .found_level = as_level + 1,
+        };
+        defer search.deinit();
+        const searched = search.run(reply, start) catch |err| switch (err) {
+            error.GraphLookupTooDeep => return try graph_too_deep(reply),
+            else => |e| return e,
+        };
+        if (!searched) return null;
+        // Not a copy of the input: `set_nested_field` copies the pairs along
+        // `as` and shares the rest, which nothing in the walk mutates.
+        const found: bson.Value = .{ .array = search.found.items };
+        const pairs = try set_nested_field(arena, doc.pairs, g.as, found);
+        try out.append(arena, try doc_from_pairs(arena, pairs));
+        try search.check();
+    }
+    return out.items;
+}
+
+/// Overflow, mongod's code for a tree nested too deep. Null, for the caller to
+/// return.
+fn graph_too_deep(reply: *wire.Reply) !?[]const *const bson.Document {
+    try reply.put_error(15, "Overflow", std.fmt.comptimePrint(
+        "$graphLookup cannot build a result nested deeper than {d} levels; this server " ++
+            "refuses it when the stage builds it, mongod when it serializes past 200",
+        .{graph_lookup_nesting_max},
+    ));
+    return null;
+}
+
+/// Set `path` in a document as mongod's `setNestedField` does for `$lookup`'s
+/// and `$graphLookup`'s `as` and `depthField` (measured): an existing field
+/// keeps its place, a missing one is appended, and a part that holds anything
+/// but a document, an array included, is replaced by a document. Iterative:
+/// one pass down to find each level, one pass up to rebuild it.
+fn set_nested_field(
+    arena: std.mem.Allocator,
+    pairs: []const bson.Pair,
+    path: []const u8,
+    value: bson.Value,
+) ![]const bson.Pair {
+    assert(path.len > 0);
+    var levels: std.ArrayListUnmanaged([]const bson.Pair) = .empty;
+    var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    var current = pairs;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |key| {
+        try levels.append(arena, current);
+        try keys.append(arena, key);
+        const child = bson.get_pair(current, key) orelse bson.Value.null;
+        current = if (child == .doc) child.doc else &.{};
+    }
+    assert(levels.items.len <= field_path_parts_max);
+    var built = value;
+    var i = levels.items.len;
+    while (i > 0) {
+        i -= 1;
+        const level = levels.items[i];
+        const out = if (bson.get_pair_index(level, keys.items[i])) |at| blk: {
+            const copy = try arena.dupe(bson.Pair, level);
+            copy[at].value = built;
+            break :blk copy;
+        } else blk: {
+            const copy = try arena.alloc(bson.Pair, level.len + 1);
+            @memcpy(copy[0..level.len], level);
+            copy[level.len] = .{ .key = keys.items[i], .value = built };
+            break :blk copy;
+        };
+        built = .{ .doc = out };
+    }
+    return built.doc;
+}
+
 /// One `$facet` sub-pipeline, run over documents the outer pipeline already
 /// materialized. Null on a refusal already written.
 ///
@@ -15978,7 +16849,17 @@ fn run_facet_pipeline(
                 return null;
             },
         };
-        if (stage.len == 0) continue;
+        if (stage.len != 1) {
+            // mongod's answer inside `$facet` and a `$unionWith` pipeline too,
+            // `{}` included (measured on 8.3.7). Reading `stage[0]` alone
+            // dropped every other field unread.
+            try reply.put_error(
+                @backingInt(ErrorCode.location_stage_needs_one_field),
+                "Location40323",
+                "A pipeline stage specification object must contain exactly one field.",
+            );
+            return null;
+        }
         const name = stage[0].key;
         if (std.mem.eql(u8, name, "$match")) {
             var filter = doc_arg(stage[0].value) orelse {
@@ -16042,6 +16923,17 @@ fn run_facet_pipeline(
                 };
             }
             docs = built;
+        } else if (std.mem.eql(u8, name, "$graphLookup")) {
+            // mongod runs it here. This server does not yet: the lock set is
+            // built from the top level only, so the collection it names would
+            // be read unlocked. Refused, not skipped.
+            try bad_value(
+                reply,
+                "$graphLookup inside $facet or a $unionWith pipeline is not implemented by this " ++
+                    "server; it is implemented as a top-level stage, and refused here rather " ++
+                    "than skipped",
+            );
+            return null;
         } else if (std.mem.eql(u8, name, "$facet") or std.mem.eql(u8, name, "$out") or
             std.mem.eql(u8, name, "$merge"))
         {
@@ -17304,9 +18196,10 @@ fn contains_name(names: []const []const u8, name: []const u8) bool {
 /// difference between "not here" (72) and "not at all" (40324).
 fn is_known_pipeline_stage(name: []const u8) bool {
     const known = [_][]const u8{
-        "$match",  "$group",  "$sort",        "$limit",     "$skip",
-        "$unwind", "$count",  "$out",         "$merge",     "$lookup",
-        "$facet",  "$sample", "$sortByCount", "$documents", "$redact",
+        "$match",       "$group",  "$sort",        "$limit",     "$skip",
+        "$unwind",      "$count",  "$out",         "$merge",     "$lookup",
+        "$facet",       "$sample", "$sortByCount", "$documents", "$redact",
+        "$graphLookup",
     };
     return contains_name(&known, name);
 }
@@ -24279,6 +25172,699 @@ test "$lookup refuses a second from, which authorization never saw" {
         .{ .key = "cursor", .value = .{ .doc = &.{} } },
     });
     try testing.expectEqual(@as(?i32, 40413), code);
+}
+
+/// A `$graphLookup` over `test.<coll_name>`, its first batch's `as` sizes in
+/// input order. `extra` goes beside the pipeline: a session, a read concern.
+fn graph_lookup_sizes(
+    ctx: *Context,
+    coll_name: []const u8,
+    stage: []const bson.Pair,
+    extra: []const bson.Pair,
+    sizes: []usize,
+) !void {
+    var pairs: std.ArrayListUnmanaged(bson.Pair) = .empty;
+    defer pairs.deinit(testing.allocator);
+    const graph: bson.Pair = .{ .key = "$graphLookup", .value = .{ .doc = stage } };
+    const pipeline = [_]bson.Value{.{ .doc = &.{graph} }};
+    try pairs.append(testing.allocator, .{ .key = "pipeline", .value = .{ .array = &pipeline } });
+    try pairs.append(testing.allocator, .{ .key = "cursor", .value = .{ .doc = &.{} } });
+    try pairs.appendSlice(testing.allocator, extra);
+    var msg = try parse_fake_msg("aggregate", .{ .string = coll_name }, pairs.items);
+    defer msg.deinit();
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    try dispatch(ctx, &msg, &reply);
+    const cur = bson.get_pair(reply.pairs.items, "cursor") orelse return error.TestUnexpectedResult;
+    const batch = bson.get_pair(cur.doc, "firstBatch").?.array;
+    try testing.expectEqual(sizes.len, batch.len);
+    for (batch, sizes) |d, *size| size.* = bson.get_pair(d.doc, "r").?.array.len;
+}
+
+test "$graphLookup refuses a duplicate field, and where it does not run yet" {
+    // mongod 8.3.7 answers a second occurrence of any field with 12735700,
+    // `from` included. Authorization and the lock set read the first `from`,
+    // so a stage that read the last would read `system.users` behind a `read`
+    // grant, unlocked, as `$lookup` once did. A JSON corpus cannot spell a
+    // duplicate key, so this is a unit test.
+    //
+    // Mutation check: drop the `seen` test in `parse_graph_lookup` and the
+    // first two rows answer ok.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const base = [_]bson.Pair{
+        .{ .key = "startWith", .value = .{ .string = "$s" } },
+        .{ .key = "connectFromField", .value = .{ .string = "to" } },
+        .{ .key = "connectToField", .value = .{ .string = "_id" } },
+    };
+    const Case = struct { stage: []const bson.Pair, code: i32 };
+    const from = bson.Pair{ .key = "from", .value = .{ .string = "pub" } };
+    const as = bson.Pair{ .key = "as", .value = .{ .string = "r" } };
+    const users = bson.Pair{ .key = "from", .value = .{ .string = "system.users" } };
+    const decimal = bson.Pair{ .key = "maxDepth", .value = .{ .decimal128 = @splat(0) } };
+    const cases = [_]Case{
+        .{ .stage = &([_]bson.Pair{ from, users, as } ++ base), .code = 12735700 },
+        .{ .stage = &([_]bson.Pair{ from, as, as } ++ base), .code = 12735700 },
+        // A decimal maxDepth is accepted by mongod; this server does not
+        // decode decimal128, so it refuses instead of guessing.
+        .{ .stage = &([_]bson.Pair{ from, as, decimal } ++ base), .code = 2 },
+    };
+    for (cases) |c| {
+        const graph: bson.Pair = .{ .key = "$graphLookup", .value = .{ .doc = c.stage } };
+        try testing.expectEqual(@as(?i32, c.code), try graph_lookup_code(&ctx, &.{graph}));
+    }
+    // Inside `$facet` and a `$unionWith` pipeline mongod runs it; here the lock
+    // set is built from the top level only, so it is refused, not skipped.
+    const spec = [_]bson.Pair{ from, as } ++ base;
+    const ok_stage: []const bson.Pair = &.{.{ .key = "$graphLookup", .value = .{ .doc = &spec } }};
+    const sub = bson.Value{ .array = &.{.{ .doc = ok_stage }} };
+    const facets: []const bson.Pair = &.{.{ .key = "f", .value = sub }};
+    const facet: []const bson.Pair = &.{.{ .key = "$facet", .value = .{ .doc = facets } }};
+    const union_with: []const bson.Pair = &.{.{ .key = "$unionWith", .value = .{ .doc = &.{
+        .{ .key = "coll", .value = .{ .string = "pub" } },
+        .{ .key = "pipeline", .value = sub },
+    } } }};
+    for ([_][]const bson.Pair{ facet, union_with }) |stage| {
+        try testing.expectEqual(@as(?i32, 2), try graph_lookup_code(&ctx, stage));
+    }
+    // A known stage that an update may not hold: 72, as measured, not 40324.
+    // An update judges its pipeline against a document, so there is one.
+    const one: []const bson.Pair = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }};
+    try dispatch_insert(&tdb, io, "pub", &.{.{ .doc = one }});
+    const update_one: []const bson.Pair = &.{
+        .{ .key = "q", .value = .{ .doc = &.{} } },
+        .{ .key = "u", .value = sub },
+    };
+    const updated = try run_for_code(&ctx, "update", .{ .string = "pub" }, &.{
+        .{ .key = "updates", .value = .{ .array = &.{.{ .doc = update_one }} } },
+    });
+    try testing.expectEqual(@as(?i32, 72), updated);
+}
+
+/// The code an aggregate over `test.pub` holding the one stage answers.
+fn graph_lookup_code(ctx: *Context, stage: []const bson.Pair) !?i32 {
+    return run_for_code(ctx, "aggregate", .{ .string = "pub" }, &.{
+        .{ .key = "pipeline", .value = .{ .array = &.{.{ .doc = stage }} } },
+        .{ .key = "cursor", .value = .{ .doc = &.{} } },
+    });
+}
+
+test "$graphLookup searches connectToField through an index, chunk by chunk" {
+    // The live path plans one `$in` of at most `graph_lookup_chunk_max` values
+    // per search and re-checks every candidate; without a narrowing plan it
+    // scans once per level. Both must answer alike.
+    //
+    // Mutation checks: make `level_indexed` return false at its top and the
+    // first `expect(... level_indexed ...)` goes red; drop each chunk's last
+    // value from its exact filter and the index finds fewer than the scan
+    // (247 of the 250-value start, three chunks of at most 100).
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const n = graph_k_chain_len;
+    try insert_graph_k_chain(&tdb, io);
+    const zero: []const bson.Pair = &.{.{ .key = "_id", .value = .{ .int32 = 0 } }};
+    try dispatch_insert(&tdb, io, "in", &.{.{ .doc = zero }});
+
+    var starts: [250]bson.Value = undefined;
+    for (&starts, 0..) |*s, i| s.* = .{ .int32 = @intCast(i) };
+    const chain: []const bson.Pair = &.{
+        .{ .key = "from", .value = .{ .string = "g" } },
+        .{ .key = "startWith", .value = .{ .int32 = 5 } },
+        .{ .key = "connectFromField", .value = .{ .string = "to" } },
+        .{ .key = "connectToField", .value = .{ .string = "k" } },
+        .{ .key = "as", .value = .{ .string = "r" } },
+    };
+    const wide: []const bson.Pair = &.{
+        .{ .key = "from", .value = .{ .string = "g" } },
+        .{ .key = "startWith", .value = .{ .array = &starts } },
+        .{ .key = "connectFromField", .value = .{ .string = "to" } },
+        .{ .key = "connectToField", .value = .{ .string = "k" } },
+        .{ .key = "as", .value = .{ .string = "r" } },
+        .{ .key = "maxDepth", .value = .{ .int32 = 0 } },
+    };
+    var scanned: [2]usize = undefined;
+    try graph_lookup_sizes(&ctx, "in", chain, &.{}, scanned[0..1]);
+    try graph_lookup_sizes(&ctx, "in", wide, &.{}, scanned[1..2]);
+    try testing.expectEqual(@as(usize, n - 5), scanned[0]);
+    try testing.expectEqual(@as(usize, 250), scanned[1]);
+
+    const coll = ctx.engine.get_collection("test", "g").?;
+    try testing.expect(!try graph_level_indexed(&ctx, coll, "k", .{ .int32 = 1 }));
+    try dispatch_create_index(&tdb, io, "g", .{ .doc = &.{
+        .{ .key = "key", .value = .{ .doc = &.{.{ .key = "k", .value = .{ .int32 = 1 } }} } },
+        .{ .key = "name", .value = .{ .string = "k_1" } },
+    } });
+    try testing.expect(try graph_level_indexed(&ctx, coll, "k", .{ .int32 = 1 }));
+    try testing.expect(try graph_level_indexed(&ctx, coll, "_id", .{ .int32 = 1 }));
+    // A regex has no key to look up: the level scans.
+    const regex: bson.Value = .{ .regex = .{ .pattern = "1", .options = "" } };
+    try testing.expect(!try graph_level_indexed(&ctx, coll, "k", regex));
+
+    var indexed: [2]usize = undefined;
+    try graph_lookup_sizes(&ctx, "in", chain, &.{}, indexed[0..1]);
+    try graph_lookup_sizes(&ctx, "in", wide, &.{}, indexed[1..2]);
+    try testing.expectEqualSlices(usize, &scanned, &indexed);
+}
+
+const graph_k_chain_len = 300;
+
+/// `test.g`: a chain through `k` and `to`, with every tenth `k` an array, so
+/// an index on `k` is multikey and an element joins as a whole value would.
+fn insert_graph_k_chain(tdb: *TestDb, io: std.Io) !void {
+    var docs: [graph_k_chain_len]bson.Value = undefined;
+    var pairs: [graph_k_chain_len][3]bson.Pair = undefined;
+    var arrays: [graph_k_chain_len][2]bson.Value = undefined;
+    for (0..graph_k_chain_len) |i| {
+        arrays[i] = .{ .{ .int32 = @intCast(i) }, .{ .int32 = -1 } };
+        const k: bson.Value = if (i % 10 == 0)
+            .{ .array = &arrays[i] }
+        else
+            .{ .int32 = @intCast(i) };
+        pairs[i] = .{
+            .{ .key = "_id", .value = .{ .int32 = @intCast(i) } },
+            .{ .key = "k", .value = k },
+            .{ .key = "to", .value = .{ .int32 = @intCast(i + 1) } },
+        };
+        docs[i] = .{ .doc = &pairs[i] };
+    }
+    try dispatch_insert(tdb, io, "g", &docs);
+}
+
+/// Whether one level from `value` is answered through an index.
+fn graph_level_indexed(
+    ctx: *Context,
+    coll: *Collection,
+    connect_to: []const u8,
+    value: bson.Value,
+) !bool {
+    const g: GraphLookup = .{
+        .from = "g",
+        .as = "r",
+        .start_with = .{ .constant = value },
+        .connect_from = "to",
+        .connect_to = connect_to,
+    };
+    var scratch_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch_arena.deinit();
+    var scratch: CountingAllocator = .{ .child = scratch_arena.allocator() };
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    var held: GraphHeld = .{ .out = .{ .child = reply.arena_alloc() } };
+    var search: GraphSearch = .{
+        .ctx = ctx,
+        .g = &g,
+        .source = .{ .live = coll },
+        .scratch = scratch.allocator(),
+        .scratch_count = &scratch,
+        .arena = held.out.allocator(),
+        .probe = std.heap.ArenaAllocator.init(testing.allocator),
+        .held = &held,
+        .found_level = 1,
+    };
+    defer search.deinit();
+    try search.frontier.append(search.scratch, value);
+    return search.level_indexed(coll);
+}
+
+/// `1 -> 2 -> 3` through `_id` and `to`.
+const graph_chain_docs = [_]bson.Value{
+    .{ .doc = &.{
+        .{ .key = "_id", .value = .{ .int32 = 1 } },
+        .{ .key = "to", .value = .{ .int32 = 2 } },
+    } },
+    .{ .doc = &.{
+        .{ .key = "_id", .value = .{ .int32 = 2 } },
+        .{ .key = "to", .value = .{ .int32 = 3 } },
+    } },
+    .{ .doc = &.{.{ .key = "_id", .value = .{ .int32 = 3 } }} },
+};
+
+test "$graphLookup refuses past its memory bound instead of answering fewer" {
+    // A6: a search that outgrows the bound is an error, never a shorter `as`
+    // array. The bound is a field so this needs a few documents, not 100 MiB.
+    //
+    // Mutation check: make `check` never fail and the refusal below is a
+    // full answer instead.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    try dispatch_insert(&tdb, io, "m", &graph_chain_docs);
+    var g: GraphLookup = .{
+        .from = "m",
+        .as = "r",
+        .start_with = .{ .constant = .{ .int32 = 1 } },
+        .connect_from = "to",
+        .connect_to = "_id",
+    };
+    const input = [_]*const bson.Document{try doc_from_pairs(testing.allocator, &.{})};
+    defer testing.allocator.destroy(input[0]);
+    {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        const out = (try run_graph_lookup(&ctx, &reply, "test", &g, &input)).?;
+        try testing.expectEqual(@as(usize, 3), bson.get_pair(out[0].pairs, "r").?.array.len);
+    }
+    g.bytes_max = 40;
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    const refused = run_graph_lookup(&ctx, &reply, "test", &g, &input);
+    try testing.expectError(error.GraphLookupMemoryLimit, refused);
+}
+
+test "$graphLookup reads a transaction's own writes and a snapshot" {
+    // In a transaction or under a snapshot read, `from` is read once through
+    // `ForeignInput` (the merged view), not through the live index.
+    //
+    // Mutation check: make `GraphSource.init` return the live collection
+    // whatever the snapshot, and the transaction's buffered document goes
+    // unseen: 2 instead of 3.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    try dispatch_insert(&tdb, io, "tg", graph_chain_docs[0..2]);
+    const one: []const bson.Pair = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }};
+    try dispatch_insert(&tdb, io, "ti", &.{.{ .doc = one }});
+    const stage: []const bson.Pair = &.{
+        .{ .key = "from", .value = .{ .string = "tg" } },
+        .{ .key = "startWith", .value = .{ .int32 = 1 } },
+        .{ .key = "connectFromField", .value = .{ .string = "to" } },
+        .{ .key = "connectToField", .value = .{ .string = "_id" } },
+        .{ .key = "as", .value = .{ .string = "r" } },
+    };
+    const uuid = @as([16]u8, @splat(0x6A));
+    const lsid = bson.Value{ .doc = &.{
+        .{ .key = "id", .value = .{ .binary = .{ .subtype = 4, .data = &uuid } } },
+    } };
+    const in_txn = [_]bson.Pair{
+        .{ .key = "lsid", .value = lsid },
+        .{ .key = "txnNumber", .value = .{ .int64 = 1 } },
+        .{ .key = "autocommit", .value = .{ .bool = false } },
+    };
+    const three: []const bson.Pair = &.{.{ .key = "_id", .value = .{ .int32 = 3 } }};
+    const buffered = in_txn ++ [_]bson.Pair{
+        .{ .key = "documents", .value = .{ .array = &.{.{ .doc = three }} } },
+        .{ .key = "startTransaction", .value = .{ .bool = true } },
+    };
+    const code = try run_for_code(&ctx, "insert", .{ .string = "tg" }, &buffered);
+    try testing.expectEqual(@as(?i32, null), code);
+    var size: [1]usize = undefined;
+    try graph_lookup_sizes(&ctx, "ti", stage, &in_txn, &size);
+    try testing.expectEqual(@as(usize, 3), size[0]);
+    try graph_lookup_sizes(&ctx, "ti", stage, &.{}, &size);
+    try testing.expectEqual(@as(usize, 2), size[0]);
+    const snapshot = [_]bson.Pair{.{ .key = "readConcern", .value = .{ .doc = &.{
+        .{ .key = "level", .value = .{ .string = "snapshot" } },
+    } } }};
+    try graph_lookup_sizes(&ctx, "ti", stage, &snapshot, &size);
+    try testing.expectEqual(@as(usize, 2), size[0]);
+}
+
+/// What `run_graph_lookup` answered for one empty input document: the code it
+/// refused with, or how many documents it found at `as`.
+const GraphRun = union(enum) { code: i32, found: usize };
+
+fn graph_run(ctx: *Context, g: *const GraphLookup) !GraphRun {
+    const input = [_]*const bson.Document{try doc_from_pairs(testing.allocator, &.{})};
+    defer testing.allocator.destroy(input[0]);
+    var reply = wire.Reply.init(testing.allocator);
+    defer reply.deinit();
+    const out = try run_graph_lookup(ctx, &reply, "test", g, &input) orelse
+        return .{ .code = bson.get_pair(reply.pairs.items, "code").?.int32 };
+    try testing.expectEqual(@as(usize, 1), out.len);
+    var at: bson.Value = .{ .doc = out[0].pairs };
+    var parts = std.mem.splitScalar(u8, g.as, '.');
+    while (parts.next()) |part| at = bson.get_pair(at.doc, part).?;
+    return .{ .found = at.array.len };
+}
+
+test "$graphLookup refuses a frontier regex this server cannot run, where it searches" {
+    // mongod matches a regex in the frontier's `$in` by pattern, from
+    // `startWith` and from `connectFromField` (measured: `\bab` reaches "abc").
+    // This server's engine has no `\b`, and its matcher answers "no match" for
+    // such a pattern, so the search used to answer an empty `as` array.
+    //
+    // Mutation check: drop the `.regex` arm of `graph_frontier_refusal` and the
+    // first and third rows answer 0 and 1 documents instead of refusing.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const unsupported: bson.Value = .{ .regex = .{ .pattern = "\\bzz", .options = "" } };
+    try dispatch_insert(&tdb, io, "rx", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "w", .value = .{ .string = "abc" } },
+            .{ .key = "to", .value = unsupported },
+        } },
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 2 } },
+            .{ .key = "w", .value = .{ .string = "zz" } },
+        } },
+    });
+    const Case = struct { from: []const u8, start: bson.Value, max_depth: ?u64, want: GraphRun };
+    const cases = [_]Case{
+        .{ .from = "rx", .start = unsupported, .max_depth = null, .want = .{ .code = 2 } },
+        .{
+            .from = "rx",
+            .start = .{ .regex = .{ .pattern = "^ab", .options = "" } },
+            .max_depth = 0,
+            .want = .{ .found = 1 },
+        },
+        // The same start walks on to `to`'s unsupported regex.
+        .{
+            .from = "rx",
+            .start = .{ .regex = .{ .pattern = "^ab", .options = "" } },
+            .max_depth = null,
+            .want = .{ .code = 2 },
+        },
+        .{
+            .from = "rx",
+            .start = .{ .regex = .{ .pattern = "a", .options = "x" } },
+            .max_depth = null,
+            .want = .{ .code = 2 },
+        },
+        // Nothing can match over a missing collection, on either server.
+        .{ .from = "none", .start = unsupported, .max_depth = null, .want = .{ .found = 0 } },
+    };
+    for (cases) |c| {
+        const g: GraphLookup = .{
+            .from = c.from,
+            .as = "r",
+            .start_with = .{ .constant = c.start },
+            .connect_from = "to",
+            .connect_to = "w",
+            .max_depth = c.max_depth,
+        };
+        try testing.expectEqualDeep(c.want, try graph_run(&ctx, &g));
+    }
+}
+
+/// `test.deep`: `{_id: 9, v: {a: {a: ... 1}}}`, 177 documents under `v`.
+fn insert_graph_deep(tdb: *TestDb, io: std.Io) !void {
+    var chain: [177][1]bson.Pair = undefined;
+    var inner: bson.Value = .{ .int32 = 1 };
+    for (&chain) |*level| {
+        level.* = .{.{ .key = "a", .value = inner }};
+        inner = .{ .doc = level };
+    }
+    try dispatch_insert(tdb, io, "deep", &.{.{ .doc = &.{
+        .{ .key = "_id", .value = .{ .int32 = 9 } },
+        .{ .key = "v", .value = inner },
+    } }});
+}
+
+/// `p0.p1...` of `parts` parts, in `buf`.
+fn graph_path(buf: []u8, prefix: u8, parts: usize) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    for (0..parts) |i| {
+        if (i > 0) w.writeByte('.') catch unreachable;
+        w.print("{c}{d}", .{ prefix, i }) catch unreachable;
+    }
+    return w.buffered();
+}
+
+test "$graphLookup refuses a result nested past 178 levels, before it is built" {
+    // mongod builds such a tree and refuses with Overflow (15) only when it
+    // serializes a result past 200 levels; this server refused nothing, and a
+    // result past what its parser reads back came out as InternalError. The
+    // bound is `graph_lookup_nesting_max`: a found document sits one level
+    // under `as`'s last part, and its own containers nest from there.
+    //
+    // Mutation checks: `level > graph_lookup_nesting_max` changed to `>=` in
+    // `graph_nesting_exceeds` refuses the 178-level rows; dropping the
+    // `graph_nesting_exceeds` call answers the deep-document and `depthField`
+    // rows.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    try dispatch_insert(&tdb, io, "m", &graph_chain_docs);
+    // Its deepest container is at level 176, so under `as: "r"` it is at 178.
+    try insert_graph_deep(&tdb, io);
+    var as_buf: [2048]u8 = undefined;
+    var depth_buf: [2048]u8 = undefined;
+    const Case = struct {
+        from: []const u8,
+        as: []const u8,
+        depth_field: ?[]const u8 = null,
+        want: GraphRun,
+    };
+    const cases = [_]Case{
+        .{ .from = "deep", .as = "r", .want = .{ .found = 1 } },
+        .{ .from = "deep", .as = "x.r", .want = .{ .code = 15 } },
+        // The chain's documents hold no container: they are the deepest part.
+        .{ .from = "m", .as = graph_path(as_buf[0..1024], 'p', 178), .want = .{ .found = 3 } },
+        .{ .from = "m", .as = graph_path(as_buf[1024..], 'q', 179), .want = .{ .code = 15 } },
+        // `depthField` of n parts nests its last document at level n.
+        .{
+            .from = "m",
+            .as = "r",
+            .depth_field = graph_path(depth_buf[0..1024], 'd', 178),
+            .want = .{ .found = 3 },
+        },
+        .{
+            .from = "m",
+            .as = "r",
+            .depth_field = graph_path(depth_buf[1024..], 'e', 179),
+            .want = .{ .code = 15 },
+        },
+    };
+    for (cases) |c| {
+        const start: i32 = if (std.mem.eql(u8, c.from, "deep")) 9 else 1;
+        const g: GraphLookup = .{
+            .from = c.from,
+            .as = c.as,
+            .start_with = .{ .constant = .{ .int32 = start } },
+            .connect_from = "to",
+            .connect_to = "_id",
+            .depth_field = c.depth_field,
+        };
+        try testing.expectEqualDeep(c.want, try graph_run(&ctx, &g));
+    }
+}
+
+test "$graphLookup checks an empty as array's level, and answers Overflow" {
+    // Mutation check: drop the empty-array check in `run_graph_lookup` and the
+    // 180-part row answers.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    // An empty `as` array is at the level of `as`'s last part.
+    var empty_buf: [2048]u8 = undefined;
+    for ([_]struct { parts: usize, want: GraphRun }{
+        .{ .parts = 179, .want = .{ .found = 0 } },
+        .{ .parts = 180, .want = .{ .code = 15 } },
+    }) |c| {
+        const g: GraphLookup = .{
+            .from = "none",
+            .as = graph_path(&empty_buf, 'p', c.parts),
+            .start_with = .{ .constant = .{ .int32 = 1 } },
+            .connect_from = "to",
+            .connect_to = "_id",
+        };
+        try testing.expectEqualDeep(c.want, try graph_run(&ctx, &g));
+    }
+    // Through the command: Overflow, where this used to be InternalError. The
+    // stored document is at 179 and more under `x.y.r`.
+    try insert_graph_deep(&tdb, io);
+    const pub_doc_9: []const bson.Pair = &.{.{ .key = "_id", .value = .{ .int32 = 9 } }};
+    try dispatch_insert(&tdb, io, "pub", &.{.{ .doc = pub_doc_9 }});
+    const stage = [_]bson.Pair{.{ .key = "$graphLookup", .value = .{ .doc = &.{
+        .{ .key = "from", .value = .{ .string = "deep" } },
+        .{ .key = "startWith", .value = .{ .string = "$_id" } },
+        .{ .key = "connectFromField", .value = .{ .string = "to" } },
+        .{ .key = "connectToField", .value = .{ .string = "_id" } },
+        .{ .key = "as", .value = .{ .string = "x.y.r" } },
+    } } }};
+    try testing.expectEqual(@as(?i32, 15), try graph_lookup_code(&ctx, &stage));
+}
+
+test "$graphLookup counts the tree it holds, not only the stored bytes" {
+    // A found document is held as a tree, whose pairs are several times the
+    // size of the stored bytes for a document of many small fields. The bound
+    // used to count only the stored bytes, so it held several times what it
+    // said it did before refusing.
+    //
+    // Mutation check: leave `held.out.bytes` out of `check` and the first
+    // run answers instead of refusing.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const fields_n = 500;
+    var fields: [fields_n + 1]bson.Pair = undefined;
+    var names: [fields_n][8]u8 = undefined;
+    fields[0] = .{ .key = "_id", .value = .{ .int32 = 1 } };
+    for (fields[1..], &names, 0..) |*f, *name, i| {
+        f.* = .{ .key = std.fmt.bufPrint(name, "f{d}", .{i}) catch unreachable, .value = .{
+            .int32 = @intCast(i),
+        } };
+    }
+    try dispatch_insert(&tdb, io, "wide", &.{.{ .doc = &fields }});
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const stored = (try serialize_pairs(arena.allocator(), &fields)).len;
+    const tree_min = stored + fields.len * @sizeOf(bson.Pair);
+    var g: GraphLookup = .{
+        .from = "wide",
+        .as = "r",
+        .start_with = .{ .constant = .{ .int32 = 1 } },
+        .connect_from = "none",
+        .connect_to = "_id",
+        .bytes_max = tree_min - 1,
+    };
+    try testing.expectError(error.GraphLookupMemoryLimit, graph_run(&ctx, &g));
+    g.bytes_max = 4 * tree_min;
+    try testing.expectEqualDeep(GraphRun{ .found = 1 }, try graph_run(&ctx, &g));
+}
+
+test "an aggregate refuses a result document past the BSON limit, not a stage's" {
+    // mongod applies the limit when it serializes what it answers: 10334 past
+    // 16 MiB and 16 KiB, and a later stage that shrinks the document again
+    // keeps the pipeline answering (both measured on 8.3.7 with
+    // `$graphLookup`). This server answered the oversized document.
+    //
+    // Mutation check: drop the check in `buffered_source` and the boundary
+    // row answers.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const big = try testing.allocator.alloc(u8, result_document_bytes_max);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    // `{_id: 1, s: "<n bytes>"}` serializes to 22 + n bytes.
+    const n = result_document_bytes_max - 22;
+    for ([_]struct { len: usize, fits: bool }{
+        .{ .len = n, .fits = true },
+        .{ .len = n + 1, .fits = false },
+    }) |c| {
+        const pairs = [_]bson.Pair{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "s", .value = .{ .string = big[0..c.len] } },
+        };
+        const doc = try doc_from_pairs(arena.allocator(), &pairs);
+        const source = buffered_source(arena.allocator(), &.{doc});
+        if (c.fits) {
+            try testing.expectEqual(result_document_bytes_max, (try source).buffered.docs[0].len);
+        } else {
+            try testing.expectError(error.ResultDocumentTooLarge, source);
+        }
+    }
+}
+
+test "an aggregate answers a document past the BSON limit a later stage shrinks" {
+    // The command side of the test above: 10334 for the `$graphLookup` result,
+    // an answer once `$project` replaces the array by its size (both measured
+    // on 8.3.7 with 20 documents of 1 MiB).
+    //
+    // Mutation check: drop the check in `buffered_source` and the first row
+    // answers.
+    const big = try testing.allocator.alloc(u8, 9 * 1024 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const pad = big;
+    try dispatch_insert(&tdb, io, "big", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "pad", .value = .{ .string = pad } },
+        } },
+    });
+    try dispatch_insert(&tdb, io, "big", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 2 } },
+            .{ .key = "pad", .value = .{ .string = pad } },
+        } },
+    });
+    const pub_doc_0: []const bson.Pair = &.{.{ .key = "_id", .value = .{ .int32 = 0 } }};
+    try dispatch_insert(&tdb, io, "pub", &.{.{ .doc = pub_doc_0 }});
+    const graph: bson.Value = .{ .doc = &.{.{ .key = "$graphLookup", .value = .{ .doc = &.{
+        .{ .key = "from", .value = .{ .string = "big" } },
+        .{ .key = "startWith", .value = .{ .array = &.{ .{ .int32 = 1 }, .{ .int32 = 2 } } } },
+        .{ .key = "connectFromField", .value = .{ .string = "none" } },
+        .{ .key = "connectToField", .value = .{ .string = "_id" } },
+        .{ .key = "as", .value = .{ .string = "r" } },
+    } } }} };
+    const size: bson.Value = .{ .doc = &.{.{ .key = "$project", .value = .{ .doc = &.{
+        .{ .key = "n", .value = .{ .doc = &.{.{ .key = "$size", .value = .{ .string = "$r" } }} } },
+    } } }} };
+    // Through `execute`, which turns the error into the reply.
+    for ([_]struct { pipeline: []const bson.Value, code: i32 }{
+        .{ .pipeline = &.{graph}, .code = 10334 },
+        .{ .pipeline = &.{ graph, size }, .code = 0 },
+    }) |c| {
+        var msg = try parse_fake_msg("aggregate", .{ .string = "pub" }, &.{
+            .{ .key = "pipeline", .value = .{ .array = c.pipeline } },
+            .{ .key = "cursor", .value = .{ .doc = &.{} } },
+        });
+        defer msg.deinit();
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        _ = execute(&ctx, &msg, &reply);
+        const code = if (bson.get_pair(reply.pairs.items, "code")) |v| v.int32 else 0;
+        try testing.expectEqual(c.code, code);
+    }
+}
+
+test "a stage of other than one field is 40323 inside $facet and $unionWith too" {
+    // Measured on mongod 8.3.7, `{}` included. The sub-pipeline runner read
+    // `stage[0]` and dropped the rest unread, or skipped `{}`.
+    //
+    // Mutation check: restore `if (stage.len == 0) continue;` in
+    // `run_facet_pipeline` and every row answers.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+    const pub_doc_1: []const bson.Pair = &.{.{ .key = "_id", .value = .{ .int32 = 1 } }};
+    try dispatch_insert(&tdb, io, "pub", &.{.{ .doc = pub_doc_1 }});
+    const two: bson.Value = .{ .doc = &.{
+        .{ .key = "$match", .value = .{ .doc = &.{} } },
+        .{ .key = "$limit", .value = .{ .int32 = 1 } },
+    } };
+    const empty: bson.Value = .{ .doc = &.{} };
+    for ([_]bson.Value{ two, empty }) |bad| {
+        const sub: bson.Value = .{ .array = &.{bad} };
+        const facet: []const bson.Pair = &.{.{ .key = "$facet", .value = .{ .doc = &.{
+            .{ .key = "f", .value = sub },
+        } } }};
+        const union_with: []const bson.Pair = &.{.{ .key = "$unionWith", .value = .{ .doc = &.{
+            .{ .key = "coll", .value = .{ .string = "pub" } },
+            .{ .key = "pipeline", .value = sub },
+        } } }};
+        for ([_][]const bson.Pair{ facet, union_with }) |stage| {
+            try testing.expectEqual(@as(?i32, 40323), try graph_lookup_code(&ctx, stage));
+        }
+    }
 }
 
 test "a sort with a limit keeps the page, across chunk boundaries" {

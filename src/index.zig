@@ -55,7 +55,7 @@ pub const max_index_keys: usize = 32;
 
 /// Cap on the $in cartesian product a plan will generate; beyond it the
 /// planner falls back to a scan.
-const max_combos: u64 = 100;
+pub const max_combos: u64 = 100;
 
 /// How one key component is stored.
 ///

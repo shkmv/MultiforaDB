@@ -1,0 +1,4640 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "$graphLookup. The order of the array it writes is unspecified (mongod",
+  "returns it in hash order), so every case that returns one unwinds it",
+  "and sorts by the input _id and the found _id.",
+  "",
+  "Collections: e is a graph through _id (a cycle 1-2-3, a fan-out 4, a",
+  "null and a string connectFromField, a self-loop 8); dg is a diamond",
+  "with a back edge; k holds the value shapes a connectToField can meet",
+  "(null, missing, arrays, nested arrays, regexes, documents, numeric",
+  "types); f holds the connectFromField shapes; n holds dotted paths",
+  "through arrays. No document has a null _id: the recorder's driver",
+  "replaces one with a fresh ObjectId.",
+  "",
+  "Left out because this server refuses them where mongod answers, so",
+  "their expectations would record a gap: a decimal maxDepth, $$CURRENT",
+  "in startWith, and $graphLookup inside $facet or a $unionWith pipeline.",
+  "Unit tests in src/commands.zig cover those refusals, the duplicate",
+  "field (12735700, which a JSON source cannot spell), the memory bound",
+  "and the index path. Also left out for that reason: a result between",
+  "179 and 198 levels deep, which mongod answers and this server refuses",
+  "(15) when it is built, and a frontier regex this server's engine",
+  "cannot run (\\b), which mongod matches and this server refuses (2).",
+  "The cases that are here put the nesting at exactly 178 and past 200."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "s": 1,
+   "next": 2
+  },
+  {
+   "_id": 2,
+   "s": [
+    4,
+    7
+   ],
+   "next": 3
+  },
+  {
+   "_id": 3,
+   "next": 1
+  },
+  {
+   "_id": 4,
+   "s": null
+  },
+  {
+   "_id": 5,
+   "s": []
+  },
+  {
+   "_id": 11,
+   "s": 1,
+   "x": 5
+  },
+  {
+   "_id": 12,
+   "s": 1,
+   "x": [
+    {
+     "y": 0
+    },
+    {
+     "y": 1
+    }
+   ]
+  },
+  {
+   "_id": 13,
+   "s": 1,
+   "x": {
+    "z": 1,
+    "y": "old"
+   }
+  }
+ ],
+ "collections": {
+  "e": [
+   {
+    "_id": 1,
+    "to": 2,
+    "name": "one"
+   },
+   {
+    "_id": 2,
+    "to": 3
+   },
+   {
+    "_id": 3,
+    "to": 1
+   },
+   {
+    "_id": 4,
+    "to": [
+     5,
+     6
+    ]
+   },
+   {
+    "_id": 5
+   },
+   {
+    "_id": 6,
+    "to": null
+   },
+   {
+    "_id": 7,
+    "to": "x"
+   },
+   {
+    "_id": 8,
+    "to": 8
+   },
+   {
+    "_id": "x",
+    "to": 9
+   },
+   {
+    "_id": 9,
+    "m": 5
+   },
+   {
+    "_id": 20,
+    "w": 5
+   },
+   {
+    "_id": 21,
+    "w": [
+     1,
+     2
+    ]
+   }
+  ],
+  "dg": [
+   {
+    "_id": "a",
+    "to": [
+     "b",
+     "c"
+    ]
+   },
+   {
+    "_id": "b",
+    "to": "d"
+   },
+   {
+    "_id": "c",
+    "to": "d"
+   },
+   {
+    "_id": "d",
+    "to": "a"
+   }
+  ],
+  "k": [
+   {
+    "_id": 1,
+    "k": null
+   },
+   {
+    "_id": 2
+   },
+   {
+    "_id": 3,
+    "k": [
+     null
+    ]
+   },
+   {
+    "_id": 4,
+    "k": []
+   },
+   {
+    "_id": 5,
+    "k": [
+     1,
+     null
+    ]
+   },
+   {
+    "_id": 6,
+    "k": 1
+   },
+   {
+    "_id": 7,
+    "k": {
+     "$numberDouble": "1.0"
+    }
+   },
+   {
+    "_id": 8,
+    "k": {
+     "$numberLong": "1"
+    }
+   },
+   {
+    "_id": 9,
+    "k": [
+     [
+      1,
+      2
+     ]
+    ]
+   },
+   {
+    "_id": 10,
+    "k": [
+     1,
+     2
+    ]
+   },
+   {
+    "_id": 11,
+    "k": "abc"
+   },
+   {
+    "_id": 12,
+    "k": {
+     "$regularExpression": {
+      "pattern": "^a",
+      "options": ""
+     }
+    }
+   },
+   {
+    "_id": 13,
+    "k": {
+     "x": 1
+    }
+   },
+   {
+    "_id": 14,
+    "k": [
+     4
+    ]
+   },
+   {
+    "_id": 15,
+    "k": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "_id": 16,
+    "k": 4
+   },
+   {
+    "_id": 17,
+    "k": [
+     [
+      null
+     ]
+    ]
+   },
+   {
+    "_id": 18,
+    "k": {
+     "a": 1,
+     "$b": 1
+    }
+   },
+   {
+    "_id": 19,
+    "k": "start",
+    "to": "mid"
+   },
+   {
+    "_id": 20,
+    "k": "mid",
+    "to": [
+     "end",
+     null
+    ]
+   },
+   {
+    "_id": 21,
+    "k": "end",
+    "to": "start"
+   },
+   {
+    "_id": 22,
+    "k": [
+     "p",
+     "q"
+    ],
+    "to": "q"
+   }
+  ],
+  "f": [
+   {
+    "_id": "top",
+    "to": [
+     1,
+     2
+    ]
+   },
+   {
+    "_id": 1
+   },
+   {
+    "_id": 2
+   },
+   {
+    "_id": "nest",
+    "to": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "_id": 4
+   },
+   {
+    "_id": "path",
+    "a": [
+     {
+      "b": 21
+     },
+     {
+      "b": [
+       22,
+       [
+        23
+       ]
+      ]
+     },
+     {
+      "c": 1
+     },
+     [
+      {
+       "b": 24
+      }
+     ],
+     5
+    ]
+   },
+   {
+    "_id": 21
+   },
+   {
+    "_id": 22
+   },
+   {
+    "_id": 23
+   },
+   {
+    "_id": 24
+   },
+   {
+    "_id": "pdoc",
+    "a": {
+     "b": [
+      41
+     ]
+    }
+   },
+   {
+    "_id": 41
+   }
+  ],
+  "n": [
+   {
+    "_id": 1,
+    "n": [
+     {
+      "k": 1
+     },
+     {}
+    ]
+   },
+   {
+    "_id": 2,
+    "n": [
+     {
+      "k": 1
+     }
+    ]
+   },
+   {
+    "_id": 3,
+    "n": {}
+   },
+   {
+    "_id": 4,
+    "n": []
+   },
+   {
+    "_id": 5,
+    "n": 5
+   },
+   {
+    "_id": 6,
+    "n": [
+     {
+      "k": null
+     }
+    ]
+   },
+   {
+    "_id": 7,
+    "n": [
+     {
+      "k": [
+       null
+      ]
+     }
+    ]
+   },
+   {
+    "_id": 8,
+    "n": {
+     "k": "abc"
+    }
+   },
+   {
+    "_id": 9,
+    "n": {
+     "k": {
+      "$regularExpression": {
+       "pattern": "^a",
+       "options": ""
+      }
+     }
+    }
+   },
+   {
+    "_id": 10,
+    "n": [
+     [
+      {
+       "k": 1
+      }
+     ]
+    ]
+   },
+   {
+    "_id": 11,
+    "n": {
+     "k": [
+      [
+       1
+      ]
+     ]
+    }
+   },
+   {
+    "_id": 12,
+    "n": {
+     "k": {
+      "$numberDouble": "1.0"
+     }
+    }
+   },
+   {
+    "_id": 13,
+    "n": [
+     {},
+     {}
+    ]
+   },
+   {
+    "_id": 14,
+    "n": null
+   },
+   {
+    "_id": 15,
+    "a": [
+     {
+      "b": 21
+     },
+     {
+      "b": [
+       22,
+       [
+        23
+       ]
+      ]
+     }
+    ]
+   }
+  ],
+  "deep": [
+   {
+    "_id": 1,
+    "v": {
+     "a": {
+      "a": {
+       "a": {
+        "a": {
+         "a": {
+          "a": {
+           "a": {
+            "a": {
+             "a": {
+              "a": {
+               "a": {
+                "a": {
+                 "a": {
+                  "a": {
+                   "a": {
+                    "a": {
+                     "a": {
+                      "a": {
+                       "a": {
+                        "a": {
+                         "a": {
+                          "a": {
+                           "a": {
+                            "a": {
+                             "a": {
+                              "a": {
+                               "a": {
+                                "a": {
+                                 "a": {
+                                  "a": {
+                                   "a": {
+                                    "a": {
+                                     "a": {
+                                      "a": {
+                                       "a": {
+                                        "a": {
+                                         "a": {
+                                          "a": {
+                                           "a": {
+                                            "a": {
+                                             "a": {
+                                              "a": {
+                                               "a": {
+                                                "a": {
+                                                 "a": {
+                                                  "a": {
+                                                   "a": {
+                                                    "a": {
+                                                     "a": {
+                                                      "a": {
+                                                       "a": {
+                                                        "a": {
+                                                         "a": {
+                                                          "a": {
+                                                           "a": {
+                                                            "a": {
+                                                             "a": {
+                                                              "a": {
+                                                               "a": {
+                                                                "a": {
+                                                                 "a": {
+                                                                  "a": {
+                                                                   "a": {
+                                                                    "a": {
+                                                                     "a": {
+                                                                      "a": {
+                                                                       "a": {
+                                                                        "a": {
+                                                                         "a": {
+                                                                          "a": {
+                                                                           "a": {
+                                                                            "a": {
+                                                                             "a": {
+                                                                              "a": {
+                                                                               "a": {
+                                                                                "a": {
+                                                                                 "a": {
+                                                                                  "a": {
+                                                                                   "a": {
+                                                                                    "a": {
+                                                                                     "a": {
+                                                                                      "a": {
+                                                                                       "a": {
+                                                                                        "a": {
+                                                                                         "a": {
+                                                                                          "a": {
+                                                                                           "a": {
+                                                                                            "a": {
+                                                                                             "a": {
+                                                                                              "a": {
+                                                                                               "a": {
+                                                                                                "a": {
+                                                                                                 "a": {
+                                                                                                  "a": {
+                                                                                                   "a": {
+                                                                                                    "a": {
+                                                                                                     "a": {
+                                                                                                      "a": {
+                                                                                                       "a": {
+                                                                                                        "a": {
+                                                                                                         "a": {
+                                                                                                          "a": {
+                                                                                                           "a": {
+                                                                                                            "a": {
+                                                                                                             "a": {
+                                                                                                              "a": {
+                                                                                                               "a": {
+                                                                                                                "a": {
+                                                                                                                 "a": {
+                                                                                                                  "a": {
+                                                                                                                   "a": {
+                                                                                                                    "a": {
+                                                                                                                     "a": {
+                                                                                                                      "a": {
+                                                                                                                       "a": {
+                                                                                                                        "a": {
+                                                                                                                         "a": {
+                                                                                                                          "a": {
+                                                                                                                           "a": {
+                                                                                                                            "a": {
+                                                                                                                             "a": {
+                                                                                                                              "a": {
+                                                                                                                               "a": {
+                                                                                                                                "a": {
+                                                                                                                                 "a": {
+                                                                                                                                  "a": {
+                                                                                                                                   "a": {
+                                                                                                                                    "a": {
+                                                                                                                                     "a": {
+                                                                                                                                      "a": {
+                                                                                                                                       "a": {
+                                                                                                                                        "a": {
+                                                                                                                                         "a": {
+                                                                                                                                          "a": {
+                                                                                                                                           "a": {
+                                                                                                                                            "a": {
+                                                                                                                                             "a": {
+                                                                                                                                              "a": {
+                                                                                                                                               "a": {
+                                                                                                                                                "a": {
+                                                                                                                                                 "a": {
+                                                                                                                                                  "a": {
+                                                                                                                                                   "a": {
+                                                                                                                                                    "a": {
+                                                                                                                                                     "a": {
+                                                                                                                                                      "a": {
+                                                                                                                                                       "a": {
+                                                                                                                                                        "a": {
+                                                                                                                                                         "a": {
+                                                                                                                                                          "a": {
+                                                                                                                                                           "a": {
+                                                                                                                                                            "a": {
+                                                                                                                                                             "a": {
+                                                                                                                                                              "a": {
+                                                                                                                                                               "a": {
+                                                                                                                                                                "a": {
+                                                                                                                                                                 "a": {
+                                                                                                                                                                  "a": {
+                                                                                                                                                                   "a": {
+                                                                                                                                                                    "a": {
+                                                                                                                                                                     "a": {
+                                                                                                                                                                      "a": {
+                                                                                                                                                                       "a": {
+                                                                                                                                                                        "a": {
+                                                                                                                                                                         "a": {
+                                                                                                                                                                          "a": {
+                                                                                                                                                                           "a": {
+                                                                                                                                                                            "a": {
+                                                                                                                                                                             "a": {
+                                                                                                                                                                              "a": {
+                                                                                                                                                                               "a": {
+                                                                                                                                                                                "a": {
+                                                                                                                                                                                 "a": {
+                                                                                                                                                                                  "a": {
+                                                                                                                                                                                   "a": {
+                                                                                                                                                                                    "a": {
+                                                                                                                                                                                     "a": 1
+                                                                                                                                                                                    }
+                                                                                                                                                                                   }
+                                                                                                                                                                                  }
+                                                                                                                                                                                 }
+                                                                                                                                                                                }
+                                                                                                                                                                               }
+                                                                                                                                                                              }
+                                                                                                                                                                             }
+                                                                                                                                                                            }
+                                                                                                                                                                           }
+                                                                                                                                                                          }
+                                                                                                                                                                         }
+                                                                                                                                                                        }
+                                                                                                                                                                       }
+                                                                                                                                                                      }
+                                                                                                                                                                     }
+                                                                                                                                                                    }
+                                                                                                                                                                   }
+                                                                                                                                                                  }
+                                                                                                                                                                 }
+                                                                                                                                                                }
+                                                                                                                                                               }
+                                                                                                                                                              }
+                                                                                                                                                             }
+                                                                                                                                                            }
+                                                                                                                                                           }
+                                                                                                                                                          }
+                                                                                                                                                         }
+                                                                                                                                                        }
+                                                                                                                                                       }
+                                                                                                                                                      }
+                                                                                                                                                     }
+                                                                                                                                                    }
+                                                                                                                                                   }
+                                                                                                                                                  }
+                                                                                                                                                 }
+                                                                                                                                                }
+                                                                                                                                               }
+                                                                                                                                              }
+                                                                                                                                             }
+                                                                                                                                            }
+                                                                                                                                           }
+                                                                                                                                          }
+                                                                                                                                         }
+                                                                                                                                        }
+                                                                                                                                       }
+                                                                                                                                      }
+                                                                                                                                     }
+                                                                                                                                    }
+                                                                                                                                   }
+                                                                                                                                  }
+                                                                                                                                 }
+                                                                                                                                }
+                                                                                                                               }
+                                                                                                                              }
+                                                                                                                             }
+                                                                                                                            }
+                                                                                                                           }
+                                                                                                                          }
+                                                                                                                         }
+                                                                                                                        }
+                                                                                                                       }
+                                                                                                                      }
+                                                                                                                     }
+                                                                                                                    }
+                                                                                                                   }
+                                                                                                                  }
+                                                                                                                 }
+                                                                                                                }
+                                                                                                               }
+                                                                                                              }
+                                                                                                             }
+                                                                                                            }
+                                                                                                           }
+                                                                                                          }
+                                                                                                         }
+                                                                                                        }
+                                                                                                       }
+                                                                                                      }
+                                                                                                     }
+                                                                                                    }
+                                                                                                   }
+                                                                                                  }
+                                                                                                 }
+                                                                                                }
+                                                                                               }
+                                                                                              }
+                                                                                             }
+                                                                                            }
+                                                                                           }
+                                                                                          }
+                                                                                         }
+                                                                                        }
+                                                                                       }
+                                                                                      }
+                                                                                     }
+                                                                                    }
+                                                                                   }
+                                                                                  }
+                                                                                 }
+                                                                                }
+                                                                               }
+                                                                              }
+                                                                             }
+                                                                            }
+                                                                           }
+                                                                          }
+                                                                         }
+                                                                        }
+                                                                       }
+                                                                      }
+                                                                     }
+                                                                    }
+                                                                   }
+                                                                  }
+                                                                 }
+                                                                }
+                                                               }
+                                                              }
+                                                             }
+                                                            }
+                                                           }
+                                                          }
+                                                         }
+                                                        }
+                                                       }
+                                                      }
+                                                     }
+                                                    }
+                                                   }
+                                                  }
+                                                 }
+                                                }
+                                               }
+                                              }
+                                             }
+                                            }
+                                           }
+                                          }
+                                         }
+                                        }
+                                       }
+                                      }
+                                     }
+                                    }
+                                   }
+                                  }
+                                 }
+                                }
+                               }
+                              }
+                             }
+                            }
+                           }
+                          }
+                         }
+                        }
+                       }
+                      }
+                     }
+                    }
+                   }
+                  }
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  ]
+ },
+ "cases": [
+  {
+   "description": "a chain that closes into a cycle visits each document once",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "depthField records the breadth-first depth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "maxDepth 0 keeps only the documents startWith reaches",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": 0,
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "maxDepth 1",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": 1,
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "maxDepth as a long",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberLong": "1"
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "maxDepth as an integral double",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberDouble": "1.0"
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "maxDepth -0.0 is zero",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberDouble": "-0.0"
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a large maxDepth is no bound",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberLong": "1000000000000000000"
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "an array startWith starts from each element",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 2
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a null connectFromField is followed and a missing one is not",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 2
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a missing startWith finds nothing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 3
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a null startWith finds nothing when no _id is null",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 4
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty array startWith finds nothing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 5
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a constant startWith, the same for every input document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1,
+        2,
+        3
+       ]
+      }
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": 7,
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a computed startWith",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": {
+       "$add": [
+        "$s",
+        3
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "an array expression as startWith",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": [
+       "$s",
+       4
+      ],
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a document expression as startWith matches only an equal document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": {
+       "v": "$s"
+      },
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT as startWith",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$$ROOT",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a self-loop is visited once",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": 8,
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "every input document gets its own search",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1,
+        2,
+        3,
+        4,
+        5
+       ]
+      }
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a from that does not exist joins to an empty array",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1,
+        2
+       ]
+      }
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "nosuch",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "from may be the input collection itself",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "coll",
+      "startWith": "$_id",
+      "connectFromField": "next",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "restrictSearchWithMatch stops the walk at an excluded document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {
+       "_id": {
+        "$ne": 3
+       }
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "restrictSearchWithMatch can exclude the start",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {
+       "_id": {
+        "$ne": 1
+       }
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "restrictSearchWithMatch on another field",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 2
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {
+       "to": {
+        "$exists": true
+       }
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "restrictSearchWithMatch with $expr",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {
+       "$expr": {
+        "$lt": [
+         "$_id",
+         3
+        ]
+       }
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty restrictSearchWithMatch",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {}
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "the count downstream",
+   "pipeline": [
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$size": "$r"
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "two $graphLookup stages in one pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "a"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": 4,
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "b"
+     }
+    },
+    {
+     "$project": {
+      "a": {
+       "$size": "$a"
+      },
+      "b": {
+       "$size": "$b"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$graphLookup after $limit sees only the window",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$limit": 2
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$size": "$r"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$graphLookup after $group",
+   "pipeline": [
+    {
+     "$group": {
+      "_id": null,
+      "s": {
+       "$max": "$s"
+      }
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted as builds the path",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "x.y"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$x.y",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "x.y._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "as overwrites a field in place",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "s"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$s",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "s._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "as may be _id",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "_id"
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$size": "$_id"
+      }
+     }
+    },
+    {
+     "$project": {
+      "_id": 0
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted as replaces a scalar on its way",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 11
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "x.y"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$x.y",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "x.y._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted as replaces an array on its way",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 12
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "x.y"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$x.y",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "x.y._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted as writes into an existing document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 13
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "x.y"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$x.y",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "x.y._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted depthField",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "m.d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "depthField replaces a scalar and an array on its way",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": [
+       20,
+       21
+      ],
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "w.d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "depthField overwrites an existing field, and the walk reads it after",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "to"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a depthField elsewhere leaves the walk alone",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "name"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "depthField is a long",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": "$r"
+    },
+    {
+     "$project": {
+      "t": {
+       "$type": "$r.d"
+      },
+      "i": "$r._id"
+     }
+    },
+    {
+     "$sort": {
+      "i": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a diamond reaches its bottom at the smaller depth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "dg",
+      "startWith": "a",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a diamond under maxDepth 1",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "dg",
+      "startWith": "a",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d",
+      "maxDepth": 1
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "every node of a cyclic graph as a start",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "dg",
+      "startWith": [
+       "a",
+       "b",
+       "c",
+       "d"
+      ],
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "null reaches a null and an array holding null, never a missing field",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": null
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "[null] starts from null",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": [
+        null
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "[[null]] starts from [null]",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": [
+        [
+         null
+        ]
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "[[]] starts from the empty array",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": [
+        []
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a number reaches every numeric type and array elements",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": 1
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "[[1, 2]] starts from the array [1, 2]",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": [
+        [
+         1,
+         2
+        ]
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a regex matches strings by pattern and an equal regex",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": {
+        "$regularExpression": {
+         "pattern": "^a",
+         "options": ""
+        }
+       }
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    },
+    {
+     "$project": {
+      "r": "$r._id"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a document matches an equal document only",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": {
+        "x": 1
+       }
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "[[4]] starts from [4]",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": [
+        [
+         4
+        ]
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a string",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": "abc"
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a document with a $ field after its first is a plain value",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": {
+        "a": 1,
+        "$b": 1
+       }
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "maxDepth": 0
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a document reached by two values is listed once, at the first depth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": "p",
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "null against a field nobody has finds nothing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": null,
+      "connectFromField": "to",
+      "connectToField": "zz",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "the walk on k follows to",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": "start",
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r",
+      "depthField": "d"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a document whose first field starts with $ is refused when it is searched for",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": {
+        "$a": 1
+       }
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "that refusal does not depend on from existing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "nosuch",
+      "startWith": {
+       "$literal": {
+        "$a": 1
+       }
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "that refusal does not depend on the input being empty",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "k",
+      "startWith": {
+       "$literal": {
+        "$a": 1
+       }
+      },
+      "connectFromField": "to",
+      "connectToField": "k",
+      "as": "r"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a connectFromField array gives its elements, not itself",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "f",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d",
+      "startWith": "top",
+      "connectFromField": "to"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "an array inside a connectFromField array is one value",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "f",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d",
+      "startWith": "nest",
+      "connectFromField": "to"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted connectFromField reads through documents in arrays only",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "f",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d",
+      "startWith": "path",
+      "connectFromField": "a.b"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a positional connectFromField",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "f",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d",
+      "startWith": "path",
+      "connectFromField": "a.1.b"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted connectFromField through a document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "f",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "d",
+      "startWith": "pdoc",
+      "connectFromField": "a.b"
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "null on a dotted path skips documents where the path is missing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "n",
+      "connectFromField": "zz",
+      "connectToField": "n.k",
+      "as": "r",
+      "maxDepth": 0,
+      "startWith": null
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a number on a dotted path through arrays",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "n",
+      "connectFromField": "zz",
+      "connectToField": "n.k",
+      "as": "r",
+      "maxDepth": 0,
+      "startWith": 1
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a regex on a dotted path",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "n",
+      "connectFromField": "zz",
+      "connectToField": "n.k",
+      "as": "r",
+      "maxDepth": 0,
+      "startWith": {
+       "$literal": {
+        "$regularExpression": {
+         "pattern": "^a",
+         "options": ""
+        }
+       }
+      }
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    },
+    {
+     "$project": {
+      "r": "$r._id"
+     }
+    }
+   ]
+  },
+  {
+   "description": "an array value on a dotted path",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "n",
+      "connectFromField": "zz",
+      "connectToField": "n.k",
+      "as": "r",
+      "maxDepth": 0,
+      "startWith": [
+       [
+        1
+       ]
+      ]
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a dotted connectToField with a position",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "n",
+      "connectFromField": "zz",
+      "connectToField": "a.1.b",
+      "as": "r",
+      "maxDepth": 0,
+      "startWith": 22
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$r",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1,
+      "r._id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a specification that is not a document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": 1
+    }
+   ]
+  },
+  {
+   "description": "no from",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a from that is not a string",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": 1,
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a from that is a document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": {
+       "db": "x",
+       "coll": "e"
+      },
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty from",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "an unknown field",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "bogus": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "an unknown field before a malformed one",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "bogus": 1,
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "no as",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id"
+     }
+    }
+   ]
+  },
+  {
+   "description": "no startWith",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "no connectFromField",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "no connectToField",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty as counts as missing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": ""
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty connectFromField counts as missing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty connectToField counts as missing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty depthField",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": ""
+     }
+    }
+   ]
+  },
+  {
+   "description": "an as that is not a string",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a connectFromField that is not a string",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": 1,
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a connectToField that is not a string",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": true,
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a depthField that is not a string",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a maxDepth that is a string",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": "1"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a maxDepth that is null",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": null
+     }
+    }
+   ]
+  },
+  {
+   "description": "a negative maxDepth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": -1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a maxDepth of -1.5 is negative first",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberDouble": "-1.5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "a maxDepth of -0.5 is not a long",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberDouble": "-0.5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "a fractional maxDepth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberDouble": "1.5"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "a NaN maxDepth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberDouble": "NaN"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "an infinite maxDepth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": {
+       "$numberDouble": "Infinity"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "a restrictSearchWithMatch that is not a document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a restrictSearchWithMatch with an unknown operator",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {
+       "$bogus": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "a restrictSearchWithMatch with a bad operand",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {
+       "a": {
+        "$in": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "as starting with $",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "$x"
+     }
+    }
+   ]
+  },
+  {
+   "description": "as with an empty part",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "a..b"
+     }
+    }
+   ]
+  },
+  {
+   "description": "as ending with a dot",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "a."
+     }
+    }
+   ]
+  },
+  {
+   "description": "as of 201 parts",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a"
+     }
+    }
+   ]
+  },
+  {
+   "description": "depthField starting with $",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "depthField": "$d"
+     }
+    }
+   ]
+  },
+  {
+   "description": "connectFromField starting with $",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "$to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "connectToField with an empty part",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "a..b",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "as is checked before connectFromField",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "a..b",
+      "connectToField": "_id",
+      "as": "$x"
+     }
+    }
+   ]
+  },
+  {
+   "description": "connectFromField is checked before connectToField",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "a..b",
+      "connectToField": "$x",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "as is checked before connectToField whatever the order",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "connectToField": "$y",
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "as": "$x"
+     }
+    }
+   ]
+  },
+  {
+   "description": "depthField is checked where it stands",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "depthField": "$d",
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "$x"
+     }
+    }
+   ]
+  },
+  {
+   "description": "depthField is checked before the required fields",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "depthField": "$d",
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id"
+     }
+    }
+   ]
+  },
+  {
+   "description": "an undefined variable in startWith",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$$nope",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "startWith is checked where it stands, before maxDepth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$$nope",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": -1
+     }
+    }
+   ]
+  },
+  {
+   "description": "maxDepth is checked where it stands, before startWith",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "maxDepth": -1,
+      "from": "e",
+      "startWith": "$$nope",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "restrictSearchWithMatch is checked before the required fields",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "restrictSearchWithMatch": {
+       "$bogus": 1
+      },
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a startWith that fails on a document",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": {
+       "$add": [
+        "$s",
+        "x"
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "the lite parse runs before an earlier stage is parsed",
+   "pipeline": [
+    {
+     "$match": {
+      "$bogus": 1
+     }
+    },
+    {
+     "$graphLookup": 1
+    }
+   ]
+  },
+  {
+   "description": "a missing from is found before an earlier stage is parsed",
+   "pipeline": [
+    {
+     "$match": {
+      "$bogus": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "the rest of the stage is parsed in order",
+   "pipeline": [
+    {
+     "$match": {
+      "$bogus": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "bogus": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "a stage with a second field is refused before anything is read",
+   "pipeline": [
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     },
+     "$match": {}
+    }
+   ]
+  },
+  {
+   "description": "a second field is found in the early pass, before a bad $match",
+   "pipeline": [
+    {
+     "$match": {
+      "$bogus": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     },
+     "$match": {}
+    }
+   ]
+  },
+  {
+   "description": "an empty stage is refused",
+   "pipeline": [
+    {
+     "$match": {}
+    },
+    {}
+   ]
+  },
+  {
+   "description": "over an empty input: a bad restrictSearchWithMatch",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "restrictSearchWithMatch": {
+       "$bogus": 1
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "over an empty input: an undefined variable",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$$nope",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "over an empty input: a negative maxDepth",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": -1
+     }
+    }
+   ]
+  },
+  {
+   "description": "over an empty input: no from",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "over an empty input: no as",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id"
+     }
+    }
+   ]
+  },
+  {
+   "description": "over an empty input: a bad as",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "$x"
+     }
+    }
+   ]
+  },
+  {
+   "description": "over an empty input a startWith that would fail is never evaluated",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": {
+       "$add": [
+        "$s",
+        "x"
+       ]
+      },
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "over an empty input a valid stage answers nothing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": "none"
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a stage of two fields inside $facet is 40323",
+   "pipeline": [
+    {
+     "$facet": {
+      "f": [
+       {
+        "$match": {},
+        "$limit": 1
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty stage inside $facet is 40323",
+   "pipeline": [
+    {
+     "$facet": {
+      "f": [
+       {}
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "a stage of two fields inside a $unionWith pipeline is 40323",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "e",
+      "pipeline": [
+       {
+        "$match": {},
+        "$limit": 1
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an empty stage inside a $unionWith pipeline is 40323",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "e",
+      "pipeline": [
+       {}
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$graphLookup beside a second field inside $facet is 40323",
+   "pipeline": [
+    {
+     "$facet": {
+      "f": [
+       {
+        "$graphLookup": {
+         "from": "e",
+         "startWith": "$s",
+         "connectFromField": "to",
+         "connectToField": "_id",
+         "as": "r",
+         "maxDepth": 0
+        },
+        "$limit": 1
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an as of 178 parts holds the found document at level 178",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "p0.p1.p2.p3.p4.p5.p6.p7.p8.p9.p10.p11.p12.p13.p14.p15.p16.p17.p18.p19.p20.p21.p22.p23.p24.p25.p26.p27.p28.p29.p30.p31.p32.p33.p34.p35.p36.p37.p38.p39.p40.p41.p42.p43.p44.p45.p46.p47.p48.p49.p50.p51.p52.p53.p54.p55.p56.p57.p58.p59.p60.p61.p62.p63.p64.p65.p66.p67.p68.p69.p70.p71.p72.p73.p74.p75.p76.p77.p78.p79.p80.p81.p82.p83.p84.p85.p86.p87.p88.p89.p90.p91.p92.p93.p94.p95.p96.p97.p98.p99.p100.p101.p102.p103.p104.p105.p106.p107.p108.p109.p110.p111.p112.p113.p114.p115.p116.p117.p118.p119.p120.p121.p122.p123.p124.p125.p126.p127.p128.p129.p130.p131.p132.p133.p134.p135.p136.p137.p138.p139.p140.p141.p142.p143.p144.p145.p146.p147.p148.p149.p150.p151.p152.p153.p154.p155.p156.p157.p158.p159.p160.p161.p162.p163.p164.p165.p166.p167.p168.p169.p170.p171.p172.p173.p174.p175.p176.p177",
+      "maxDepth": 0
+     }
+    }
+   ]
+  },
+  {
+   "description": "an as of 199 parts puts the found document past 200 levels: Overflow",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "p0.p1.p2.p3.p4.p5.p6.p7.p8.p9.p10.p11.p12.p13.p14.p15.p16.p17.p18.p19.p20.p21.p22.p23.p24.p25.p26.p27.p28.p29.p30.p31.p32.p33.p34.p35.p36.p37.p38.p39.p40.p41.p42.p43.p44.p45.p46.p47.p48.p49.p50.p51.p52.p53.p54.p55.p56.p57.p58.p59.p60.p61.p62.p63.p64.p65.p66.p67.p68.p69.p70.p71.p72.p73.p74.p75.p76.p77.p78.p79.p80.p81.p82.p83.p84.p85.p86.p87.p88.p89.p90.p91.p92.p93.p94.p95.p96.p97.p98.p99.p100.p101.p102.p103.p104.p105.p106.p107.p108.p109.p110.p111.p112.p113.p114.p115.p116.p117.p118.p119.p120.p121.p122.p123.p124.p125.p126.p127.p128.p129.p130.p131.p132.p133.p134.p135.p136.p137.p138.p139.p140.p141.p142.p143.p144.p145.p146.p147.p148.p149.p150.p151.p152.p153.p154.p155.p156.p157.p158.p159.p160.p161.p162.p163.p164.p165.p166.p167.p168.p169.p170.p171.p172.p173.p174.p175.p176.p177.p178.p179.p180.p181.p182.p183.p184.p185.p186.p187.p188.p189.p190.p191.p192.p193.p194.p195.p196.p197.p198",
+      "maxDepth": 0
+     }
+    }
+   ]
+  },
+  {
+   "description": "a depthField of 178 parts nests the depth at level 178",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": 0,
+      "depthField": "d0.d1.d2.d3.d4.d5.d6.d7.d8.d9.d10.d11.d12.d13.d14.d15.d16.d17.d18.d19.d20.d21.d22.d23.d24.d25.d26.d27.d28.d29.d30.d31.d32.d33.d34.d35.d36.d37.d38.d39.d40.d41.d42.d43.d44.d45.d46.d47.d48.d49.d50.d51.d52.d53.d54.d55.d56.d57.d58.d59.d60.d61.d62.d63.d64.d65.d66.d67.d68.d69.d70.d71.d72.d73.d74.d75.d76.d77.d78.d79.d80.d81.d82.d83.d84.d85.d86.d87.d88.d89.d90.d91.d92.d93.d94.d95.d96.d97.d98.d99.d100.d101.d102.d103.d104.d105.d106.d107.d108.d109.d110.d111.d112.d113.d114.d115.d116.d117.d118.d119.d120.d121.d122.d123.d124.d125.d126.d127.d128.d129.d130.d131.d132.d133.d134.d135.d136.d137.d138.d139.d140.d141.d142.d143.d144.d145.d146.d147.d148.d149.d150.d151.d152.d153.d154.d155.d156.d157.d158.d159.d160.d161.d162.d163.d164.d165.d166.d167.d168.d169.d170.d171.d172.d173.d174.d175.d176.d177"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a depthField of 199 parts nests the depth past 200 levels: Overflow",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "e",
+      "startWith": "$s",
+      "connectFromField": "to",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": 0,
+      "depthField": "d0.d1.d2.d3.d4.d5.d6.d7.d8.d9.d10.d11.d12.d13.d14.d15.d16.d17.d18.d19.d20.d21.d22.d23.d24.d25.d26.d27.d28.d29.d30.d31.d32.d33.d34.d35.d36.d37.d38.d39.d40.d41.d42.d43.d44.d45.d46.d47.d48.d49.d50.d51.d52.d53.d54.d55.d56.d57.d58.d59.d60.d61.d62.d63.d64.d65.d66.d67.d68.d69.d70.d71.d72.d73.d74.d75.d76.d77.d78.d79.d80.d81.d82.d83.d84.d85.d86.d87.d88.d89.d90.d91.d92.d93.d94.d95.d96.d97.d98.d99.d100.d101.d102.d103.d104.d105.d106.d107.d108.d109.d110.d111.d112.d113.d114.d115.d116.d117.d118.d119.d120.d121.d122.d123.d124.d125.d126.d127.d128.d129.d130.d131.d132.d133.d134.d135.d136.d137.d138.d139.d140.d141.d142.d143.d144.d145.d146.d147.d148.d149.d150.d151.d152.d153.d154.d155.d156.d157.d158.d159.d160.d161.d162.d163.d164.d165.d166.d167.d168.d169.d170.d171.d172.d173.d174.d175.d176.d177.d178.d179.d180.d181.d182.d183.d184.d185.d186.d187.d188.d189.d190.d191.d192.d193.d194.d195.d196.d197.d198"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a stored document 177 levels deep under as reaches level 178",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": 1
+     }
+    },
+    {
+     "$graphLookup": {
+      "from": "deep",
+      "startWith": 1,
+      "connectFromField": "none",
+      "connectToField": "_id",
+      "as": "r",
+      "maxDepth": 0
+     }
+    }
+   ]
+  }
+ ]
+}

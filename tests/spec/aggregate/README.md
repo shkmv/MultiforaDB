@@ -71,6 +71,7 @@ dates.json               193 pass    0 fail   0 skip
 stages.json               40 pass    0 fail   0 skip
 stages2.json              71 pass    0 fail   0 skip
 redact.json              101 pass    0 fail   0 skip
+graphlookup.json         143 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -79,7 +80,7 @@ counted documents instead of numbers would have passed every hand-written test.
 
 `expressions.json` was recorded before the evaluator was written and was
 1 pass / 26 fail; it now passes. `document-stages.json` was recorded at
-0 pass / 24 fail and now passes. The whole corpus has 941 cases, with
+0 pass / 24 fail and now passes. The whole corpus has 1084 cases, with
 expectations recorded from mongod 8.3.7. The unified matcher compares numbers
 by value and allows extra root keys. This is a semantic comparison, not a
 byte-for-byte comparison of replies.
@@ -108,6 +109,34 @@ an OP_MSG document sequence can hold containers at levels 179 and 180 here.
 178 levels is walked on both servers. Past it this server refuses (15) before
 judging level 179, and mongod walks on, so that case is a unit test in
 `src/commands.zig`, not a recorded expectation. PLAN §6 has the details.
+
+`graphlookup.json` holds `$graphLookup`. Its array comes back in no
+particular order on mongod, so every case that returns one ends in
+`$unwind` (keeping empty arrays) and a `$sort` on both `_id`s. It covers the
+walk (cycles, a diamond, a self-loop, `maxDepth`, `depthField`,
+`restrictSearchWithMatch` with and without `$expr`), what a frontier value
+matches (null against missing, arrays, nested arrays, regexes, documents,
+numeric types, dotted paths through arrays), how `connectFromField` is read,
+where `as` and `depthField` are written, every parse refusal in mongod's
+order, a stage document of other than one field (40323, which the lock set
+depends on, and inside `$facet` and a `$unionWith` pipeline), and the same
+refusals over an empty input. Its nesting cases put a result at exactly 178
+levels (through `as`, `depthField` and a stored document 177 levels deep),
+which both servers answer, and past 200, which both refuse with Overflow
+(15). Between 179 and 198 levels mongod answers and this server refuses (15),
+as `$redact` does past 178, so those are unit tests in `src/commands.zig`.
+So are three cases a JSON source cannot hold or that mongod answers: a
+frontier regex this server's engine cannot run (`\b`), refused with 2, the
+memory bound counting the tree it holds, and a result document past
+16793600 bytes (10334 on both servers, and answered when a later stage
+shrinks it). Two kinds of case were
+reshaped after running the corpus against mongod itself: a regex inside a
+result is compared as a document by the runner, so those cases keep only the
+`_id`, and `{$project: {_id: 0, n: ...}}` is two projections, because this
+server's `$project` answers that one shape wrongly (see PLAN §6). A duplicate
+field cannot be spelled in JSON, so its refusal (12735700) is a unit test in
+`src/commands.zig`, as are the refusals mongod does not share: a decimal
+`maxDepth`, and the stage inside `$facet` or `$unionWith`.
 
 `stages.json` holds three groups of cases, because the first one led to the
 other two:
