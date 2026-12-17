@@ -13,6 +13,25 @@ does not implement.
 
 ## [Unreleased]
 
+### Added
+- The `$redact` aggregation stage, in a pipeline, `$facet` and `$unionWith`,
+  measured against mongod 8.3.7 (`tests/spec/aggregate/redact.json`, 101
+  cases). Its walk is iterative and bounded at 178 levels. A deeper tree,
+  built by an earlier stage or inserted through an OP_MSG document sequence,
+  is refused with Overflow (15) before level 179 is judged. PLAN §6 lists the
+  deviations.
+
+### Fixed
+- An expression's field path reads through arrays as mongod's does:
+  `$acl.g` over `{acl: [{g: "a"}, {g: "b"}]}` is `["a", "b"]`, in `$project`,
+  `$group`, `$expr`, `$redact` and variables. It used to be missing.
+- Malformed field paths and variable names are refused when the pipeline is
+  parsed, with mongod's codes (`$a..b` 15998, `$a.` 40353, `$` 16872,
+  `$$1` 9, more than 200 parts 15). `$a..b` used to read a field named "",
+  and `$$ROOT.` and `$` the whole document.
+- `$unionWith` over a missing collection runs its sub-pipeline over an empty
+  input, so an error in it is reported instead of skipped.
+
 ## [0.1.0-rc.1] - unreleased
 
 Release candidate for v0.1.0, the first version meant to be deployed (PLAN §3).

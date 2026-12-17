@@ -10191,23 +10191,26 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
                 start = 0;
                 end = trees.items.len;
             }
-            // A missing collection contributes nothing (measured), the same
-            // rule `$lookup` follows.
+            // A missing collection is an empty input, not a skipped stage: the
+            // sub-pipeline still runs, so it is still checked (measured:
+            // `$redact: "$$NOPE"` there is 17276) and a stage that answers
+            // empty input still answers (`$facet` adds its one document).
             const target = ctx.engine.get_collection(db_name, other.coll);
-            if (target != null or snapshot_seq(ctx) != null) {
-                var input: std.ArrayListUnmanaged(*const bson.Document) = .empty;
-                var it = try ForeignInput.init(ctx, arena, db_name, other.coll, target);
-                while (try it.next()) |bytes| try input.append(arena, try doc_tree_bytes(arena, bytes));
-                // The sub-pipeline runs over the other collection through the
-                // same runner `$facet` uses, so a stage this server refuses is
-                // refused there too instead of being skipped.
-                const produced = if (other.pipeline.len == 0)
-                    input.items
-                else
-                    (try run_facet_pipeline(ctx, reply, target, other.pipeline, input.items)) orelse return;
-                for (produced) |d| try trees.append(ctx.gpa, d);
-                end = trees.items.len;
-            }
+            var input: std.ArrayListUnmanaged(*const bson.Document) = .empty;
+            var it = try ForeignInput.init(ctx, arena, db_name, other.coll, target);
+            while (try it.next()) |bytes| try input.append(arena, try doc_tree_bytes(arena, bytes));
+            // The sub-pipeline runs over the other collection through the
+            // same runner `$facet` uses, so a stage this server refuses is
+            // refused there too instead of being skipped.
+            const produced = if (other.pipeline.len == 0) input.items else (try run_facet_pipeline(
+                ctx,
+                reply,
+                target,
+                other.pipeline,
+                input.items,
+            )) orelse return;
+            for (produced) |d| try trees.append(ctx.gpa, d);
+            end = trees.items.len;
         } else if (std.mem.eql(u8, stage_name, "$sort")) {
             const keys = try parse_sort_keys(reply, stage[0].value);
             if (keys.len > 0) {
@@ -10380,7 +10383,8 @@ fn cmd_aggregate(ctx: *Context, msg: *wire.Message, reply: *wire.Reply) !void {
         } else if (std.mem.eql(u8, stage_name, "$addFields") or std.mem.eql(u8, stage_name, "$set") or
             std.mem.eql(u8, stage_name, "$unset") or std.mem.eql(u8, stage_name, "$replaceRoot") or
             std.mem.eql(u8, stage_name, "$replaceWith") or
-            std.mem.eql(u8, stage_name, "$unwind") or std.mem.eql(u8, stage_name, "$project"))
+            std.mem.eql(u8, stage_name, "$unwind") or std.mem.eql(u8, stage_name, "$project") or
+            std.mem.eql(u8, stage_name, "$redact"))
         {
             // The stages that rewrite a document all have one shape: read the
             // window, build a new list, replace the stream. The design review
@@ -10738,9 +10742,12 @@ const Stream = union(enum) {
     }
 };
 
-/// A dotted path resolved against a document tree, the counterpart of
-/// `query_path_value_bytes` for the materialized half of a stream.
-fn path_in_pairs(pairs: []const bson.Pair, path: []const u8) ?bson.Value {
+/// A dotted path resolved against a document tree without stepping into an
+/// array: an array before the last segment makes the path missing. This is
+/// mongod's `Document::getNestedField`, which `$unwind` reads its path with
+/// (measured: `$unwind: "$a.b"` over `{a: [{b: 1}]}` answers nothing). An
+/// expression reads a path differently; see `field_path_value`.
+fn nested_field(pairs: []const bson.Pair, path: []const u8) ?bson.Value {
     var it = std.mem.splitScalar(u8, path, '.');
     var cur = bson.get_pair(pairs, it.next() orelse return null) orelse return null;
     while (it.next()) |seg| {
@@ -10750,6 +10757,109 @@ fn path_in_pairs(pairs: []const bson.Pair, path: []const u8) ?bson.Value {
         };
     }
     return cur;
+}
+
+/// How many parts an aggregation field path may have, counting its head:
+/// `CURRENT` for `$a.b`, the variable for `$$v.a.b`. mongod refuses a 201st
+/// with Overflow (measured: `$` and 199 segments is accepted, 200 refused, and
+/// the same for `$$ROOT.`). `compile_expr` enforces it, so an expression's
+/// path has at most `field_path_parts_max - 1` segments, and that bounds
+/// `field_path_value`'s stack.
+const field_path_parts_max = 200;
+
+/// One array an expression's path is being distributed over.
+const PathFrame = struct {
+    items: []const bson.Value,
+    next: usize = 0,
+    /// The path read from each element, at least one segment.
+    rest: []const u8,
+    out: std.ArrayListUnmanaged(bson.Value) = .empty,
+};
+
+/// Where walking a path down through documents stopped.
+const PathStep = union(enum) {
+    /// The value at the last segment, or null when the path is missing.
+    done: ?bson.Value,
+    /// An array before the last segment: `rest` is read from each element.
+    array: struct { items: []const bson.Value, rest: []const u8 },
+};
+
+fn path_step(pairs: []const bson.Pair, path: []const u8) PathStep {
+    var doc = pairs;
+    var rest = path;
+    while (true) {
+        const dot = std.mem.indexOfScalar(u8, rest, '.');
+        const got = bson.get_pair(doc, rest[0 .. dot orelse rest.len]) orelse {
+            return .{ .done = null };
+        };
+        const tail = if (dot) |at| rest[at + 1 ..] else return .{ .done = got };
+        switch (got) {
+            .doc => |p| doc = p,
+            .array => |items| return .{ .array = .{ .items = items, .rest = tail } },
+            else => return .{ .done = null },
+        }
+        rest = tail;
+    }
+}
+
+/// `path` (one or more segments) read from `start` the way an aggregation
+/// expression reads a field path: mongod's `ExpressionFieldPath`, measured
+/// against 8.3.7. Through a document it descends. Through an array before
+/// the last segment it reads the rest of the path from every element that
+/// is a document and collects what it finds into an array: `$acl.g` over
+/// `{acl: [{g: "a"}, 3, [{g: "z"}], {h: 1}]}` is `["a"]`, and the result is
+/// an array even when empty. Arrays inside arrays nest: `$n.k.g` over
+/// `{n: [{k: [{g: 1}, {g: 2}]}, {k: {g: 3}}]}` is `[[1, 2], 3]`. A start that
+/// is an array, as a variable can be, is distributed over the same way.
+///
+/// mongod recurses once per array; this keeps one frame per array instead.
+/// Each frame reads a strictly shorter path than the one below it, so there
+/// are at most as many frames as segments, which `compile_expr` bounds.
+fn field_path_value(
+    arena: std.mem.Allocator,
+    start: bson.Value,
+    path: []const u8,
+) error{OutOfMemory}!?bson.Value {
+    assert(path.len > 0);
+    const first: PathStep = switch (start) {
+        .doc => |pairs| path_step(pairs, path),
+        .array => |items| .{ .array = .{ .items = items, .rest = path } },
+        else => return null,
+    };
+    const array = switch (first) {
+        .done => |v| return v,
+        .array => |a| a,
+    };
+    const frames = try arena.alloc(PathFrame, std.mem.count(u8, path, ".") + 1);
+    frames[0] = .{ .items = array.items, .rest = array.rest };
+    var depth: usize = 1;
+    while (true) {
+        const top = &frames[depth - 1];
+        if (top.next == top.items.len) {
+            const built: bson.Value = .{ .array = top.out.items };
+            depth -= 1;
+            if (depth == 0) return built;
+            try frames[depth - 1].out.append(arena, built);
+            continue;
+        }
+        const item = top.items[top.next];
+        top.next += 1;
+        // Only a document is read into. A scalar or a nested array is
+        // skipped, not reported missing (measured: `[{g: "z"}]` above).
+        const pairs = switch (item) {
+            .doc => |p| p,
+            else => continue,
+        };
+        switch (path_step(pairs, top.rest)) {
+            .done => |v| if (v) |found| try top.out.append(arena, found),
+            .array => |a| {
+                assert(a.rest.len < top.rest.len);
+                assert(depth < frames.len);
+                frames[depth] = .{ .items = a.items, .rest = a.rest };
+                depth += 1;
+            },
+        }
+    }
 }
 
 /// One item of a stream, resolved along `path`, whichever form the stream is
@@ -10776,7 +10886,7 @@ fn stream_path(
     }
     return switch (src) {
         .offsets => |o| try query_path_value_bytes(gpa, try coll.?.doc_bytes(o[i]), path),
-        .docs => |d| path_in_pairs(d[i].pairs, path),
+        .docs => |d| try field_path_value(gpa, .{ .doc = d[i].pairs }, path),
         .bytes => |b| try query_path_value_bytes(gpa, b[i], path),
     };
 }
@@ -10799,7 +10909,9 @@ const Expr = union(enum) {
     op: Operator,
     /// `$$name`, keeping any subpath: `$$o.v` inside a `$filter` binding `o`.
     /// `$$ROOT` is not one of these: it compiles to a plain path, because over
-    /// a top-level document `$$ROOT.a` and `$a` read the same thing.
+    /// a top-level document `$$ROOT.a` and `$a` read the same thing. The
+    /// exception is `$redact`, whose `$a` reads a subdocument, so it binds
+    /// `ROOT` as a variable (`redact_scope`).
     variable: Variable,
 
     const Field = struct { key: []const u8, value: Expr };
@@ -11275,6 +11387,149 @@ fn op_arity_span(kind: OpKind) ?struct { min: usize, max: usize } {
 /// `compile_operator` call each other, and Zig cannot infer a cycle.
 const CompileError = std.mem.Allocator.Error;
 
+/// A string operand: a field path, a variable or a constant.
+///
+/// "$x" is a path; "x" is the string itself. This is the one place that
+/// distinction is made; it used to be repeated at each use.
+///
+/// `$$NAME` is a variable. Outside a scope that binds it, the only one is
+/// `$$ROOT`: the document itself, which `$expr` and a `$lookup`'s `let` use.
+/// `$$ROOT` alone is the whole document and `$$ROOT.a.b` is a path into it,
+/// which for a top-level document is the same as `$a.b`; the compiler
+/// rewrites it to that instead of giving the evaluator a second addressing
+/// mode. Anything else `$$`-prefixed is refused instead of read as a field
+/// named `$NAME`, which is what it used to become.
+///
+/// Both forms are checked here, in mongod's order (measured against 8.3.7):
+/// a bare `$` first, then the variable's name, then whether it is bound, then
+/// the path (`field_path_refusal`). So `$$NOPE.` is 17276 and `$$KEEP.` inside
+/// `$redact` is 40353, over an empty input too. A path used to be split as
+/// written, so `$a..b` read a field named "" and `$$ROOT.` read the document.
+fn compile_string(
+    reply: *wire.Reply,
+    v: bson.Value,
+    str: []const u8,
+    scope: []const []const u8,
+) CompileError!?Expr {
+    if (str.len == 0 or str[0] != '$') return Expr{ .constant = v };
+    if (str.len == 1) {
+        try reply.put_error(16872, "Location16872", "'$' by itself is not a valid FieldPath");
+        return null;
+    }
+    if (str[1] != '$') {
+        // mongod reads `$a.b` as `$$CURRENT.a.b`, so the head counts as a part.
+        if (try field_path_refusal(reply, str[1..], 1)) return null;
+        return Expr{ .path = str[1..] };
+    }
+    const name = str[2..];
+    // `$$o.v` names the variable `o` and a path within it. mongod reports
+    // the head in the refusal below, not the whole string (measured: `$$q.a`
+    // says "undefined variable: q").
+    const head = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+    if (try variable_name_refusal(reply, head)) return null;
+    const path = if (head.len == name.len) "" else name[head.len + 1 ..];
+    // The scope is read before `$$ROOT`'s rewrite: `$redact` binds `ROOT`
+    // itself (`redact_scope`), because there `$a` reads the subdocument
+    // being judged and `$$ROOT.a` the top-level one. A user binding cannot
+    // shadow it: `as` must start lowercase.
+    const bound = for (scope) |b| {
+        if (std.mem.eql(u8, b, head)) break true;
+    } else std.mem.eql(u8, head, "ROOT");
+    if (!bound) {
+        try reply.put_error(
+            @backingInt(ErrorCode.location_17276),
+            "Location17276",
+            try std.fmt.allocPrint(reply.arena_alloc(), "Use of undefined variable: {s}", .{head}),
+        );
+        return null;
+    }
+    if (try field_path_refusal(reply, name, 0)) return null;
+    for (scope) |b| {
+        if (std.mem.eql(u8, b, head)) return Expr{ .variable = .{ .name = head, .path = path } };
+    }
+    return Expr{ .path = path };
+}
+
+/// mongod's rule for a variable a user reads (`validateNameForUserRead`): a
+/// letter or a non-ASCII byte first, then letters, digits, `_` and non-ASCII
+/// bytes. An uppercase first letter is allowed because the built-ins are
+/// uppercase. Measured: `$$` and `$$1` are FailedToParse, `$$Ab` is 17276.
+fn variable_name_refusal(reply: *wire.Reply, name: []const u8) CompileError!bool {
+    if (name.len == 0) {
+        try reply.put_error(9, "FailedToParse", "empty variable names are not allowed");
+        return true;
+    }
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] < 0x80) {
+        try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "'{s}' starts with an invalid character for a user variable name",
+            .{name},
+        ));
+        return true;
+    }
+    for (name[1..]) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80) continue;
+        try reply.put_error(9, "FailedToParse", try std.fmt.allocPrint(
+            reply.arena_alloc(),
+            "'{s}' contains an invalid character for a variable name: '{c}'",
+            .{ name, c },
+        ));
+        return true;
+    }
+    return false;
+}
+
+/// The `$`-prefixed field names mongod accepts inside a path, measured
+/// against 8.3.7 by probing names one at a time. Any other `$` name is 16410
+/// there, and a name missing from this list is refused here too, which can
+/// only be stricter.
+const field_path_dollar_names = [_][]const u8{
+    "$id", "$ref", "$db", "$sortKey", "$recordId", "$searchScore", "$searchSortValues",
+};
+
+/// mongod's `FieldPath` checks, in its order, over `path` and the `parts`
+/// before it: a trailing dot (40353), too many parts (15), then each segment
+/// from the left, which may not be empty (15998), start with `$` (16410) or
+/// hold a NUL (16411). Measured: `$a.$x..b` is 16410, and 250 segments with
+/// an empty one among them are 15.
+fn field_path_refusal(reply: *wire.Reply, path: []const u8, parts: usize) CompileError!bool {
+    assert(path.len > 0);
+    if (path[path.len - 1] == '.') {
+        try reply.put_error(40353, "Location40353", "FieldPath must not end with a '.'.");
+        return true;
+    }
+    if (parts + std.mem.count(u8, path, ".") + 1 > field_path_parts_max) {
+        try reply.put_error(15, "Overflow", "FieldPath is too long");
+        return true;
+    }
+    const hint = "Consider using $getField or $setField for a field path with '.' or '$'. " ++
+        ":: caused by :: FieldPath field names ";
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0) {
+            try reply.put_error(15998, "Location15998", hint ++ "may not be empty strings.");
+            return true;
+        }
+        if (seg[0] == '$' and !contains_name(&field_path_dollar_names, seg)) {
+            try reply.put_error(16410, "Location16410", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                hint ++ "may not start with '$', given '{s}'.",
+                .{seg},
+            ));
+            return true;
+        }
+        if (std.mem.indexOfScalar(u8, seg, 0) != null) {
+            try reply.put_error(16411, "Location16411", try std.fmt.allocPrint(
+                reply.arena_alloc(),
+                hint ++ "may not contain '{s}'.",
+                .{seg},
+            ));
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Compile `v` into an expression, or answer the client and return null.
 ///
 /// `what` names the position, because a refusal that does not say what it
@@ -11286,47 +11541,7 @@ const CompileError = std.mem.Allocator.Error;
 /// over an empty collection too.
 fn compile_expr(reply: *wire.Reply, arena: std.mem.Allocator, v: bson.Value, what: []const u8, scope: []const []const u8) CompileError!?Expr {
     switch (v) {
-        .string => |str| {
-            // "$x" is a path; "x" is the string itself. This is the one place
-            // that distinction is made; it used to be repeated at each use.
-            //
-            // `$$NAME` is a variable, and the only one this server binds here
-            // is `$$ROOT`: the document itself, which `$expr` and a `$lookup`'s
-            // `let` use. `$$ROOT` alone is the whole document and `$$ROOT.a.b`
-            // is a path into it, which for a top-level document is the same as
-            // `$a.b`; the compiler rewrites it to that instead of giving the
-            // evaluator a second addressing mode. Anything else `$$`-prefixed
-            // is refused instead of read as a field named `$NAME`, which is
-            // what it used to become.
-            if (str.len > 1 and str[0] == '$' and str[1] == '$') {
-                const name = str[2..];
-                if (std.mem.eql(u8, name, "ROOT")) return Expr{ .path = "" };
-                if (std.mem.startsWith(u8, name, "ROOT.")) return Expr{ .path = name["ROOT.".len..] };
-                // `$$o.v` names the variable `o` and a path within it. mongod
-                // reports the head in the refusal below, not the whole string
-                // (measured: `$$q.a` says "undefined variable: q").
-                const head = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
-                for (scope) |bound| {
-                    if (!std.mem.eql(u8, bound, head)) continue;
-                    return Expr{ .variable = .{
-                        .name = head,
-                        .path = if (head.len == name.len) "" else name[head.len + 1 ..],
-                    } };
-                }
-                try reply.put_error(
-                    @backingInt(ErrorCode.location_17276),
-                    "Location17276",
-                    try std.fmt.allocPrint(
-                        reply.arena_alloc(),
-                        "Use of undefined variable: {s}",
-                        .{name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len]},
-                    ),
-                );
-                return null;
-            }
-            if (str.len > 0 and str[0] == '$') return Expr{ .path = str[1..] };
-            return Expr{ .constant = v };
-        },
+        .string => |str| return compile_string(reply, v, str, scope),
         .array => |items| {
             const out = try arena.alloc(Expr, items.len);
             for (items, 0..) |item, i| {
@@ -12038,7 +12253,14 @@ fn compile_switch(reply: *wire.Reply, arena: std.mem.Allocator, spec: bson.Value
 
 /// A failure only a document can produce, so it cannot be caught at compile
 /// time. Both codes measured against mongod.
-const EvalError = error{ DivideByZero, SwitchNoDefault, NonNumericArithmetic, ReplaceRootNotDocument, ExprRefused } ||
+const EvalError = error{
+    DivideByZero,
+    SwitchNoDefault,
+    NonNumericArithmetic,
+    ReplaceRootNotDocument,
+    ExprRefused,
+    RedactTooDeep,
+} ||
     std.mem.Allocator.Error || error{ EndOfStream, Overflow, InvalidBson, DocumentCorrupt };
 
 /// A `$project` taken apart: the inclusion/exclusion flags flattened to dotted
@@ -12126,6 +12348,8 @@ const Rewrite = union(enum) {
     replace_root: Expr,
     unwind: UnwindSpec,
     project: ProjectSpec,
+    /// `$redact`: one expression, judged per document and subdocument.
+    redact: Expr,
 };
 
 fn compile_rewrite(
@@ -12170,6 +12394,10 @@ fn compile_rewrite(
     // pipeline-style update, since the compiler is shared.
     if (std.mem.eql(u8, name, "$replaceWith")) {
         return Rewrite{ .replace_root = (try compile_expr(reply, arena, spec, "$replaceWith's expression", &.{})) orelse return null };
+    }
+    if (std.mem.eql(u8, name, "$redact")) {
+        const e = try compile_expr(reply, arena, spec, "$redact's expression", &redact_scope);
+        return Rewrite{ .redact = e orelse return null };
     }
     const d = doc_arg(spec) orelse {
         try bad_value(reply, "$addFields requires a document");
@@ -12233,8 +12461,14 @@ fn apply_rewrite(
             }
             try out.append(gpa, try tree_of(ec.arena, pairs));
         },
+        .redact => |e| try redact_document(ec, e, doc, out, gpa),
         .unwind => |spec| {
-            const found = try eval_expr(ec, .{ .path = spec.path });
+            // Not `eval_expr`: `$unwind` does not distribute its path over an
+            // array, where an expression does (`nested_field`).
+            const found: ?bson.Value = if (spec.path.len == 0)
+                .{ .doc = doc.pairs }
+            else
+                nested_field(doc.pairs, spec.path);
             const items: []const bson.Value = switch (found orelse bson.Value.null) {
                 .array => |a| a,
                 // A non-array is kept whole, and a missing or null field is
@@ -12261,6 +12495,242 @@ fn apply_rewrite(
             }
         },
     }
+}
+
+/// The variables `$redact`'s expression may name. Nothing else binds them.
+///
+/// mongod defines `KEEP`, `PRUNE` and `DESCEND` in this stage's own parse
+/// scope, so `$$KEEP` in a `$project` is 17276 (measured), and the compiler
+/// refuses it here the same way because no other scope holds the names.
+/// `CURRENT` is rebound to each subdocument the stage judges while `ROOT`
+/// stays the top-level document: `$a` and `$$CURRENT.a` read the
+/// subdocument, `$$ROOT.a` the document. Outside this stage `$$CURRENT` is
+/// still refused (in mongod it is `$$ROOT` there; PLAN §6).
+const redact_scope = [_][]const u8{ "ROOT", "CURRENT", "KEEP", "PRUNE", "DESCEND" };
+
+/// How deep `$redact` walks, in README's units: a top-level field's value is
+/// level 0. 178 is the parser's measured boundary for a document inserted in
+/// the command body (`{_id, v: <178 levels>}`), which sits two levels under
+/// the body and its `documents` array.
+///
+/// That is not a bound on every stored document. An OP_MSG document sequence
+/// (section kind 1) parses each document from its own top, so an insert sent
+/// that way stores containers at levels 179 and 180 (measured over raw wire;
+/// mongod 8.3.7 refuses both at insert, "exceeds 180 levels of nesting", so
+/// this is the insert path's divergence, not this stage's). Nothing bounds
+/// what a stage builds either: `$replaceRoot: {newRoot: {w: "$$ROOT"}}` adds
+/// a level each time it runs. The walk therefore checks the bound itself. When
+/// DESCEND would reach a container at level 179, it refuses with Overflow
+/// (15) before that container is judged or copied, so the expression is never
+/// evaluated on it. mongod walks such a tree and refuses only at 200 levels,
+/// when it serializes the result. Refusing at 179 is stricter, and it is a
+/// refusal, never a different answer (A6). KEEP or PRUNE above the deep part
+/// never walks it, on both servers (unit test "$redact walks 178 levels ...").
+const redact_nesting_max: u32 = 178;
+
+/// The root document, then one frame per level from 0 to the bound.
+const redact_frames_max = redact_nesting_max + 2;
+
+const RedactDecision = enum { keep, prune, descend };
+
+/// One container `$redact` is rebuilding. Redaction only removes, so the
+/// output is sized to the input and filled from the front.
+const RedactFrame = struct {
+    /// The key this container goes back under in its parent document. Unused
+    /// in an array and at the root.
+    key: []const u8,
+    next: usize = 0,
+    kept: usize = 0,
+    body: union(enum) {
+        doc: struct { in: []const bson.Pair, out: []bson.Pair },
+        array: struct { in: []const bson.Value, out: []bson.Value },
+    },
+
+    fn of_doc(arena: std.mem.Allocator, key: []const u8, in: []const bson.Pair) !RedactFrame {
+        const out = try arena.alloc(bson.Pair, in.len);
+        return .{ .key = key, .body = .{ .doc = .{ .in = in, .out = out } } };
+    }
+
+    fn of_array(arena: std.mem.Allocator, key: []const u8, in: []const bson.Value) !RedactFrame {
+        const out = try arena.alloc(bson.Value, in.len);
+        return .{ .key = key, .body = .{ .array = .{ .in = in, .out = out } } };
+    }
+
+    /// The next child, with its key in a document and "" in an array.
+    fn take(f: *RedactFrame) ?bson.Pair {
+        const child: bson.Pair = switch (f.body) {
+            .doc => |b| if (f.next < b.in.len) b.in[f.next] else return null,
+            .array => |b| if (f.next < b.in.len)
+                .{ .key = "", .value = b.in[f.next] }
+            else
+                return null,
+        };
+        f.next += 1;
+        return child;
+    }
+
+    fn put(f: *RedactFrame, child: bson.Pair) void {
+        assert(f.kept < f.next);
+        switch (f.body) {
+            .doc => |b| b.out[f.kept] = child,
+            .array => |b| b.out[f.kept] = child.value,
+        }
+        f.kept += 1;
+    }
+
+    fn built(f: *const RedactFrame) bson.Value {
+        return switch (f.body) {
+            .doc => |b| .{ .doc = b.out[0..f.kept] },
+            .array => |b| .{ .array = b.out[0..f.kept] },
+        };
+    }
+};
+
+/// `$redact` over one document. Measured against mongod 8.3.7:
+///
+/// - the expression must answer `keep`, `prune` or `descend`. The three
+///   variables are those strings, and the bare strings work the same way.
+///   Anything else is 17053, a missing value included;
+/// - KEEP keeps a document whole. PRUNE drops a top-level document from the
+///   stream, and a subdocument from its field or its array slot;
+/// - DESCEND keeps every scalar and judges every subdocument, inside arrays
+///   and arrays of arrays too. An array is never judged itself, and it stays
+///   even when every element was pruned.
+///
+/// mongod recurses; this walks an explicit stack bounded by
+/// `redact_nesting_max` (TigerStyle bans recursion).
+fn redact_document(
+    ec: EvalCtx,
+    e: Expr,
+    doc: *const bson.Document,
+    out: *std.ArrayListUnmanaged(*const bson.Document),
+    gpa: std.mem.Allocator,
+) EvalError!void {
+    // One binding list per document. `CURRENT` is rewritten in place before
+    // each judgement, so a subdocument costs no allocation to judge.
+    const vars = try ec.arena.alloc(Binding, ec.vars.len + redact_scope.len);
+    @memcpy(vars[0..ec.vars.len], ec.vars);
+    const own = vars[ec.vars.len..];
+    own[0] = .{ .name = "ROOT", .value = .{ .doc = doc.pairs } };
+    own[1] = .{ .name = "CURRENT", .value = null };
+    own[2] = .{ .name = "KEEP", .value = .{ .string = "keep" } };
+    own[3] = .{ .name = "PRUNE", .value = .{ .string = "prune" } };
+    own[4] = .{ .name = "DESCEND", .value = .{ .string = "descend" } };
+    var judge = ec;
+    judge.vars = vars;
+    switch (try redact_judge(judge, e, doc.pairs, &own[1])) {
+        .keep => return out.append(gpa, doc),
+        .prune => return,
+        .descend => {},
+    }
+
+    var stack: [redact_frames_max]RedactFrame = undefined;
+    stack[0] = try .of_doc(ec.arena, "", doc.pairs);
+    var depth: usize = 1;
+    while (depth > 0) {
+        const top = &stack[depth - 1];
+        const child = top.take() orelse {
+            const done: bson.Pair = .{ .key = top.key, .value = top.built() };
+            depth -= 1;
+            if (depth == 0) return out.append(gpa, try tree_of(ec.arena, done.value.doc));
+            stack[depth - 1].put(done);
+            continue;
+        };
+        if (child.value != .doc and child.value != .array) {
+            top.put(child);
+            continue;
+        }
+        // `depth - 1` is the child's level: a top-level field's value is 0.
+        if (depth - 1 > redact_nesting_max) return error.RedactTooDeep;
+        assert(depth < redact_frames_max);
+        switch (child.value) {
+            .doc => |pairs| switch (try redact_judge(judge, e, pairs, &own[1])) {
+                .keep => top.put(child),
+                .prune => {},
+                .descend => {
+                    stack[depth] = try .of_doc(ec.arena, child.key, pairs);
+                    depth += 1;
+                },
+            },
+            .array => |items| {
+                stack[depth] = try .of_array(ec.arena, child.key, items);
+                depth += 1;
+            },
+            else => unreachable,
+        }
+    }
+    unreachable;
+}
+
+/// Evaluate `$redact`'s expression with `$a` and `$$CURRENT` reading `pairs`.
+fn redact_judge(
+    judge: EvalCtx,
+    e: Expr,
+    pairs: []const bson.Pair,
+    current: *Binding,
+) EvalError!RedactDecision {
+    current.value = .{ .doc = pairs };
+    const doc: bson.Document = .{ .arena = undefined, .pairs = pairs };
+    const docs = [_]*const bson.Document{&doc};
+    var ec = judge;
+    ec.src = .{ .docs = &docs };
+    ec.i = 0;
+    const v = (try eval_expr(ec, e)) orelse return redact_refuse(ec, "MISSING");
+    switch (v) {
+        .string => |s| {
+            if (std.mem.eql(u8, s, "keep")) return .keep;
+            if (std.mem.eql(u8, s, "prune")) return .prune;
+            if (std.mem.eql(u8, s, "descend")) return .descend;
+            return redact_refuse(ec, try std.fmt.allocPrint(ec.arena, "\"{s}\"", .{s}));
+        },
+        .int32 => |i| return redact_refuse(ec, try std.fmt.allocPrint(ec.arena, "{d}", .{i})),
+        .int64 => |i| return redact_refuse(ec, try std.fmt.allocPrint(ec.arena, "{d}", .{i})),
+        .double => |d| return redact_refuse(ec, try format_g6_any(ec.arena, d)),
+        .bool => |b| return redact_refuse(ec, if (b) "true" else "false"),
+        .null => return redact_refuse(ec, "null"),
+        else => return redact_refuse(ec, try std.fmt.allocPrint(
+            ec.arena,
+            "a value of type {s}",
+            .{v.type_name()},
+        )),
+    }
+}
+
+/// 17053, naming what the expression returned as mongod does (measured:
+/// `"x"`, `-7`, `1e+308`, `nan`, `MISSING`). mongod prints a string whole;
+/// the diagnostic buffer is fixed, so a value too long for it is cut at a
+/// character boundary and marked with "...". A double is `%g`, so it is never
+/// long: Zig's `{d}` wrote 1e308 as 309 digits, which overflowed the buffer
+/// and left the message empty.
+fn redact_refuse(ec: EvalCtx, returned: []const u8) EvalError {
+    const head = "$redact's expression should not return anything aside from the " ++
+        "variables $$KEEP, $$DESCEND, and $$PRUNE, but returned ";
+    const room = @as(ExprDiag, .{}).buf.len - head.len;
+    comptime assert(room > 64);
+    if (returned.len <= room) return expr_refuse(ec, 17053, head ++ "{s}", .{returned});
+    const cut = utf8_floor(returned, room - "...".len);
+    return expr_refuse(ec, 17053, head ++ "{s}...", .{returned[0..cut]});
+}
+
+/// The largest offset at most `at` that does not split a UTF-8 sequence.
+fn utf8_floor(text: []const u8, at: usize) usize {
+    var cut = @min(at, text.len);
+    while (cut > 0 and utf8_continuation(text, cut)) cut -= 1;
+    return cut;
+}
+
+/// `format_g6` over every double, the way C++'s stream writes the ones it
+/// cannot reach: `nan`, `inf`, `-inf` and `-0` (measured in 17053).
+fn format_g6_any(gpa: std.mem.Allocator, x: f64) error{OutOfMemory}![]const u8 {
+    if (std.math.isNan(x)) return "nan";
+    if (std.math.isInf(x)) return if (x < 0) "-inf" else "inf";
+    if (x == 0) return if (std.math.signbit(x)) "-0" else "0";
+    return format_g6(gpa, x) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // `format_g6` prints at most six significant digits and a
+        // three-digit exponent into 64 bytes.
+        error.NoSpaceLeft => unreachable,
+    };
 }
 
 fn tree_of(arena: std.mem.Allocator, pairs: []const bson.Pair) EvalError!*const bson.Document {
@@ -12416,6 +12886,7 @@ fn is_eval_error(err: anyerror) bool {
         error.NonNumericArithmetic,
         error.ReplaceRootNotDocument,
         error.ExprRefused,
+        error.RedactTooDeep,
         => true,
         else => false,
     };
@@ -12462,6 +12933,17 @@ fn report_eval_error_diag(reply: *wire.Reply, err: EvalError, diag: ?*const Expr
             @backingInt(ErrorCode.location_non_numeric_arithmetic),
             "Location7157723",
             "only numbers are allowed in an $add or $subtract expression",
+        ),
+        // Overflow is mongod's code for a tree nested too deep, at parse and
+        // at serialization. See `redact_nesting_max` for why this one is
+        // raised earlier than mongod's.
+        error.RedactTooDeep => try reply.put_error(
+            15,
+            "Overflow",
+            std.fmt.comptimePrint(
+                "$redact cannot descend past {d} levels of nesting",
+                .{redact_nesting_max},
+            ),
         ),
         else => return err,
     }
@@ -12654,10 +13136,7 @@ fn eval_expr(ec: EvalCtx, e: Expr) EvalError!?bson.Value {
                 if (!std.mem.eql(u8, ec.vars[i].name, v.name)) continue;
                 const bound = ec.vars[i].value orelse return null;
                 if (v.path.len == 0) return bound;
-                return switch (bound) {
-                    .doc => |pairs| path_in_pairs(pairs, v.path),
-                    else => null,
-                };
+                return try field_path_value(ec.arena, bound, v.path);
             }
             // Unreachable on any input: the compiler refuses a name nothing
             // bound, which is why this returns absent instead of a refusal.
@@ -15551,7 +16030,7 @@ fn run_facet_pipeline(
         } else if (std.mem.eql(u8, name, "$addFields") or std.mem.eql(u8, name, "$set") or
             std.mem.eql(u8, name, "$unset") or std.mem.eql(u8, name, "$replaceRoot") or
             std.mem.eql(u8, name, "$replaceWith") or std.mem.eql(u8, name, "$unwind") or
-            std.mem.eql(u8, name, "$project"))
+            std.mem.eql(u8, name, "$project") or std.mem.eql(u8, name, "$redact"))
         {
             const rewrite = try compile_rewrite(ctx, reply, arena, name, stage[0].value) orelse return null;
             var built: std.ArrayListUnmanaged(*const bson.Document) = .empty;
@@ -15815,23 +16294,19 @@ fn run_group(
     return out;
 }
 
-/// Resolve a simple "$field" path expression inside a document.
+/// An expression's field path read from a document's bytes, by
+/// `field_path_value`'s rule. Only the top-level field is decoded.
 fn query_path_value_bytes(
     gpa: std.mem.Allocator,
     bytes: []const u8,
     path: []const u8,
 ) !?bson.Value {
-    var cur: bson.Value = undefined;
-    var it = std.mem.splitScalar(u8, path, '.');
-    const first = it.next() orelse return null;
-    cur = (try bson.get_at(gpa, bytes, first)) orelse return null;
-    while (it.next()) |seg| {
-        cur = switch (cur) {
-            .doc => |pairs| bson.get_pair(pairs, seg) orelse return null,
-            else => return null,
-        };
-    }
-    return cur;
+    const dot = std.mem.indexOfScalar(u8, path, '.');
+    const first = (try bson.get_at(gpa, bytes, path[0 .. dot orelse path.len])) orelse return null;
+    const rest = if (dot) |at| path[at + 1 ..] else return first;
+    // The same rule as a tree, so a stream reads a path alike before and
+    // after it is materialized.
+    return try field_path_value(gpa, first, rest);
 }
 
 /// A cursor id from the wire. Accepts int32 as well as int64, so a hand-written
@@ -16577,7 +17052,7 @@ const collection_stages = [_][]const u8{
     "$match",     "$sort",    "$skip",  "$limit",       "$group",
     "$addFields", "$set",     "$unset", "$replaceRoot", "$replaceWith",
     "$unwind",    "$project", "$out",   "$merge",       "$count",
-    "$facet",
+    "$facet",     "$redact",
 };
 
 /// `{aggregate: 1}`: a pipeline with no collection. mongod names the stage
@@ -16831,7 +17306,7 @@ fn is_known_pipeline_stage(name: []const u8) bool {
     const known = [_][]const u8{
         "$match",  "$group",  "$sort",        "$limit",     "$skip",
         "$unwind", "$count",  "$out",         "$merge",     "$lookup",
-        "$facet",  "$sample", "$sortByCount", "$documents",
+        "$facet",  "$sample", "$sortByCount", "$documents", "$redact",
     };
     return contains_name(&known, name);
 }
@@ -23515,6 +23990,9 @@ test "a pipeline-style update refuses what it cannot be written out of" {
         .{ .stage = .{ .key = "$match", .value = .{ .doc = &.{} } }, .code = 72 },
         .{ .stage = .{ .key = "$group", .value = .{ .doc = &.{} } }, .code = 72 },
         .{ .stage = .{ .key = "$unwind", .value = .{ .string = "$x" } }, .code = 72 },
+        // Measured: `$redact` is a known stage, refused in an update with 72.
+        // `compile_rewrite` knows it, so this refusal is what keeps it out.
+        .{ .stage = .{ .key = "$redact", .value = .{ .string = "$$KEEP" } }, .code = 72 },
         .{ .stage = .{ .key = "$bogus", .value = .{ .doc = &.{} } }, .code = 40324 },
     };
     for (cases) |c| {
@@ -23957,4 +24435,334 @@ test "a cursor resumes after an index key longer than its inline anchor" {
         try testing.expectEqual(c.long_anchor.ptr, st.anchor_key().ptr);
     }
     try testing.expectEqualSlices(usize, &.{ 1, 2000, 3000, 1 }, seen.items);
+}
+
+test "$redact walks 178 levels and refuses a deeper tree a stage built" {
+    // The bound is `redact_nesting_max`: a top-level field's value is level 0
+    // and the walk descends to containers at level 178. Both halves are
+    // checked here, for a chain of documents and a chain of arrays, each
+    // ending in `{level: 9}`, which the expression prunes: finding it proves
+    // the walk reached the bottom. One `$replaceRoot` wrapping the same
+    // document pushes the bottom to 179, and that is refused with Overflow
+    // (15) before level 179 is judged. A document stored from an OP_MSG
+    // document sequence can be as deep; this test builds it with a stage.
+    //
+    // Mutation check: `depth - 1 > redact_nesting_max` changed to
+    // `depth > redact_nesting_max` refuses the stored documents below;
+    // `+ 1` instead accepts the wrapped ones (and the stack bound asserts).
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tdb = try TestDb.init(io);
+    defer tdb.deinit();
+    var ctx = tdb.ctx(io);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bottom = try arena.alloc(bson.Pair, 1);
+    bottom[0] = .{ .key = "level", .value = .{ .int32 = 9 } };
+    var as_doc: bson.Value = .{ .doc = bottom };
+    var as_array: bson.Value = .{ .doc = bottom };
+    for (0..redact_nesting_max) |_| {
+        const p = try arena.alloc(bson.Pair, 1);
+        p[0] = .{ .key = "a", .value = as_doc };
+        as_doc = .{ .doc = p };
+        const items = try arena.alloc(bson.Value, 2);
+        items[0] = as_array;
+        items[1] = .{ .int32 = 1 }; // a scalar beside each level, which must survive
+        as_array = .{ .array = items };
+    }
+    try dispatch_insert(&tdb, io, "deep", &.{
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 1 } },
+            .{ .key = "v", .value = as_doc },
+        } },
+        .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 2 } },
+            .{ .key = "v", .value = as_array },
+        } },
+    });
+
+    const is9: bson.Value = .{ .doc = &.{.{ .key = "$eq", .value = .{ .array = &.{
+        .{ .string = "$level" },
+        .{ .int32 = 9 },
+    } } }} };
+    const cond: bson.Value = .{ .doc = &.{.{ .key = "$cond", .value = .{ .array = &.{
+        is9,
+        .{ .string = "$$PRUNE" },
+        .{ .string = "$$DESCEND" },
+    } } }} };
+    const prune9: bson.Pair = .{ .key = "$redact", .value = cond };
+    const new_root: bson.Value = .{ .doc = &.{
+        .{ .key = "_id", .value = .{ .string = "$_id" } },
+        .{ .key = "v", .value = .{ .doc = &.{.{ .key = "w", .value = .{ .string = "$v" } }} } },
+    } };
+    const wrap: bson.Pair = .{ .key = "$replaceRoot", .value = .{ .doc = &.{
+        .{ .key = "newRoot", .value = new_root },
+    } } };
+    const keep: bson.Pair = .{ .key = "$redact", .value = .{ .string = "$$KEEP" } };
+    const Run = struct {
+        fn go(c: *Context, stages: []const bson.Pair) !wire.Reply {
+            const pipeline = try testing.allocator.alloc(bson.Value, stages.len);
+            defer testing.allocator.free(pipeline);
+            for (stages, 0..) |*st, i| pipeline[i] = .{ .doc = st[0..1] };
+            var msg = try parse_fake_msg("aggregate", .{ .string = "deep" }, &.{
+                .{ .key = "pipeline", .value = .{ .array = pipeline } },
+                .{ .key = "cursor", .value = .{ .doc = &.{} } },
+            });
+            defer msg.deinit();
+            var reply = wire.Reply.init(testing.allocator);
+            errdefer reply.deinit();
+            try dispatch(c, &msg, &reply);
+            return reply;
+        }
+        /// Containers along the chain below `v`, counting `v`, and the
+        /// scalars found beside them.
+        fn chain(v: bson.Value) struct { containers: usize, scalars: usize } {
+            var cur = v;
+            var containers: usize = 0;
+            var scalars: usize = 0;
+            while (true) {
+                switch (cur) {
+                    .doc => |p| {
+                        containers += 1;
+                        if (p.len == 0) break;
+                        cur = p[0].value;
+                    },
+                    .array => |items| {
+                        containers += 1;
+                        var next: ?bson.Value = null;
+                        for (items) |x| switch (x) {
+                            .int32 => scalars += 1,
+                            else => next = next orelse x,
+                        };
+                        cur = next orelse break;
+                    },
+                    else => break,
+                }
+            }
+            return .{ .containers = containers, .scalars = scalars };
+        }
+    };
+
+    // At the bound: walked to the bottom, the bottom pruned, every scalar kept.
+    {
+        var reply = try Run.go(&ctx, &.{prune9});
+        defer reply.deinit();
+        const cur = bson.get_pair(reply.pairs.items, "cursor").?.doc;
+        const batch = bson.get_pair(cur, "firstBatch").?.array;
+        try testing.expectEqual(@as(usize, 2), batch.len);
+        const doc_chain = Run.chain(bson.get_pair(batch[0].doc, "v").?);
+        try testing.expectEqual(@as(usize, redact_nesting_max), doc_chain.containers);
+        const array_chain = Run.chain(bson.get_pair(batch[1].doc, "v").?);
+        // 178 arrays; the pruned `{level: 9}` was the 179th container.
+        try testing.expectEqual(@as(usize, redact_nesting_max), array_chain.containers);
+        try testing.expectEqual(@as(usize, redact_nesting_max), array_chain.scalars);
+    }
+    // One level past it, built by a stage: refused, not walked.
+    {
+        var reply = try Run.go(&ctx, &.{ wrap, prune9 });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 15), bson.get_pair(reply.pairs.items, "code").?.int32);
+        const name = bson.get_pair(reply.pairs.items, "codeName").?.string;
+        try testing.expectEqualStrings("Overflow", name);
+    }
+    // The array chain alone past the bound: the check is not only on documents.
+    {
+        const only_arrays: bson.Pair = .{ .key = "$match", .value = .{ .doc = &.{
+            .{ .key = "_id", .value = .{ .int32 = 2 } },
+        } } };
+        var reply = try Run.go(&ctx, &.{ only_arrays, wrap, prune9 });
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 15), bson.get_pair(reply.pairs.items, "code").?.int32);
+    }
+    // KEEP above the deeper tree never walks it, so nothing is refused.
+    {
+        var reply = try Run.go(&ctx, &.{ wrap, keep });
+        defer reply.deinit();
+        try testing.expectEqual(@as(f64, 1.0), bson.get_pair(reply.pairs.items, "ok").?.double);
+    }
+}
+
+fn repeat_text(arena: std.mem.Allocator, unit: []const u8, n: usize) ![]u8 {
+    const out = try arena.alloc(u8, unit.len * n);
+    for (0..n) |i| @memcpy(out[i * unit.len ..][0..unit.len], unit);
+    return out;
+}
+
+test "an expression's field path reads through arrays as mongod's does" {
+    // Measured against mongod 8.3.7 (tests/spec/aggregate/redact.json holds
+    // the same shapes end to end). Both forms are checked: a tree, read by
+    // `field_path_value`, and bytes, read by `query_path_value_bytes`, so a
+    // stream answers the same before and after it is materialized.
+    //
+    // Mutation check: `field_path_value` answering `null` for an array start
+    // (the old rule) fails the first expectation; skipping the
+    // `.doc => |p| p` filter so a nested array is read into fails the second.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ga: bson.Value = .{ .doc = &.{.{ .key = "g", .value = .{ .string = "a" } }} };
+    const gz: bson.Value = .{ .doc = &.{.{ .key = "g", .value = .{ .string = "z" } }} };
+    const h1: bson.Value = .{ .doc = &.{.{ .key = "h", .value = .{ .int32 = 1 } }} };
+    // {acl: [{g: "a"}, 3, [{g: "z"}], {h: 1}], n: [{k: [{g: "a"}, {g: "z"}]}, {k: {g: "a"}}]}
+    const nested_items = [_]bson.Value{gz};
+    const acl_items = [_]bson.Value{ ga, .{ .int32 = 3 }, .{ .array = &nested_items }, h1 };
+    const k_items = [_]bson.Value{ ga, gz };
+    const k1: bson.Value = .{ .doc = &.{.{ .key = "k", .value = .{ .array = &k_items } }} };
+    const k2: bson.Value = .{ .doc = &.{.{ .key = "k", .value = ga }} };
+    const n_items = [_]bson.Value{ k1, k2 };
+    const root = [_]bson.Pair{
+        .{ .key = "acl", .value = .{ .array = &acl_items } },
+        .{ .key = "n", .value = .{ .array = &n_items } },
+        .{ .key = "s", .value = .{ .string = "x" } },
+    };
+    var bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+    try bson.write_doc(&root, testing.allocator, &bytes);
+
+    const Case = struct { path: []const u8, want: ?bson.Value };
+    const want_acl = [_]bson.Value{.{ .string = "a" }};
+    const want_k_inner = [_]bson.Value{ .{ .string = "a" }, .{ .string = "z" } };
+    const want_n = [_]bson.Value{ .{ .array = &want_k_inner }, .{ .string = "a" } };
+    const cases = [_]Case{
+        .{ .path = "acl.g", .want = .{ .array = &want_acl } },
+        .{ .path = "n.k.g", .want = .{ .array = &want_n } },
+        // Through an array, missing everywhere is an empty array, not missing.
+        .{ .path = "acl.nope", .want = .{ .array = &.{} } },
+        .{ .path = "acl", .want = .{ .array = &acl_items } },
+        .{ .path = "s.x", .want = null },
+        .{ .path = "nope.g", .want = null },
+    };
+    for (cases) |c| {
+        const tree = try field_path_value(arena, .{ .doc = &root }, c.path);
+        const raw = try query_path_value_bytes(arena, bytes.items, c.path);
+        for ([_]?bson.Value{ tree, raw }) |got| {
+            if (c.want) |want| {
+                try testing.expect(got != null);
+                try testing.expectEqual(std.math.Order.eq, bson.compare(want, got.?));
+            } else {
+                try testing.expect(got == null);
+            }
+        }
+    }
+    // A start that is an array, as a variable can be, is distributed over.
+    const from_array = (try field_path_value(arena, .{ .array = &acl_items }, "g")).?;
+    try testing.expectEqual(std.math.Order.eq, bson.compare(.{ .array = &want_acl }, from_array));
+    try testing.expect(try field_path_value(arena, .{ .int32 = 1 }, "g") == null);
+    // `$unwind`'s lookup does not step into an array.
+    try testing.expect(nested_field(&root, "acl.g") == null);
+}
+
+test "an expression's field path is checked when it is compiled" {
+    // Measured against mongod 8.3.7, the order included: a bare `$`, then the
+    // variable's name, then whether it is bound, then the path. Each refusal
+    // happens at compile time, so an empty input is refused too
+    // (tests/spec/aggregate/redact.json).
+    //
+    // Mutation check: removing the trailing-dot check makes `$a.` compile;
+    // dropping `field_path_refusal` from the variable branch makes `$$KEEP.`
+    // compile inside `$redact`'s scope.
+    const Case = struct { expr: []const u8, scope: []const []const u8 = &.{}, code: ?i32 };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a200 = try repeat_text(arena_state.allocator(), ".a", 200);
+    a200[0] = '$';
+    const a199 = a200[0 .. a200.len - 2];
+    const cases = [_]Case{
+        .{ .expr = "$", .code = 16872 },
+        .{ .expr = "$a.", .code = 40353 },
+        .{ .expr = "$.", .code = 40353 },
+        .{ .expr = "$a..b", .code = 15998 },
+        .{ .expr = "$.a", .code = 15998 },
+        .{ .expr = "$a.$b", .code = 16410 },
+        .{ .expr = "$a.$x..b", .code = 16410 },
+        .{ .expr = "$a.b\x00c", .code = 16411 },
+        .{ .expr = "$a.$id", .code = null },
+        .{ .expr = "$a.b$", .code = null },
+        .{ .expr = a199, .code = null },
+        .{ .expr = a200, .code = 15 },
+        .{ .expr = "$$", .code = 9 },
+        .{ .expr = "$$.a", .code = 9 },
+        .{ .expr = "$$1", .code = 9 },
+        .{ .expr = "$$a-b", .code = 9 },
+        .{ .expr = "$$_a", .code = 9 },
+        .{ .expr = "$$Ab.", .code = 17276 },
+        .{ .expr = "$$NOPE..a", .code = 17276 },
+        .{ .expr = "$$ROOT.", .code = 40353 },
+        .{ .expr = "$$ROOT..a", .code = 15998 },
+        .{ .expr = "$$ROOT.a", .code = null },
+        .{ .expr = "$$KEEP.", .scope = &redact_scope, .code = 40353 },
+        .{ .expr = "$$PRUNE.", .scope = &redact_scope, .code = 40353 },
+        .{ .expr = "$$KEEP..x", .scope = &redact_scope, .code = 15998 },
+        .{ .expr = "$$CURRENT.$x", .scope = &redact_scope, .code = 16410 },
+        .{ .expr = "$$KEEP.x", .scope = &redact_scope, .code = null },
+        .{ .expr = "$$KEEP.", .code = 17276 },
+    };
+    for (cases) |c| {
+        var reply = wire.Reply.init(testing.allocator);
+        defer reply.deinit();
+        const v: bson.Value = .{ .string = c.expr };
+        const got = try compile_expr(&reply, arena_state.allocator(), v, "t", c.scope);
+        if (c.code) |code| {
+            try testing.expect(got == null);
+            try testing.expectEqual(code, bson.get_pair(reply.pairs.items, "code").?.int32);
+        } else {
+            try testing.expect(got != null);
+        }
+    }
+}
+
+test "$redact's 17053 keeps whole characters and prints a double briefly" {
+    // mongod prints the returned string whole and a double as `%g` (measured:
+    // `1e+308`, `nan`, `-0`). The diagnostic buffer is fixed, so a long string
+    // is cut, at a character boundary. Zig's `{d}` used to print 1e308 as 309
+    // digits, which did not fit and left the message empty.
+    //
+    // Mutation check: `utf8_floor` returning `at` unchanged makes the cut land
+    // inside "é" and the UTF-8 check fail.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: ExprDiag = .{};
+    const ec: EvalCtx = .{
+        .arena = arena,
+        .coll = null,
+        .src = .{ .docs = &.{} },
+        .i = 0,
+        .diag = &diag,
+    };
+    const tail = "but returned ";
+    for ([_]usize{ 0, 1 }) |odd| {
+        // Every alignment of a two-byte character against the cut.
+        const text = try std.mem.concat(arena, u8, &.{
+            "\"x",
+            try repeat_text(arena, "é", 200),
+            "\"",
+        });
+        const returned = if (odd == 1) text else text[1..];
+        try testing.expectEqual(error.ExprRefused, redact_refuse(ec, returned));
+        try testing.expectEqual(@as(i32, 17053), diag.code);
+        try testing.expect(std.unicode.utf8ValidateSlice(diag.text()));
+        try testing.expect(std.mem.endsWith(u8, diag.text(), "..."));
+        try testing.expect(diag.text().len <= diag.buf.len);
+    }
+    const Double = struct { x: f64, text: []const u8 };
+    const doubles = [_]Double{
+        .{ .x = 1e308, .text = "1e+308" },
+        .{ .x = -1.7976931348623157e308, .text = "-1.79769e+308" },
+        .{ .x = 1.5, .text = "1.5" },
+        .{ .x = 3, .text = "3" },
+        .{ .x = 123456789.125, .text = "1.23457e+08" },
+        .{ .x = -0.0, .text = "-0" },
+        .{ .x = std.math.nan(f64), .text = "nan" },
+        .{ .x = -std.math.inf(f64), .text = "-inf" },
+    };
+    for (doubles) |d| {
+        const text = try format_g6_any(arena, d.x);
+        try testing.expectEqual(error.ExprRefused, redact_refuse(ec, text));
+        const at = std.mem.indexOf(u8, diag.text(), tail).? + tail.len;
+        try testing.expectEqualStrings(d.text, diag.text()[at..]);
+    }
 }

@@ -837,7 +837,7 @@ advertisement stays.*
 | P0 | **The advertisement, decided** | **Answered: the advertisement stands.** Everything it implies that a one-member set can deliver is delivered. Amendment A9 has the reasoning and the obligations that followed: `replSetGetStatus`/`replSetGetConfig` implemented, `local.oplog.rs` refused instead of read as empty, and `--repl-set ""` gating the set-only surface as a standalone mongod gates it. **Row closed** | the decision, recorded as amendment A9 with the measurements behind it; the enforcement covered by a mutation-checked test |
 | P1 | **TLS** | **Deferred.** The deployment model is documented in its place (see the v0.1.0 row below). Two claims in the original row were wrong and are corrected there: "every credential crosses the wire in clear" (SCRAM sends a proof, not a password; `createUser`'s `pwd` is the one credential that does), and the gate's demand for channel binding (mongod offers no `SCRAM-SHA-256-PLUS` at all, so `src/auth.zig:232-237` refusing `p=` already matches mongod). The row stays open because every document and every query crosses in clear. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, and the same e2e matrix over TLS. The channel-binding clause is **struck**: it asked for a mechanism mongod does not implement |
 | P2 | **Authorization (done, 2026-10-13)** | Five built-ins, durable normalized grants, updateUser, fail-closed dispatch, pipeline namespaces, principal-owned cursors/sessions and fresh transaction privilege checks including empty reads. Legacy empty grants are not promoted; local maintenance migration is documented. Unsupported roles and auth-catalog collection views are refused | tests/spec/authorization: 522/522 role/command/database outcomes from mongod 8.3.9; 21/21 standalone security observations; replica-set 27 reference matches + 4 intentional stricter revocation outcomes; 10 persistence checks; fast/safe, existing e2e/spec, mutation and A/B evidence in tests/e2e/results/authorization-20261013.txt |
-| P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator. The tail was counted, then closed family by family: **117 of mongod's 154 expression operators and 24 of its 39 stages**, up from 19 and 19. Done: the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`. §6 records what measurement found in each family. It found real bugs: the arithmetic operators accumulated in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and every `$expr` refusal inside a `$match` answered "internal error". Left: `$graphLookup`, `$setWindowFields`, `$redact`, `$documents`, `$densify`/`$fill`, `$geoNear` (needs geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names that have no meaning on a single node | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern. `tests/spec/aggregate/` is **840 cases, 0 fail**, from 70 |
+| P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator. The tail was counted, then closed family by family: **117 of mongod's 154 expression operators and 25 of its 39 stages**, up from 19 and 19. Done: the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample`, `$unionWith` and `$redact`. §6 records what measurement found in each family. It found real bugs: the arithmetic operators accumulated in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and every `$expr` refusal inside a `$match` answered "internal error". Left: `$graphLookup`, `$setWindowFields`, `$documents`, `$densify`/`$fill`, `$geoNear` (needs geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names that have no meaning on a single node | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern. `tests/spec/aggregate/` is **941 cases, 0 fail**, from 70 |
 | P4 | **Replication** | **Done, 2026-10-25, for MultiforaDB members** (`docs/P4_CLUSTER_DESIGN_REVIEW.md`). `--repl-set NAME --key-file FILE` makes a real member: `replSetInitiate`, Raft over the retained journal (persistent term/vote, exact `(index, term, checksum)` log matching, a current-term no-op before writes), authenticated peer transport, a follower applier that applies committed outcomes, rollback by rebuilding the Engine from the journal, resync of a wiped member, a primary that steps down without a majority, `replSetStepDown`/`replSetFreeze`, `w: N`/`majority` waits with `wtimeout`, `majority` reads at the commit point, `linearizable` and `afterClusterTime` on any member, primary-only TTL, change streams on every member, and the driver-facing `hello`/state-change codes/error labels. The original row asked for an oplog, secondaries, initial sync, elections, read preference routing and a `w: 2` that waits. All are delivered, with the journal as the oplog. Without `--key-file` the single-node advertisement is unchanged | **met.** `configureFailPoint` (`failCommand`, `onPrimaryTransactionalWrite`, `failGetMoreAfterCursorCheckout`, `stopReplProducer`) behind `--enable-test-commands`; `node tests/spec/run.js --topology replicaset` on three members. Retryable writes **109 pass / 1 fail** (34 of 35 files clean) and transactions **132 / 15**, against a three-member mongod 8.0.4 under the same runner at 110 / 1 and 132 / 15 **with identical failing-case lists**. The failures come from the driver's own command shapes. `tests/e2e/cluster.js`: **81 pass / 0 fail across 17 sections**, reverified at `acc382b` on 2026-10-29; its invariants were mutation-checked in the recorded implementation gates |
 
 **P4 implementation history, 2026-10-13 through 2026-10-26.** The paragraphs
@@ -3746,13 +3746,82 @@ and the corpus READMEs hold the current ones.
   `initialData` is not in the format, and the runner correctly does not read
   one.
 
+- **`$redact`, measured against mongod 8.3.7.** 101 shapes, identical on all
+  101, recorded as `tests/spec/aggregate/redact.json`. Stages go to 25 of 39.
+  The stage is a `Rewrite` (`src/commands.zig`), so the main walk, `$facet`
+  and `$unionWith`'s sub-pipeline run the same code, and a pipeline-style
+  update refuses it with 72 as mongod does. What measurement settled:
+
+  - `$$KEEP`, `$$PRUNE` and `$$DESCEND` are the strings `"keep"`, `"prune"`
+    and `"descend"`, and the bare strings decide the same way. `"KEEP"`, a
+    number, null, a document, an array and a missing value are 17053.
+  - DESCEND keeps every scalar, judges every subdocument (inside arrays and
+    arrays of arrays too) and never judges an array, which stays even when
+    every element was pruned. A pruned `_id` subdocument leaves the result
+    without an `_id`.
+  - Inside the stage `$a` and `$$CURRENT` read the subdocument being judged
+    and `$$ROOT` the top-level document. `$$ROOT` is therefore a bound
+    variable there, not the plain path it compiles to elsewhere.
+  - The three decision variables exist only inside the stage: `$$KEEP` in
+    `$project`, `$addFields`, a `$group` key, `$expr` or the next stage is
+    17276, at compile time, so over an empty input too.
+  - A field path reads through an array, in `$redact` as in every
+    expression: `$acl.g` over `{acl: [{g: "a"}, 3, [{g: "z"}]]}` is `["a"]`.
+    Only document elements are read, arrays inside arrays nest the result
+    (`[[1, 2], 3]`), and an array never yields missing. `$$CURRENT.acl.g`,
+    `$$ROOT.acl.g` and a variable bound to a document or an array read the same
+    way. Every expression used to answer missing there, in `$project`,
+    `$group` and `$expr` too, a wrong answer no corpus had caught.
+    `field_path_value` walks it with one frame per array instead of mongod's
+    recursion; the frames are bounded by the path's segments. `$unwind` still
+    does not read through an array, as in mongod.
+  - A field path is checked when it is parsed, in mongod's order: `$` alone
+    (16872), the variable's name (FailedToParse 9), whether it is bound
+    (17276), a trailing dot (40353), more than 200 parts (15), then each
+    segment: empty (15998), `$`-prefixed outside mongod's seven allowed names
+    (16410), or holding a NUL (16411). So `$$PRUNE.` and `$$KEEP.` are 40353
+    in `$redact` and 17276 elsewhere, over an empty input too. `$a..b` used to
+    read a field named "", and `$$ROOT.` and `$` the whole document.
+  - `$unionWith` over a missing collection runs its sub-pipeline over an empty
+    input instead of skipping it, so `$redact: "$$NOPE"` there is 17276 and a
+    `$facet` there would answer its one document. This server refuses `$facet`
+    inside `$unionWith` with 40600, as before.
+  - 17053 names what came back as mongod does: a string whole, a double as
+    `%g` (`1e+308`, `nan`, `-0`). The message buffer is 256 bytes, so a string
+    too long for it is cut at a character boundary and ends in "...". It used
+    to cut at 64 bytes, possibly inside a character, and a large double
+    overflowed the buffer and left the message empty.
+
+  Deviations, each a refusal and never a different answer (A6):
+
+  - **The walk is bounded at 178 levels** (README's limit; a top-level field's
+    value is level 0). It is iterative, not mongod's recursion. 178 is the
+    deepest an insert in the command body can store, but not every stored
+    document fits: an insert sent as an OP_MSG document sequence is parsed
+    from its own top and stores containers at levels 179 and 180 here
+    (mongod refuses those at insert, "exceeds 180 levels of nesting"; that is
+    the insert path's divergence and is still open). A stage can build a
+    deeper tree too (`$replaceRoot: {newRoot: {w: "$$ROOT"}}` adds a level).
+    When DESCEND would reach a container at level 179, the stage refuses with
+    Overflow (15) before that container is judged, so the expression is never
+    evaluated on it. mongod walks on and refuses only at 200, when it
+    serializes. KEEP or PRUNE above a deeper tree never walks it, on both
+    servers.
+  - `$$CURRENT` outside `$redact` is still refused (17276); mongod reads it as
+    `$$ROOT`. `$$REMOVE` and `$let` were refused before and still are, so
+    `$redact: "$$REMOVE"` is 17276 here and 17053 there.
+  - `$redact` after `$changeStream` is still refused (40324); mongod accepts it.
+  - In an update, mongod parses the stage before refusing it (`$$NOPE` inside
+    is 17276); this server answers 72 first, as it already did for `$group`
+    and `$sample`.
+
 - **The aggregation tail, counted.** PLAN §3's P3 row makes counting the first
   task. Every name was probed against both servers with an operand that cannot
   evaluate, so nothing runs and nothing can block:
 
   | | mongod 8.3.7 | here |
   |---|---|---|
-  | pipeline stages | 39 of 39 probed | **19**, and **24** with `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith` |
+  | pipeline stages | 39 of 39 probed | **19**, and **24** with `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`; **25** with `$redact` |
   | expression operators | 151 of 154 probed | **19**, and **117** since the string, array, arithmetic, conversion and date families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,

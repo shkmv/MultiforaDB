@@ -30,7 +30,7 @@ Milestones M0 through M9 and the C API row are done. Phase two status:
   "How to deploy it" below.
 - **P2 (authorization)** is implemented and measured.
 - **P3 (the aggregation tail) is mostly done**: 117 of mongod's 154 expression
-  operators and 24 of its 39 stages, up from 19 and 19.
+  operators and 25 of its 39 stages, up from 19 and 19.
 - **P4 (replication) is done for MultiforaDB members.** `--key-file` makes a
   server a replica set member: Raft elections over a retained journal,
   authenticated peers, rollback, resync, majority write concern and reads, and
@@ -363,15 +363,15 @@ The header states three rules:
   `update` (multi/upsert), `delete`, `findAndModify`, `count`,
   `aggregate` (below), plus `create`/`drop`/`listCollections`/
   `listDatabases`/`dropDatabase`.
-- **Aggregation**: **24 of mongod's 39 stages** and **117 of its 154 expression
+- **Aggregation**: **25 of mongod's 39 stages** and **117 of its 154 expression
   operators**. Every family is measured against mongod 8.3.7.
-  `tests/spec/aggregate/` holds 840 recorded cases, a third of them refusals.
+  `tests/spec/aggregate/` holds 941 recorded cases, a third of them refusals.
 
   Stages: `$match`, `$sort`, `$skip`, `$limit`, `$project`, `$addFields`/`$set`,
   `$unset`, `$replaceRoot`/`$replaceWith`, `$unwind`, `$group`, `$count`,
   `$lookup` (equality form), `$facet`, `$out`, `$merge`, `$collStats`,
   `$changeStream`, `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample`,
-  `$unionWith`. `$sortByCount` and `$bucket` are rewritten into the equivalent
+  `$unionWith`, `$redact`. `$sortByCount` and `$bucket` are rewritten into the equivalent
   `$group` and `$sort`, as mongod does (its own `$bucket` refusal names
   `$switch`).
 
@@ -748,8 +748,8 @@ returned empty results.
   is rejected, as MongoDB rejects one on a non-capped collection
 - `collMod`, so an index's `expireAfterSeconds` cannot be changed in place.
   Drop the index and re-create it with the new expiry
-- **The fifteen aggregation stages not in the list above**: `$graphLookup`,
-  `$setWindowFields`, `$redact`, `$documents`, `$densify`, `$fill`, `$geoNear`,
+- **The fourteen aggregation stages not in the list above**: `$graphLookup`,
+  `$setWindowFields`, `$documents`, `$densify`, `$fill`, `$geoNear`,
   `$indexStats`, `$listSessions`, `$listLocalSessions`, and the five Atlas or
   sharding names a single node has no meaning for (`$search`, `$vectorSearch`,
   `$listSearchIndexes`, `$queryStats`, `$shardedDataDistribution`). Each is

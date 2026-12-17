@@ -36,12 +36,12 @@ fixtures sequentially: they share paths and ports.
 ## Choose the right runner
 
 Counts below describe committed cases or recorded results, not a fresh test run.
-The six local unified corpora contain **1,378 cases** in total.
+The six local unified corpora contain **1,479 cases** in total.
 
 | Suite | Entry point | Scope and recorded baseline |
 |---|---|---|
 | Upstream CRUD + aggregate command | `node tests/spec/run.js` | 175 files; committed [scorecard](scorecard.txt): 272 pass / 33 fail / 182 skip |
-| [Aggregation](aggregate/README.md) | `node tests/spec/run.js --suite-dir tests/spec/aggregate` | 840 cases; stages and expressions |
+| [Aggregation](aggregate/README.md) | `node tests/spec/run.js --suite-dir tests/spec/aggregate` | 941 cases; stages and expressions |
 | [Positional updates](positional/README.md) | `node tests/spec/run.js --suite-dir tests/spec/positional` | 69 cases; `$`, `$[]`, `$[id]`, array filters |
 | [Update operators](operators/README.md) | `node tests/spec/run.js --suite-dir tests/spec/operators` | 275 cases; updates, filters, paths and batches |
 | [Indexes](indexes/README.md) | `node tests/spec/run.js --suite-dir tests/spec/indexes` | 78 cases; partial/hashed indexes and sorted reads |

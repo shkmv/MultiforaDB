@@ -70,6 +70,7 @@ conversions.json         119 pass    0 fail   0 skip
 dates.json               193 pass    0 fail   0 skip
 stages.json               40 pass    0 fail   0 skip
 stages2.json              71 pass    0 fail   0 skip
+redact.json              101 pass    0 fail   0 skip
 ```
 
 `group-accumulators` found its first real disagreement on the way to 18:
@@ -78,7 +79,7 @@ counted documents instead of numbers would have passed every hand-written test.
 
 `expressions.json` was recorded before the evaluator was written and was
 1 pass / 26 fail; it now passes. `document-stages.json` was recorded at
-0 pass / 24 fail and now passes. The whole corpus has 840 cases, with
+0 pass / 24 fail and now passes. The whole corpus has 941 cases, with
 expectations recorded from mongod 8.3.7. The unified matcher compares numbers
 by value and allows extra root keys. This is a semantic comparison, not a
 byte-for-byte comparison of replies.
@@ -92,6 +93,21 @@ states the rule. This file needed two new recorder features:
 - a source may seed other collections beside `coll`;
 - the eight sizes live in one collection behind a discriminator, because
   `initialData` is seeded per file, not per test.
+
+`redact.json` holds `$redact`: the three decisions and the bare strings they
+stand for, what DESCEND keeps and drops (nested documents, array slots, arrays
+of arrays, scalars), `$$ROOT` against `$$CURRENT` and `$field`, where the
+decision variables are visible, errors, empty input, and the stage inside
+`$facet` and `$unionWith`, a `$unionWith` over a missing collection, field
+paths read through arrays (`$acl.g`, `$$CURRENT.acl.g`, `$$ROOT.acl.g`,
+variables, and `$unwind`, which does not), and malformed paths and variable
+names, refused at parse time over an empty input. Its bound cases build their
+trees with `$reduce`, because nothing bounds what a stage builds. Stored
+documents are not all inside the 178-level limit either: one inserted through
+an OP_MSG document sequence can hold containers at levels 179 and 180 here.
+178 levels is walked on both servers. Past it this server refuses (15) before
+judging level 179, and mongod walks on, so that case is a unit test in
+`src/commands.zig`, not a recorded expectation. PLAN §6 has the details.
 
 `stages.json` holds three groups of cases, because the first one led to the
 other two:

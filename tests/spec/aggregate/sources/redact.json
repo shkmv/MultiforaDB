@@ -1,0 +1,2571 @@
+{
+ "_comment": [
+  "Inputs only. Expectations are measured -- see record.js.",
+  "$redact: the three decisions, the literal strings they stand for, what DESCEND",
+  "keeps and drops (nested documents, array slots, arrays of arrays, scalars),",
+  "$$ROOT against $$CURRENT/$field, the variables' scope, errors, empty input,",
+  "and the stage inside $facet and $unionWith.",
+  "",
+  "The bound cases build their trees with $reduce, because nothing bounds what a",
+  "stage builds. Stored documents do not stay inside the limit either (178",
+  "levels, README): one inserted through an OP_MSG document sequence can be two",
+  "levels deeper than one sent in the command body. 178 levels is walked on both",
+  "servers. Past it this server refuses with Overflow (15) before judging level",
+  "179, and mongod walks on until it serializes at 200, so that case is a unit",
+  "test in src/commands.zig, not a recorded expectation. KEEP or PRUNE above a",
+  "deeper tree never walks it, on either server.",
+  "",
+  "The two documents with a 'k' field have subdocument _ids: a pruned _id leaves the result without one.",
+  "No case projects {_id: 0, <computed>}: this server answers that shape wrongly",
+  "today (it keeps every other field), which is outside $redact.",
+  "",
+  "Documents 11 and 12 hold arrays of subdocuments, for a field path read",
+  "through an array ($acl.g, $$CURRENT.acl.g, $$ROOT.acl.g, a variable): an",
+  "expression collects from every element, $unwind does not. The malformed",
+  "path and variable cases are refused when the pipeline is parsed, so most run",
+  "over an empty input."
+ ],
+ "documents": [
+  {
+   "_id": 1,
+   "level": 1,
+   "title": "t",
+   "a": {
+    "level": 2,
+    "b": {
+     "level": 3,
+     "c": 1
+    }
+   },
+   "arr": [
+    {
+     "level": 1,
+     "x": 1
+    },
+    {
+     "level": 5,
+     "x": 2
+    },
+    3,
+    [
+     {
+      "level": 5
+     },
+     {
+      "level": 1,
+      "y": [
+       {
+        "level": 5
+       },
+       7
+      ]
+     },
+     4,
+     []
+    ],
+    "s",
+    null,
+    {
+     "x": 3
+    }
+   ],
+   "s": "str"
+  },
+  {
+   "_id": 2,
+   "level": 5,
+   "a": {
+    "level": 1
+   }
+  },
+  {
+   "_id": 3
+  },
+  {
+   "_id": 5,
+   "level": 1,
+   "tags": [
+    "x",
+    "y"
+   ],
+   "sub": {
+    "tags": [
+     "z"
+    ],
+    "level": 1,
+    "deep": {
+     "tags": [
+      "x"
+     ]
+    }
+   },
+   "sub2": {
+    "tags": [
+     "x",
+     "z"
+    ],
+    "in": {
+     "tags": []
+    }
+   }
+  },
+  {
+   "_id": 6,
+   "level": 1,
+   "v": 1,
+   "cur": {
+    "level": 1,
+    "v": 10
+   },
+   "same": {
+    "v": 1,
+    "k": "kept"
+   }
+  },
+  {
+   "_id": 7,
+   "level": 1,
+   "z": {
+    "level": 0
+   }
+  },
+  {
+   "_id": 8,
+   "level": 1,
+   "all": [
+    {
+     "level": 5
+    },
+    [
+     {
+      "level": 5
+     }
+    ],
+    {
+     "level": 9
+    }
+   ],
+   "e": []
+  },
+  {
+   "_id": {
+    "level": 5,
+    "n": 9
+   },
+   "level": 1,
+   "k": "id pruned"
+  },
+  {
+   "_id": {
+    "level": 1,
+    "n": 10
+   },
+   "level": 1,
+   "k": "id kept"
+  },
+  {
+   "_id": 11,
+   "acl": [
+    {
+     "g": "a"
+    },
+    {
+     "g": "b"
+    },
+    3,
+    [
+     {
+      "g": "z"
+     }
+    ],
+    {
+     "h": 1
+    }
+   ],
+   "s": {
+    "acl": [
+     {
+      "g": "b"
+     }
+    ],
+    "v": 1
+   },
+   "t": {
+    "acl": [
+     {
+      "g": "a"
+     }
+    ],
+    "v": 2
+   },
+   "u": [
+    {
+     "acl": [
+      {
+       "g": "a"
+      }
+     ],
+     "w": 1
+    },
+    {
+     "acl": [
+      {
+       "g": "c"
+      }
+     ],
+     "w": 2
+    },
+    4
+   ]
+  },
+  {
+   "_id": 12,
+   "acl": [
+    {
+     "g": "a"
+    }
+   ],
+   "n": [
+    {
+     "k": [
+      {
+       "g": 1
+      },
+      {
+       "g": 2
+      }
+     ]
+    },
+    {
+     "k": {
+      "g": 3
+     }
+    },
+    {
+     "k": 5
+    }
+   ]
+  }
+ ],
+ "collections": {
+  "o": [
+   {
+    "_id": 100,
+    "level": 1,
+    "a": {
+     "level": 3
+    },
+    "b": [
+     {
+      "level": 2,
+      "c": {
+       "level": 4
+      }
+     },
+     1
+    ]
+   },
+   {
+    "_id": 101,
+    "level": 4
+   }
+  ]
+ },
+ "cases": [
+  {
+   "description": "$$KEEP keeps every document whole",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$$KEEP"
+    }
+   ]
+  },
+  {
+   "description": "$$PRUNE drops every document",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$$PRUNE"
+    }
+   ]
+  },
+  {
+   "description": "$$DESCEND alone changes nothing",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$$DESCEND"
+    }
+   ]
+  },
+  {
+   "description": "the string 'keep' is the same decision as $$KEEP",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "keep"
+    }
+   ]
+  },
+  {
+   "description": "the string 'prune' is the same decision as $$PRUNE",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "prune"
+    }
+   ]
+  },
+  {
+   "description": "the string 'descend' is the same decision as $$DESCEND",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "descend"
+    }
+   ]
+  },
+  {
+   "description": "{$literal: 'keep'} is a decision too",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$literal": "keep"
+     }
+    }
+   ]
+  },
+  {
+   "description": "the uppercase string 'KEEP' is not a decision",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "KEEP"
+    }
+   ]
+  },
+  {
+   "description": "the string '$$KEEP' behind $literal is not a decision",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$literal": "$$KEEP"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a number is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": 5
+    }
+   ]
+  },
+  {
+   "description": "true is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": true
+    }
+   ]
+  },
+  {
+   "description": "null is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": null
+    }
+   ]
+  },
+  {
+   "description": "a missing field is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$nope"
+    }
+   ]
+  },
+  {
+   "description": "a document of constants is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "a": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "an array holding $$KEEP is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": [
+      "$$KEEP"
+     ]
+    }
+   ]
+  },
+  {
+   "description": "$$CURRENT itself is a document and refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$$CURRENT"
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT itself is a document and refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$$ROOT"
+    }
+   ]
+  },
+  {
+   "description": "$$KEEP.x is a path into a string, so missing and refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$$KEEP.x"
+    }
+   ]
+  },
+  {
+   "description": "level <= 2 descends and deeper prunes: fields, array slots, arrays of arrays, scalars kept",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$lte": [
+         {
+          "$ifNull": [
+           "$level",
+           0
+          ]
+         },
+         2
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "level <= 1: a pruned subdocument leaves its field, and a pruned slot leaves its array",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$lte": [
+         {
+          "$ifNull": [
+           "$level",
+           0
+          ]
+         },
+         1
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "pruning every element of an array keeps the empty array",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        8
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$lte": [
+         {
+          "$ifNull": [
+           "$level",
+           0
+          ]
+         },
+         1
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "a pruned _id subdocument removes _id from the result",
+   "pipeline": [
+    {
+     "$match": {
+      "k": {
+       "$exists": true
+      }
+     }
+    },
+    {
+     "$sort": {
+      "k": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$lte": [
+         {
+          "$ifNull": [
+           "$level",
+           0
+          ]
+         },
+         1
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "a missing level descends when the condition is false",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$gt": [
+         "$level",
+         2
+        ]
+       },
+       "$$PRUNE",
+       "$$DESCEND"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "KEEP on a subdocument stops the walk below it",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$level",
+         2
+        ]
+       },
+       "$$KEEP",
+       {
+        "$cond": [
+         {
+          "$gte": [
+           "$level",
+           5
+          ]
+         },
+         "$$PRUNE",
+         "$$DESCEND"
+        ]
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "a subdocument may answer with the bare string while the root used the variable",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$level",
+         1
+        ]
+       },
+       "$$DESCEND",
+       "prune"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an invalid answer from a subdocument fails the whole pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$level",
+         1
+        ]
+       },
+       "$$DESCEND",
+       7
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an invalid answer from an array element fails the whole pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        8
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$level",
+         1
+        ]
+       },
+       "$$DESCEND",
+       "nope"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an error inside the expression on a subdocument fails the pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        7
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$gt": [
+         {
+          "$divide": [
+           10,
+           "$level"
+          ]
+         },
+         100
+        ]
+       },
+       "$$PRUNE",
+       "$$DESCEND"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "documents pruned at the top leave the stream, the rest stay in order",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$gte": [
+         "$level",
+         5
+        ]
+       },
+       "$$PRUNE",
+       "$$KEEP"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT reads the top-level document from every subdocument",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$$ROOT.level",
+         1
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$CURRENT reads the subdocument being judged",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$$CURRENT.level",
+         1
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$v and $$ROOT.v differ inside a subdocument",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        6
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$v",
+         "$$ROOT.v"
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$CURRENT and $$ROOT are the same document at the top",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        6
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$$CURRENT",
+         "$$ROOT"
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "tags intersection, the documented access-control shape",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        5
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": {
+       "if": {
+        "$gt": [
+         {
+          "$size": {
+           "$setIntersection": [
+            {
+             "$ifNull": [
+              "$tags",
+              []
+             ]
+            },
+            [
+             "x"
+            ]
+           ]
+          }
+         },
+         0
+        ]
+       },
+       "then": "$$DESCEND",
+       "else": "$$PRUNE"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$CURRENT inside a $filter body inside $redact",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        5
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$gt": [
+         {
+          "$size": {
+           "$filter": {
+            "input": {
+             "$ifNull": [
+              "$$CURRENT.tags",
+              []
+             ]
+            },
+            "as": "t",
+            "cond": {
+             "$eq": [
+              "$$t",
+              "x"
+             ]
+            }
+           }
+          }
+         },
+         0
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$KEEP returned from a $map element",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$arrayElemAt": [
+       {
+        "$map": {
+         "input": [
+          1
+         ],
+         "in": "$$KEEP"
+        }
+       },
+       0
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$KEEP outside $redact is an undefined variable",
+   "pipeline": [
+    {
+     "$project": {
+      "x": "$$KEEP"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$PRUNE in $addFields is an undefined variable",
+   "pipeline": [
+    {
+     "$addFields": {
+      "x": "$$PRUNE"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$DESCEND in a $group key is an undefined variable",
+   "pipeline": [
+    {
+     "$group": {
+      "_id": "$$DESCEND"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$KEEP in $match's $expr is an undefined variable",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$eq": [
+        "$$KEEP",
+        "keep"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$KEEP in the stage after $redact is an undefined variable",
+   "pipeline": [
+    {
+     "$redact": "$$KEEP"
+    },
+    {
+     "$project": {
+      "x": "$$KEEP"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a user variable may not be named KEEP",
+   "pipeline": [
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$gt": [
+         {
+          "$size": {
+           "$filter": {
+            "input": [
+             1
+            ],
+            "as": "KEEP",
+            "cond": true
+           }
+          }
+         },
+         0
+        ]
+       },
+       "$$KEEP",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an undefined variable in $redact",
+   "pipeline": [
+    {
+     "$redact": "$$NOPE"
+    }
+   ]
+  },
+  {
+   "description": "an unknown operator in $redact",
+   "pipeline": [
+    {
+     "$redact": {
+      "$bogus": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "two operators in one expression",
+   "pipeline": [
+    {
+     "$redact": {
+      "$cond": [
+       true,
+       "$$KEEP",
+       "$$PRUNE"
+      ],
+      "$x": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "empty input: an invalid answer is never reached",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": 5
+    }
+   ]
+  },
+  {
+   "description": "empty input: an undefined variable is still refused",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$NOPE"
+    }
+   ]
+  },
+  {
+   "description": "empty input: KEEP answers nothing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$KEEP"
+    }
+   ]
+  },
+  {
+   "description": "$redact inside $facet",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$facet": {
+      "f": [
+       {
+        "$redact": {
+         "$cond": [
+          {
+           "$lte": [
+            {
+             "$ifNull": [
+              "$level",
+              0
+             ]
+            },
+            2
+           ]
+          },
+          "$$DESCEND",
+          "$$PRUNE"
+         ]
+        }
+       }
+      ],
+      "g": [
+       {
+        "$redact": "$$PRUNE"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an invalid answer inside $facet fails the pipeline",
+   "pipeline": [
+    {
+     "$facet": {
+      "f": [
+       {
+        "$redact": 5
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an undefined variable inside $facet",
+   "pipeline": [
+    {
+     "$facet": {
+      "f": [
+       {
+        "$redact": "$$NOPE"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$redact inside $unionWith's pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        2
+       ]
+      }
+     }
+    },
+    {
+     "$unionWith": {
+      "coll": "o",
+      "pipeline": [
+       {
+        "$redact": {
+         "$cond": [
+          {
+           "$lte": [
+            {
+             "$ifNull": [
+              "$level",
+              0
+             ]
+            },
+            2
+           ]
+          },
+          "$$DESCEND",
+          "$$PRUNE"
+         ]
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "an invalid answer inside $unionWith fails the pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        2
+       ]
+      }
+     }
+    },
+    {
+     "$unionWith": {
+      "coll": "o",
+      "pipeline": [
+       {
+        "$redact": "x"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$redact over a tree $addFields built",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        2
+       ]
+      }
+     }
+    },
+    {
+     "$addFields": {
+      "n": {
+       "level": 1,
+       "m": [
+        {
+         "level": 9
+        },
+        {
+         "level": 1,
+         "q": [
+          1,
+          [
+           2,
+           {
+            "level": 9
+           }
+          ],
+          {
+           "level": 9
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$level",
+         9
+        ]
+       },
+       "$$PRUNE",
+       "$$DESCEND"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$redact over $group output",
+   "pipeline": [
+    {
+     "$group": {
+      "_id": null,
+      "docs": {
+       "$push": "$$ROOT"
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$lte": [
+         {
+          "$ifNull": [
+           "$level",
+           0
+          ]
+         },
+         2
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    },
+    {
+     "$project": {
+      "n": {
+       "$size": "$docs"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$redact after $unwind",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$unwind": "$arr"
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$lte": [
+         {
+          "$ifNull": [
+           "$level",
+           0
+          ]
+         },
+         2
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$redact then $count",
+   "pipeline": [
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$gte": [
+         "$level",
+         5
+        ]
+       },
+       "$$PRUNE",
+       "$$DESCEND"
+      ]
+     }
+    },
+    {
+     "$count": "n"
+    }
+   ]
+  },
+  {
+   "description": "a 178-level document tree is walked to its bottom",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$project": {
+      "v": {
+       "$reduce": {
+        "input": {
+         "$range": [
+          0,
+          178
+         ]
+        },
+        "initialValue": {
+         "level": 9
+        },
+        "in": {
+         "a": "$$value"
+        }
+       }
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$level",
+         9
+        ]
+       },
+       "$$PRUNE",
+       "$$DESCEND"
+      ]
+     }
+    },
+    {
+     "$project": {
+      "ok": {
+       "$eq": [
+        "$v",
+        {
+         "$reduce": {
+          "input": {
+           "$range": [
+            0,
+            177
+           ]
+          },
+          "initialValue": {},
+          "in": {
+           "a": "$$value"
+          }
+         }
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "a 178-level array tree is walked to its bottom",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$project": {
+      "v": {
+       "$reduce": {
+        "input": {
+         "$range": [
+          0,
+          178
+         ]
+        },
+        "initialValue": {
+         "level": 9
+        },
+        "in": [
+         "$$value",
+         1
+        ]
+       }
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$level",
+         9
+        ]
+       },
+       "$$PRUNE",
+       "$$DESCEND"
+      ]
+     }
+    },
+    {
+     "$project": {
+      "ok": {
+       "$eq": [
+        "$v",
+        {
+         "$reduce": {
+          "input": {
+           "$range": [
+            0,
+            177
+           ]
+          },
+          "initialValue": [
+           1
+          ],
+          "in": [
+           "$$value",
+           1
+          ]
+         }
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "KEEP above a 200-level tree never walks it",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$project": {
+      "v": {
+       "$reduce": {
+        "input": {
+         "$range": [
+          0,
+          200
+         ]
+        },
+        "initialValue": {},
+        "in": {
+         "a": "$$value"
+        }
+       }
+      }
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$$CURRENT",
+         "$$ROOT"
+        ]
+       },
+       "$$DESCEND",
+       "$$KEEP"
+      ]
+     }
+    },
+    {
+     "$project": {
+      "ok": {
+       "$eq": [
+        "$v",
+        {
+         "$reduce": {
+          "input": {
+           "$range": [
+            0,
+            200
+           ]
+          },
+          "initialValue": {},
+          "in": {
+           "a": "$$value"
+          }
+         }
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "PRUNE above a 200-level tree never walks it",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        1
+       ]
+      }
+     }
+    },
+    {
+     "$project": {
+      "v": {
+       "$reduce": {
+        "input": {
+         "$range": [
+          0,
+          200
+         ]
+        },
+        "initialValue": {},
+        "in": {
+         "a": "$$value"
+        }
+       }
+      },
+      "w": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$eq": [
+         "$$CURRENT",
+         "$$ROOT"
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$acl.g reads through an array: each subdocument is judged by its own acl",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$in": [
+         "a",
+         {
+          "$ifNull": [
+           "$acl.g",
+           []
+          ]
+         }
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$CURRENT.acl.g reads through an array the same way",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$in": [
+         "a",
+         {
+          "$ifNull": [
+           "$$CURRENT.acl.g",
+           []
+          ]
+         }
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT.acl.g reads the top-level acl through its array from every subdocument",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$in": [
+         "a",
+         {
+          "$ifNull": [
+           "$$ROOT.acl.g",
+           []
+          ]
+         }
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "a $reduce variable holding the subdocument reads acl.g through the array",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$in": [
+         "a",
+         {
+          "$reduce": {
+           "input": [
+            "$$CURRENT"
+           ],
+           "initialValue": [],
+           "in": {
+            "$concatArrays": [
+             "$$value",
+             {
+              "$ifNull": [
+               "$$this.acl.g",
+               []
+              ]
+             }
+            ]
+           }
+          }
+         }
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "a $map variable bound to an array distributes its path over the elements",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$cond": [
+       {
+        "$in": [
+         "a",
+         {
+          "$arrayElemAt": [
+           {
+            "$map": {
+             "input": [
+              {
+               "$ifNull": [
+                "$acl",
+                []
+               ]
+              }
+             ],
+             "as": "q",
+             "in": "$$q.g"
+            }
+           },
+           0
+          ]
+         }
+        ]
+       },
+       "$$DESCEND",
+       "$$PRUNE"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$acl.g in $project skips scalars and nested arrays and keeps an array",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$project": {
+      "x": "$acl.g",
+      "t": {
+       "$type": "$acl.g"
+      },
+      "u": "$u.acl.g",
+      "nope": {
+       "$type": "$u.nope"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "arrays inside arrays nest the result",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$project": {
+      "x": "$n.k.g"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$group keys on the array a path collects",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$group": {
+      "_id": "$acl.g",
+      "n": {
+       "$sum": 1
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "$expr in $match reads a path through an array",
+   "pipeline": [
+    {
+     "$match": {
+      "$expr": {
+       "$in": [
+        "b",
+        {
+         "$ifNull": [
+          "$acl.g",
+          []
+         ]
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unwind does not read its path through an array",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$unwind": "$acl.g"
+    }
+   ]
+  },
+  {
+   "description": "$unwind of a path through an array keeps the document when asked",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        11,
+        12
+       ]
+      }
+     }
+    },
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$unwind": {
+      "path": "$acl.g",
+      "preserveNullAndEmptyArrays": true
+     }
+    },
+    {
+     "$project": {
+      "_id": 1
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$PRUNE. ends with a dot",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$PRUNE."
+    }
+   ]
+  },
+  {
+   "description": "$$KEEP. ends with a dot",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$KEEP."
+    }
+   ]
+  },
+  {
+   "description": "$a. ends with a dot",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$a."
+    }
+   ]
+  },
+  {
+   "description": "$a..b has an empty segment",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$a..b"
+    }
+   ]
+  },
+  {
+   "description": "$ by itself is not a path",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$"
+    }
+   ]
+  },
+  {
+   "description": "$.a has an empty first segment",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$.a"
+    }
+   ]
+  },
+  {
+   "description": "$$KEEP..x has an empty segment",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$KEEP..x"
+    }
+   ]
+  },
+  {
+   "description": "$a.$b has a segment starting with $",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$a.$b"
+    }
+   ]
+  },
+  {
+   "description": "$$CURRENT.$x has a segment starting with $",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$CURRENT.$x"
+    }
+   ]
+  },
+  {
+   "description": "a NUL inside a segment",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$a\u0000b"
+    }
+   ]
+  },
+  {
+   "description": "$a.$id is an allowed $ segment",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$a.$id"
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT. ends with a dot",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$ROOT."
+    }
+   ]
+  },
+  {
+   "description": "an undefined variable is reported before its trailing dot",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$NOPE."
+    }
+   ]
+  },
+  {
+   "description": "$$ is an empty variable name",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$"
+    }
+   ]
+  },
+  {
+   "description": "$$1 starts with an invalid character",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$1"
+    }
+   ]
+  },
+  {
+   "description": "$$a-b contains an invalid character",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$$a-b"
+    }
+   ]
+  },
+  {
+   "description": "a path of 199 segments is accepted",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a"
+    }
+   ]
+  },
+  {
+   "description": "a path of 200 segments is too long",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$redact": "$a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a"
+    }
+   ]
+  },
+  {
+   "description": "a malformed path is refused over a full input too",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": "$a..b"
+    }
+   ]
+  },
+  {
+   "description": "$a..b in $project has an empty segment",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$project": {
+      "x": "$a..b"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$$ROOT. in $project ends with a dot",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$project": {
+      "x": "$$ROOT."
+     }
+    }
+   ]
+  },
+  {
+   "description": "$ in $addFields is not a path",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$addFields": {
+      "x": "$"
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith over a missing collection still checks its pipeline",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "missing",
+      "pipeline": [
+       {
+        "$redact": "$$NOPE"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith over a missing collection checks paths in its pipeline",
+   "pipeline": [
+    {
+     "$unionWith": {
+      "coll": "missing",
+      "pipeline": [
+       {
+        "$redact": "$a..b"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith over a missing collection, empty outer input",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": -1
+     }
+    },
+    {
+     "$unionWith": {
+      "coll": "missing",
+      "pipeline": [
+       {
+        "$redact": "$$NOPE"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith over a missing collection with a valid pipeline adds nothing",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        2
+       ]
+      }
+     }
+    },
+    {
+     "$unionWith": {
+      "coll": "missing",
+      "pipeline": [
+       {
+        "$redact": "$$KEEP"
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "$unionWith over a missing collection never evaluates its pipeline",
+   "pipeline": [
+    {
+     "$match": {
+      "_id": {
+       "$in": [
+        2
+       ]
+      }
+     }
+    },
+    {
+     "$unionWith": {
+      "coll": "missing",
+      "pipeline": [
+       {
+        "$redact": 5
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "a very large double is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$numberDouble": "1e308"
+     }
+    }
+   ]
+  },
+  {
+   "description": "a long multibyte string is refused",
+   "pipeline": [
+    {
+     "$sort": {
+      "_id": 1
+     }
+    },
+    {
+     "$redact": {
+      "$literal": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+     }
+    }
+   ]
+  }
+ ]
+}
