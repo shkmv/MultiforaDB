@@ -1,5 +1,15 @@
 # PLAN: from MVP to a full-fledged MongoDB-compatible database
 
+**Current work (2026-12-17):** the stable v0.1.0 track (§3, "Stable v0.1.0
+track started 2026-12-02") and the
+[production-readiness queue](#current-work-queue-production-readiness) after
+§3's milestone table. Take work from there. The queue is not a milestone and
+does not change the v0.1.0 bar.
+
+**Historical summary, reviewed 2026-10-31 and not updated since.** The step it
+calls active met its acceptance items on 2026-11-06 (§3, "Close-out"). It is
+kept as the record of that review.
+
 Status (code, commit history and existing gate reports reviewed 2026-10-31):
 **M0–M9, the C API and P0/P2/P4 are complete.** P3 is mostly done.
 Native P1 TLS is deferred to the documented gateway model. Replication is
@@ -695,6 +705,47 @@ row can reuse it: a handle, bytes in, bytes out.
 | M9 | **OP_COMPRESSED** | zlib, negotiated in `hello`/`isMaster` and applied by the transport, not the dispatch, so no command handler sees compression (**done**); snappy and zstd are **refused symmetrically**: not offered in the handshake, and answered with an error if a client sends one anyway. **Row closed** | the official driver on `compressors=zlib` inserts, counts, reads by `_id` and round-trips a 2 KB field over OP_COMPRESSED both ways; `offered zlib+snappy -> ["zlib"]`, `offered snappy+zstd -> []` |
 | - | **C API** (after M9 or when demanded) | stable C surface over the engine, the seam kept since D1: ten functions, a BSON command document in and a BSON reply document out (**done**); the handle single-threaded and the reply borrowed (**done**); the TTL and cursor sweeps handed to the host, because they are `server.zig`'s fibers and not engine state (**done**); `renameCollection`-style typed helpers and a cursor iterator **refused**: a cursor here is a `getMore`, and a second command layer would drift from the first. Reviewed in `docs/C_API_DESIGN_REVIEW.md` before any code. **Row closed** | The row asked for "C smoke tests", which is the smaller part. `tests/capi/smoke.c` has **38 checks** on what a diff cannot see (handles, the borrowed reply, the two error channels, TTL, cursor reaping). `tests/capi/diff.c` sends **24 commands** through the library and through a real `zig-out/bin/multiforadb` over TCP and compares the reply *bodies* byte for byte, masking only `cursor.id` while asserting it differed. Both are mutation-checked |
 
+### Current work queue: production readiness
+
+*Requested by the owner on 2026-12-17.* An ordered work list, not a milestone.
+It does not change the v0.1.0 bar or the 2026-12-02 decisions at the end of
+"Active major step" below; only the RC rows belong to that track. Before
+RC-SIM the owner names the candidate SHA and its scope (which other rows land
+before it); this queue proposes neither. *Named 2026-12-17* (the decisions
+after the 2026-12-02 ones): the scope is the current tree plus FIX-PROJ and
+FIX-FEED, `$redact` and `$graphLookup` included, and the SHA is fixed once
+those two rows land. The
+historical rows, decisions, amendments and §6's known deviations stay as
+recorded. Every row follows ground rules 1-2 (A/B on one harness;
+mutation-check a new invariant test). A row closes when its acceptance holds,
+with the evidence recorded beside it. A mismatch AUDIT finds gets its own new
+FIX row.
+
+| ID | Pri | Needs | Work | Accepted when |
+|---|---|---|---|---|
+| RC-SIM | 1 | FIX-PROJ, FIX-FEED; then the SHA (owner, 2026-12-17) | Establish the seed CI state of the candidate SHA the owner named. `ci.yml` runs `cfo.js --smoke` (seeds 1-16) and `--cluster --smoke` (1-16 and 38) with determinism checks on every push; `vopr.yml` runs random seeds nightly. This queue was written without CI access, so the current result is unverified | the push CI and nightly VOPR results for that SHA are cited here; every failing seed has its reproduce command and is fixed, or the owner lists it as a known limitation; if the SHA changes, CI is rerun and cited for the new SHA |
+| RC-HOST | 1 | FIX-PROJ, FIX-FEED; then the SHA (owner, 2026-12-17) | The owner runs `deploy/verify-systemd.sh` as root on a systemd host, built from the candidate SHA the owner named. Since 2026-12-17 that host is a separate VM, not a development machine | for that SHA, a successful run's output is committed under `tests/e2e/results/`, and the "Stable v0.1.0" text records the system-account lifecycle as verified; a failed run is recorded and the row stays open; if the SHA changes, the run is repeated for the new SHA |
+| RC-TAG | 1 | RC-SIM, RC-HOST | Gate and sign `0.1.0-rc.1` only, on the owner's SHA. The sources already say `0.1.0-rc.1`. This row used to read "the same SHA is then promoted to `0.1.0`" (the 2026-12-02 decisions) and asked for an owner decision, because `tools/release.sh:113` requires the versions in the sources to equal its argument. Decided 2026-12-17: stable `0.1.0` is a new commit that changes only the version and release metadata, and every gate below is repeated on it | for that SHA: fresh Fast/Safe units, the e2e, crash and cluster gates, scorecard and benchmark re-recorded (D9); `tools/release.sh` dry run, then a signed `v0.1.0-rc.1` tag and `SHA256SUMS`; `install.sh` verifies the published assets with the independently supplied key |
+| FIX-PROJ | 2 | - | First available fix. `$project: {_id: 0, n: <expression>}` answers every field plus `n`; mongod answers only `n` (§6, the `$graphLookup` entry). First probe which expression forms trigger it and whether `find`'s projection shares it | a `tests/spec/aggregate/` case recorded from mongod 8.3.7 by `record.js` (for example `{_id: 0, n: {$add: ["$a", 1]}}` over `{_id: 1, a: 1, b: 2}`) fails before and passes after; reverting the fix turns it red; the `sources/graphlookup.json` case written as two projections can become one; `zig build`, `zig build test` in Fast and Safe, `run.js --suite-dir tests/spec/aggregate` and `e2e.js` pass |
+| FIX-FEED | 2 | - | A change event the Engine cannot allocate is dropped so the write succeeds, and a stream reading past it is not told (§6, "History that cannot be allocated") | an injected allocation failure for one event makes every stream whose range covers it fail with an error instead of skipping it; the chosen code and its reasoning are recorded; the test is mutation-checked; upstream change streams stay 23/21 and `cluster.js` passes |
+| AUDIT | 2 | - | Amendment A6 as a differential: send the constructs this server *accepts* (commands, options, stages, operators) to it and to mongod 8.3.7 and compare. FIX-PROJ is the class it hunts: a wrong answer, not a refusal | a committed harness and result file name every construct compared; each mismatch becomes a FIX row here or a §6 deviation; none is left unclassified |
+| IDX | 2 | - | B+tree page damage is not detected (v0.1.0, "What is explicitly out"). Add test-only corruption injection, a `validate` command (absent today) and an index rebuild path. No on-disk format change: page checksums wait for their own design review (D8) | injected damage is reported by `validate`, naming collection and index, without a crash; the database still opens (ground rule 4); after a rebuild the index answers as a collection scan does on the same corpus |
+| RESTORE | 3 | - | Rehearse README's procedures end to end: the stopped-file pair, a member's `.repl` directory, `mongodump`/`mongorestore` | one script restores each kind into a fresh directory and compares documents, indexes, users and grants with the source; a restored member rejoins; restore time and size are recorded |
+| BACKUP | 3 | RESTORE | Online backup: D6.6's `backup` command (checkpoint, consistent snapshot, copy), after a design review with the owner | under continuous inserts the restored copy passes RESTORE's checks with no holes (README measured 98,306 with a file copy); `kill -9` during a backup leaves the source opening cleanly |
+| UPGRADE | 3 | RESTORE | Format 2 is checked by strict equality and there is no in-place upgrade (README). Define and test the format 1 → 2 path (a 0.1.0-beta.1 file) and the way back | a gate upgrades a format-1 database to format 2 by the documented path and passes RESTORE's checks; rollback to the old binary is tested (its refusal, then restore from the pre-upgrade backup); the gate is repeated for every later format change, and none ships without it |
+| OPS | 3 | - | Metrics an operator alerts on: per-command latency, checkpoint/WAL/fsync time and size, free disk, cursors and sessions, replication lag | each metric is exposed (`serverStatus` or a surface the owner picks) and a test moves it with a real event; the list is documented with units |
+| SEC | 3 | - | One reviewed secure profile: `--auth`, `--bootstrap-user`, the TLS gateway, a private bind, key-file and unit hardening | a gate starts the server with the profile and checks each claim (unauthenticated commands refused, no unauthenticated `createUser`, the network-bind warning); what the server cannot enforce is listed as operator duty in `SECURITY.md` |
+| LATENCY | 4 | OPS | The pauses in CHANGELOG's known limitations (24 s fsync stall, unpaced scratch write-back, ~1 s follower fsyncs, 5.7-9.0 s maxima, ~0.5 s majority batch) and the single-node checkpoint pause | each change is an A/B on `cluster-snapshot-scale.js` or a single-node harness, recording p50/p99/max; thresholds are proposed with the data and set by the owner |
+| HA | 4 | OPS, RESTORE | Failover and member replacement as an operator runs them: real processes, a killed leader, a partition, a full disk on one member. Dynamic membership stays refused (115) unless the owner decides otherwise | a script records election time, and a checker over the client log finds no majority-acknowledged write lost; a runbook replaces a member through initial sync and has been executed once |
+| SOAK | 5 | OPS, RESTORE, SEC, HA | Pilot criteria, proposed here for the owner to accept. No results exist | proposed: a continuous mixed workload on one node and on three members under the SEC profile, for a duration the owner sets; zero unexplained crashes; zero acknowledged writes lost (checker); no unexplained monotonic growth of RSS or file size; OPS metrics archived; RESTORE passes at the end |
+| P3-TAIL | 6 | every Pri 2-3 row | Every name in the "Left" list of P3's row in "Phase two" below, after reliability. `$geoNear` waits for geo indexes (§1, out of scope); names with no meaning on a single node stay refused | each implemented stage is measured against mongod 8.3.7 in `tests/spec/aggregate/`, as the earlier stages were |
+
+**Can start now, in parallel:** FIX-PROJ, FIX-FEED, AUDIT, IDX, RESTORE, OPS
+and SEC; RC-SIM and RC-HOST (owner) once the owner has named the SHA and
+scope. RC-TAG waits for RC-SIM and RC-HOST; the Needs column orders the rest.
+Since 2026-12-17 FIX-PROJ and FIX-FEED come first: the RC's SHA is fixed after
+them.
+
 ### Amendment A9: keep the replica-set advertisement (answers P0)
 
 P0 asked whether `--repl-set` should stay advertised by default. The question
@@ -837,7 +888,7 @@ advertisement stays.*
 | P0 | **The advertisement, decided** | **Answered: the advertisement stands.** Everything it implies that a one-member set can deliver is delivered. Amendment A9 has the reasoning and the obligations that followed: `replSetGetStatus`/`replSetGetConfig` implemented, `local.oplog.rs` refused instead of read as empty, and `--repl-set ""` gating the set-only surface as a standalone mongod gates it. **Row closed** | the decision, recorded as amendment A9 with the measurements behind it; the enforcement covered by a mutation-checked test |
 | P1 | **TLS** | **Deferred.** The deployment model is documented in its place (see the v0.1.0 row below). Two claims in the original row were wrong and are corrected there: "every credential crosses the wire in clear" (SCRAM sends a proof, not a password; `createUser`'s `pwd` is the one credential that does), and the gate's demand for channel binding (mongod offers no `SCRAM-SHA-256-PLUS` at all, so `src/auth.zig:232-237` refusing `p=` already matches mongod). The row stays open because every document and every query crosses in clear. Server-side certificates first; client certificates and `MONGODB-X509` are their own row | a driver connecting with `tls=true` and a self-signed CA, and the same e2e matrix over TLS. The channel-binding clause is **struck**: it asked for a mechanism mongod does not implement |
 | P2 | **Authorization (done, 2026-10-13)** | Five built-ins, durable normalized grants, updateUser, fail-closed dispatch, pipeline namespaces, principal-owned cursors/sessions and fresh transaction privilege checks including empty reads. Legacy empty grants are not promoted; local maintenance migration is documented. Unsupported roles and auth-catalog collection views are refused | tests/spec/authorization: 522/522 role/command/database outcomes from mongod 8.3.9; 21/21 standalone security observations; replica-set 27 reference matches + 4 intentional stricter revocation outcomes; 10 persistence checks; fast/safe, existing e2e/spec, mutation and A/B evidence in tests/e2e/results/authorization-20261013.txt |
-| P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator. The tail was counted, then closed family by family: **117 of mongod's 154 expression operators and 25 of its 39 stages**, up from 19 and 19. Done: the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample`, `$unionWith` and `$redact`. §6 records what measurement found in each family. It found real bugs: the arithmetic operators accumulated in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and every `$expr` refusal inside a `$match` answered "internal error". Left: `$graphLookup`, `$setWindowFields`, `$documents`, `$densify`/`$fill`, `$geoNear` (needs geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names that have no meaning on a single node | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern. `tests/spec/aggregate/` is **941 cases, 0 fail**, from 70 |
+| P3 | **`$expr` and the aggregation tail** | **Most of the way.** `$expr` is implemented and shares the aggregation evaluator. The tail was counted, then closed family by family: **117 of mongod's 154 expression operators and 26 of its 39 stages**, up from 19 and 19. Done: the string, array, arithmetic/trigonometry, conversion and date families, plus `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample`, `$unionWith`, `$redact` and `$graphLookup` (top level only; refused inside `$facet` and `$unionWith`). §6 records what measurement found in each family. It found real bugs: the arithmetic operators accumulated in an `f64`, `$switch`'s refusals were wrong in eight of ten shapes, and every `$expr` refusal inside a `$match` answered "internal error". Left: `$setWindowFields`, `$documents`, `$densify`/`$fill`, `$geoNear` (needs geo indexes), `$indexStats`, `$listSessions`/`$listLocalSessions`, and the five Atlas or sharding names that have no meaning on a single node | done: the count, then a corpus per family recorded from mongod on the M2.5 pattern. `tests/spec/aggregate/` is **1084 cases, 0 fail**, from 70 |
 | P4 | **Replication** | **Done, 2026-10-25, for MultiforaDB members** (`docs/P4_CLUSTER_DESIGN_REVIEW.md`). `--repl-set NAME --key-file FILE` makes a real member: `replSetInitiate`, Raft over the retained journal (persistent term/vote, exact `(index, term, checksum)` log matching, a current-term no-op before writes), authenticated peer transport, a follower applier that applies committed outcomes, rollback by rebuilding the Engine from the journal, resync of a wiped member, a primary that steps down without a majority, `replSetStepDown`/`replSetFreeze`, `w: N`/`majority` waits with `wtimeout`, `majority` reads at the commit point, `linearizable` and `afterClusterTime` on any member, primary-only TTL, change streams on every member, and the driver-facing `hello`/state-change codes/error labels. The original row asked for an oplog, secondaries, initial sync, elections, read preference routing and a `w: 2` that waits. All are delivered, with the journal as the oplog. Without `--key-file` the single-node advertisement is unchanged | **met.** `configureFailPoint` (`failCommand`, `onPrimaryTransactionalWrite`, `failGetMoreAfterCursorCheckout`, `stopReplProducer`) behind `--enable-test-commands`; `node tests/spec/run.js --topology replicaset` on three members. Retryable writes **109 pass / 1 fail** (34 of 35 files clean) and transactions **132 / 15**, against a three-member mongod 8.0.4 under the same runner at 110 / 1 and 132 / 15 **with identical failing-case lists**. The failures come from the driver's own command shapes. `tests/e2e/cluster.js`: **81 pass / 0 fail across 17 sections**, reverified at `acc382b` on 2026-10-29; its invariants were mutation-checked in the recorded implementation gates |
 
 **P4 implementation history, 2026-10-13 through 2026-10-26.** The paragraphs
@@ -1983,11 +2034,30 @@ to the snapshot scope.
   `install.sh`/`tools/release.sh` use it.
 - **0.1.0-rc.1 comes first.** It is the first release published on GitHub, so
   it exercises that path. The same commit is promoted to 0.1.0 if nothing turns
-  up.
+  up. *(Superseded on 2026-12-17, below: `tools/release.sh` cannot promote
+  the same commit.)*
 - The systemd system-account lifecycle is verified by
   `deploy/verify-systemd.sh`, which the human runs as root. It installs the unit
   exactly as its header says, then checks client writes, restart, SIGKILL
   recovery, clean stop and a second start, and removes everything on exit.
+
+**Decisions of 2026-12-17 (the owner), on the RC's scope and SHA.** They
+answer the question RC-TAG raised in the
+[production-readiness queue](#current-work-queue-production-readiness):
+
+- **The RC follows FIX-PROJ and FIX-FEED.** Its scope is the current tree plus
+  those two fixes, so it includes `$redact` (cf5f1b8) and `$graphLookup`.
+- **The candidate SHA is fixed after those two rows land**, not before. RC-SIM
+  and RC-HOST run on that SHA.
+- **The sources already say `0.1.0-rc.1`** (`src/commands.zig`'s
+  `multifora_version` and `build.zig.zon`), so the RC needs no version commit.
+- **Before the tag:** the GitHub Actions CI for that SHA, and
+  `deploy/verify-systemd.sh` run on a separate VM, not on a development host.
+- **Stable 0.1.0 is a new commit**, not the RC's SHA. It changes only the
+  version and release metadata (the two version strings and CHANGELOG), and
+  the gates are repeated on it. This replaces "the same commit is promoted",
+  which `tools/release.sh:113` blocks: it refuses an argument that differs
+  from the version in the sources.
 
 ### v0.1.0: the release bar
 
@@ -3815,13 +3885,161 @@ and the corpus READMEs hold the current ones.
     is 17276); this server answers 72 first, as it already did for `$group`
     and `$sample`.
 
+- **`$graphLookup`, measured against mongod 8.3.7.** 143 shapes, identical on
+  all 143, recorded as `tests/spec/aggregate/graphlookup.json`; the corpus runs
+  143/143 against mongod too. Stages go to 26 of 39. The stage is
+  `run_graph_lookup` (`src/commands.zig`), a breadth-first search kept as a
+  list per level, never a call per edge. What measurement settled:
+
+  - The array the stage writes is in no particular order on mongod (hash
+    order), so every recorded case unwinds it and sorts. Here it is in the
+    order found, level by level.
+  - A frontier value matches as `{connectToField: {$in: [values]}}` would,
+    with one difference: null reaches a null and an array holding null, but
+    never a missing field. That is `$in` plus `$exists: true` on the same path
+    (for `n.k`: `{n: [{k: 1}, {}]}` is reached by null, `{n: {}}`,
+    `{n: [{}, {}]}` and `{n: 5}` are not). A regex matches strings by pattern
+    and an equal regex, from `startWith` and from `connectFromField` alike; an
+    array value matches an equal array or an array holding it; `1`, `1.0` and
+    `NumberLong(1)` are one value.
+  - `startWith` is an expression evaluated per input document: an array starts
+    from each element, one level deep (`[[4]]` starts from `[4]`), and missing
+    starts from nothing. `connectFromField` is read like a query path, through
+    documents inside arrays but not arrays inside arrays; a terminal array
+    gives its elements, not itself, and a null is followed. It is read after
+    `depthField` is written, so `depthField: "to"` with
+    `connectFromField: "to"` walks on the depth.
+  - A frontier value that is a document whose first field starts with `$` is
+    BadValue 2 ("cannot nest $ under $in") at the level that would search for
+    it, even when `from` does not exist, and never past `maxDepth` or over an
+    empty input. A later `$` field is a plain value.
+  - Each document is found once, at the smallest depth (a diamond's bottom is
+    depth 2, a cycle closes without repeating); `depthField` is a long.
+    `maxDepth` takes any number, made a long the way `safeNumberLong` makes one:
+    a string or null is 40100, negative 40101 (-1.5 included), and a long that
+    is not the number given 40102 (1.5, -0.5, NaN, infinity).
+  - `as` and `depthField` are written as mongod's `setNestedField` writes
+    them: an existing field keeps its place, and a part on the path holding a
+    scalar or an array is replaced by a document.
+  - Parsing runs in mongod's order. The specification and its first `from`
+    are checked before any stage is parsed (`[{$match: {$bogus: 1}},
+    {$graphLookup: 1}]` answers 9), so `cmd_aggregate` makes that check while
+    it builds the lock set. Then each field where it stands: unknown 40104,
+    a second occurrence of any field 12735700 before its value is read,
+    strings 40103, `depthField`'s path and `restrictSearchWithMatch` (40185,
+    then the filter's own codes) and `startWith` (17276) and `maxDepth`. Then
+    the required fields, 40105, where an empty string counts as missing; then
+    the paths of `as`, `connectFromField` and `connectToField`, in that order.
+    An empty `from` is 73. All of these hold over an empty input.
+  - A second `from` is 12735700 here and on mongod, not the 40413 `$lookup`
+    answers. Authorization and the lock set read the first one, so this is
+    what keeps the stage from reading a collection neither checked.
+  - A stage document with more than one field, or none, is 40323 in the same
+    early pass, in pipeline order. This server used to run the first field and
+    drop the rest, and `{}` was skipped. Worse, the lock set skipped such a
+    stage while the walk ran its first field, so
+    `{$lookup: {...}, x: 1}` read its `from` without holding its lock. It is
+    now refused where the lock set is built, before anything is read; the
+    pinned and admin corpora fail the same cases before and after. Inside
+    `$facet` and a `$unionWith` pipeline it is 40323 too (measured, `{}`
+    included); the sub-pipeline runner used to read the first field and drop
+    the rest, and to skip `{}`.
+  - A result document past 16 MiB and 16 KiB (16793600 bytes,
+    `BSONObjMaxInternalSize`) is BSONObjectTooLarge (10334) when it is
+    answered, on both servers, and a later stage that shrinks it (`$unwind`,
+    a `$project` of the array's `$size`, `$unset`, `$group`) keeps the
+    pipeline answering (measured with 20 documents of 1 MiB). This server
+    answered the oversized document. The check is where every aggregate
+    result is serialized for the reply (`buffered_source`), so it holds for
+    any stage that builds one, not only this one.
+
+  How it reads `from`, decided before it was written (team chat decision 5)
+  and measured after:
+
+  - **Live**, outside a snapshot: each level is one `$in` of at most
+    `index.max_combos` (100) values per index search, with every candidate
+    re-checked against the exact filter (the index invariant). When a chunk has
+    no narrowing plan (no index on `connectToField`, a regex value, a null
+    against a sparse index), the level is one scan of the collection with the
+    whole frontier. Measured A/B on one harness (ReleaseFast, 100,000
+    documents chained through a string `k`, median of three; the B binary is
+    this one with the `level_indexed` call turned off, one line):
+
+    | | no index | index on `k` | index, path turned off |
+    |---|---|---|---|
+    | chain, `maxDepth: 100` (101 found) | 3973 ms | **1.5 ms** | 3993 ms |
+    | 2,000 starts, `maxDepth: 3` (8,000 found) | 11244 ms | **39 ms** | 10678 ms |
+
+    The answers are equal in every column.
+  - **Snapshot and transaction**: `ForeignInput` once per stage, the merged
+    view, scanned per level. The version index answers a scan, not a key
+    lookup, so no index is used there. A transaction reads its own buffered
+    writes (unit test).
+  - Visited documents are keyed by the encoded `_id`, and values already
+    searched for by their encoded value, so a value reached twice is looked up
+    once.
+
+  Deviations, each a refusal and never a different answer (A6):
+
+  - **Inside `$facet` and a `$unionWith` pipeline it is refused** (BadValue
+    2); mongod runs it there. The lock set holds up to eight collections and is
+    built from the top level only, so a nested `from` would be read unlocked.
+  - **A memory bound over the whole stage, 100 MiB.** It counts what the
+    stage allocates, as allocated: the found documents' trees (borrowed
+    spines, whose pairs are several times the stored bytes for a document of
+    many small fields), `depthField`, the `as` arrays, the joined documents'
+    new spines and `startWith`'s values; the stored bytes those trees point
+    into, because the reply serializes them; and the current search's scratch
+    (visited and queried keys, frontiers, filters). It used to count only the
+    stored bytes and the keys, so it held several times its bound before it
+    refused. Not counted: the snapshot list a transaction or snapshot read
+    takes of `from` (`ForeignInput`, as for `$lookup`). mongod's bound is the
+    same size but per search, and past it mongod spills to disk unless
+    `allowDiskUse: false`, when it refuses with 292. This server cannot spill
+    and keeps every stage's output, so it refuses with 292 where mongod would
+    spill.
+  - **A result past 178 levels is refused with Overflow (15)** when the stage
+    finds the document that would put it there, before anything copies,
+    compares or serializes the tree: a found document sits one level under
+    `as`'s last part, and `depthField` and the stored document nest from
+    there; an empty `as` array is checked at its own level. mongod builds such
+    a tree and refuses with 15 only when it serializes a result past 200
+    levels (measured: an `as` of 198 parts holding a document is answered, 199
+    is refused, and 199 followed by `{$project: {_id: 1}}` is answered). So a
+    result between 179 and 198 levels, or one a later stage would have cut
+    down, is refused here and answered there. The bound is `$redact`'s; before
+    it such a result came out as InternalError (1) once it passed what the
+    parser reads back.
+  - **A frontier regex this server's engine cannot run exactly** (`\b`,
+    back-references, an option other than `imsu`, a pattern past 32764 bytes)
+    is refused with the filter path's refusal (BadValue 2), at the level that
+    would search for it and not over a missing `from`; mongod matches it. The
+    matcher answers "no match" for such a pattern, so this used to answer a
+    shorter `as` array.
+  - `connectFromField` and `connectToField` of more than 8 parts are refused:
+    `query.collect_values_bytes` and the matcher skip values past eight levels,
+    so a longer path would connect nothing silently. mongod allows 200.
+  - A decimal `maxDepth` is refused, because this server does not decode
+    decimal128; mongod accepts one.
+  - `$$CURRENT` in `startWith` is refused (17276) as everywhere outside
+    `$redact`; mongod reads it as `$$ROOT`.
+  - A pipeline holding an unknown stage before a malformed `$graphLookup`
+    answers the `$graphLookup` refusal here (9), and 40324 on mongod, which
+    checks stage names in the same early pass. Both are refusals.
+
+  Found on the way and **not fixed** (outside this stage): `$project:
+  {_id: 0, n: <expression>}` answers every field of the document plus `n`
+  here, where mongod answers only `n` (measured on a plain collection, no
+  `$graphLookup` involved). It is a wrong answer, not a refusal, and needs its
+  own change; the corpus case that met it is written as two projections.
+
 - **The aggregation tail, counted.** PLAN §3's P3 row makes counting the first
   task. Every name was probed against both servers with an operand that cannot
   evaluate, so nothing runs and nothing can block:
 
   | | mongod 8.3.7 | here |
   |---|---|---|
-  | pipeline stages | 39 of 39 probed | **19**, and **24** with `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`; **25** with `$redact` |
+  | pipeline stages | 39 of 39 probed | **19**, and **24** with `$sortByCount`, `$bucket`, `$bucketAuto`, `$sample` and `$unionWith`; **25** with `$redact`; **26** with `$graphLookup` |
   | expression operators | 151 of 154 probed | **19**, and **117** since the string, array, arithmetic, conversion and date families |
 
   The missing 20 stages are `$bucket`, `$bucketAuto`, `$densify`, `$documents`,

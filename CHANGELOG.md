@@ -11,27 +11,6 @@ Two version numbers are easy to confuse. The entries here track the
 them. `buildInfo` reports it, and it makes a driver skip features this engine
 does not implement.
 
-## [Unreleased]
-
-### Added
-- The `$redact` aggregation stage, in a pipeline, `$facet` and `$unionWith`,
-  measured against mongod 8.3.7 (`tests/spec/aggregate/redact.json`, 101
-  cases). Its walk is iterative and bounded at 178 levels. A deeper tree,
-  built by an earlier stage or inserted through an OP_MSG document sequence,
-  is refused with Overflow (15) before level 179 is judged. PLAN §6 lists the
-  deviations.
-
-### Fixed
-- An expression's field path reads through arrays as mongod's does:
-  `$acl.g` over `{acl: [{g: "a"}, {g: "b"}]}` is `["a", "b"]`, in `$project`,
-  `$group`, `$expr`, `$redact` and variables. It used to be missing.
-- Malformed field paths and variable names are refused when the pipeline is
-  parsed, with mongod's codes (`$a..b` 15998, `$a.` 40353, `$` 16872,
-  `$$1` 9, more than 200 parts 15). `$a..b` used to read a field named "",
-  and `$$ROOT.` and `$` the whole document.
-- `$unionWith` over a missing collection runs its sub-pipeline over an empty
-  input, so an error in it is reported instead of skipped.
-
 ## [0.1.0-rc.1] - unreleased
 
 Release candidate for v0.1.0, the first version meant to be deployed (PLAN §3).
@@ -78,6 +57,23 @@ This candidate is intended for the first GitHub release.
   `stopReplProducer`, as mongod's test commands; `killAllSessions`.
 - `tests/e2e/cluster.js`, the replica set gate, and `--topology replicaset` in
   the spec runner.
+- The `$redact` aggregation stage, in a pipeline, `$facet` and `$unionWith`,
+  measured against mongod 8.3.7 (`tests/spec/aggregate/redact.json`, 101
+  cases). Its walk is iterative and bounded at 178 levels. A deeper tree,
+  built by an earlier stage or inserted through an OP_MSG document sequence,
+  is refused with Overflow (15) before level 179 is judged. PLAN §6 lists the
+  deviations.
+- The `$graphLookup` aggregation stage at the top level of a pipeline,
+  measured against mongod 8.3.7 (`tests/spec/aggregate/graphlookup.json`,
+  143 cases). The search is breadth first and iterative; outside a snapshot
+  it reads `connectToField` through an index when one exists, and in a
+  transaction or under a snapshot read it reads the transaction's view. It is
+  refused inside `$facet` and `$unionWith`; past 100 MiB held (the found
+  documents' trees, not only their stored bytes) it is refused with 292
+  instead of answering fewer documents; a result nested past 178 levels is
+  refused with Overflow (15) as the stage builds it; and a frontier regex
+  this server's engine cannot run is refused (2) instead of matching
+  nothing. PLAN §6 lists the deviations.
 
 ### Removed
 - The Russian translation of the site (`site/ru/`) and its language switcher; the
@@ -153,6 +149,26 @@ This candidate is intended for the first GitHub release.
   document stayed visible although its insert failed. Linux only. Like the
   pager's reservation, it is skipped on copy-on-write file systems (btrfs,
   bcachefs, ZFS).
+- A stage document of other than one field inside `$facet` or a `$unionWith`
+  pipeline is refused with 40323, as mongod refuses it. The first field used
+  to run and the rest were dropped unread, and `{}` was skipped.
+- An aggregate whose result holds a document past 16793600 bytes (16 MiB and
+  16 KiB) is refused with BSONObjectTooLarge (10334), as on mongod. It used
+  to be answered. A later stage that shrinks the document keeps the pipeline
+  answering on both servers.
+- An expression's field path reads through arrays as mongod's does:
+  `$acl.g` over `{acl: [{g: "a"}, {g: "b"}]}` is `["a", "b"]`, in `$project`,
+  `$group`, `$expr`, `$redact` and variables. It used to be missing.
+- Malformed field paths and variable names are refused when the pipeline is
+  parsed, with mongod's codes (`$a..b` 15998, `$a.` 40353, `$` 16872,
+  `$$1` 9, more than 200 parts 15). `$a..b` used to read a field named "",
+  and `$$ROOT.` and `$` the whole document.
+- `$unionWith` over a missing collection runs its sub-pipeline over an empty
+  input, so an error in it is reported instead of skipped.
+- A pipeline stage with more than one field, or none, is refused with
+  mongod's 40323. The first field used to run and the rest were dropped, and
+  `{}` was skipped; a `$lookup` written that way read its `from` collection
+  without holding its lock.
 
 ### Changed
 - The project is public on GitHub (`github.com/shkmv/MultiforaDB`). `install.sh`
@@ -449,7 +465,6 @@ signature, because it comes from the same host as the tarballs. No release
 signing, no service unit, no LICENSE, and the installer's Linux paths had never
 been run on Linux.
 
-[Unreleased]: https://github.com/shkmv/MultiforaDB/compare/v0.1.0-rc.1...main
 [0.1.0-rc.1]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.1.0-rc.1
 [0.0.2]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.0.2
 [0.0.1]: https://github.com/shkmv/MultiforaDB/releases/tag/v0.0.1
