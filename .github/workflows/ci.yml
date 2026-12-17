@@ -67,6 +67,17 @@ jobs:
       - name: Build the server
         run: zig build
 
+      # The shipped macOS targets (tools/release.sh). Every other step compiles
+      # for Linux only, and a macOS-only compile error once reached a release
+      # candidate. This checks that they build, not that they run.
+      - name: Cross-build the macOS targets
+        timeout-minutes: 20
+        run: |
+          set -eu
+          for target in aarch64-macos x86_64-macos; do
+            zig build -Dtarget="$target" -Doptimize=fast --prefix "$RUNNER_TEMP/$target"
+          done
+
       # Not part of `zig build test`: it spawns a real server and compares the
       # library's replies against it byte for byte.
       - name: C API differential
