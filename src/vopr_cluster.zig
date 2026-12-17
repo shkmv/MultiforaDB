@@ -743,6 +743,27 @@ fn watchdog_main(h: *Harness) !void {
     }
 }
 
+/// mongod's AlreadyInitialized.
+const already_initialized: i64 = 23;
+
+/// Whether member 0's `replSetGetConfig`, which reports the config the
+/// member adopted, carries every field of `config` unchanged.
+fn config_adopted(s: *Session, config: []const bson.Pair) bool {
+    const body = [_]bson.Pair{
+        .{ .key = "replSetGetConfig", .value = .{ .int32 = 1 } },
+        .{ .key = "$db", .value = .{ .string = "admin" } },
+    };
+    const reply = s.call(0, &body, 10_000) catch return false;
+    if (!ok_of(reply)) return false;
+    const adopted = reply.get("config") orelse return false;
+    if (adopted != .doc) return false;
+    for (config) |pair| {
+        const value = bson.get_pair(adopted.doc, pair.key) orelse return false;
+        if (bson.compare(pair.value, value) != .eq) return false;
+    }
+    return true;
+}
+
 fn initiate_main(h: *Harness) !void {
     const io = h.sim.io();
     const s = try Session.init(h);
@@ -766,13 +787,21 @@ fn initiate_main(h: *Harness) !void {
         .{ .key = "replSetInitiate", .value = .{ .doc = &config } },
         .{ .key = "$db", .value = .{ .string = "admin" } },
     };
+    // A crash or a partition can lose the reply of an initiate that took. The
+    // retry is then told AlreadyInitialized, which is the success it missed
+    // only if member 0 has adopted this config: AlreadyInitialized reflects
+    // the member's identity on disk, which exists before the config does.
+    var reply_lost = false;
     while (true) {
         _ = s.arena.reset(.retain_capacity);
         const reply = s.call(0, &body, 10_000) catch {
+            reply_lost = true;
             try io.sleep(.fromMilliseconds(200), .awake);
             continue;
         };
         if (ok_of(reply)) break;
+        if (reply_lost and code_of(reply) == already_initialized and
+            config_adopted(s, &config)) break;
         std.log.info("vopr: replSetInitiate answered code {d}", .{code_of(reply)});
         try io.sleep(.fromMilliseconds(200), .awake);
     }
